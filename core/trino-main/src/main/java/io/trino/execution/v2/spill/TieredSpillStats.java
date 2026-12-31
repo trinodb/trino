@@ -23,6 +23,7 @@ public final class TieredSpillStats
 {
     private final CounterStat remoteWrittenBytes = new CounterStat();
     private final CounterStat remoteReadBytes = new CounterStat();
+    private final CounterStat cachedReadBytes = new CounterStat();
     private final CounterStat remoteWriteFailures = new CounterStat();
     private final CounterStat skippedUploads = new CounterStat();
     private final CounterStat smallChunkReaders = new CounterStat();
@@ -35,11 +36,18 @@ public final class TieredSpillStats
         return remoteWrittenBytes;
     }
 
-    @Managed(description = "Bytes read from remote storage")
+    @Managed(description = "Bytes read from remote storage, including whole blocks for the local cache")
     @Nested
     public CounterStat getRemoteReadBytes()
     {
         return remoteReadBytes;
+    }
+
+    @Managed(description = "Bytes of runs in remote storage that came from blocks another read had loaded")
+    @Nested
+    public CounterStat getCachedReadBytes()
+    {
+        return cachedReadBytes;
     }
 
     @Managed(description = "Objects that could not be written, counting each attempt")
@@ -78,6 +86,11 @@ public final class TieredSpillStats
     void recordRemoteRead(long bytes)
     {
         remoteReadBytes.update(bytes);
+    }
+
+    void recordCachedRead(long bytes)
+    {
+        cachedReadBytes.update(bytes);
     }
 
     void recordRemoteWriteFailure()

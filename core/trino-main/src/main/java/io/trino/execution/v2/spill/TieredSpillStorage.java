@@ -13,6 +13,7 @@
  */
 package io.trino.execution.v2.spill;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -26,6 +27,7 @@ import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.execution.v2.ExecutionContext;
 import io.trino.execution.v2.spill.SpillBufferPool.Lease;
 import io.trino.execution.v2.spill.SpillFrameCodec.FrameReader;
+import io.trino.execution.v2.spill.SpillRunHints.ReadPattern;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
@@ -53,6 +55,7 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -68,6 +71,8 @@ import static io.trino.execution.v2.spill.LocalSpillStorage.bufferSize;
 import static io.trino.execution.v2.spill.LocalSpillStorage.checkRange;
 import static io.trino.execution.v2.spill.SpillFrameCodec.FRAME_OVERHEAD_BYTES;
 import static io.trino.execution.v2.spill.SpillRunHints.DurabilityMode.EAGER_REMOTE;
+import static io.trino.execution.v2.spill.SpillRunHints.ReadPattern.MULTI_READ;
+import static io.trino.execution.v2.spill.SpillRunHints.ReadPattern.READ_ONCE;
 import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static io.trino.util.Ciphers.createRandomAesEncryptionKey;
 import static io.trino.util.Ciphers.deserializeAesEncryptionKey;
@@ -107,7 +112,8 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 /// have an object. A [RemoteObject] goes to the [SpillObjectDeleter] once no run
 /// needs it. The [SpillFrameCodec] turns pages into frames and back. One
 /// [SpillBufferPool] limits the memory of remote reads, and another that of
-/// direct remote writes.
+/// direct remote writes. Runs that are read more than once are read from remote
+/// storage in blocks that the [RemoteBlockCache] keeps on local disk.
 ///
 /// Drivers wait for IO, for local disk space, and for memory from the write
 /// buffer pool, through their context. Closing a reader or writer waits neither
@@ -143,6 +149,8 @@ public final class TieredSpillStorage
     private final SpillBufferPool writeBuffers;
     private final RemoteSpillTracker remoteSpillSpace;
     private final SpillObjectDeleter deleter;
+    private final boolean readCacheEnabled;
+    private final RemoteBlockCache blockCache;
     private final RemoteObjectWriter.Factory objects;
     private final RunUploader uploader;
     private final TieredSpillStats stats = new TieredSpillStats();
@@ -189,7 +197,13 @@ public final class TieredSpillStorage
         this.writeBuffers = new SpillBufferPool(config.getWriteBufferPoolSize().toBytes());
         this.remoteSpillSpace = new RemoteSpillTracker(config.getMaxRemoteSpillPerNode(), config.getQueryMaxRemoteSpillPerNode());
         this.deleter = new SpillObjectDeleter(store, remoteExecutor, scheduler);
-        this.objects = new RemoteObjectWriter.Factory(store, cluster, remoteSpillSpace, deleter, stats);
+        this.readCacheEnabled = config.isReadCacheEnabled();
+        long maxCacheBytes = 0;
+        if (readCacheEnabled) {
+            maxCacheBytes = localSpillSpace.getMaxBytes();
+        }
+        this.blockCache = new RemoteBlockCache(toIntExact(minReadChunkBytes), maxCacheBytes, disks, readBuffers, store::inputBufferFactor, remoteExecutor, ticker, stats);
+        this.objects = new RemoteObjectWriter.Factory(store, cluster, remoteSpillSpace, deleter, blockCache, stats);
         this.uploader = new RunUploader(objects, remoteSpillSpace, config.getMaxConcurrentUploads(), minRemoteObjectBytes, remoteExecutor, ticker, stats);
         diskManager.register(new LocalRunReclaimer(runs.values(), localSpillSpace, uploader, minRemoteObjectBytes, config.getMinResidency().roundTo(NANOSECONDS), ticker));
     }
@@ -209,7 +223,8 @@ public final class TieredSpillStorage
     }
 
     /// Bytes of remote read buffers beyond what the readers' callers fund,
-    /// including what the store's client uses for reads.
+    /// including what the store's client uses for reads, and blocks on their way
+    /// into the cache.
     @Managed
     public long getReadBufferBytes()
     {
@@ -222,6 +237,12 @@ public final class TieredSpillStorage
         return writeBuffers.leasedBytes();
     }
 
+    @VisibleForTesting
+    int cachedObjects()
+    {
+        return blockCache.retainedObjects();
+    }
+
     /// Called once no driver runs anymore, except that some may still be ending.
     /// Waits a few seconds for what still uses the store.
     @PreDestroy
@@ -229,6 +250,7 @@ public final class TieredSpillStorage
     {
         writeBuffers.close();
         uploader.stop();
+        blockCache.close();
         long deadlineNanos = System.nanoTime() + MILLISECONDS.toNanos(SHUTDOWN_TIMEOUT_MILLIS);
         deleter.stop(SHUTDOWN_TIMEOUT_MILLIS);
         // Queued writes and reads still run, because a driver that is ending waits for its own.
@@ -271,7 +293,7 @@ public final class TieredSpillStorage
         requireNonNull(hints, "hints is null");
         int buffer = bufferSize(bufferBytes);
         requireNonNull(context, "context is null");
-        RunIdentity identity = new RunIdentity(randomUUID().toString(), context.taskId(), types, compressionCodec, createRandomAesEncryptionKey());
+        RunIdentity identity = new RunIdentity(randomUUID().toString(), context.taskId(), types, compressionCodec, createRandomAesEncryptionKey(), hints.readPattern());
         SpillPageFramer framer = frameCodec(identity).createPageFramer();
 
         TieredRunOutput output = new TieredRunOutput(identity, hints, context);
@@ -323,12 +345,13 @@ public final class TieredSpillStorage
             return openReader(new PinnedRunInput(run, localFile.get(), channel, offset + length), offset, length, stream -> readPages(run, stream, offset, length), buffer, localExecutor, context);
         }
 
+        boolean cached = readCacheEnabled && run.identity().readPattern() == MULTI_READ;
         awaitObjects(ImmutableList.of(run), context);
         RemoteLocation remote = run.remoteLocation().orElseThrow();
-        return openRemoteRange(run, remote, offset, length, bufferBytes, context);
+        return openRemoteRange(run, remote, offset, length, bufferBytes, cached, context);
     }
 
-    private SpillRunReader openRemoteRange(TieredRun run, RemoteLocation remote, long offset, long length, long bufferBytes, ExecutionContext context)
+    private SpillRunReader openRemoteRange(TieredRun run, RemoteLocation remote, long offset, long length, long bufferBytes, boolean cached, ExecutionContext context)
     {
         long chunk = min(length, max(min(bufferBytes / 2, MAX_REMOTE_CHUNK_BYTES), minReadChunkBytes));
         // The reader has two buffers, and the store's client uses memory of its own for the one read under way.
@@ -339,8 +362,26 @@ public final class TieredSpillStorage
         if (buffer < min(length, minReadChunkBytes)) {
             stats.recordSmallChunkReader();
         }
-        RemoteRunInput input = new RemoteRunInput(store, stats, remote, lease);
-        return openReader(input, offset, length, stream -> readPages(run, stream, offset, length), buffer, remoteExecutor, context);
+        RemoteRunInput input = new RemoteRunInput(store, blockCache, stats, remote, run.identity().queryId(), lease, cached);
+        AtomicReference<FrameReader> pages = new AtomicReference<>();
+        SpillRunReader reader = openReader(
+                input,
+                offset,
+                length,
+                stream -> {
+                    pages.set(readPages(run, stream, offset, length));
+                    return pages.get();
+                },
+                buffer,
+                remoteExecutor,
+                context);
+        if (!cached) {
+            return reader;
+        }
+        return new CachedRunReader(reader, () -> pages.get().offset(), startOffset -> {
+            input.dropCachedBlocks(startOffset);
+            return openRemoteRange(run, remote, startOffset, offset + length - startOffset, bufferBytes, false, context);
+        });
     }
 
     /// Takes ownership of `input`.
@@ -486,15 +527,20 @@ public final class TieredSpillStorage
     public SpillRunHandle attachRun(SpillRunDescriptor descriptor, List<Type> types, TaskId taskId, AttachMode mode)
     {
         requireNonNull(mode, "mode is null");
+        ReadPattern readPattern = switch (mode) {
+            case EXCLUSIVE -> READ_ONCE;
+            case SHARED -> MULTI_READ;
+        };
         RunIdentity identity = new RunIdentity(
                 descriptor.id(),
                 taskId,
                 types,
                 descriptor.compressionCodec(),
-                deserializeAesEncryptionKey(descriptor.encryptionKey()));
+                deserializeAesEncryptionKey(descriptor.encryptionKey()),
+                readPattern);
         // The run may be attached where it was written, or more than once, so it needs a new id.
         SpillRunHandle handle = new SpillRunHandle(randomUUID().toString(), descriptor.rowCount(), descriptor.uncompressedBytes(), descriptor.diskBytes(), descriptor.maxFrameBytes());
-        RemoteObject object = RemoteObject.attached(descriptor.remoteKey(), descriptor.remoteObjectLength(), descriptor.bundled(), mode == AttachMode.EXCLUSIVE, deleter);
+        RemoteObject object = RemoteObject.attached(descriptor.remoteKey(), descriptor.remoteObjectLength(), descriptor.bundled(), mode == AttachMode.EXCLUSIVE, deleter, blockCache);
         runs.put(handle.id(), TieredRun.remote(identity, handle, ticker.read(), new RemoteLocation(object, descriptor.remoteOffset())));
         return handle;
     }

@@ -39,6 +39,7 @@ final class RemoteObjectWriter
 
     private final SpillObjectStore store;
     private final SpillObjectDeleter deleter;
+    private final RemoteBlockCache blockCache;
     private final TieredSpillStats stats;
     private final String key;
     private final RemoteSpillTracker.Charge charge;
@@ -48,10 +49,11 @@ final class RemoteObjectWriter
     private long writtenBytes;
     private boolean commitStarted;
 
-    private RemoteObjectWriter(SpillObjectStore store, SpillObjectDeleter deleter, TieredSpillStats stats, String key, RemoteSpillTracker.Charge charge)
+    private RemoteObjectWriter(SpillObjectStore store, SpillObjectDeleter deleter, RemoteBlockCache blockCache, TieredSpillStats stats, String key, RemoteSpillTracker.Charge charge)
     {
         this.store = store;
         this.deleter = deleter;
+        this.blockCache = blockCache;
         this.stats = stats;
         this.key = key;
         this.charge = charge;
@@ -96,7 +98,7 @@ final class RemoteObjectWriter
         catch (IOException e) {
             throw writeFailure(e);
         }
-        return RemoteObject.written(key, writtenBytes, runs, charge, deleter);
+        return RemoteObject.written(key, writtenBytes, runs, charge, deleter, blockCache);
     }
 
     /// Give up an object that is not committed. Never throws. The charge is
@@ -142,14 +144,16 @@ final class RemoteObjectWriter
         private final String cluster;
         private final RemoteSpillTracker tracker;
         private final SpillObjectDeleter deleter;
+        private final RemoteBlockCache blockCache;
         private final TieredSpillStats stats;
 
-        Factory(SpillObjectStore store, String cluster, RemoteSpillTracker tracker, SpillObjectDeleter deleter, TieredSpillStats stats)
+        Factory(SpillObjectStore store, String cluster, RemoteSpillTracker tracker, SpillObjectDeleter deleter, RemoteBlockCache blockCache, TieredSpillStats stats)
         {
             this.store = requireNonNull(store, "store is null");
             this.cluster = requireNonNull(cluster, "cluster is null");
             this.tracker = requireNonNull(tracker, "tracker is null");
             this.deleter = requireNonNull(deleter, "deleter is null");
+            this.blockCache = requireNonNull(blockCache, "blockCache is null");
             this.stats = requireNonNull(stats, "stats is null");
         }
 
@@ -160,7 +164,7 @@ final class RemoteObjectWriter
             // Object storage throttles by key prefix, so the hash spreads a query's objects out.
             long hash = XxHash64.hash(utf8Slice(queryId + ":" + objectId)) & 0xFFFF;
             String key = "%04x/%s/%s/%s.bin".formatted(hash, cluster, queryId, objectId);
-            return new RemoteObjectWriter(store, deleter, stats, key, tracker.newCharge(queryId));
+            return new RemoteObjectWriter(store, deleter, blockCache, stats, key, tracker.newCharge(queryId));
         }
     }
 }

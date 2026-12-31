@@ -35,6 +35,8 @@ public class TieredSpillConfig
     private DataSize minRemoteObjectSize = DataSize.of(8, MEGABYTE);
     private Duration minResidency = new Duration(15, SECONDS);
 
+    private boolean readCacheEnabled = true;
+
     private DataSize minReadChunkSize = DataSize.of(4, MEGABYTE);
     private DataSize readBufferPoolSize = DataSize.of(256, MEGABYTE);
     private DataSize writeBufferPoolSize = DataSize.of(256, MEGABYTE);
@@ -110,6 +112,19 @@ public class TieredSpillConfig
         return this;
     }
 
+    public boolean isReadCacheEnabled()
+    {
+        return readCacheEnabled;
+    }
+
+    @Config("spill.tier.read-cache-enabled")
+    @ConfigDescription("Keep blocks of remote spill that is read more than once on local disk, while the disk has room")
+    public TieredSpillConfig setReadCacheEnabled(boolean readCacheEnabled)
+    {
+        this.readCacheEnabled = readCacheEnabled;
+        return this;
+    }
+
     @NotNull
     @MinDataSize("4kB")
     @MaxDataSize("64MB")
@@ -119,7 +134,7 @@ public class TieredSpillConfig
     }
 
     @Config("spill.remote.min-read-chunk-size")
-    @ConfigDescription("Smallest read from remote storage, while the read buffer pool can fund it")
+    @ConfigDescription("Smallest read from remote storage, while the read buffer pool can fund it, and size of the blocks that are cached")
     public TieredSpillConfig setMinReadChunkSize(DataSize minReadChunkSize)
     {
         this.minReadChunkSize = minReadChunkSize;
@@ -133,7 +148,7 @@ public class TieredSpillConfig
     }
 
     @Config("spill.remote.read-buffer-pool-size")
-    @ConfigDescription("Memory on each node, outside of the query memory pool, that enlarges reads from remote storage and covers what the storage client uses for them")
+    @ConfigDescription("Memory on each node, outside of the query memory pool, that enlarges reads from remote storage, covers what the storage client uses for them, and holds blocks being cached")
     public TieredSpillConfig setReadBufferPoolSize(DataSize readBufferPoolSize)
     {
         this.readBufferPoolSize = readBufferPoolSize;

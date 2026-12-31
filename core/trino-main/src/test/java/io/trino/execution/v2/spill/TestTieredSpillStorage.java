@@ -30,6 +30,7 @@ import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.execution.v2.ExecutionContext;
 import io.trino.execution.v2.spill.SpillRunHints.DurabilityMode;
+import io.trino.execution.v2.spill.SpillRunHints.ReadPattern;
 import io.trino.execution.v2.spill.SpillStorage.AttachMode;
 import io.trino.execution.v2.spill.TestingSpillObjectStore.Hold;
 import io.trino.execution.v2.spill.TestingSpillObjectStore.Operation;
@@ -87,12 +88,15 @@ import static io.trino.execution.buffer.PagesSerdeFactory.SERIALIZED_PAGE_DEFAUL
 import static io.trino.execution.buffer.PagesSerdes.createSpillingPagesSerdeFactory;
 import static io.trino.execution.v2.spill.SpillRunHints.DurabilityMode.EAGER_REMOTE;
 import static io.trino.execution.v2.spill.SpillRunHints.DurabilityMode.LOCAL_FIRST;
+import static io.trino.execution.v2.spill.SpillRunHints.ReadPattern.MULTI_READ;
+import static io.trino.execution.v2.spill.SpillRunHints.ReadPattern.READ_ONCE;
 import static io.trino.execution.v2.spill.TestLocalSpillStorage.TYPES;
 import static io.trino.execution.v2.spill.TestLocalSpillStorage.readAll;
 import static io.trino.execution.v2.spill.TestLocalSpillStorage.readRange;
 import static io.trino.execution.v2.spill.TestLocalSpillStorage.typesPage;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.operator.PageAssertions.assertPagesEqual;
+import static io.trino.spi.StandardErrorCode.CORRUPT_PAGE;
 import static io.trino.spi.StandardErrorCode.EXCEEDED_SPILL_LIMIT;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.SERVER_SHUTTING_DOWN;
@@ -895,6 +899,7 @@ final class TestTieredSpillStorage
         SEAL,
         READ,
         READ_PENDING,
+        READ_CACHED,
         PUBLISH,
     }
 
@@ -906,7 +911,7 @@ final class TestTieredSpillStorage
         // The pool has room for one writer.
         config.setWriteBufferPoolSize(DataSize.ofBytes(SIZE_FLOOR));
         TieredSpillStorage storage = switch (wait) {
-            case MOVE_LEASE, DISK_SPACE, PUBLISH -> storage();
+            case MOVE_LEASE, DISK_SPACE, READ_CACHED, PUBLISH -> storage();
             case WRITE_LEASE, WRITE, SEAL, READ, READ_PENDING -> storage(noDisk, NONE);
         };
         ExecutionContext context = context(task(DataSize.of(100, KILOBYTE)));
@@ -932,19 +937,23 @@ final class TestTieredSpillStorage
             case WRITE_LEASE, MOVE_LEASE, DISK_SPACE, WRITE, SEAL -> null;
             case READ, PUBLISH -> writeRun(storage, context, 3, 90 * KB);
             case READ_PENDING -> writeRun(storage, context, 3, 50 * KB);
+            case READ_CACHED -> writeRun(storage, context, 3, 90 * KB, new SpillRunHints(MULTI_READ, LOCAL_FIRST));
         };
+        if (wait == Wait.READ_CACHED) {
+            fillDisk();
+        }
 
         Callable<Object> driver = switch (wait) {
             case WRITE_LEASE, DISK_SPACE, SEAL -> () -> writeRun(storage, canceledContext, 4, 90 * KB);
             case MOVE_LEASE -> () -> writeRun(storage, canceledContext, 4, 200 * KB);
             case WRITE -> () -> writeRun(storage, canceledContext, 4, 500 * KB);
-            case READ, READ_PENDING -> () -> readRun(storage, run, canceledContext);
+            case READ, READ_PENDING, READ_CACHED -> () -> readRun(storage, run, canceledContext);
             case PUBLISH -> () -> storage.publishRun(run, canceledContext);
         };
         try (Hold hold = switch (wait) {
             // These wait for memory or disk space, and make no request.
             case WRITE_LEASE, MOVE_LEASE, DISK_SPACE -> null;
-            case READ -> store.hold(Operation.READ);
+            case READ, READ_CACHED -> store.hold(Operation.READ);
             case WRITE, READ_PENDING, PUBLISH -> store.hold(Operation.WRITE);
             case SEAL -> store.hold(Operation.COMMIT);
         }) {
@@ -954,7 +963,7 @@ final class TestTieredSpillStorage
             }
             control.awaitBlocked();
             control.cancel();
-            if (wait == Wait.WRITE || wait == Wait.READ) {
+            if (wait == Wait.WRITE || wait == Wait.READ || wait == Wait.READ_CACHED) {
                 // The IO in flight uses a buffer that the driver pays for.
                 assertThat(running).isNotDone();
                 hold.release();
@@ -974,6 +983,11 @@ final class TestTieredSpillStorage
         }
         if (wait == Wait.READ_PENDING) {
             assertRunPages(readRun(storage, run, context), run, 3);
+        }
+        if (wait == Wait.READ_CACHED) {
+            // The next reader finds what the canceled one loaded.
+            assertRunPages(readRun(storage, run, context), run, 3);
+            assertThat(store.reads()).hasSize(2);
         }
         if (holder != null) {
             holder.close();
@@ -1035,6 +1049,123 @@ final class TestTieredSpillStorage
         assertThat(storage.getStats().getRemoteReadBytes().getTotalCount()).isEqualTo(end - start);
         assertThat(storage.getStats().getSmallChunkReaders().getTotalCount()).isEqualTo(underFloor ? 1 : 0);
         storage.deleteRun(run);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testRunsReadMoreThanOnceAreCached(boolean cacheEnabled)
+            throws Exception
+    {
+        config.setReadCacheEnabled(cacheEnabled);
+        TieredSpillStorage storage = storage();
+        ExecutionContext context = context(task());
+        SpillRunHandle neighbor = writeRun(storage, context, 1, 20 * KB);
+        SpillRunHandle written = writeRun(storage, context, 2, 60 * KB, new SpillRunHints(MULTI_READ, LOCAL_FIRST));
+        List<SpillRunDescriptor> descriptors = storage.publishRuns(ImmutableList.of(neighbor, written), context);
+        int objectBytes = getOnlyElement(store.objects().values()).length;
+        fillDisk();
+        SpillRunHandle one = storage.attachRun(descriptors.get(1), LONGS, context.taskId(), AttachMode.SHARED);
+        SpillRunHandle two = storage.attachRun(descriptors.get(1), LONGS, context.taskId(), AttachMode.SHARED);
+        SpillRunHandle exclusive = storage.attachRun(descriptors.get(1), LONGS, context.taskId(), AttachMode.EXCLUSIVE);
+
+        // The run spans two blocks of the object, which every reader shares, whichever run it reads.
+        for (SpillRunHandle run : ImmutableList.of(written, one, two, one)) {
+            assertRunPages(readRun(storage, run, context), run, 2);
+        }
+        remoteIo.awaitIdle();
+        if (cacheEnabled) {
+            assertThat(store.reads().stream().map(Read::offset)).containsExactlyInAnyOrder(0L, (long) SIZE_FLOOR);
+            assertThat(store.reads().stream().mapToInt(Read::length).sum()).isEqualTo(objectBytes);
+            assertThat(listFiles(spillPath)).hasSize(2);
+            assertThat(storage.getStats().getCachedReadBytes().getTotalCount()).isEqualTo(3 * written.diskBytes());
+        }
+        else {
+            assertThat(store.reads()).hasSize(4);
+        }
+        // Blocks do not count as spill of any query.
+        assertThat(spillSpace.getCurrentBytes()).isZero();
+
+        // A run that is read once goes to the object.
+        int reads = store.reads().size();
+        assertRunPages(readRun(storage, exclusive, context), exclusive, 2);
+        assertThat(store.reads()).hasSize(reads + 1);
+
+        // The blocks stay as long as any run here refers to the object.
+        for (SpillRunHandle run : ImmutableList.of(neighbor, written, one, two)) {
+            storage.deleteRun(run);
+        }
+        assertThat(listFiles(spillPath)).hasSize(cacheEnabled ? 2 : 0);
+        storage.deleteRun(exclusive);
+        assertThat(listFiles(spillPath)).isEmpty();
+        storage.deleteQueryRuns(QUERY_ID, store.objects().keySet());
+    }
+
+    @Test
+    void testDamagedCacheFallsBackToObject()
+            throws Exception
+    {
+        TieredSpillStorage storage = storage();
+        ExecutionContext context = context(task());
+        SpillRunHandle run = writeRun(storage, context, 1, 300 * KB, new SpillRunHints(MULTI_READ, LOCAL_FIRST));
+        fillDisk();
+        assertRunPages(readRun(storage, run, context), run, 1);
+        remoteIo.awaitIdle();
+
+        // The first bytes of the third block belong to a frame that starts in the second.
+        String key = getOnlyElement(store.objects().keySet());
+        byte[] object = store.objects().get(key);
+        byte[] block = Arrays.copyOfRange(object, 2 * SIZE_FLOOR, 3 * SIZE_FLOOR);
+        Path damagedFile = findCachedBlock(block);
+        block[0]++;
+        Files.write(damagedFile, block);
+        int files = listFiles(spillPath).size();
+        // Without the first block, the reader that finds the damage has the object open. It does not matter if that fails to close.
+        Files.delete(findCachedBlock(Arrays.copyOf(object, SIZE_FLOOR)));
+        store.fail(Operation.CLOSE_INPUT, 1);
+        int reads = store.reads().size();
+        try (SpillRunReader reader = storage.openRun(run, LONGS, SMALL_BUFFERS, context)) {
+            assertRunPages(readPages(reader), run, 1);
+            // What was damaged is read twice.
+            assertThat(reader.readDiskBytes()).isGreaterThan(run.diskBytes());
+        }
+        remoteIo.awaitIdle();
+        assertThat(store.reads().get(reads)).isEqualTo(new Read(key, 0, SIZE_FLOOR));
+        // The rest of the run came from the object, starting with the damaged frame.
+        List<Read> direct = store.reads().subList(reads + 1, store.reads().size());
+        assertThat(direct.getFirst().offset()).isBetween(2L * SIZE_FLOOR - 2 * KB, 2L * SIZE_FLOOR - 1);
+        assertThat(direct.stream().mapToLong(Read::length).sum()).isEqualTo(run.diskBytes() - direct.getFirst().offset());
+        assertThat(listFiles(spillPath)).hasSizeLessThan(files);
+
+        // The damaged block is replaced, so it does no harm again.
+        assertRunPages(readRun(storage, run, context), run, 1);
+        remoteIo.awaitIdle();
+        assertThat(listFiles(spillPath)).hasSize(files);
+        reads = store.reads().size();
+        assertRunPages(readRun(storage, run, context), run, 1);
+        assertThat(store.reads()).hasSize(reads);
+
+        // When the object is damaged, reading it once more does not help.
+        storage.deleteRun(run);
+        remoteIo.awaitIdle();
+        SpillRunHandle damaged = writeRun(storage, context, 2, 300 * KB, new SpillRunHints(MULTI_READ, LOCAL_FIRST));
+        fillDisk();
+        store.damage(getOnlyElement(store.objects().keySet()), 2 * SIZE_FLOOR);
+        int readsBefore = store.reads().size();
+        assertTrinoExceptionThrownBy(() -> readRun(storage, damaged, context)).hasErrorCode(CORRUPT_PAGE);
+        remoteIo.awaitIdle();
+        assertThat(store.reads().size() - readsBefore).isLessThanOrEqualTo(2 * 5);
+        storage.deleteRun(damaged);
+    }
+
+    private Path findCachedBlock(byte[] block)
+            throws Exception
+    {
+        for (Path file : listFiles(spillPath)) {
+            if (Arrays.equals(Files.readAllBytes(file), block)) {
+                return file;
+            }
+        }
+        throw new AssertionError("Block is not cached");
     }
 
     @Test
@@ -1249,7 +1380,8 @@ final class TestTieredSpillStorage
                         continue;
                     }
                     DurabilityMode durability = random.nextInt(4) == 0 ? EAGER_REMOTE : LOCAL_FIRST;
-                    SpillRunHandle handle = writeRun(storage, context, runSeed, bytes, durability);
+                    ReadPattern readPattern = random.nextBoolean() ? MULTI_READ : READ_ONCE;
+                    SpillRunHandle handle = writeRun(storage, context, runSeed, bytes, new SpillRunHints(readPattern, durability));
                     SharedRun written = new SharedRun(handle, runSeed, new AtomicBoolean());
                     ownRuns.add(written);
                     sharedRuns.add(written);
@@ -1327,6 +1459,7 @@ final class TestTieredSpillStorage
         assertThat(storage.getStats().getRemoteReadBytes().getTotalCount()).isPositive();
         assertThat(storage.getStats().getSmallChunkReaders().getTotalCount()).isPositive();
         assertThat(published).anyMatch(SpillRunDescriptor::bundled);
+        assertThat(storage.getStats().getCachedReadBytes().getTotalCount()).isPositive();
     }
 
     private record SharedRun(SpillRunHandle handle, int seed, AtomicBoolean deleted) {}

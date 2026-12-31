@@ -27,8 +27,10 @@ import io.trino.disk.LocalDiskDevice;
 import io.trino.operator.SpillContext;
 import io.trino.spi.QueryId;
 import io.trino.spi.UncheckedCloseable;
+import io.trino.spi.disk.DiskSpaceCacheAccount;
 import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.disk.DiskSpaceReservationAccount;
+import io.trino.spi.disk.ReclaimableDiskCache;
 import io.trino.spiller.NodeSpillConfig;
 import io.trino.spiller.SpillPathSelector;
 import jakarta.annotation.PreDestroy;
@@ -40,6 +42,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.math.LongMath.saturatedAdd;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
@@ -47,7 +50,7 @@ import static java.nio.file.Files.getFileStore;
 import static java.util.Objects.requireNonNull;
 
 /// The spill paths of the tiered storage, and how much more the node's
-/// [DiskSpaceManager] lets spill write to them.
+/// [DiskSpaceManager] lets spill and the block cache write to them.
 @ThreadSafe
 final class SpillDisks
         implements UncheckedCloseable
@@ -142,6 +145,20 @@ final class SpillDisks
         // fails for a path that does not resolve to a file store, which the account reports as having no room
         getFileStore(path);
         return disksByPath.get(path).account().getAvailableBytes() >= bytes;
+    }
+
+    /// One directory on each disk.
+    List<Path> directories()
+    {
+        return disks.stream()
+                .map(Disk::directory)
+                .collect(toImmutableList());
+    }
+
+    /// Open an account for the part of a cache that is on the disk of `directory`. The caller closes it.
+    DiskSpaceCacheAccount openCacheAccount(Path directory, long maxBytes, ReclaimableDiskCache cache)
+    {
+        return diskSpaceManager.createCacheAccount("tiered-spill-cache", directory, maxBytes, cache);
     }
 
     /// Open an account for one file in `path`. The caller closes it once the file is deleted.
