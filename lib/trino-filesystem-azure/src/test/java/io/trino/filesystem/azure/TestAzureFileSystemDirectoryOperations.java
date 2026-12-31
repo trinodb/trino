@@ -24,15 +24,24 @@ import org.junit.jupiter.api.TestInstance;
 import reactor.core.publisher.Mono;
 
 import java.io.IOException;
+import java.net.URLDecoder;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.trino.filesystem.azure.AzureFileSystem.DELETE_BATCH_SIZE;
 import static io.trino.filesystem.azure.TestingAzureFileSystem.ERROR_CODE_HEADER;
 import static io.trino.filesystem.azure.TestingAzureFileSystem.createFileSystem;
+import static io.trino.filesystem.azure.TestingAzureFileSystem.hierarchicalNamespaceDisabled;
 import static io.trino.filesystem.azure.TestingAzureFileSystem.hierarchicalNamespaceEnabled;
 import static io.trino.filesystem.azure.TestingAzureFileSystem.isAccessControlRequest;
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Collections.synchronizedList;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -119,6 +128,84 @@ final class TestAzureFileSystemDirectoryOperations
             assertThat(requests).containsExactly("HEAD /container/" + code);
             requests.clear();
         }
+    }
+
+    @Test
+    void testDeleteFlatDirectoryStreamsBatches()
+            throws IOException
+    {
+        List<String> blobs = blobNames(DELETE_BATCH_SIZE * 2 + 1);
+        List<String> deleted = synchronizedList(new ArrayList<>());
+        AzureFileSystem fileSystem = flatFileSystem(blobs, deleted, Optional.empty());
+
+        fileSystem.deleteDirectory(DIRECTORY);
+        assertThat(deleted.stream().sorted().toList()).isEqualTo(blobs);
+    }
+
+    @Test
+    void testDeleteFlatDirectoryStopsAfterFailingBatch()
+    {
+        List<String> blobs = blobNames(DELETE_BATCH_SIZE + 1);
+        List<String> deleted = synchronizedList(new ArrayList<>());
+        String forbidden = blobs.get(5);
+        AzureFileSystem fileSystem = flatFileSystem(blobs, deleted, Optional.of(forbidden));
+
+        assertThatThrownBy(() -> fileSystem.deleteDirectory(DIRECTORY))
+                .isInstanceOf(TrinoFileSystemException.class)
+                .hasMessageContaining(ROOT.appendPath(forbidden) + "=AuthorizationFailure (403)");
+        assertThat(deleted.stream().sorted().toList()).isEqualTo(blobs.subList(0, DELETE_BATCH_SIZE));
+    }
+
+    private AzureFileSystem flatFileSystem(List<String> blobs, List<String> deleted, Optional<String> forbidden)
+    {
+        AtomicInteger offset = new AtomicInteger();
+        return createFileSystem(request -> {
+            if (isAccessControlRequest(request)) {
+                return Mono.just(hierarchicalNamespaceDisabled(request));
+            }
+            if (request.getHttpMethod() == HttpMethod.GET) {
+                String query = URLDecoder.decode(request.getUrl().getQuery(), UTF_8);
+                assertThat(query.split("&")).contains("comp=list", "prefix=dir/");
+                int start = offset.getAndAdd(500);
+                int end = Math.min(start + 500, blobs.size());
+                if (start > 0) {
+                    assertThat(query.split("&")).contains("marker=" + start);
+                }
+                if (end == blobs.size() && start >= DELETE_BATCH_SIZE) {
+                    assertThat(deleted).hasSizeGreaterThanOrEqualTo(DELETE_BATCH_SIZE);
+                }
+                String marker = end == blobs.size() ? "" : Integer.toString(end);
+                String xml = listBlobsXml(blobs.subList(start, end), marker);
+                return Mono.just(new TestHttpResponse(request, 200, new HttpHeaders().set(HttpHeaderName.CONTENT_TYPE, "application/xml"), xml));
+            }
+            assertThat(request.getHttpMethod()).isEqualTo(HttpMethod.DELETE);
+            String path = URLDecoder.decode(request.getUrl().getPath(), UTF_8);
+            assertThat(path).startsWith("/container/dir/");
+            String blob = path.substring("/container/".length());
+            deleted.add(blob);
+            if (forbidden.filter(blob::equals).isPresent()) {
+                return Mono.just(new TestHttpResponse(request, 403, new HttpHeaders().set(ERROR_CODE_HEADER, "AuthorizationFailure")));
+            }
+            return Mono.just(new TestHttpResponse(request, 202, new HttpHeaders()));
+        }, executor);
+    }
+
+    private static List<String> blobNames(int count)
+    {
+        return IntStream.range(0, count)
+                .mapToObj(index -> "dir/blob-%05d".formatted(index))
+                .toList();
+    }
+
+    private static String listBlobsXml(List<String> names, String nextMarker)
+    {
+        StringBuilder xml = new StringBuilder("<EnumerationResults ContainerName=\"container\"><Blobs>");
+        for (String name : names) {
+            xml.append("<Blob><Name>").append(name).append("</Name><Properties>")
+                    .append("<Last-Modified>Thu, 01 Oct 2026 00:00:00 GMT</Last-Modified>")
+                    .append("<Content-Length>16</Content-Length></Properties></Blob>");
+        }
+        return xml.append("</Blobs><NextMarker>").append(nextMarker).append("</NextMarker></EnumerationResults>").toString();
     }
 
     private AzureFileSystem recordingFileSystem(List<String> requests)

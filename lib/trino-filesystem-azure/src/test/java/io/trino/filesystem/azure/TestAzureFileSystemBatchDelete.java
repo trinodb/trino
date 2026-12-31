@@ -14,12 +14,13 @@
 package io.trino.filesystem.azure;
 
 import com.azure.core.http.HttpClient;
-import com.azure.core.http.HttpHeaderName;
 import com.azure.core.http.HttpHeaders;
 import com.azure.core.http.HttpMethod;
+import com.azure.core.http.HttpPipelineCallContext;
+import com.azure.core.http.HttpPipelineNextPolicy;
+import com.azure.core.http.HttpPipelinePosition;
 import com.azure.core.http.HttpResponse;
-import com.azure.core.util.TracingOptions;
-import io.airlift.units.DataSize;
+import com.azure.core.http.policy.HttpPipelinePolicy;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.ContextKey;
 import io.opentelemetry.context.Scope;
@@ -35,22 +36,21 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
-import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.filesystem.azure.AzureFileSystem.DELETE_MAX_CONCURRENCY;
-import static java.nio.charset.StandardCharsets.UTF_8;
+import static io.trino.filesystem.azure.TestingAzureFileSystem.ERROR_CODE_HEADER;
+import static io.trino.filesystem.azure.TestingAzureFileSystem.createFileSystem;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -60,7 +60,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 final class TestAzureFileSystemBatchDelete
 {
     private static final String ACCOUNT = "spoolaccount";
-    private static final String DUMMY_KEY = Base64.getEncoder().encodeToString("01234567890123456789012345678901".getBytes(UTF_8));
     private static final ContextKey<String> TRACE_KEY = ContextKey.named("test-azure-delete-trace");
 
     private final ExecutorService executor = newCachedThreadPool(daemonThreadsNamed("test-azure-delete-%s"));
@@ -87,7 +86,7 @@ final class TestAzureFileSystemBatchDelete
             deletedPaths.add(path);
             boolean missing = path.endsWith("0");
             HttpResponse response = missing
-                    ? new TestHttpResponse(request, 404, new HttpHeaders().set(HttpHeaderName.fromString("x-ms-error-code"), "BlobNotFound"))
+                    ? new TestHttpResponse(request, 404, new HttpHeaders().set(ERROR_CODE_HEADER, "BlobNotFound"))
                     : new TestHttpResponse(request, 202, new HttpHeaders());
             return Mono.delay(Duration.ofMillis(10))
                     .map(_ -> {
@@ -96,7 +95,7 @@ final class TestAzureFileSystemBatchDelete
                     });
         };
 
-        AzureFileSystem fileSystem = createFileSystem(httpClient);
+        AzureFileSystem fileSystem = createFileSystem(httpClient, executor);
         List<Location> locations = locations(200);
 
         fileSystem.deleteFiles(locations);
@@ -115,7 +114,7 @@ final class TestAzureFileSystemBatchDelete
                 return Mono.just(new TestHttpResponse(
                         request,
                         403,
-                        new HttpHeaders().set(HttpHeaderName.fromString("x-ms-error-code"), "AuthorizationFailure")));
+                        new HttpHeaders().set(ERROR_CODE_HEADER, "AuthorizationFailure")));
             }
             if (path.endsWith("transient")) {
                 return Mono.error(new RuntimeException("Simulated transient failure"));
@@ -124,7 +123,7 @@ final class TestAzureFileSystemBatchDelete
             return Mono.just(new TestHttpResponse(request, 202, new HttpHeaders()));
         };
 
-        AzureFileSystem fileSystem = createFileSystem(httpClient);
+        AzureFileSystem fileSystem = createFileSystem(httpClient, executor);
         Location ok = Location.of("abfs://container@%s.dfs.core.windows.net/segments/ok".formatted(ACCOUNT));
         Location forbidden = Location.of("abfs://container@%s.dfs.core.windows.net/segments/forbidden".formatted(ACCOUNT));
         Location transientError = Location.of("abfs://container@%s.dfs.core.windows.net/segments/transient".formatted(ACCOUNT));
@@ -144,59 +143,83 @@ final class TestAzureFileSystemBatchDelete
     }
 
     @Test
+    void testDeleteFilesPermanentFailures()
+    {
+        AzureFileSystem fileSystem = createFileSystem(request -> Mono.just(new TestHttpResponse(
+                request, 403, new HttpHeaders().set(ERROR_CODE_HEADER, "AuthorizationFailure"))), executor);
+        List<Location> locations = locations(2);
+        assertThatThrownBy(() -> fileSystem.deleteFiles(locations))
+                .isInstanceOf(TrinoFileSystemException.class)
+                .hasMessageContaining(locations.getFirst() + "=AuthorizationFailure (403)")
+                .hasMessageContaining(locations.getLast() + "=AuthorizationFailure (403)");
+    }
+
+    @Test
+    void testDeleteFilesReportsTimeoutAlongsideOtherFailures()
+    {
+        // Inject the timeout outside the SDK retry loop to avoid waiting through its backoff.
+        HttpPipelinePolicy timeout = new HttpPipelinePolicy()
+        {
+            @Override
+            public Mono<HttpResponse> process(HttpPipelineCallContext context, HttpPipelineNextPolicy next)
+            {
+                if (context.getHttpRequest().getUrl().getPath().endsWith("seg-000")) {
+                    return Mono.error(new TimeoutException("Request timed out"));
+                }
+                return next.process();
+            }
+
+            @Override
+            public HttpPipelinePosition getPipelinePosition()
+            {
+                return HttpPipelinePosition.PER_CALL;
+            }
+        };
+        HttpClient httpClient = request -> Mono.just(new TestHttpResponse(request, 403, new HttpHeaders().set(ERROR_CODE_HEADER, "AuthorizationFailure")));
+        AzureFileSystem fileSystem = createFileSystem(httpClient, executor, timeout);
+        List<Location> locations = locations(2);
+        assertThatThrownBy(() -> fileSystem.deleteFiles(locations))
+                .isExactlyInstanceOf(IOException.class)
+                .hasMessageContaining(locations.getFirst() + "=Request timed out")
+                .hasMessageContaining(locations.getLast() + "=AuthorizationFailure (403)");
+    }
+
+    @Test
     void testDeleteFilesStopsSubmittingAfterInterrupt()
             throws Exception
     {
-        int totalTargets = 500;
         AtomicInteger started = new AtomicInteger();
         CountDownLatch firstBatchStarted = new CountDownLatch(DELETE_MAX_CONCURRENCY);
-        CountDownLatch release = new CountDownLatch(1);
-
-        HttpClient httpClient = request -> {
+        CountDownLatch cancelled = new CountDownLatch(DELETE_MAX_CONCURRENCY);
+        AzureFileSystem fileSystem = createFileSystem(_ -> Mono.create(sink -> {
+            sink.onCancel(cancelled::countDown);
             started.incrementAndGet();
             firstBatchStarted.countDown();
-            return Mono.<HttpResponse>create(sink -> {
-                sink.onCancel(release::countDown);
-                executor.execute(() -> {
-                    try {
-                        release.await(10, SECONDS);
-                        sink.success(new TestHttpResponse(request, 202, new HttpHeaders()));
-                    }
-                    catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        sink.error(e);
-                    }
-                });
-            });
-        };
+        }), executor);
 
-        AzureFileSystem fileSystem = createFileSystem(httpClient);
-        List<Location> locations = locations(totalTargets);
+        CountDownLatch callerDone = new CountDownLatch(1);
         AtomicReference<Throwable> thrown = new AtomicReference<>();
         AtomicBoolean interruptedFlag = new AtomicBoolean();
         Future<?> caller = executor.submit(() -> {
             try {
-                fileSystem.deleteFiles(locations);
+                fileSystem.deleteFiles(locations(DELETE_MAX_CONCURRENCY * 2));
             }
             catch (Throwable t) {
                 thrown.set(t);
                 interruptedFlag.set(Thread.currentThread().isInterrupted());
             }
+            finally {
+                callerDone.countDown();
+            }
         });
 
         assertThat(firstBatchStarted.await(10, SECONDS)).isTrue();
         caller.cancel(true);
-        // Wait for the caller thread to exit its interrupt handling
-        long deadline = System.nanoTime() + SECONDS.toNanos(10);
-        while (thrown.get() == null) {
-            assertThat(System.nanoTime()).isLessThan(deadline);
-            Thread.onSpinWait();
-        }
-        release.countDown();
-
+        assertThat(callerDone.await(10, SECONDS)).isTrue();
         assertThat(thrown.get()).isInstanceOf(InterruptedIOException.class);
         assertThat(interruptedFlag.get()).isTrue();
-        assertThat(started.get()).isLessThan(totalTargets);
+        assertThat(cancelled.await(10, SECONDS)).isTrue();
+        assertThat(started.get()).isEqualTo(DELETE_MAX_CONCURRENCY);
     }
 
     @Test
@@ -207,7 +230,7 @@ final class TestAzureFileSystemBatchDelete
             throw new IllegalStateException("Client closed");
         };
 
-        AzureFileSystem fileSystem = createFileSystem(httpClient);
+        AzureFileSystem fileSystem = createFileSystem(httpClient, executor);
         List<Location> locations = locations(totalTargets);
 
         assertThatThrownBy(() -> fileSystem.deleteFiles(locations))
@@ -234,7 +257,7 @@ final class TestAzureFileSystemBatchDelete
             return Mono.just(new TestHttpResponse(request, 202, new HttpHeaders()));
         };
 
-        AzureFileSystem fileSystem = createFileSystem(httpClient);
+        AzureFileSystem fileSystem = createFileSystem(httpClient, executor);
         List<Location> locations = locations(totalTargets);
         Context context = Context.root().with(TRACE_KEY, "parent-span");
         try (Scope _ = context.makeCurrent()) {
@@ -255,7 +278,7 @@ final class TestAzureFileSystemBatchDelete
             return Mono.just(new TestHttpResponse(request, 202, new HttpHeaders()));
         };
 
-        AzureFileSystem fileSystem = createFileSystem(httpClient);
+        AzureFileSystem fileSystem = createFileSystem(httpClient, executor);
 
         fileSystem.deleteFiles(List.of());
         assertThat(calls.get()).isZero();
@@ -268,25 +291,6 @@ final class TestAzureFileSystemBatchDelete
 
         fileSystem.deleteFiles(List.of(Location.of("abfs://container@%s.dfs.core.windows.net/single".formatted(ACCOUNT))));
         assertThat(calls.get()).isEqualTo(1);
-    }
-
-    private AzureFileSystem createFileSystem(HttpClient httpClient)
-    {
-        return new AzureFileSystem(
-                httpClient,
-                (_, next) -> next.process(),
-                executor,
-                new TracingOptions(),
-                new AzureAuthAccessKey(DUMMY_KEY),
-                "core.windows.net",
-                Optional.empty(),
-                DataSize.of(4, MEGABYTE),
-                DataSize.of(4, MEGABYTE),
-                8,
-                DataSize.of(4, MEGABYTE),
-                false,
-                new AzureUserDelegationKeys(),
-                new AzureHierarchicalNamespaceCache());
     }
 
     private static List<Location> locations(int count)
