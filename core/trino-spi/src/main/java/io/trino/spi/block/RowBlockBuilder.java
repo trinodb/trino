@@ -29,6 +29,7 @@ import static io.trino.spi.block.Bitmap.hasSetBit;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.setBits;
+import static io.trino.spi.block.BlockUtil.appendPositionsToField;
 import static io.trino.spi.block.BlockUtil.buildBlockRegion;
 import static io.trino.spi.block.BlockUtil.checkValidRegion;
 import static io.trino.spi.block.RowBlock.createRowBlockInternal;
@@ -315,26 +316,6 @@ public class RowBlockBuilder
 
         if (blockBuilderStatus != null) {
             blockBuilderStatus.addBytes(multiplyExact(length, SIZE_IN_BYTES_PER_POSITION));
-        }
-    }
-
-    private static void appendPositionsToField(Block fieldBlock, int[] positions, int offset, int length, BlockBuilder fieldBlockBuilder)
-    {
-        if (fieldBlock instanceof RunLengthEncodedBlock rleBlock) {
-            fieldBlockBuilder.appendRepeated(rleBlock.getValue(), 0, length);
-        }
-        else if (fieldBlock instanceof DictionaryBlock dictionaryBlock) {
-            int[] newPositions = new int[length];
-            for (int i = 0; i < newPositions.length; i++) {
-                newPositions[i] = dictionaryBlock.getId(positions[offset + i]);
-            }
-            fieldBlockBuilder.appendPositions(dictionaryBlock.getDictionary(), newPositions, 0, length);
-        }
-        else if (fieldBlock instanceof ValueBlock valueBlock) {
-            fieldBlockBuilder.appendPositions(valueBlock, positions, offset, length);
-        }
-        else {
-            throw new IllegalArgumentException("Unsupported block type " + fieldBlock.getClass().getSimpleName());
         }
     }
 

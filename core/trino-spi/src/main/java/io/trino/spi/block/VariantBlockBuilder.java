@@ -28,6 +28,7 @@ import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.block.Bitmap.isSet;
 import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.setBits;
+import static io.trino.spi.block.BlockUtil.appendPositionsToField;
 import static java.util.Objects.checkIndex;
 import static java.util.Objects.requireNonNull;
 
@@ -288,21 +289,6 @@ public class VariantBlockBuilder
 
         if (blockBuilderStatus != null) {
             blockBuilderStatus.addBytes(VARIANT_ENTRY_SIZE * length);
-        }
-    }
-
-    private static void appendPositionsToField(Block fieldBlock, int[] positions, int offset, int length, BlockBuilder fieldBlockBuilder)
-    {
-        switch (fieldBlock) {
-            case RunLengthEncodedBlock rleBlock -> fieldBlockBuilder.appendRepeated(rleBlock.getValue(), 0, length);
-            case DictionaryBlock dictionaryBlock -> {
-                int[] newPositions = new int[length];
-                for (int i = 0; i < newPositions.length; i++) {
-                    newPositions[i] = dictionaryBlock.getId(positions[offset + i]);
-                }
-                fieldBlockBuilder.appendPositions(dictionaryBlock.getDictionary(), newPositions, 0, length);
-            }
-            case ValueBlock valueBlock -> fieldBlockBuilder.appendPositions(valueBlock, positions, offset, length);
         }
     }
 
