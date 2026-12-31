@@ -258,6 +258,12 @@ public class CachingDirectoryLister
         return cached != null && cached.getFiles().isPresent();
     }
 
+    @Override
+    public boolean isCachedAcrossTransactions(SchemaTableName schemaTableName)
+    {
+        return isCacheEnabledFor(schemaTableName);
+    }
+
     @VisibleForTesting // for testing exclusion rules
     boolean isCacheEnabledFor(SchemaTableName schemaTableName)
     {
