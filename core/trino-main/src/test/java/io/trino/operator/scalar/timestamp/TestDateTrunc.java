@@ -15,7 +15,9 @@ package io.trino.operator.scalar.timestamp;
 
 import io.trino.Session;
 import io.trino.sql.query.QueryAssertions;
+import io.trino.sql.query.QueryAssertions.QueryAssert;
 import io.trino.testing.TestingSession;
+import org.assertj.core.api.AssertProvider;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -23,10 +25,13 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.List;
+import java.util.stream.Stream;
 
+import static io.trino.SystemSessionProperties.FUNCTION_PREIMAGES_ENABLED;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
+import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -255,5 +260,42 @@ public class TestDateTrunc
                         .matches("VALUES BIGINT '0'");
             }
         }
+    }
+
+    @Test
+    public void testDateTruncComparisonNearTimestampRangeLimitsWithoutPreimages()
+    {
+        for (String fraction : List.of("", ".000000", ".000000000")) {
+            for (String unit : List.of("month", "quarter", "year")) {
+                assertThat(compareDateTruncWithoutPreimages(unit, "TIMESTAMP '294247-01-01 00:00:00%s'".formatted(fraction), "TIMESTAMP '2020-05-10 12:34:56%s', TIMESTAMP '294247-01-05 12:34:56%1$s', NULL".formatted(fraction)))
+                        .matches("VALUES (false, true, true, true, false, false, true), (true, false, false, true, false, true, false), (NULL, NULL, NULL, NULL, NULL, NULL, true)");
+                assertThat(compareDateTruncWithoutPreimages(unit, "TIMESTAMP '294247-01-02 00:00:00%s'".formatted(fraction), "TIMESTAMP '2020-05-10 12:34:56%s', TIMESTAMP '294247-01-05 12:34:56%1$s', NULL".formatted(fraction)))
+                        .matches("VALUES (false, true, true, true, false, false, true), (false, true, true, true, false, false, true), (NULL, NULL, NULL, NULL, NULL, NULL, true)");
+                assertThat(compareDateTruncWithoutPreimages(unit, "TIMESTAMP '-290308-12-21 19:59:06%s'".formatted(fraction), "TIMESTAMP '2020-05-10 12:34:56%s', NULL".formatted(fraction)))
+                        .matches("VALUES (false, true, false, false, true, true, true), (NULL, NULL, NULL, NULL, NULL, NULL, true)");
+            }
+        }
+    }
+
+    @Test
+    public void testDateTruncComparisonNearDateRangeLimitsWithoutPreimages()
+    {
+        assertThat(compareDateTruncWithoutPreimages("year", "DATE '5881580-01-01'", "DATE '2020-05-10', DATE '5881580-02-01', NULL"))
+                .matches("VALUES (false, true, true, true, false, false, true), (true, false, false, true, false, true, false), (NULL, NULL, NULL, NULL, NULL, NULL, true)");
+        assertThat(compareDateTruncWithoutPreimages("year", "DATE '5881580-01-02'", "DATE '2020-05-10', DATE '5881580-02-01', NULL"))
+                .matches("VALUES (false, true, true, true, false, false, true), (false, true, true, true, false, false, true), (NULL, NULL, NULL, NULL, NULL, NULL, true)");
+        assertThat(compareDateTruncWithoutPreimages("year", "DATE '-5877641-06-23'", "DATE '2020-05-10', NULL"))
+                .matches("VALUES (false, true, false, false, true, true, true), (NULL, NULL, NULL, NULL, NULL, NULL, true)");
+    }
+
+    private AssertProvider<QueryAssert> compareDateTruncWithoutPreimages(String unit, String constant, String values)
+    {
+        Session session = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(FUNCTION_PREIMAGES_ENABLED, "false")
+                .build();
+        String comparisons = Stream.of("=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM")
+                .map(operator -> "date_trunc('%s', a) %s %s".formatted(unit, operator, constant))
+                .collect(joining(", "));
+        return assertions.query(session, "SELECT %s FROM (VALUES %s) t(a)".formatted(comparisons, values));
     }
 }
