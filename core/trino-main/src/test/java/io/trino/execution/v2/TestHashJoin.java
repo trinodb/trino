@@ -52,6 +52,7 @@ import io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode;
 import io.trino.execution.v2.memory.MaintenanceHeadroom;
 import io.trino.execution.v2.scheduler.DriverScheduler.DownstreamFinishedException;
 import io.trino.execution.v2.spill.LocalSpillStorage;
+import io.trino.execution.v2.spill.SpillRunHints;
 import io.trino.execution.v2.spill.SpillRunWriter;
 import io.trino.execution.v2.spill.SpillStorage;
 import io.trino.memory.MemoryPool;
@@ -2904,12 +2905,12 @@ final class TestHashJoin
         SpillStorage storage = new ForwardingSpillStorage(spilling.storage)
         {
             @Override
-            public SpillRunWriter createRun(List<Type> types, long bufferBytes, ExecutionContext context)
+            public SpillRunWriter createRun(List<Type> types, long bufferBytes, SpillRunHints hints, ExecutionContext context)
             {
                 if (buildDone.get()) {
                     bufferAtProbeCreateRun.add(spilling.taggedMemory().getOrDefault("spill buffer", 0L));
                 }
-                return super.createRun(types, bufferBytes, context);
+                return super.createRun(types, bufferBytes, hints, context);
             }
 
             @Override
@@ -4038,12 +4039,12 @@ final class TestHashJoin
         return new ForwardingSpillStorage(storage)
         {
             @Override
-            public SpillRunWriter createRun(List<Type> types, long bufferBytes, ExecutionContext context)
+            public SpillRunWriter createRun(List<Type> types, long bufferBytes, SpillRunHints hints, ExecutionContext context)
             {
                 if (inSpill.set(null)) {
                     context.awaitSpillIo(resume);
                 }
-                return super.createRun(types, bufferBytes, context);
+                return super.createRun(types, bufferBytes, hints, context);
             }
 
             @Override

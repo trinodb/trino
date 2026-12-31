@@ -37,8 +37,9 @@ import static java.util.Objects.requireNonNull;
 /// always make room by spilling.
 ///
 /// A driver holds at most one ticket. While it holds one it must not grow
-/// its query charge or emit output, and it may wait only for spill IO:
-/// never for input, output credit, memory or another ticket.
+/// its query charge or emit output, and it may wait only for spill IO, for disk
+/// space that caches give back to spill, and for the buffers of remote spill:
+/// never for input, output credit, query memory or another ticket.
 @ThreadSafe
 public final class MaintenanceHeadroom
 {

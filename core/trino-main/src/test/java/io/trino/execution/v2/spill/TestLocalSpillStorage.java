@@ -123,7 +123,7 @@ final class TestLocalSpillStorage
     private static final Type MAP = new MapType(VARCHAR, BIGINT, new TypeOperators());
     private static final Type ROW = RowType.anonymousRow(BIGINT, VARCHAR);
     // The last two channels are a dictionary and a run-length encoding.
-    private static final List<Type> TYPES = ImmutableList.of(BIGINT, VARCHAR, LONG_DECIMAL, ARRAY, MAP, ROW, VARCHAR, BIGINT);
+    static final List<Type> TYPES = ImmutableList.of(BIGINT, VARCHAR, LONG_DECIMAL, ARRAY, MAP, ROW, VARCHAR, BIGINT);
     // Two of the smallest buffers, so serialized pages span several buffers.
     private static final long SMALL_BUFFERS = 2L * LocalSpillStorage.MIN_BUFFER_BYTES;
 
@@ -735,7 +735,7 @@ final class TestLocalSpillStorage
         assertThat(spillSpace.getCurrentBytes()).isZero();
     }
 
-    private static List<Page> readAll(SpillStorage storage, SpillRunHandle run, long bufferBytes, ExecutionContext context)
+    static List<Page> readAll(SpillStorage storage, SpillRunHandle run, long bufferBytes, ExecutionContext context)
     {
         ImmutableList.Builder<Page> pages = ImmutableList.builder();
         try (SpillRunReader reader = storage.openRun(run, TYPES, bufferBytes, context)) {
@@ -746,7 +746,7 @@ final class TestLocalSpillStorage
         return pages.build();
     }
 
-    private static List<Page> readRange(SpillStorage storage, SpillRunHandle run, long offset, long length, long bufferBytes, ExecutionContext context)
+    static List<Page> readRange(SpillStorage storage, SpillRunHandle run, long offset, long length, long bufferBytes, ExecutionContext context)
     {
         ImmutableList.Builder<Page> pages = ImmutableList.builder();
         SpillRunReader reader = storage.openRunRange(run, TYPES, offset, length, bufferBytes, context);
@@ -762,7 +762,7 @@ final class TestLocalSpillStorage
         return pages.build();
     }
 
-    private static Page typesPage(long[] keys)
+    static Page typesPage(long[] keys)
     {
         int positions = keys.length;
         return new Page(

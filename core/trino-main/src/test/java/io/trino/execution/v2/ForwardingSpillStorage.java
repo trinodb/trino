@@ -15,6 +15,7 @@ package io.trino.execution.v2;
 
 import io.trino.execution.TaskId;
 import io.trino.execution.v2.spill.SpillRunHandle;
+import io.trino.execution.v2.spill.SpillRunHints;
 import io.trino.execution.v2.spill.SpillRunReader;
 import io.trino.execution.v2.spill.SpillRunWriter;
 import io.trino.execution.v2.spill.SpillStorage;
@@ -48,9 +49,9 @@ class ForwardingSpillStorage
     }
 
     @Override
-    public SpillRunWriter createRun(List<Type> types, long bufferBytes, ExecutionContext context)
+    public SpillRunWriter createRun(List<Type> types, long bufferBytes, SpillRunHints hints, ExecutionContext context)
     {
-        return delegate.createRun(types, bufferBytes, context);
+        return delegate.createRun(types, bufferBytes, hints, context);
     }
 
     @Override
@@ -75,5 +76,11 @@ class ForwardingSpillStorage
     public void deleteTaskRuns(TaskId taskId)
     {
         delegate.deleteTaskRuns(taskId);
+    }
+
+    @Override
+    public boolean isRemote(SpillRunHandle handle)
+    {
+        return delegate.isRemote(handle);
     }
 }

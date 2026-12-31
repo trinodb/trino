@@ -63,6 +63,9 @@ import static java.util.Objects.requireNonNull;
 public final class SortedRunMerger
         implements UncheckedCloseable
 {
+    // The serialized pages below are for local storage, which does not report them. Tiered storage does, so they count
+    // twice there.
+
     // One input of a pass: its reader's two buffers, a serialized page, and the decoded page the merge holds as its head.
     private static final long MIN_READER_BUFFER_BYTES = 8 * 1024;
     private static final long READER_BUFFER_BYTES = 512 * 1024;

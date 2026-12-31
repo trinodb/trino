@@ -70,7 +70,7 @@ final class SpillFrameCodec
     private static final int NONCE_BYTES = Integer.BYTES + Long.BYTES;
     private static final int HEADER_BYTES = NONCE_OFFSET + NONCE_BYTES;
     private static final int TAG_BYTES = 16;
-    private static final int FRAME_OVERHEAD_BYTES = HEADER_BYTES + TAG_BYTES;
+    static final int FRAME_OVERHEAD_BYTES = HEADER_BYTES + TAG_BYTES;
 
     private static final SecureRandom RANDOM = new SecureRandom();
 

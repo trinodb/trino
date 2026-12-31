@@ -304,6 +304,15 @@ public final class V2OperatorStats
         }
     }
 
+    /// Count spill that takes no local spill space. The spill context counts what it reserves.
+    public void recordSpilledData(long sizeInBytes)
+    {
+        checkArgument(sizeInBytes >= 0, "sizeInBytes is negative (%s)", sizeInBytes);
+        if (sizeInBytes != 0) {
+            SPILLED_BYTES.setOpaque(this, spilledBytes + sizeInBytes);
+        }
+    }
+
     public void setLatestMetrics(Metrics metrics)
     {
         this.metrics = requireNonNull(metrics, "metrics is null");
@@ -439,7 +448,7 @@ public final class V2OperatorStats
         {
             if (bytes >= 0) {
                 driverContext.reserveSpill(bytes);
-                SPILLED_BYTES.setOpaque(V2OperatorStats.this, spilledBytes + bytes);
+                recordSpilledData(bytes);
             }
             else {
                 driverContext.freeSpill(-bytes);

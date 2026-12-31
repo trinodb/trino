@@ -81,7 +81,7 @@ public final class LocalSpillStorage
 
     @VisibleForTesting
     static final int MIN_BUFFER_BYTES = 4 * 1024;
-    private static final int MAX_BUFFER_BYTES = 1024 * 1024;
+    static final int MAX_BUFFER_BYTES = 1024 * 1024;
 
     private final ListeningExecutorService executor;
     private final PagesSerdeFactory serdeFactory;
@@ -155,9 +155,11 @@ public final class LocalSpillStorage
         return serdeBufferCount * min(SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES, pageBytes);
     }
 
+    /// The hints are about placement, and there is only one place.
     @Override
-    public SpillRunWriter createRun(List<Type> types, long bufferBytes, ExecutionContext context)
+    public SpillRunWriter createRun(List<Type> types, long bufferBytes, SpillRunHints hints, ExecutionContext context)
     {
+        requireNonNull(hints, "hints is null");
         List<Type> runTypes = ImmutableList.copyOf(types);
         int buffer = bufferSize(bufferBytes);
         requireNonNull(context, "context is null");
@@ -200,16 +202,7 @@ public final class LocalSpillStorage
     public SpillRunReader openRunRange(SpillRunHandle handle, List<Type> types, long offset, long length, long bufferBytes, ExecutionContext context)
     {
         SealedRun run = getRun(handle, types);
-        checkArgument(offset >= 0, "offset is negative: %s", offset);
-        checkArgument(length >= 0, "length is negative: %s", length);
-        checkArgument(
-                offset <= run.diskBytes() && length <= run.diskBytes() - offset,
-                "Range [%s, %s + %s) exceeds spill run %s of %s bytes",
-                offset,
-                offset,
-                length,
-                handle.id(),
-                run.diskBytes());
+        checkRange(handle, offset, length);
         return openRunRange(run, offset, length, bufferBytes, context);
     }
 
@@ -295,12 +288,32 @@ public final class LocalSpillStorage
         }
     }
 
-    private static int bufferSize(long bufferBytes)
+    @Override
+    public boolean isRemote(SpillRunHandle handle)
+    {
+        return false;
+    }
+
+    static int bufferSize(long bufferBytes)
     {
         // Two buffers per writer or reader: one on the driver, one in flight.
         long size = bufferBytes / 2;
         checkArgument(size >= MIN_BUFFER_BYTES, "%s bytes cannot fund two buffers of %s bytes", bufferBytes, MIN_BUFFER_BYTES);
         return toIntExact(min(size, MAX_BUFFER_BYTES));
+    }
+
+    static void checkRange(SpillRunHandle handle, long offset, long length)
+    {
+        checkArgument(offset >= 0, "offset is negative: %s", offset);
+        checkArgument(length >= 0, "length is negative: %s", length);
+        checkArgument(
+                offset <= handle.diskBytes() && length <= handle.diskBytes() - offset,
+                "Range [%s, %s + %s) exceeds spill run %s of %s bytes",
+                offset,
+                offset,
+                length,
+                handle.id(),
+                handle.diskBytes());
     }
 
     private record SealedRun(TaskId taskId, LocalSpillFile file, List<Type> types, Optional<SecretKey> encryptionKey, long diskBytes) {}

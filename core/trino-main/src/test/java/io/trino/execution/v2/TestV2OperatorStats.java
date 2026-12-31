@@ -66,6 +66,7 @@ final class TestV2OperatorStats
                 assertRejectsNegative(() -> stats.recordNetworkInput(0, -1), "positions");
                 assertRejectsNegative(() -> stats.recordDynamicFilterSplitProcessed(-1), "dynamicFilterSplits");
                 assertRejectsNegative(() -> stats.recordWriterInputDataSize(-1), "sizeInBytes");
+                assertRejectsNegative(() -> stats.recordSpilledData(-1), "sizeInBytes");
 
                 // Zero and positive values accumulate cleanly, and physical written data accepts negative compression deltas.
                 stats.recordCall(TimingPhase.SOURCE);
@@ -93,6 +94,8 @@ final class TestV2OperatorStats
                 stats.recordPhysicalWrittenData(0);
                 stats.recordPhysicalWrittenData(320);
                 stats.recordPhysicalWrittenData(-100);
+                stats.recordSpilledData(0);
+                stats.recordSpilledData(70);
 
                 OperatorStats snapshot = stats.toOperatorStats();
                 assertThat(snapshot.getGetOutputCalls()).isEqualTo(1);
@@ -117,6 +120,7 @@ final class TestV2OperatorStats
                 assertThat(snapshot.getDynamicFilterSplitsProcessed()).isEqualTo(3);
                 assertThat(stats.writerInputDataSize()).isEqualTo(640);
                 assertThat(snapshot.getPhysicalWrittenDataSize().toBytes()).isEqualTo(220);
+                assertThat(snapshot.getSpilledDataSize().toBytes()).isEqualTo(70);
             }
             finally {
                 closeLeaseAfterRelease(context);
