@@ -570,7 +570,7 @@ public final class DateTimes
             throw new IllegalArgumentException(format("Cannot parse '%s' as short timestamp. Max allowed precision = %s", value, MAX_SHORT_PRECISION));
         }
 
-        long epochMillis = epochSecond * 1000 + rescale(fractionValue, precision, 3);
+        long epochMillis = toEpochMillis(epochSecond, rescale(fractionValue, precision, 3));
 
         return DateTimeEncoding.packDateTimeWithZone(epochMillis, timezone);
     }
@@ -747,6 +747,18 @@ public final class DateTimes
     public static LongTimestamp longTimestamp(LocalDateTime dateTime)
     {
         return longTimestamp(dateTime.toEpochSecond(ZoneOffset.UTC), dateTime.getNano() * (long) PICOSECONDS_PER_NANOSECOND);
+    }
+
+    /// @throws IllegalArgumentException when the result does not fit in a `long`, the same as
+    ///         [DateTimeEncoding#packDateTimeWithZone] throws for a value outside of its narrower range
+    public static long toEpochMillis(long epochSecond, long millisOfSecond)
+    {
+        try {
+            return addExact(multiplyExact(epochSecond, MILLISECONDS_PER_SECOND), millisOfSecond);
+        }
+        catch (ArithmeticException e) {
+            throw new IllegalArgumentException("Millis overflow: epochSecond=%s, millisOfSecond=%s".formatted(epochSecond, millisOfSecond), e);
+        }
     }
 
     /// `epochSecond * MICROSECONDS_PER_SECOND + microsOfSecond`, failing only when the sum overflows.
