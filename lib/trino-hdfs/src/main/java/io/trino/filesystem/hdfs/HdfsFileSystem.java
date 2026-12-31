@@ -385,11 +385,18 @@ class HdfsFileSystem
             try (TimeStat.BlockTimer _ = stats.getCreateTemporaryDirectoryCalls().time()) {
                 FileSystem rawFileSystem = getRawFileSystem(fileSystem);
 
-                // use relative temporary directory on ViewFS
-                String prefix = (rawFileSystem instanceof ViewFileSystem) ? relativePrefix : temporaryPrefix;
-
                 // create a temporary directory on the same file system
-                Path temporaryRoot = new Path(targetPath, prefix);
+                Path temporaryRoot;
+                if (rawFileSystem instanceof ViewFileSystem) {
+                    // Use a relative temporary directory on ViewFS so the rename stays within the same mount.
+                    // The directory is created as a sibling of the target instead of a child, because creating
+                    // a child requires creating the target directory, which then makes the final rename fail
+                    // with "target directory already exists".
+                    temporaryRoot = new Path(new Path(targetPath.getParent(), relativePrefix), targetPath.getName());
+                }
+                else {
+                    temporaryRoot = new Path(targetPath, temporaryPrefix);
+                }
                 Path temporaryPath = new Path(temporaryRoot, randomUUID().toString());
                 Location temporaryLocation = Location.of(temporaryPath.toString());
 
