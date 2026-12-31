@@ -100,7 +100,7 @@ public class LocalExchangeSinkOperator
         public void propagateRuntimeConstraint(RuntimeConstraintRequest request, Consumer<RuntimeConstraintRequest> input, RuntimeConstraintWiringContext context)
         {
             if (!request.channelsMatch(channel -> channel < inputChannels.size())) {
-                context.stop(this, request);
+                context.stop(request);
                 return;
             }
             input.accept(request.mapChannels(inputChannels::get));

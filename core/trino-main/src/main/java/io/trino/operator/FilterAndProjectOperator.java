@@ -180,7 +180,7 @@ public class FilterAndProjectOperator
             // a filter only drops rows, so a lane maps through a plain reference, which keeps its value and type; a tuple
             // maps as a unit, so one computed lane stops the whole request
             if (!request.channelsMatch(channel -> channel < inputChannels.size() && inputChannels.get(channel).isPresent())) {
-                context.stop(getOperatorType(), request);
+                context.stop(request);
                 return;
             }
             input.accept(request.mapChannels(channel -> inputChannels.get(channel).orElseThrow()));

@@ -44,7 +44,7 @@ public interface WorkProcessorOperatorFactory
      */
     default void propagateRuntimeConstraint(RuntimeConstraintRequest request, Consumer<RuntimeConstraintRequest> input, RuntimeConstraintWiringContext context)
     {
-        context.stop(getOperatorType(), request);
+        context.stop(request);
     }
 
     /**

@@ -27,7 +27,6 @@ import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.operator.ExchangeOperator.ExchangeOperatorFactory;
-import io.trino.operator.RuntimeConstraintWiringContext.StoppedRequest;
 import io.trino.operator.exchange.LocalExchange;
 import io.trino.operator.exchange.LocalExchangeSinkOperator.LocalExchangeSinkOperatorFactory;
 import io.trino.operator.exchange.LocalExchangeSourceOperator.LocalExchangeSourceOperatorFactory;
@@ -46,6 +45,7 @@ import io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilterBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -80,7 +80,8 @@ class TestRuntimeConstraintPipelineInitialization
     void testRequestReachesProducingFragmentsAcrossProjectionAndLocalExchange()
     {
         TaskRuntimeConstraintManager manager = createManager();
-        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(manager, TEST_SESSION);
+        List<RuntimeConstraintRequest> stoppedRequests = new ArrayList<>();
+        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(manager, TEST_SESSION, stoppedRequests::add);
         LocalExchange localExchange = localExchange();
         // the first input swaps the exchange's columns through plain references, and the second feeds them unchanged
         DriverFactory firstInput = new DriverFactory(
@@ -118,14 +119,15 @@ class TestRuntimeConstraintPipelineInitialization
         assertThat(manager.getWiringReport().remoteRequests()).containsExactlyInAnyOrder(
                 new RemoteRequest(ImmutableList.of(FIRST_FRAGMENT), bloomFilter(JOIN, ImmutableList.of(1, 0))),
                 new RemoteRequest(ImmutableList.of(SECOND_FRAGMENT), bloomFilter(JOIN, ImmutableList.of(0, 1))));
-        assertThat(context.getStoppedRequests()).isEmpty();
+        assertThat(stoppedRequests).isEmpty();
     }
 
     @Test
     void testTupleStopsWhereALaneIsComputed()
     {
         TaskRuntimeConstraintManager manager = createManager();
-        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(manager, TEST_SESSION);
+        List<RuntimeConstraintRequest> stoppedRequests = new ArrayList<>();
+        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(manager, TEST_SESSION, stoppedRequests::add);
         RuntimeConstraintRequest request = bloomFilter(JOIN, ImmutableList.of(0, 1));
         DriverFactory probe = new DriverFactory(
                 0,
@@ -136,8 +138,9 @@ class TestRuntimeConstraintPipelineInitialization
 
         probe.initializeRuntimeConstraints(context);
 
+        // the computed lane stops the whole tuple, so not even the plain lane reaches the exchange
         assertThat(manager.getWiringReport().remoteRequests()).isEmpty();
-        assertThat(context.getStoppedRequests()).containsExactly(new StoppedRequest("FilterAndProjectOperator", request));
+        assertThat(stoppedRequests).containsExactly(request);
     }
 
     @Test
@@ -319,7 +322,7 @@ class TestRuntimeConstraintPipelineInitialization
         public void propagateRuntimeConstraint(RuntimeConstraintRequest request, Consumer<RuntimeConstraintRequest> input, RuntimeConstraintWiringContext context)
         {
             if (!request.equals(this.request)) {
-                context.stop(this, request);
+                context.stop(request);
                 return;
             }
             synchronized (this) {

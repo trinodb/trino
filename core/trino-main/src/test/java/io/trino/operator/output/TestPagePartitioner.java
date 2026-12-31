@@ -48,7 +48,6 @@ import io.trino.operator.PartitionFunction;
 import io.trino.operator.PipelineContext;
 import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.operator.RuntimeConstraintWiringContext;
-import io.trino.operator.RuntimeConstraintWiringContext.StoppedRequest;
 import io.trino.operator.TaskRuntimeConstraintManager;
 import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputOperatorFactory;
 import io.trino.plugin.base.metrics.LongCount;
@@ -1483,7 +1482,7 @@ public class TestPagePartitioner
         for (PagePartitionerBuilder replicatingOutput : replicatingOutputs) {
             BloomOutput output = bloomOutput(replicatingOutput);
 
-            assertThat(output.context().getStoppedRequests()).extracting(StoppedRequest::request).containsExactly(BLOOM_REQUEST);
+            assertThat(output.stoppedRequests()).containsExactly(BLOOM_REQUEST);
             output.operator().addInput(new Page(createLongsBlock(0L, 1L, null)));
             assertThat(output.operator().isBlocked().isDone()).isTrue();
             output.operator().finish();
@@ -1731,10 +1730,11 @@ public class TestPagePartitioner
         Session session = Session.builder(TEST_SESSION)
                 .setSystemProperty(BLOOM_DYNAMIC_FILTERING_WAIT_TIMEOUT, "1h")
                 .build();
-        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(manager, session);
+        List<RuntimeConstraintRequest> stoppedRequests = new ArrayList<>();
+        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(manager, session, stoppedRequests::add);
         factory.propagateRuntimeConstraint(request, _ -> {}, context);
         PartitionedOutputOperator operator = (PartitionedOutputOperator) factory.createOperator(pipelineContext.addDriverContext());
-        return new BloomOutput(factory, pipelineContext, operator, manager, context);
+        return new BloomOutput(factory, pipelineContext, operator, manager, stoppedRequests);
     }
 
     private record BloomOutput(
@@ -1742,7 +1742,7 @@ public class TestPagePartitioner
             PipelineContext pipelineContext,
             PartitionedOutputOperator operator,
             TaskRuntimeConstraintManager manager,
-            RuntimeConstraintWiringContext context)
+            List<RuntimeConstraintRequest> stoppedRequests)
     {
         PartitionedOutputOperator createOperator()
         {

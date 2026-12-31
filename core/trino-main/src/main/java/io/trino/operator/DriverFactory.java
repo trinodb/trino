@@ -117,7 +117,7 @@ public class DriverFactory
             operatorFactory.completeRuntimeConstraintWiring(context);
             pending = inputRequests.build();
         }
-        stopAtFirstOperator(operatorFactories, pending, context);
+        stopAtInput(pending, context);
     }
 
     /// Routes requests on the pipeline's output from operator to operator toward the first, which stops what reaches it.
@@ -132,7 +132,7 @@ public class DriverFactory
             }
             pending = inputRequests.build();
         }
-        stopAtFirstOperator(operatorFactories, pending, context);
+        stopAtInput(pending, context);
     }
 
     private List<OperatorFactory> plannedOperatorFactories()
@@ -143,11 +143,11 @@ public class DriverFactory
         return operatorFactories;
     }
 
-    private static void stopAtFirstOperator(List<OperatorFactory> operatorFactories, List<RuntimeConstraintRequest> requests, RuntimeConstraintWiringContext context)
+    private static void stopAtInput(List<RuntimeConstraintRequest> requests, RuntimeConstraintWiringContext context)
     {
         // a request on the pipeline's input has nowhere to go
         for (RuntimeConstraintRequest request : requests) {
-            context.stop(operatorFactories.getFirst(), request);
+            context.stop(request);
         }
     }
 

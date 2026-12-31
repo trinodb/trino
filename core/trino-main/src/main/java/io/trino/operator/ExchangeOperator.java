@@ -151,7 +151,7 @@ public class ExchangeOperator
         public void propagateRuntimeConstraint(RuntimeConstraintRequest request, Consumer<RuntimeConstraintRequest> input, RuntimeConstraintWiringContext context)
         {
             if (sourceFragmentIds.isEmpty() || !request.channelsMatch(channel -> channel < types.size())) {
-                context.stop(this, request);
+                context.stop(request);
                 return;
             }
             context.bindRemoteSource(sourceFragmentIds, request);

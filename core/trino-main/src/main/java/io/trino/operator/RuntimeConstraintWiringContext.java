@@ -54,6 +54,7 @@ public final class RuntimeConstraintWiringContext
 {
     private final TaskRuntimeConstraintManager manager;
     private final Session session;
+    private final Consumer<RuntimeConstraintRequest> stoppedRequestObserver;
     // the output routes one request at a time, so a repeated request finds the subscription of the first one complete
     private final Object outputLock = new Object();
 
@@ -63,8 +64,6 @@ public final class RuntimeConstraintWiringContext
     private final Map<Object, List<Consumer<List<RuntimeConstraintRequest>>>> localConsumers = new HashMap<>();
     @GuardedBy("this")
     private final Set<RuntimeConstraintRequest> subscribedRequests = new HashSet<>();
-    @GuardedBy("this")
-    private final List<StoppedRequest> stoppedRequests = new ArrayList<>();
     // the constraints whose requests leave the task through a remote exchange
     @GuardedBy("this")
     private final Set<RuntimeConstraintId> remoteConstraints = new HashSet<>();
@@ -75,8 +74,16 @@ public final class RuntimeConstraintWiringContext
 
     public RuntimeConstraintWiringContext(TaskRuntimeConstraintManager manager, Session session)
     {
+        this(manager, session, _ -> {});
+    }
+
+    /// @param stoppedRequestObserver observes each request an operator stops, which a task does not record
+    @VisibleForTesting
+    public RuntimeConstraintWiringContext(TaskRuntimeConstraintManager manager, Session session, Consumer<RuntimeConstraintRequest> stoppedRequestObserver)
+    {
         this.manager = requireNonNull(manager, "manager is null");
         this.session = requireNonNull(session, "session is null");
+        this.stoppedRequestObserver = requireNonNull(stoppedRequestObserver, "stoppedRequestObserver is null");
     }
 
     /// The session of the task being wired.
@@ -212,7 +219,7 @@ public final class RuntimeConstraintWiringContext
         manager.registerOutputWiring(request -> {
             synchronized (outputLock) {
                 for (OperatorFactory output : outputs) {
-                    output.propagateRuntimeConstraint(request, inputRequest -> stop(output, inputRequest), this);
+                    output.propagateRuntimeConstraint(request, this::stop, this);
                 }
                 synchronized (this) {
                     return subscribedRequests.contains(request);
@@ -221,29 +228,9 @@ public final class RuntimeConstraintWiringContext
         });
     }
 
-    public void stop(OperatorFactory operatorFactory, RuntimeConstraintRequest request)
-    {
-        stop(operatorFactory.getClass().getSimpleName(), request);
-    }
-
     /// The operator cannot route the request, so it constrains nothing below the operator.
-    public synchronized void stop(String operatorType, RuntimeConstraintRequest request)
+    public void stop(RuntimeConstraintRequest request)
     {
-        stoppedRequests.add(new StoppedRequest(operatorType, request));
-    }
-
-    @VisibleForTesting
-    public synchronized List<StoppedRequest> getStoppedRequests()
-    {
-        return ImmutableList.copyOf(stoppedRequests);
-    }
-
-    public record StoppedRequest(String operatorType, RuntimeConstraintRequest request)
-    {
-        public StoppedRequest
-        {
-            requireNonNull(operatorType, "operatorType is null");
-            requireNonNull(request, "request is null");
-        }
+        stoppedRequestObserver.accept(requireNonNull(request, "request is null"));
     }
 }
