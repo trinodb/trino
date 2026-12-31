@@ -22,7 +22,10 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.type.MapType;
 import io.trino.sql.planner.plan.AggregationNode.Step;
+import io.trino.sql.query.QueryAssertions;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
 
 import java.util.Map;
 import java.util.OptionalInt;
@@ -39,17 +42,26 @@ import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.util.StructuralTestUtil.mapType;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
+@TestInstance(PER_CLASS)
 public class TestRealHistogramAggregation
 {
     private final TestingAggregationFunction function;
     private final Page input;
+    private final QueryAssertions assertions = new QueryAssertions();
 
     public TestRealHistogramAggregation()
     {
         function = new TestingFunctionResolution().getAggregateFunction("numeric_histogram", fromTypes(BIGINT, REAL, DOUBLE));
 
         input = makeInput(10);
+    }
+
+    @AfterAll
+    public void teardown()
+    {
+        assertions.close();
     }
 
     @Test
@@ -90,6 +102,20 @@ public class TestRealHistogramAggregation
         Map<Float, Float> expected = Maps.transformValues(extractSingleValue(singleStepResult), value -> value * 2);
 
         assertThat(extractSingleValue(actual)).isEqualTo(expected);
+    }
+
+    @Test
+    public void testLargeWeights()
+    {
+        assertThat(assertions.query("SELECT map_keys(numeric_histogram(2, x, 1e200)) FROM (VALUES REAL '1', REAL '2', REAL '4') t(x)"))
+                .matches("VALUES ARRAY[REAL '1.5', REAL '4']");
+    }
+
+    @Test
+    public void testLargeValuesAndWeights()
+    {
+        assertThat(assertions.query("SELECT map_keys(numeric_histogram(2, x, 1e290)) FROM (VALUES REAL '1e38', REAL '3e38', REAL '3.2e38') t(x)"))
+                .matches("VALUES ARRAY[REAL '1e38', REAL '3.1e38']");
     }
 
     private Aggregator createAggregator(Step step)

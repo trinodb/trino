@@ -23,13 +23,17 @@ import io.trino.spi.block.Block;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.AggregationNode.Step;
+import io.trino.sql.query.QueryAssertions;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
 
 import java.util.Map;
 import java.util.OptionalInt;
 
 import static io.trino.operator.aggregation.AggregationTestUtils.getFinalBlock;
 import static io.trino.operator.aggregation.AggregationTestUtils.getIntermediateBlock;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
@@ -39,13 +43,16 @@ import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.util.StructuralTestUtil.mapType;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
+@TestInstance(PER_CLASS)
 public class TestDoubleHistogramAggregation
 {
     private final TestingAggregationFunction function;
     private final Type intermediateType;
     private final Type finalType;
     private final Page input;
+    private final QueryAssertions assertions = new QueryAssertions();
 
     public TestDoubleHistogramAggregation()
     {
@@ -53,6 +60,12 @@ public class TestDoubleHistogramAggregation
         intermediateType = function.getIntermediateType();
         finalType = function.getFinalType();
         input = makeInput(10);
+    }
+
+    @AfterAll
+    public void teardown()
+    {
+        assertions.close();
     }
 
     @Test
@@ -113,6 +126,70 @@ public class TestDoubleHistogramAggregation
                 .isInstanceOf(TrinoException.class)
                 .hasMessage("numeric_histogram bucket count must be greater than one");
         getFinalBlock(finalType, singleStep);
+    }
+
+    @Test
+    public void testLargeWeights()
+    {
+        assertThat(assertions.query("SELECT numeric_histogram(2, x, 1e200) FROM (VALUES 1e0, 2e0, 4e0) t(x)"))
+                .matches("VALUES MAP(ARRAY[1.5e0, 4e0], ARRAY[2e200, 1e200])");
+        assertThat(assertions.query("SELECT numeric_histogram(2, x, w) FROM (VALUES (1e0, 1e0), (5e0, 1e200), (6e0, 1e0)) t(x, w)"))
+                .matches("VALUES MAP(ARRAY[1e0, 5e0], ARRAY[1e0, 1e200])");
+    }
+
+    @Test
+    public void testSmallWeights()
+    {
+        assertThat(assertions.query("SELECT numeric_histogram(2, x, 1e-200) FROM (VALUES 1e0, 2e0, 4e0) t(x)"))
+                .matches("VALUES MAP(ARRAY[1.5e0, 4e0], ARRAY[2e-200, 1e-200])");
+    }
+
+    @Test
+    public void testWeightsOfDifferentMagnitudes()
+    {
+        assertThat(assertions.query("SELECT numeric_histogram(2, x, w) FROM (VALUES (1e0, 1e150), (5e0, 1e-200), (6e0, 1e-200)) t(x, w)"))
+                .matches("VALUES MAP(ARRAY[1e0, 5.5e0], ARRAY[1e150, 2e-200])");
+        assertThat(assertions.query("SELECT numeric_histogram(2, x, w) FROM (VALUES (1e0, 1e-150), (5e0, 1e-180), (6e0, 1e-180)) t(x, w)"))
+                .matches("VALUES MAP(ARRAY[1e0, 5.5e0], ARRAY[1e-150, 2e-180])");
+        assertThat(assertions.query("SELECT numeric_histogram(2, x, w) FROM (VALUES (1e0, 1e100), (2e0, 2.6e-224), (3.6e0, 2.6e-224)) t(x, w)"))
+                .matches("VALUES MAP(ARRAY[1e0, 3.6e0], ARRAY[1e100, 2.6e-224])");
+        assertThat(assertions.query("SELECT numeric_histogram(2, x, w) FROM (VALUES (1e0, 1e-150), (2e0, 3.5e-174), (3.55e0, 3.5e-174)) t(x, w)"))
+                .matches("VALUES MAP(ARRAY[1e0, 3.55e0], ARRAY[1e-150, 3.5e-174])");
+    }
+
+    @Test
+    public void testLargeValues()
+    {
+        assertThat(assertions.query("SELECT numeric_histogram(2, x) FROM (VALUES 1e308, 1.6e308, 1.7e308) t(x)"))
+                .matches("VALUES MAP(ARRAY[1e308, 1.65e308], ARRAY[1e0, 2e0])");
+        assertThat(assertions.query("SELECT numeric_histogram(2, x) FROM (VALUES -1.7e308, 1.6e308, 1.7e308) t(x)"))
+                .matches("VALUES MAP(ARRAY[-1.7e308, 1.65e308], ARRAY[1e0, 2e0])");
+        assertThat(assertions.query("SELECT numeric_histogram(2, x, 1e200) FROM (VALUES 1e200, 2e200, 4e200) t(x)"))
+                .matches("VALUES MAP(ARRAY[1.5e200, 4e200], ARRAY[2e200, 1e200])");
+        assertThat(assertions.query("SELECT numeric_histogram(2, x, w) = MAP(ARRAY[0e0, 1.7976931348623157e308], ARRAY[1e0, 1e0]) FROM (VALUES (0e0, 1e0), (1.1e308, 1e-16), (1.7976931348623157e308, 1e0)) t(x, w)"))
+                .matches("VALUES true");
+    }
+
+    @Test
+    public void testMergedWeightOutOfRange()
+    {
+        assertThat(assertions.query("SELECT numeric_histogram(2, x, 1e308) FROM (VALUES 1e0, 2e0, 4e0) t(x)"))
+                .failure()
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("numeric_histogram bucket weight is out of range");
+    }
+
+    @Test
+    public void testWeightOfEqualValuesOutOfRange()
+    {
+        assertThat(assertions.query("SELECT numeric_histogram(2, x, w) FROM (VALUES (1e0, 1e308), (1e0, 1e308), (2e0, 1e0), (4e0, 1e0)) t(x, w)"))
+                .failure()
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("numeric_histogram bucket weight is out of range");
+        assertThat(assertions.query("SELECT numeric_histogram(2, x, 1e308) FROM (VALUES 1e0, 1e0, 2e0, 2e0, 3e0) t(x)"))
+                .failure()
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("numeric_histogram bucket weight is out of range");
     }
 
     private Aggregator getAggregator(Step step)
