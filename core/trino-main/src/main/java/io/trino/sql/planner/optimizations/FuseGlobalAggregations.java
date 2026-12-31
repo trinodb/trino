@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableBiMap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import io.trino.Session;
 import io.trino.cost.CachingStatsProvider;
 import io.trino.cost.StatsCalculator;
@@ -49,11 +50,16 @@ import io.trino.sql.planner.DomainTranslator.ExtractionResult;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
+import io.trino.sql.planner.optimizations.ScanTree.Join;
+import io.trino.sql.planner.optimizations.ScanTree.Scan;
+import io.trino.sql.planner.optimizations.ScanTree.Shape;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Aggregation;
 import io.trino.sql.planner.plan.Assignments;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode;
+import io.trino.sql.planner.plan.JoinNode.DistributionType;
+import io.trino.sql.planner.plan.JoinNode.EquiJoinClause;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ProjectNode;
@@ -123,12 +129,41 @@ import static java.util.function.Function.identity;
  *       - TableScan: t
  * }
  * </pre>
+ * The scan can also be a tree of inner joins with equal keys and filters, except for the filter of one table. Transforms:
+ * <pre> {@code
+ * - CrossJoin
+ *   - Aggregation[global]: a = count(*)
+ *     - InnerJoin: t.k = d.k
+ *       - TableScan: t
+ *       - Filter: c1
+ *         - TableScan: d
+ *   - Aggregation[global]: b = count(*)
+ *     - InnerJoin: t.k = d.k
+ *       - TableScan: t
+ *       - Filter: c2
+ *         - TableScan: d
+ * }
+ * </pre>
+ * into:
+ * <pre> {@code
+ * - Aggregation[global]: a = count(*) mask m1, b = count(*) mask m2
+ *   - InnerJoin: t.k = d.k
+ *     - TableScan: t
+ *     - Project: m1 = c1, m2 = c2
+ *       - Filter: c1 OR c2
+ *         - TableScan: d
+ * }
+ * </pre>
  * Inputs of the cross join that are not such aggregations stay joined to the result. This includes an input that has only
  * distinct aggregations of one argument without a filter, because it was already rewritten to an aggregation over a GROUP BY.
  */
 public class FuseGlobalAggregations
         implements PlanOptimizer
 {
+    // Lake connectors compare partitions with the exact values of a dynamic filter. The engine keeps several thousand values per driver,
+    // depending on their size, before it turns them into a range. This limit is lower, because the number of values is an estimate.
+    private static final int MAX_PARTITION_FILTER_VALUES = 1000;
+
     private final PlannerContext plannerContext;
     private final StatsCalculator statsCalculator;
 
@@ -161,6 +196,7 @@ public class FuseGlobalAggregations
         // A table is typically scanned by many branches, which are compared with each other
         private final Map<AggregationProbe, Boolean> acceptsAggregation = new HashMap<>();
         private final Map<TableHandle, CatalogSchemaTableName> tableNames = new HashMap<>();
+        private final Map<TableHandle, Set<ColumnHandle>> partitionColumns = new HashMap<>();
         private final Map<TableColumns, Optional<TableHandle>> widenedHandles = new HashMap<>();
         // A table handle can keep the order of the columns, so equal sets of columns are always requested in the same order
         private final Map<ColumnHandle, Integer> columnOrder = new HashMap<>();
@@ -212,7 +248,7 @@ public class FuseGlobalAggregations
         }
 
         /**
-         * Merges sets of branches until no two of them can share a scan.
+         * Merges sets of branches until no two of them can share their scans.
          */
         private List<BranchSet> fuseBranches(List<Branch> branches)
         {
@@ -249,8 +285,9 @@ public class FuseGlobalAggregations
         }
 
         /**
-         * Returns the set that computes the branches of both sets with a single scan, when that does not read more data
-         * than the scans of the two sets, and does not lose parallelism. The conditions that need statistics or the
+         * Returns the set that computes the branches of both sets from the same scans, when that does not read more data
+         * than the scans of the two sets, and does not lose parallelism. With joins, the scans can read more, which is
+         * limited by {@link #savesMoreRows} and {@link #keepsPartitionPruning}. The conditions that need statistics or the
          * connector are checked last.
          */
         private Optional<BranchSet> merge(BranchSet left, BranchSet right, boolean requireEqualFilters)
@@ -275,7 +312,9 @@ public class FuseGlobalAggregations
             if (!canPlanDistinct(candidate)) {
                 return Optional.empty();
             }
+            boolean onlyDomains = true;
             boolean oneReadsAllRows = true;
+            boolean canSkipRows = true;
             if (!source.hasEqualFilters()) {
                 List<ExtractionResult> extractions = source.conditions().stream()
                         .map(filter -> getExtractionResult(plannerContext, session, filter))
@@ -283,9 +322,12 @@ public class FuseGlobalAggregations
                 List<TupleDomain<Symbol>> domains = extractions.stream()
                         .map(ExtractionResult::tupleDomain)
                         .collect(toImmutableList());
-                boolean onlyDomains = extractions.stream().allMatch(extraction -> extraction.remainingExpression().equals(TRUE));
+                onlyDomains = extractions.stream().allMatch(extraction -> extraction.remainingExpression().equals(TRUE));
                 oneReadsAllRows = oneContainsAll(domains, domains);
-                if (!canCombineFilters(source, domains, onlyDomains, oneReadsAllRows)) {
+                // The domain that contains all the others is searched for separately, because strictUnion can miss it depending
+                // on the order of the domains
+                canSkipRows = oneReadsAllRows || TupleDomain.strictUnion(domains).isPresent();
+                if (!canCombineFilters(source, domains, onlyDomains, canSkipRows)) {
                     return Optional.empty();
                 }
                 // Otherwise, the fused scan could read a column for rows that only the scan without the column reads
@@ -303,7 +345,7 @@ public class FuseGlobalAggregations
             if (handles.stream().anyMatch(scanHandles -> scanHandles.stream().map(this::tableName).distinct().count() > 1)) {
                 return Optional.empty();
             }
-            if (branches.stream().map(Branch::source).anyMatch(this::connectorAcceptsAggregation)) {
+            if (branches.stream().anyMatch(this::connectorAcceptsAggregation)) {
                 return Optional.empty();
             }
             // The connector may read the rows between the domains. Connectors that do so have no statistics.
@@ -318,7 +360,15 @@ public class FuseGlobalAggregations
                 }
                 tables.add(table.get());
             }
-            return Optional.of(new BranchSet(branches, source, tables.build()));
+            BranchSet merged = new BranchSet(branches, source, tables.build());
+            if (!canSkipRows && !savesMoreRows(merged)) {
+                return Optional.empty();
+            }
+            // The dynamic filters do not become wider when one branch already reads all the rows
+            if (!(onlyDomains && oneReadsAllRows) && !keepsPartitionPruning(merged)) {
+                return Optional.empty();
+            }
+            return Optional.of(merged);
         }
 
         // Matching
@@ -402,13 +452,14 @@ public class FuseGlobalAggregations
 
         /**
          * Checks that the connector can use the fused filter to skip the data that it skips with the separate filters,
-         * and that no filter can fail for the rows of another branch.
+         * and that no filter can fail for the rows of another branch. With joins, the table with different filters may be
+         * read in full.
          *
          * @param domains domains of the remaining filters
          * @param onlyDomains whether the domains are equivalent to the remaining filters
-         * @param oneContainsAll whether one of the domains contains all the others
+         * @param canSkipRows whether the connector can skip the rows that none of the branches reads
          */
-        private boolean canCombineFilters(FusedScanTree source, List<TupleDomain<Symbol>> domains, boolean onlyDomains, boolean oneContainsAll)
+        private boolean canCombineFilters(FusedScanTree source, List<TupleDomain<Symbol>> domains, boolean onlyDomains, boolean canSkipRows)
         {
             // The domains and the columns do not tell which fields of a row are read
             if (source.trees().stream()
@@ -420,9 +471,8 @@ public class FuseGlobalAggregations
             if (source.trees().stream().flatMap(tree -> tree.predicates().stream()).anyMatch(this::canFail)) {
                 return false;
             }
-            // The connector could not prune the rows that none of the branches reads. The domain that contains all the others is
-            // searched for separately, because strictUnion can miss it depending on the order of the domains.
-            if (!oneContainsAll && TupleDomain.strictUnion(domains).isEmpty()) {
+            // Without joins, the merge does not save scans of other tables
+            if (!canSkipRows && source.shape() instanceof Scan) {
                 return false;
             }
             // The connector may use a filter that is not a domain to skip data, but may not skip it in combination with a different domain
@@ -499,20 +549,100 @@ public class FuseGlobalAggregations
 
         // Decisions based on the connector
 
-        private boolean connectorAcceptsAggregation(ScanTree source)
+        /**
+         * Tests whether the merge saves at least as many rows as the table with different filters has, because the fused
+         * scan may read that table in full. The merge removes one scan of each other table.
+         */
+        private boolean savesMoreRows(BranchSet set)
+        {
+            int filteredScan = set.source().filteredScan();
+            double savedRows = IntStream.range(0, set.tables().size())
+                    .filter(scan -> scan != filteredScan)
+                    .mapToDouble(scan -> estimateSavedRows(set, scan))
+                    .sum();
+            // An unknown row count is NaN, for which the comparison is false
+            return statsProvider.getStats(set.branches().getFirst().source().scans().get(filteredScan)).getOutputRowCount() <= savedRows;
+        }
+
+        /**
+         * Estimates the rows that a scan of a table with equal filters reads. The estimate is 0 when the number is unknown, which
+         * includes a scan that skips partitions depending on the different filters. The estimate can be too high, because it does
+         * not count the partitions that are skipped only by several tables or several clauses together.
+         */
+        private double estimateSavedRows(BranchSet set, int scan)
+        {
+            FusedScanTree source = set.source();
+            List<EquiJoinClause> partitionClauses = partitionClauses(set, scan);
+            if (partitionClauses.stream().anyMatch(source::dependsOnFilteredScan)) {
+                return 0;
+            }
+            PlanNode filtered = createScan(set, scan);
+            double rows = statsProvider.getStats(filtered).getOutputRowCount();
+            for (EquiJoinClause clause : partitionClauses) {
+                PlanNode other = createScan(set, source.column(clause.getRight()).scan());
+                PlanNode join = createInnerJoin(filtered, other, ImmutableList.of(clause), ImmutableSet.of(), Optional.empty(), Optional.empty());
+                rows = Math.min(rows, statsProvider.getStats(join).getOutputRowCount());
+            }
+            return Double.isNaN(rows) ? 0 : rows;
+        }
+
+        /**
+         * Tests that no table loses the pruning of partitions. A table that is joined to the one with different filters
+         * receives a dynamic filter from it in every branch. The fused plan has a single dynamic filter for all the branches, which
+         * becomes a range when it has too many values, and then also selects the partitions between those of the branches.
+         * The same can happen within the partitions or for a table without partitions, but that is not known here.
+         */
+        private boolean keepsPartitionPruning(BranchSet set)
+        {
+            FusedScanTree source = set.source();
+            int filteredScan = source.filteredScan();
+            PlanNode filtered = createScan(set, filteredScan);
+            return IntStream.range(0, set.tables().size())
+                    .filter(scan -> scan != filteredScan)
+                    .mapToObj(scan -> partitionClauses(set, scan))
+                    .flatMap(List::stream)
+                    .filter(source::dependsOnFilteredScan)
+                    .allMatch(clause -> source.column(clause.getRight()).scan() == filteredScan && hasFewValues(filtered, clause.getRight()));
+        }
+
+        private boolean hasFewValues(PlanNode node, Symbol symbol)
+        {
+            // An unknown number is NaN, for which the comparison is false
+            return statsProvider.getStats(node).getSymbolStatistics(symbol).getDistinctValuesCount() <= MAX_PARTITION_FILTER_VALUES;
+        }
+
+        /**
+         * Returns the clauses that join a partition column of a scan, which is on the left side of the clause.
+         */
+        private List<EquiJoinClause> partitionClauses(BranchSet set, int scan)
+        {
+            return set.source().clauses(scan, partitionColumns(set.tables().get(scan)));
+        }
+
+        private Set<ColumnHandle> partitionColumns(TableHandle table)
+        {
+            return partitionColumns.computeIfAbsent(table, _ -> metadata.getPartitionColumns(session, table));
+        }
+
+        private boolean connectorAcceptsAggregation(Branch branch)
         {
             if (!isAllowPushdownIntoConnectors(session)) {
                 return false;
             }
+            ScanTree source = branch.source();
+            // Below joins, an aggregation reaches a table as a partial aggregation grouped by the join keys of the table
+            Set<Symbol> joinKeys = source.shape().criteria()
+                    .flatMap(clause -> Stream.of(clause.getLeft(), clause.getRight()))
+                    .collect(toImmutableSet());
             return IntStream.range(0, source.scans().size())
-                    .anyMatch(scan -> connectorAcceptsAggregation(source.scans().get(scan), source.predicates().get(scan)));
+                    .anyMatch(scan -> connectorAcceptsAggregation(source.scans().get(scan), source.predicates().get(scan), joinKeys));
         }
 
         /**
-         * Tests whether the connector computes an aggregation of the scan with its filter. The connector can only do so
-         * when it enforces the whole filter.
+         * Tests whether the connector computes an aggregation of the scan with its filter, grouped by the join keys of the
+         * scan. The connector can only do so when it enforces the whole filter.
          */
-        private boolean connectorAcceptsAggregation(TableScanNode scan, Expression predicate)
+        private boolean connectorAcceptsAggregation(TableScanNode scan, Expression predicate, Set<Symbol> joinKeys)
         {
             ExtractionResult extraction = getExtractionResult(plannerContext, session, predicate);
             TupleDomain<Symbol> domain = extraction.tupleDomain();
@@ -522,7 +652,12 @@ public class FuseGlobalAggregations
                 return false;
             }
             TupleDomain<ColumnHandle> columnDomain = domain.transformKeys(scan.getAssignments()::get);
-            return acceptsAggregation.computeIfAbsent(new AggregationProbe(scan.getTable(), columnDomain), _ -> {
+            List<ColumnHandle> grouping = scan.getAssignments().entrySet().stream()
+                    .filter(entry -> joinKeys.contains(entry.getKey()))
+                    .map(Entry::getValue)
+                    .distinct()
+                    .collect(toImmutableList());
+            return acceptsAggregation.computeIfAbsent(new AggregationProbe(scan.getTable(), columnDomain, grouping), _ -> {
                 TableHandle table = scan.getTable();
                 if (!columnDomain.isAll()) {
                     Optional<ConstraintApplicationResult<TableHandle>> result = metadata.applyFilter(session, table, new Constraint(columnDomain));
@@ -534,7 +669,7 @@ public class FuseGlobalAggregations
                 AggregateFunction count = new AggregateFunction("count", BIGINT, ImmutableList.of(), ImmutableList.of(), false, Optional.empty());
                 Map<String, ColumnHandle> assignments = scan.getAssignments().entrySet().stream()
                         .collect(toImmutableMap(entry -> entry.getKey().name(), Entry::getValue));
-                return metadata.applyAggregation(session, table, ImmutableList.of(count), assignments, ImmutableList.of(ImmutableList.of())).isPresent();
+                return metadata.applyAggregation(session, table, ImmutableList.of(count), assignments, ImmutableList.of(grouping)).isPresent();
             });
         }
 
@@ -653,13 +788,16 @@ public class FuseGlobalAggregations
             }
             Map<Symbol, Aggregation> aggregations = aggregationsBuilder.buildOrThrow();
 
-            // Expressions that use a condition are computed above the projection that computes the conditions
+            // The conditions are computed directly above the scan with different filters. Without joins, the expressions that do not
+            // use a condition are computed in the same projection. All the others are computed in a second projection, which is
+            // above the joins.
+            boolean hasJoins = set.source().shape() instanceof Join;
             Set<Symbol> conditionOutputs = ImmutableSet.copyOf(conditionSymbols.values());
             ImmutableMap.Builder<Symbol, Expression> lowerExpressions = ImmutableMap.builder();
             conditionSymbols.forEach((condition, symbol) -> lowerExpressions.put(symbol, condition));
             ImmutableMap.Builder<Symbol, Expression> upperExpressions = ImmutableMap.builder();
             expressionSymbols.forEach((expression, symbol) -> {
-                if (extractUnique(expression).stream().anyMatch(conditionOutputs::contains)) {
+                if (hasJoins || extractUnique(expression).stream().anyMatch(conditionOutputs::contains)) {
                     upperExpressions.put(symbol, expression);
                 }
                 else {
@@ -671,15 +809,41 @@ public class FuseGlobalAggregations
                     .flatMap(aggregation -> extractUnique(aggregation).stream())
                     .collect(toImmutableSet());
             Assignments upperAssignments = createAssignments(aggregationInputs, upperExpressions.buildOrThrow());
-            Assignments lowerAssignments = createAssignments(extractUnique(upperAssignments.expressions()), lowerExpressions.buildOrThrow());
-            PlanNode source = createScan(set, set.source().filteredScan());
-            for (Assignments assignments : ImmutableList.of(lowerAssignments, upperAssignments)) {
-                if (!assignments.isIdentity()) {
-                    source = new ProjectNode(idAllocator.getNextId(), source, assignments);
-                }
+            PlanNode source = createSource(set, set.source().shape(), extractUnique(upperAssignments.expressions()), lowerExpressions.buildOrThrow());
+            if (!upperAssignments.isIdentity()) {
+                source = new ProjectNode(idAllocator.getNextId(), source, upperAssignments);
             }
 
             return singleAggregation(idAllocator.getNextId(), source, aggregations, globalAggregation());
+        }
+
+        /**
+         * @param expressions expressions that are computed above the scan with different filters
+         */
+        private PlanNode createSource(BranchSet set, Shape shape, Set<Symbol> outputs, Map<Symbol, Expression> expressions)
+        {
+            return switch (shape) {
+                case Scan(int position) -> {
+                    Map<Symbol, Expression> scanExpressions = position == set.source().filteredScan() ? expressions : ImmutableMap.of();
+                    Set<Symbol> scanOutputs = Sets.union(ImmutableSet.copyOf(set.source().columns(position).values()), scanExpressions.keySet());
+                    PlanNode scan = createScan(set, position);
+                    Assignments assignments = createAssignments(Sets.intersection(outputs, scanOutputs), scanExpressions);
+                    if (assignments.isIdentity()) {
+                        yield scan;
+                    }
+                    yield new ProjectNode(idAllocator.getNextId(), scan, assignments);
+                }
+                case Join(Shape leftShape, Shape rightShape, Set<EquiJoinClause> clauses) -> {
+                    Set<Symbol> inputs = ImmutableSet.<Symbol>builder()
+                            .addAll(outputs)
+                            .addAll(clauses.stream().map(EquiJoinClause::getLeft).iterator())
+                            .addAll(clauses.stream().map(EquiJoinClause::getRight).iterator())
+                            .build();
+                    PlanNode left = createSource(set, leftShape, inputs, expressions);
+                    PlanNode right = createSource(set, rightShape, inputs, expressions);
+                    yield createInnerJoin(left, right, ImmutableList.copyOf(clauses), outputs, Optional.empty(), Optional.empty());
+                }
+            };
         }
 
         private PlanNode createScan(BranchSet set, int scan)
@@ -779,20 +943,31 @@ public class FuseGlobalAggregations
             if (left.isEmpty() || right.isEmpty()) {
                 return left.or(() -> right);
             }
-            return Optional.of(new JoinNode(
+            return Optional.of(createInnerJoin(left.get(), right.get(), ImmutableList.of(), requiredOutputs, join.getDistributionType(), join.isSpillable()));
+        }
+
+        private JoinNode createInnerJoin(
+                PlanNode left,
+                PlanNode right,
+                List<EquiJoinClause> criteria,
+                Set<Symbol> outputs,
+                Optional<DistributionType> distributionType,
+                Optional<Boolean> spillable)
+        {
+            return new JoinNode(
                     idAllocator.getNextId(),
                     INNER,
-                    left.get(),
-                    right.get(),
-                    ImmutableList.of(),
-                    left.get().getOutputSymbols().stream().filter(requiredOutputs::contains).collect(toImmutableList()),
-                    right.get().getOutputSymbols().stream().filter(requiredOutputs::contains).collect(toImmutableList()),
+                    left,
+                    right,
+                    criteria,
+                    left.getOutputSymbols().stream().filter(outputs::contains).collect(toImmutableList()),
+                    right.getOutputSymbols().stream().filter(outputs::contains).collect(toImmutableList()),
                     false,
                     Optional.empty(),
-                    join.getDistributionType(),
-                    join.isSpillable(),
+                    distributionType,
+                    spillable,
                     ImmutableMap.of(),
-                    Optional.empty()));
+                    Optional.empty());
         }
     }
 
@@ -846,12 +1021,13 @@ public class FuseGlobalAggregations
         }
     }
 
-    private record AggregationProbe(TableHandle table, TupleDomain<ColumnHandle> domain)
+    private record AggregationProbe(TableHandle table, TupleDomain<ColumnHandle> domain, List<ColumnHandle> grouping)
     {
         private AggregationProbe
         {
             requireNonNull(table, "table is null");
             requireNonNull(domain, "domain is null");
+            grouping = ImmutableList.copyOf(grouping);
         }
     }
 }

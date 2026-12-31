@@ -16,10 +16,15 @@ package io.trino.sql.planner.optimizations;
 import com.google.common.collect.ImmutableBiMap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.graph.GraphBuilder;
+import com.google.common.graph.Graphs;
+import com.google.common.graph.MutableGraph;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.optimizations.ScanTree.ScanColumn;
+import io.trino.sql.planner.optimizations.ScanTree.Shape;
+import io.trino.sql.planner.plan.JoinNode.EquiJoinClause;
 
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -29,6 +34,7 @@ import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableBiMap.toImmutableBiMap;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -54,6 +60,9 @@ record FusedScanTree(List<ScanTree> trees, ImmutableBiMap<ScanColumn, Symbol> co
         filters = ImmutableList.copyOf(filters);
     }
 
+    /**
+     * Returns the common tree when the trees join the same columns, and differ in the filter of at most one scan.
+     */
     public static Optional<FusedScanTree> create(List<ScanTree> trees)
     {
         // The scans use different symbols for the same column. The common scan uses the symbol of the first tree that reads it.
@@ -71,12 +80,29 @@ record FusedScanTree(List<ScanTree> trees, ImmutableBiMap<ScanColumn, Symbol> co
         List<ScanTree> mappedTrees = trees.stream()
                 .map(tree -> tree.withColumns(columns))
                 .collect(toImmutableList());
+        if (mappedTrees.stream().map(ScanTree::shape).distinct().count() > 1) {
+            return Optional.empty();
+        }
         List<Filters> filters = IntStream.range(0, trees.getFirst().scans().size())
                 .mapToObj(scan -> Filters.create(mappedTrees.stream()
                         .map(tree -> tree.predicates().get(scan))
                         .collect(toImmutableList())))
                 .collect(toImmutableList());
+        if (filters.stream().filter(filter -> !filter.areEqual()).count() > 1) {
+            // The joins would return combinations of rows that none of the trees returns
+            return Optional.empty();
+        }
         return Optional.of(new FusedScanTree(mappedTrees, ImmutableBiMap.copyOf(columns), filters));
+    }
+
+    public Shape shape()
+    {
+        return trees.getFirst().shape();
+    }
+
+    public ScanColumn column(Symbol symbol)
+    {
+        return requireNonNull(columns.inverse().get(symbol), "symbol is not a column");
     }
 
     public ImmutableBiMap<ColumnHandle, Symbol> columns(int scan)
@@ -84,6 +110,33 @@ record FusedScanTree(List<ScanTree> trees, ImmutableBiMap<ScanColumn, Symbol> co
         return columns.entrySet().stream()
                 .filter(entry -> entry.getKey().scan() == scan)
                 .collect(toImmutableBiMap(entry -> entry.getKey().handle(), Entry::getValue));
+    }
+
+    /**
+     * Returns the clauses that join one of the given columns of a scan. The column is on the left side of the clause.
+     */
+    public List<EquiJoinClause> clauses(int scan, Set<ColumnHandle> handles)
+    {
+        if (handles.isEmpty()) {
+            return ImmutableList.of();
+        }
+        return shape().criteria()
+                .flatMap(clause -> Stream.of(clause, clause.flip()))
+                .filter(clause -> column(clause.getLeft()).scan() == scan && handles.contains(column(clause.getLeft()).handle()))
+                .collect(toImmutableList());
+    }
+
+    /**
+     * Tests whether the rows on the right side of a clause depend on the different filters, directly or through the tables that
+     * are still joined without the scan on the left side. A dynamic filter for the left side then depends on them as well.
+     */
+    public boolean dependsOnFilteredScan(EquiJoinClause clause)
+    {
+        MutableGraph<Integer> joinedScans = GraphBuilder.undirected().build();
+        shape().criteria().forEach(criterion ->
+                joinedScans.putEdge(column(criterion.getLeft()).scan(), column(criterion.getRight()).scan()));
+        joinedScans.removeNode(column(clause.getLeft()).scan());
+        return Graphs.reachableNodes(joinedScans, column(clause.getRight()).scan()).contains(filteredScan());
     }
 
     /**

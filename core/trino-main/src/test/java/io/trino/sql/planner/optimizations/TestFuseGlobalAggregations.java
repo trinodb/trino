@@ -16,6 +16,7 @@ package io.trino.sql.planner.optimizations;
 import com.google.common.collect.ConcurrentHashMultiset;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Multiset;
 import io.trino.Session;
 import io.trino.connector.MockConnectorColumnHandle;
@@ -57,6 +58,7 @@ import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Plan;
 import io.trino.sql.planner.assertions.BasePlanTest;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.testing.PlanTester;
@@ -79,6 +81,7 @@ import static io.trino.spi.type.RowType.rowType;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.IrExpressions.ifExpression;
 import static io.trino.sql.ir.Logical.Operator.AND;
@@ -115,6 +118,9 @@ public class TestFuseGlobalAggregations
     private static final String TABLE_WITH_AGGREGATION_PUSHDOWN = "table_with_aggregation_pushdown";
     // computes the global aggregations of all the rows, but does not enforce the filters
     private static final String TABLE_WITH_UNFILTERED_AGGREGATION_PUSHDOWN = "table_with_unfiltered_aggregation_pushdown";
+    // partitioned by month
+    private static final String PARTITIONED_TABLE = "partitioned_table";
+    private static final String LARGE_TABLE = "large_table";
     private static final String TABLE_WITH_COUNTED_CALLS = "table_with_counted_calls";
 
     private static final List<MockConnectorColumnHandle> COLUMNS = ImmutableList.of(
@@ -145,6 +151,7 @@ public class TestFuseGlobalAggregations
                 MockConnectorFactory.builder()
                         .withGetColumnHandles(_ -> COLUMNS)
                         .withGetTableStatistics(this::getTableStatistics)
+                        .withGetPartitionColumns(table -> table.getTableName().equals(PARTITIONED_TABLE) ? ImmutableSet.of(new MockConnectorColumnHandle("month", BIGINT)) : ImmutableSet.of())
                         .withApplyProjection(this::applyProjection)
                         .withApplyFilter(this::applyFilter)
                         .withApplyAggregation(this::applyAggregation)
@@ -314,6 +321,179 @@ public class TestFuseGlobalAggregations
     }
 
     @Test
+    public void testFuseJoins()
+    {
+        Reference firstCondition = new Reference(BOOLEAN, "first_condition");
+        Reference value = new Reference(BIGINT, "v");
+        Reference dimensionValue = new Reference(BIGINT, "dimension_v");
+        Reference dimensionMonth = new Reference(BIGINT, "dimension_month");
+        assertPlan(
+                """
+                SELECT *
+                FROM (
+                    SELECT sum(f.v), count(*) FILTER (WHERE f.v > 3)
+                    FROM test_table f
+                    JOIN test_table s ON f.region = s.region
+                    JOIN other_table d ON f.k = d.k
+                    WHERE s.v = 5 AND d.month = 1 AND d.v >= 30)
+                CROSS JOIN (
+                    SELECT max(f.v)
+                    FROM test_table f
+                    JOIN test_table s ON f.region = s.region
+                    JOIN other_table d ON f.k = d.k
+                    WHERE s.v = 5 AND d.month = 2 AND d.v < 30)
+                """,
+                anyTree(aggregation(
+                        globalAggregation(),
+                        ImmutableMap.of(
+                                Optional.of("first"), aggregationFunction("sum", ImmutableList.of("v")),
+                                Optional.of("second"), aggregationFunction("count", ImmutableList.of()),
+                                Optional.of("third"), aggregationFunction("max", ImmutableList.of("v"))),
+                        ImmutableList.of(),
+                        ImmutableList.of("first_condition", "second_mask", "second_condition"),
+                        Optional.empty(),
+                        PARTIAL,
+                        project(
+                                ImmutableMap.of("second_mask", expression(new Logical(AND, ImmutableList.of(
+                                        firstCondition,
+                                        comparison(GREATER_THAN, value, new Constant(BIGINT, 3L)))))),
+                                join(INNER, join -> join
+                                        .equiCriteria("k", "dimension_k")
+                                        .left(join(INNER, shared -> shared
+                                                .equiCriteria("region", "shared_region")
+                                                .left(anyTree(tableScan("test_table", ImmutableMap.of("k", "k", "v", "v", "region", "region"))))
+                                                .right(anyTree(filter(
+                                                        comparison(EQUAL, new Reference(BIGINT, "shared_v"), new Constant(BIGINT, 5L)),
+                                                        tableScan("test_table", ImmutableMap.of("shared_region", "region", "shared_v", "v")))))))
+                                        .right(anyTree(project(
+                                                ImmutableMap.of(
+                                                        "first_condition", expression(new Logical(AND, ImmutableList.of(
+                                                                comparison(EQUAL, dimensionMonth, new Constant(BIGINT, 1L)),
+                                                                comparison(GREATER_THAN_OR_EQUAL, dimensionValue, new Constant(BIGINT, 30L))))),
+                                                        "second_condition", expression(new Logical(AND, ImmutableList.of(
+                                                                comparison(EQUAL, dimensionMonth, new Constant(BIGINT, 2L)),
+                                                                comparison(LESS_THAN, dimensionValue, new Constant(BIGINT, 30L)))))),
+                                                node(
+                                                        FilterNode.class,
+                                                        tableScan("other_table", ImmutableMap.of("dimension_k", "k", "dimension_v", "v", "dimension_month", "month")))))))))));
+
+        // equal filters read the same rows
+        assertPlan(
+                """
+                SELECT
+                    (SELECT sum(f.v) FROM table_without_statistics f JOIN table_without_statistics d ON f.k = d.k WHERE d.v = 1 AND f.month = 1),
+                    (SELECT max(f.v) FROM table_without_statistics f JOIN table_without_statistics d ON f.k = d.k WHERE d.v = 1 AND f.month = 1)
+                """,
+                anyTree(aggregation(
+                        globalAggregation(),
+                        ImmutableMap.of(
+                                Optional.of("first"), aggregationFunction("sum", ImmutableList.of("v")),
+                                Optional.of("second"), aggregationFunction("max", ImmutableList.of("v"))),
+                        ImmutableList.of(),
+                        ImmutableList.of(),
+                        Optional.empty(),
+                        PARTIAL,
+                        join(INNER, join -> join
+                                .equiCriteria("k", "dimension_k")
+                                .left(anyTree(tableScan(TABLE_WITHOUT_STATISTICS, ImmutableMap.of("k", "k", "v", "v"))))
+                                .right(anyTree(tableScan(TABLE_WITHOUT_STATISTICS, ImmutableMap.of("dimension_k", "k"))))))));
+    }
+
+    @Test
+    public void testFusedJoins()
+    {
+        // one branch reads all the rows, so the dynamic filter for the partition column does not become wider
+        assertScans(
+                2,
+                "SELECT count(*) + max(d.month) FROM partitioned_table f JOIN large_table d ON f.month = d.k",
+                "SELECT count(*) FROM partitioned_table f JOIN large_table d ON f.month = d.k WHERE d.month = 1");
+
+        // the combined dynamic filter for the partition column stays a list of values
+        assertScans(
+                2,
+                "SELECT count(*) FROM partitioned_table f JOIN test_table d ON f.month = d.k WHERE d.month = 1",
+                "SELECT count(*) FROM partitioned_table f JOIN test_table d ON f.month = d.k WHERE d.month = 2");
+
+        // the dynamic filter for the partition column is the same in both branches
+        assertScans(
+                3,
+                "SELECT count(*) FROM partitioned_table f JOIN large_table s ON f.month = s.k JOIN test_table d ON f.v = d.v WHERE d.month = 1",
+                "SELECT count(*) FROM partitioned_table f JOIN large_table s ON f.month = s.k JOIN test_table d ON f.v = d.v WHERE d.month = 2");
+    }
+
+    @Test
+    public void testSeparateJoins()
+    {
+        // the joins are different
+        assertJoinsNotFused(
+                "SELECT count(*) FROM test_table f JOIN test_table d ON f.k = d.k WHERE d.month = 1",
+                "SELECT count(*) FROM test_table f JOIN test_table d ON f.v = d.k WHERE d.month = 1");
+        assertJoinsNotFused(
+                "SELECT count(*) FROM test_table f JOIN test_table d ON f.k = d.k WHERE d.month = 1",
+                "SELECT count(*) FROM test_table f JOIN other_table d ON f.k = d.k WHERE d.month = 1");
+
+        // more than one table has different filters
+        assertJoinsNotFused(
+                "SELECT count(*) FROM test_table f JOIN other_table d ON f.k = d.k WHERE f.month = 1 AND d.month = 1",
+                "SELECT count(*) FROM test_table f JOIN other_table d ON f.k = d.k WHERE f.month = 2 AND d.month = 2");
+
+        // only inner joins with equalities are supported
+        assertJoinsNotFused(
+                "SELECT count(d.k) FROM test_table f LEFT JOIN other_table d ON f.k = d.k WHERE f.month = 1",
+                "SELECT count(d.k) FROM test_table f LEFT JOIN other_table d ON f.k = d.k WHERE f.month = 2");
+        assertJoinsNotFused(
+                "SELECT count(*) FROM test_table f JOIN other_table d ON f.k = d.k AND f.v < d.v WHERE d.month = 1",
+                "SELECT count(*) FROM test_table f JOIN other_table d ON f.k = d.k AND f.v < d.v WHERE d.month = 2");
+
+        // a column would be read for the rows of a branch that does not use it
+        assertJoinsNotFused(
+                "SELECT sum(f.v) FROM test_table f JOIN other_table d ON f.k = d.k WHERE d.month = 1",
+                "SELECT count(*) FROM test_table f JOIN other_table d ON f.k = d.k WHERE d.month = 2");
+
+        // the table with different filters could be read in full, which is or may be more than the saved scans of the other tables
+        assertScans(
+                4,
+                "SELECT count(*) FROM test_table f JOIN other_table d ON f.k = d.k WHERE f.v < 50 AND d.month = 1 AND d.v < 10",
+                "SELECT count(f.k) FROM test_table f JOIN other_table d ON f.k = d.k WHERE f.v < 50 AND d.month = 1 AND d.v < 10",
+                "SELECT count(*) FROM test_table f JOIN other_table d ON f.k = d.k WHERE f.v < 50 AND d.month = 2 AND d.v > 10",
+                "SELECT count(f.k) FROM test_table f JOIN other_table d ON f.k = d.k WHERE f.v < 50 AND d.month = 2 AND d.v > 10");
+        assertScans(
+                6,
+                "SELECT count(*) FROM partitioned_table f JOIN other_table s ON f.month = s.k JOIN test_table d ON f.k = d.k WHERE s.v = 1 AND d.month = 1 AND d.v < 10",
+                "SELECT count(*) FROM partitioned_table f JOIN other_table s ON f.month = s.k JOIN test_table d ON f.k = d.k WHERE s.v = 1 AND d.month = 2 AND d.v > 10");
+        assertJoinsNotFused(
+                "SELECT count(*) FROM table_without_statistics f JOIN test_table d ON f.k = d.k WHERE d.month = 1 AND d.v < 10",
+                "SELECT count(*) FROM table_without_statistics f JOIN test_table d ON f.k = d.k WHERE d.month = 2 AND d.v > 10");
+
+        // the scan of the partitioned table is not counted as saved, because its partitions are skipped depending on the different filters
+        assertJoinsNotFused(
+                "SELECT count(*) FROM partitioned_table f JOIN test_table d ON f.month = d.k WHERE d.month < 50 AND d.v < 50",
+                "SELECT count(*) FROM partitioned_table f JOIN test_table d ON f.month = d.k WHERE d.month > 50 AND d.v > 50");
+
+        // the combined dynamic filter for the partition column can become a range
+        assertJoinsNotFused(
+                "SELECT count(*) FROM large_table d JOIN partitioned_table f ON f.month = d.k WHERE d.month = 1",
+                "SELECT count(*) FROM large_table d JOIN partitioned_table f ON f.month = d.k WHERE d.month = 2");
+        assertJoinsNotFused(
+                "SELECT count(*) FROM partitioned_table f JOIN large_table d ON f.month = d.k WHERE d.region LIKE '%a%'",
+                "SELECT count(*) FROM partitioned_table f JOIN large_table d ON f.month = d.k WHERE d.region LIKE '%b%'");
+        assertScans(
+                6,
+                "SELECT count(*) FROM partitioned_table f JOIN test_table s ON f.month = s.k JOIN test_table d ON s.v = d.v WHERE d.month = 1",
+                "SELECT count(*) FROM partitioned_table f JOIN test_table s ON f.month = s.k JOIN test_table d ON s.v = d.v WHERE d.month = 2");
+
+        // the connector computes the aggregations
+        assertJoinsNotFused(
+                "SELECT count(*) FROM test_table f JOIN table_with_aggregation_pushdown d ON f.k = d.k WHERE f.month = 1",
+                "SELECT count(*) FROM test_table f JOIN table_with_aggregation_pushdown d ON f.k = d.k WHERE f.month = 2");
+        // the connector does not compute the aggregations grouped by the join keys
+        assertScans(
+                2,
+                "SELECT count(*) FROM test_table f JOIN table_with_unfiltered_aggregation_pushdown d ON f.k = d.k WHERE f.month = 1",
+                "SELECT count(*) FROM test_table f JOIN table_with_unfiltered_aggregation_pushdown d ON f.k = d.k WHERE f.month = 2");
+    }
+
+    @Test
     public void testDisabled()
     {
         Session disabled = Session.builder(getPlanTester().getDefaultSession())
@@ -392,6 +572,11 @@ public class TestFuseGlobalAggregations
         assertThat(statisticsReads.count(TABLE_WITH_COUNTED_CALLS)).isEqualTo(1);
     }
 
+    private void assertJoinsNotFused(String... branches)
+    {
+        assertScans(branches.length * 2, branches);
+    }
+
     private void assertNotFused(String... branches)
     {
         assertScans(branches.length, branches);
@@ -425,14 +610,16 @@ public class TestFuseGlobalAggregations
         if (table.getTableName().equals(TABLE_WITHOUT_STATISTICS)) {
             return TableStatistics.empty();
         }
+        boolean large = table.getTableName().equals(LARGE_TABLE);
         TableStatistics.Builder statistics = TableStatistics.builder()
-                .setRowCount(Estimate.of(1000));
+                .setRowCount(Estimate.of(large ? 1_000_000 : 1000));
         COLUMNS.forEach(column -> {
+            int distinctValues = large && column.name().equals("k") ? 1_000_000 : 100;
             ColumnStatistics.Builder columnStatistics = ColumnStatistics.builder()
                     .setNullsFraction(Estimate.zero())
-                    .setDistinctValuesCount(Estimate.of(100));
+                    .setDistinctValuesCount(Estimate.of(distinctValues));
             if (column.type().equals(BIGINT)) {
-                columnStatistics.setRange(new DoubleRange(0, 100));
+                columnStatistics.setRange(new DoubleRange(0, distinctValues));
             }
             statistics.setColumnStatistics(column, columnStatistics.build());
         });

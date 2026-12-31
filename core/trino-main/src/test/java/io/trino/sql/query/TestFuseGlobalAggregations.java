@@ -13,9 +13,15 @@
  */
 package io.trino.sql.query;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
+import io.trino.connector.MockConnectorFactory;
+import io.trino.connector.MockConnectorPlugin;
 import io.trino.plugin.tpch.TpchPlugin;
+import io.trino.spi.connector.ColumnMetadata;
+import io.trino.spi.statistics.Estimate;
+import io.trino.spi.statistics.TableStatistics;
 import io.trino.sql.planner.Plan;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.testing.QueryRunner;
@@ -26,8 +32,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.FUSE_GLOBAL_AGGREGATIONS_ENABLED;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
 import static io.trino.testing.TestingSession.testSessionBuilder;
@@ -39,6 +51,37 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 @Execution(CONCURRENT)
 public class TestFuseGlobalAggregations
 {
+    // The keys have NULL and duplicates on both sides
+    private static final Map<String, TestingTable> TABLES = ImmutableMap.of(
+            "sales", new TestingTable(
+                    ImmutableList.of("time_key", "amount"),
+                    ImmutableList.of(
+                            row(1L, 10L),
+                            row(1L, 11L),
+                            row(2L, 20L),
+                            row(2L, null),
+                            row(3L, 30L),
+                            row(3L, 2L),
+                            row(4L, 40L),
+                            row(5L, 3L),
+                            row(6L, 60L),
+                            row(null, 70L),
+                            row(null, null),
+                            row(7L, 1L))),
+            "times", new TestingTable(
+                    ImmutableList.of("time_key", "hour", "minute"),
+                    ImmutableList.of(
+                            row(1L, 8L, 45L),
+                            row(1L, 8L, 45L),
+                            row(1L, 9L, 0L),
+                            row(2L, 9L, 15L),
+                            row(2L, null, 15L),
+                            row(3L, 9L, null),
+                            row(3L, 8L, null),
+                            row(4L, 8L, 30L),
+                            row(5L, null, null),
+                            row(null, 8L, 45L))));
+
     private final QueryAssertions assertions;
     private final Session fuseSession;
 
@@ -53,6 +96,17 @@ public class TestFuseGlobalAggregations
         QueryRunner runner = new StandaloneQueryRunner(session);
         runner.installPlugin(new TpchPlugin());
         runner.createCatalog(TEST_CATALOG_NAME, "tpch", ImmutableMap.of("tpch.splits-per-node", "1"));
+
+        runner.installPlugin(new MockConnectorPlugin(MockConnectorFactory.builder()
+                .withGetColumns(table -> TABLES.get(table.getTableName()).columns().stream()
+                        .map(column -> new ColumnMetadata(column, BIGINT))
+                        .collect(toImmutableList()))
+                .withData(table -> TABLES.get(table.getTableName()).rows())
+                .withGetTableStatistics(table -> TableStatistics.builder()
+                        .setRowCount(Estimate.of(TABLES.get(table.getTableName()).rows().size()))
+                        .build())
+                .build()));
+        runner.createCatalog("mock", "mock", ImmutableMap.of());
 
         assertions = new QueryAssertions(runner);
         fuseSession = Session.builder(session)
@@ -136,12 +190,88 @@ public class TestFuseGlobalAggregations
                 """);
     }
 
+    @Test
+    public void testJoin()
+    {
+        // each condition is NULL for some of the rows that the other one accepts
+        assertFused(
+                2,
+                """
+                SELECT *
+                FROM (
+                    SELECT count(*), sum(amount), count(DISTINCT amount), count(amount) FILTER (WHERE amount > 10), max(hour + minute)
+                    FROM mock.default.sales s JOIN mock.default.times t ON s.time_key = t.time_key
+                    WHERE hour = 8)
+                CROSS JOIN (
+                    SELECT count(*), sum(amount), count(DISTINCT amount), min(hour + minute)
+                    FROM mock.default.sales s JOIN mock.default.times t ON s.time_key = t.time_key
+                    WHERE minute <= 30)
+                """);
+
+        // one branch reads all the rows
+        assertFused(
+                2,
+                """
+                SELECT *
+                FROM (
+                    SELECT count(*), sum(amount + hour)
+                    FROM mock.default.sales s JOIN mock.default.times t ON s.time_key = t.time_key)
+                CROSS JOIN (
+                    SELECT count(*), sum(amount)
+                    FROM mock.default.sales s JOIN mock.default.times t ON s.time_key = t.time_key
+                    WHERE hour = 8)
+                """);
+
+        // the division fails for the rows that only the second branch reads
+        assertFused(
+                2,
+                """
+                SELECT *
+                FROM (
+                    SELECT sum(amount * (100 / minute))
+                    FROM mock.default.sales s JOIN mock.default.times t ON s.time_key = t.time_key
+                    WHERE minute BETWEEN 1 AND 30)
+                CROSS JOIN (
+                    SELECT sum(amount)
+                    FROM mock.default.sales s JOIN mock.default.times t ON s.time_key = t.time_key
+                    WHERE minute < 20)
+                """);
+
+        // both sides read the same table, with the same columns in different roles
+        assertFused(
+                2,
+                """
+                SELECT *
+                FROM (
+                    SELECT count(*), sum(a.time_key), sum(b.amount)
+                    FROM mock.default.sales a JOIN mock.default.sales b ON a.amount = b.time_key
+                    WHERE b.amount < 25)
+                CROSS JOIN (
+                    SELECT count(*), sum(a.time_key), sum(b.amount)
+                    FROM mock.default.sales a JOIN mock.default.sales b ON a.amount = b.time_key
+                    WHERE b.amount > 15)
+                """);
+    }
+
     private void assertFused(@Language("SQL") String query)
     {
+        assertFused(1, query);
+    }
+
+    private void assertFused(int expectedScans, @Language("SQL") String query)
+    {
         Plan plan = assertions.getQueryRunner().executeWithPlan(fuseSession, query).queryPlan().orElseThrow();
-        assertThat(searchFrom(plan.getRoot()).whereIsInstanceOfAny(TableScanNode.class).count()).isEqualTo(1);
+        assertThat(searchFrom(plan.getRoot()).whereIsInstanceOfAny(TableScanNode.class).count()).isEqualTo(expectedScans);
 
         assertThat(assertions.query(fuseSession, query))
                 .matches(assertions.getDefaultSession(), query);
     }
+
+    private static List<Long> row(Long... values)
+    {
+        // ImmutableList does not support NULL
+        return Arrays.asList(values);
+    }
+
+    private record TestingTable(List<String> columns, List<List<?>> rows) {}
 }

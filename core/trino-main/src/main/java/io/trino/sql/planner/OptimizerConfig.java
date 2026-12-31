@@ -477,7 +477,7 @@ public class OptimizerConfig
     }
 
     @Config("optimizer.fuse-global-aggregations.enabled")
-    @ConfigDescription("Compute global aggregations over the same table with a single table scan")
+    @ConfigDescription("Compute global aggregations over the same table or the same inner join with a single scan of each table")
     public OptimizerConfig setFuseGlobalAggregationsEnabled(boolean fuseGlobalAggregationsEnabled)
     {
         this.fuseGlobalAggregationsEnabled = fuseGlobalAggregationsEnabled;

@@ -580,7 +580,7 @@ public final class SystemSessionProperties
                         false),
                 booleanProperty(
                         FUSE_GLOBAL_AGGREGATIONS_ENABLED,
-                        "Compute global aggregations over the same table with a single table scan",
+                        "Compute global aggregations over the same table or the same inner join with a single scan of each table",
                         optimizerConfig.isFuseGlobalAggregationsEnabled(),
                         false),
                 booleanProperty(

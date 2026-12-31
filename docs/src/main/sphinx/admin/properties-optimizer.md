@@ -67,6 +67,14 @@ table. This speeds up queries such as reports made of scalar subqueries, which
 otherwise read the table once for each aggregation. The scans stay separate when a
 single scan would read more data.
 
+Aggregations over the same inner join are also computed together, when at most one
+of the joined tables has a different filter for each aggregation. In this case, a
+table can be read more than by the separate joins, but at most once in full. This
+applies to the table with the different filters, and to a table that is sorted, but
+not partitioned, by the join key. It also applies to a partitioned table that is
+smaller than the combined rows that it is joined to. Such a table can become the
+build side of the join, which does not receive a dynamic filter.
+
 ## `optimizer.push-aggregation-through-outer-join`
 
 - **Type:** {ref}`prop-type-boolean`
