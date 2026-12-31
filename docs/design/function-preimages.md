@@ -252,6 +252,10 @@ ordering under the standard unpadded policy, are conservative. The only exact
 `CAST(varchar AS char)` case is equality to a value at least as long as a bounded
 varchar type. The varchar-to-date provider declines ranges unbounded on either side,
 because string order does not follow year order across year lengths.
+`CAST(timestamp with time zone AS date)` is conservative as well: the date depends on
+the zone each value carries, and a domain selects such values by instant alone. No
+zone is a full day away from UTC, so the provider returns the UTC days of the
+requested dates, widened by one day on each side.
 
 ## Runtime domains and cast preimages
 
