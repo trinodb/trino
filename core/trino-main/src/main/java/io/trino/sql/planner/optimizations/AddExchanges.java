@@ -604,13 +604,11 @@ public class AddExchanges
         @Override
         public PlanWithProperties visitSort(SortNode node, PreferredProperties preferredProperties)
         {
-            PlanWithProperties child = planChild(node, PreferredProperties.undistributed());
-
             // distributed sort requires all stages of the query to run concurrently, which
             // task-level retries do not guarantee (stages may run independently). Query-level
             // retries re-run the whole query with pipelined execution, so they are compatible.
             if (getRetryPolicy(session) != RetryPolicy.TASK && isDistributedSortEnabled(session)) {
-                child = planChild(node, PreferredProperties.any());
+                PlanWithProperties child = planChild(node, PreferredProperties.any());
                 // insert round robin exchange to eliminate skewness issues
                 PlanNode source = roundRobinExchange(idAllocator.getNextId(), REMOTE, child.getNode());
                 return withDerivedProperties(
@@ -626,6 +624,7 @@ public class AddExchanges
                         child.getProperties());
             }
 
+            PlanWithProperties child = planChild(node, PreferredProperties.undistributed());
             if (!child.getProperties().isSingleNode()) {
                 child = withDerivedProperties(
                         gatheringExchange(idAllocator.getNextId(), REMOTE, child.getNode()),
