@@ -262,7 +262,7 @@ public class PartitionedOutputOperator
         public void propagateRuntimeConstraint(RuntimeConstraintRequest request, Consumer<RuntimeConstraintRequest> input, RuntimeConstraintWiringContext context)
         {
             if (!bloomFilter.bind(request, context)) {
-                context.stop(this, request);
+                context.stop(request);
             }
         }
 

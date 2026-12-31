@@ -39,7 +39,7 @@ public interface OperatorFactory
      */
     default void propagateRuntimeConstraint(RuntimeConstraintRequest request, Consumer<RuntimeConstraintRequest> input, RuntimeConstraintWiringContext context)
     {
-        context.stop(this, request);
+        context.stop(request);
     }
 
     /**
