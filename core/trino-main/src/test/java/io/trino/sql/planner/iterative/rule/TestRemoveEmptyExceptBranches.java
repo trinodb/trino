@@ -21,6 +21,7 @@ import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
 import io.trino.sql.planner.plan.AggregationNode.Step;
+import io.trino.sql.planner.plan.ExceptNode;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -141,6 +142,49 @@ public class TestRemoveEmptyExceptBranches
                                 project(
                                         ImmutableMap.of("output", expression(new Reference(BIGINT, "input1"))),
                                         values(ImmutableList.of("input1"), ImmutableList.of(ImmutableList.of(new Constant(BIGINT, null)))))));
+    }
+
+    @Test
+    public void testRemoveEmptyBranchesMultiColumn()
+    {
+        tester().assertThat(new RemoveEmptyExceptBranches())
+                .on(p -> {
+                    Symbol outA = p.symbol("out_a", BIGINT);
+                    Symbol outB = p.symbol("out_b", BIGINT);
+                    Symbol a1 = p.symbol("a1", BIGINT);
+                    Symbol b1 = p.symbol("b1", BIGINT);
+                    Symbol a2 = p.symbol("a2", BIGINT);
+                    Symbol b2 = p.symbol("b2", BIGINT);
+                    Symbol a3 = p.symbol("a3", BIGINT);
+                    Symbol b3 = p.symbol("b3", BIGINT);
+                    Symbol a4 = p.symbol("a4", BIGINT);
+                    Symbol b4 = p.symbol("b4", BIGINT);
+
+                    return p.except(
+                            ImmutableListMultimap.<Symbol, Symbol>builder()
+                                    .putAll(outA, a1, a2, a3, a4)
+                                    .putAll(outB, b1, b2, b3, b4)
+                                    .build(),
+                            ImmutableList.of(
+                                    p.values(1, a1, b1),
+                                    p.values(1, a2, b2),
+                                    p.values(0, a3, b3),
+                                    p.values(2, a4, b4)),
+                            false);
+                })
+                .matches(
+                        except(
+                                false,
+                                values(List.of("a1", "b1"), List.of(List.of(new Constant(BIGINT, null), new Constant(BIGINT, null)))),
+                                values(List.of("a2", "b2"), List.of(List.of(new Constant(BIGINT, null), new Constant(BIGINT, null)))),
+                                values(List.of("a4", "b4"), List.of(
+                                        List.of(new Constant(BIGINT, null), new Constant(BIGINT, null)),
+                                        List.of(new Constant(BIGINT, null), new Constant(BIGINT, null)))))
+                                .with(ExceptNode.class, node -> node.getSymbolMapping().equals(
+                                        ImmutableListMultimap.<Symbol, Symbol>builder()
+                                                .putAll(new Symbol(BIGINT, "out_a"), new Symbol(BIGINT, "a1"), new Symbol(BIGINT, "a2"), new Symbol(BIGINT, "a4"))
+                                                .putAll(new Symbol(BIGINT, "out_b"), new Symbol(BIGINT, "b1"), new Symbol(BIGINT, "b2"), new Symbol(BIGINT, "b4"))
+                                                .build())));
     }
 
     @Test
