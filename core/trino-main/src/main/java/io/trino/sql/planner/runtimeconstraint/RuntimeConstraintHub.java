@@ -62,6 +62,7 @@ public final class RuntimeConstraintHub
     private final long maxRetainedBytes;
     private final long maxTotalRetainedBytes;
     private final RuntimeConstraintMemoryLimit coordinatorLimit;
+    private final RuntimeConstraintStats stats;
     private final UnaryOperator<RuntimeConstraintPayload> publishedForm;
 
     @GuardedBy("this")
@@ -99,12 +100,13 @@ public final class RuntimeConstraintHub
     private boolean closed;
 
     /// `maxRetainedBytes` is the budget of a source that declares none, `maxTotalRetainedBytes` limits everything the
-    /// coordinator holds for the query's constraints, `coordinatorLimit` is shared with the hubs of every other query, and
-    /// `publishedForm` turns a union into the form the coordinator serves it from.
+    /// coordinator holds for the query's constraints, `coordinatorLimit` and `stats` are shared with the hubs of every other
+    /// query, and `publishedForm` turns a union into the form the coordinator serves it from.
     public RuntimeConstraintHub(
             long maxRetainedBytes,
             long maxTotalRetainedBytes,
             RuntimeConstraintMemoryLimit coordinatorLimit,
+            RuntimeConstraintStats stats,
             UnaryOperator<RuntimeConstraintPayload> publishedForm)
     {
         checkArgument(maxRetainedBytes >= 0, "maxRetainedBytes is negative");
@@ -112,6 +114,7 @@ public final class RuntimeConstraintHub
         this.maxRetainedBytes = maxRetainedBytes;
         this.maxTotalRetainedBytes = maxTotalRetainedBytes;
         this.coordinatorLimit = requireNonNull(coordinatorLimit, "coordinatorLimit is null");
+        this.stats = requireNonNull(stats, "stats is null");
         this.publishedForm = requireNonNull(publishedForm, "publishedForm is null");
     }
 
@@ -159,18 +162,18 @@ public final class RuntimeConstraintHub
                     snapshots.putIfAbsent(constraintId, RuntimeConstraintSnapshot.pending(constraintId, GENERATION));
                     Group existing = constraintGroups.putIfAbsent(constraintId, group);
                     if (existing != null) {
-                        disableLocked(existing, completions);
+                        disableLocked(existing, DisableReason.CONTRACT_VIOLATION, completions);
                         conflict = true;
                     }
                 }
                 if (conflict) {
                     // two sources claim the constraint, so neither may publish it, nor the other constraints of either
-                    disableLocked(group, completions);
+                    disableLocked(group, DisableReason.CONTRACT_VIOLATION, completions);
                 }
                 group.expectedPartitions = sealedStages.get(fragmentId);
             }
             else if (!group.fragmentId.equals(fragmentId) || !group.source.equals(source)) {
-                disableLocked(group, completions);
+                disableLocked(group, DisableReason.CONTRACT_VIOLATION, completions);
             }
             group.sourceTasks.add(taskId);
 
@@ -186,8 +189,11 @@ public final class RuntimeConstraintHub
                     releaseLocked(pendingBytes);
                 }
             }
-            if (overLimitBindings.remove(bindingId) || undeliverableTasks.contains(taskId)) {
-                disableLocked(group, completions);
+            if (overLimitBindings.remove(bindingId)) {
+                disableLocked(group, DisableReason.MEMORY_LIMIT, completions);
+            }
+            else if (undeliverableTasks.contains(taskId)) {
+                disableLocked(group, DisableReason.UNDELIVERABLE_CONTRIBUTIONS, completions);
             }
             else if (pending != null) {
                 // the group keeps what it holds until every held contribution is merged, and judges the union only then,
@@ -268,7 +274,7 @@ public final class RuntimeConstraintHub
             }
             for (Group group : groups.values()) {
                 if (group.sourceTasks.contains(taskId)) {
-                    disableLocked(group, completions);
+                    disableLocked(group, DisableReason.UNDELIVERABLE_CONTRIBUTIONS, completions);
                 }
             }
         }
@@ -393,11 +399,11 @@ public final class RuntimeConstraintHub
         }
         catch (IllegalArgumentException e) {
             // partitions that do not combine are a contract violation, which fails open rather than failing the query
-            disableLocked(group, completions);
+            disableLocked(group, DisableReason.CONTRACT_VIOLATION, completions);
             return false;
         }
         if (!reserveLocked(group, Math.max(heldBytes, aggregate.getRetainedSizeInBytes()))) {
-            disableLocked(group, completions);
+            disableLocked(group, DisableReason.MEMORY_LIMIT, completions);
             return false;
         }
         group.aggregate = aggregate;
@@ -429,19 +435,19 @@ public final class RuntimeConstraintHub
         }
         if (!includesAll(group.committedPartitions, group.expectedPartitions)) {
             if (includesAll(drainedPartitions.getOrDefault(group.fragmentId, Set.of()), group.expectedPartitions)) {
-                disableLocked(group, completions);
+                disableLocked(group, DisableReason.SHORT_STAGE, completions);
             }
             return;
         }
         RuntimeConstraintPayload aggregate = group.aggregate;
         if (aggregate == null || aggregate.isUnrestricted()) {
-            disableLocked(group, completions);
+            disableLocked(group, DisableReason.UNRESTRICTED_UNION, completions);
             return;
         }
         // the published form replaces the union, and the group's constraints all share it
         RuntimeConstraintPayload published = publishedForm.apply(aggregate);
         if (!reserveLocked(group, published.getRetainedSizeInBytes())) {
-            disableLocked(group, completions);
+            disableLocked(group, DisableReason.MEMORY_LIMIT, completions);
             return;
         }
         group.state = GroupState.FINAL;
@@ -454,13 +460,20 @@ public final class RuntimeConstraintHub
         }
     }
 
-    private void disableLocked(Group group, List<Completion> completions)
+    private void disableLocked(Group group, DisableReason reason, List<Completion> completions)
     {
         // a published group keeps its served form, which its snapshots hold
         if (group.state != GroupState.COLLECTING) {
             return;
         }
         group.state = GroupState.DISABLED;
+        switch (reason) {
+            case MEMORY_LIMIT -> stats.getGroupsDisabledByMemoryLimit().update(1);
+            case SHORT_STAGE -> stats.getGroupsDisabledByShortStage().update(1);
+            case UNDELIVERABLE_CONTRIBUTIONS -> stats.getGroupsDisabledByUndeliverableContributions().update(1);
+            case UNRESTRICTED_UNION -> stats.getGroupsDisabledByUnrestrictedUnion().update(1);
+            case CONTRACT_VIOLATION -> stats.getGroupsDisabledByContractViolation().update(1);
+        }
         group.aggregate = null;
         releaseLocked(group.retainedBytes);
         group.retainedBytes = 0;
@@ -536,6 +549,15 @@ public final class RuntimeConstraintHub
         COLLECTING,
         FINAL,
         DISABLED,
+    }
+
+    private enum DisableReason
+    {
+        MEMORY_LIMIT,
+        SHORT_STAGE,
+        UNDELIVERABLE_CONTRIBUTIONS,
+        UNRESTRICTED_UNION,
+        CONTRACT_VIOLATION,
     }
 
     private static final class Group
