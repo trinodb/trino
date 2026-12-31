@@ -33,12 +33,9 @@ public final class BitwiseAndAggregation
     @InputFunction
     public static void bitAnd(@AggregationState NullableLongState state, @SqlType(StandardTypes.BIGINT) long value)
     {
-        if (state.isNull()) {
-            state.setValue(value);
-        }
-        else {
-            state.setValue(state.getValue() & value);
-        }
+        // Read the value before the null check: on a rarely taken branch, the JIT may not inline getValue into a fused loop
+        long current = state.getValue();
+        state.setValue(state.isNull() ? value : current & value);
         state.setNull(false);
     }
 

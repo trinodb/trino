@@ -25,8 +25,8 @@ import java.lang.annotation.Target;
  * values, the JIT judges the branch too rare to inline that accessor into a fused loop, so the view of
  * the row escapes and every position allocates one. Such a state has no views, so hash aggregation
  * does not fuse its updates. The input functions are not rewritten to update the state for every
- * position, as checksum's is, because that would write a flat row for every position even when the
- * aggregation is not fused and its rows outgrow the cache.
+ * position, as checksum's and the bitwise aggregations' are, because that would write a flat row for
+ * every position even when the aggregation is not fused and its rows outgrow the cache.
  */
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.TYPE)
