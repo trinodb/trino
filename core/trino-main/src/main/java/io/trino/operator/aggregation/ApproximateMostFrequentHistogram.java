@@ -29,6 +29,9 @@ import java.util.function.ToLongFunction;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.util.Failures.checkCondition;
+import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
@@ -58,6 +61,14 @@ public class ApproximateMostFrequentHistogram<K>
     private final ApproximateMostFrequentBucketDeserializer<K> deserializer;
     private final ToLongFunction<K> keySize;
     private long keysSize;
+
+    static void checkArguments(long buckets, long capacity)
+    {
+        checkCondition(buckets >= 2, INVALID_FUNCTION_ARGUMENT, "approx_most_frequent bucket count must be greater than one");
+        checkCondition(buckets <= Integer.MAX_VALUE, INVALID_FUNCTION_ARGUMENT, "approx_most_frequent bucket count must be less than or equal to %s; found %s", Integer.MAX_VALUE, buckets);
+        checkCondition(capacity >= 1, INVALID_FUNCTION_ARGUMENT, "approx_most_frequent capacity must be greater than zero");
+        checkCondition(capacity <= Integer.MAX_VALUE, INVALID_FUNCTION_ARGUMENT, "approx_most_frequent capacity must be less than or equal to %s; found %s", Integer.MAX_VALUE, capacity);
+    }
 
     /**
      * @param maxBuckets The maximum number of elements stored in the bucket.
@@ -125,7 +136,7 @@ public class ApproximateMostFrequentHistogram<K>
 
     public Slice serialize()
     {
-        List<Counter<K>> counters = streamSummary.topK(maxBuckets);
+        List<Counter<K>> counters = topK(maxBuckets);
         int estimatedSliceSize = Byte.BYTES + // FORMAT_TAG
                 Integer.BYTES + // maxBuckets
                 Integer.BYTES + // capacity
@@ -146,7 +157,7 @@ public class ApproximateMostFrequentHistogram<K>
 
     public void merge(ApproximateMostFrequentHistogram<K> other)
     {
-        List<Counter<K>> counters = other.streamSummary.topK(capacity);
+        List<Counter<K>> counters = other.topK(capacity);
         for (Counter<K> counter : counters) {
             add(counter.getItem(), counter.getCount());
         }
@@ -154,10 +165,16 @@ public class ApproximateMostFrequentHistogram<K>
 
     public void forEachBucket(BucketConsumer<K> consumer)
     {
-        List<Counter<K>> counters = streamSummary.topK(maxBuckets);
+        List<Counter<K>> counters = topK(maxBuckets);
         for (Counter<K> counter : counters) {
             consumer.process(counter.getItem(), counter.getCount());
         }
+    }
+
+    private List<Counter<K>> topK(int limit)
+    {
+        // StreamSummary.topK allocates a list with capacity for the requested number of elements, even when the summary holds fewer
+        return streamSummary.topK(min(limit, streamSummary.size()));
     }
 
     @VisibleForTesting
