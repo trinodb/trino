@@ -28,9 +28,13 @@ import io.trino.sql.planner.optimizations.PlanNodeSearcher;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.GroupIdNode;
+import io.trino.sql.planner.plan.IndexJoinNode;
 import io.trino.sql.planner.plan.JoinNode;
+import io.trino.sql.planner.plan.PatternRecognitionNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.ProjectNode;
+import io.trino.sql.planner.plan.SpatialJoinNode;
 import io.trino.sql.planner.plan.TableFunctionProcessorNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.UnnestNode;
@@ -92,7 +96,7 @@ public class UseNonPartitionedJoinLookupSource
 
         double buildSideRowCount = getSourceTablesRowCount(build, context.getLookup(), context.getStatsProvider());
         if (Double.isNaN(buildSideRowCount)) {
-            // buildSideRowCount = NaN means stats are not available or build side contains join, unnest or table function
+            // buildSideRowCount = NaN means stats are not available or build side contains nodes that can output more rows than their sources
             return Result.empty();
         }
         if (buildSideRowCount >= getJoinPartitionedBuildMinRowCount(context.getSession())) {
@@ -154,7 +158,14 @@ public class UseNonPartitionedJoinLookupSource
     static double getSourceTablesRowCount(PlanNode node, Lookup lookup, StatsProvider statsProvider)
     {
         boolean hasExpandingNodes = PlanNodeSearcher.searchFrom(node, lookup)
-                .whereIsInstanceOfAny(JoinNode.class, UnnestNode.class, TableFunctionProcessorNode.class)
+                .whereIsInstanceOfAny(
+                        JoinNode.class,
+                        SpatialJoinNode.class,
+                        IndexJoinNode.class,
+                        UnnestNode.class,
+                        GroupIdNode.class,
+                        PatternRecognitionNode.class,
+                        TableFunctionProcessorNode.class)
                 .matches();
         if (hasExpandingNodes) {
             return Double.NaN;
