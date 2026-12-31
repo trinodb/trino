@@ -119,7 +119,7 @@ final class ConcatWsBlockProjection
                 throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Concatenated string is too large");
             }
             totalBytes += rowLength;
-            if (totalBytes > Integer.MAX_VALUE) {
+            if (totalBytes > ArrayJoin.MAX_RESULT_SIZE) {
                 throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Concatenated string is too large");
             }
             resultOffsets[index + 1] = (int) totalBytes;
@@ -187,7 +187,7 @@ final class ConcatWsBlockProjection
             Block delimiterColumn,
             @Nullable Block nullReplacementColumn)
     {
-        return joinArray(selectedPositions, arrayColumn, delimiterColumn, nullReplacementColumn, Integer.MAX_VALUE, false);
+        return joinArray(selectedPositions, arrayColumn, delimiterColumn, nullReplacementColumn, ArrayJoin.MAX_RESULT_SIZE, false);
     }
 
     private static Block joinArray(
@@ -196,7 +196,7 @@ final class ConcatWsBlockProjection
             Block separatorColumn,
             @Nullable Block nullReplacementColumn,
             int maxOutputLength,
-            boolean failWithInvalidArgumentOnOverflow)
+            boolean failWithInvalidArgumentOnBatchOverflow)
     {
         int positionCount = selectedPositions.size();
         if (isNullRun(arrayColumn) || isNullRun(separatorColumn) || isNullRun(nullReplacementColumn)) {
@@ -271,15 +271,12 @@ final class ConcatWsBlockProjection
                 rowLength += pieceLength;
                 hasElement = true;
                 if (rowLength > maxOutputLength) {
-                    if (failWithInvalidArgumentOnOverflow) {
-                        throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Concatenated string is too large");
-                    }
-                    throw new ArithmeticException("integer overflow");
+                    throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Concatenated string is too large");
                 }
             }
             totalBytes += rowLength;
-            if (totalBytes > Integer.MAX_VALUE) {
-                if (failWithInvalidArgumentOnOverflow) {
+            if (totalBytes > ArrayJoin.MAX_RESULT_SIZE) {
+                if (failWithInvalidArgumentOnBatchOverflow) {
                     throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Concatenated string is too large");
                 }
                 throw new ArithmeticException("integer overflow");

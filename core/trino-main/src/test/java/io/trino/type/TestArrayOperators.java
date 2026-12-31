@@ -2405,6 +2405,50 @@ public class TestArrayOperators
     }
 
     @Test
+    public void testArrayJoinWhenResultSizeOverflowsToNegative()
+    {
+        assertArrayJoinResultTooLarge("repeat(1, 50000)", "rpad('', 50000, 'y')");
+        assertArrayJoinResultTooLarge("repeat('x', 50000)", "rpad('', 50000, 'y')");
+    }
+
+    @Test
+    public void testArrayJoinWhenResultSizeWrapsToSmallPositive()
+    {
+        assertArrayJoinResultTooLarge("repeat(1, 65537)", "rpad('', 65536, 'y')");
+        assertArrayJoinResultTooLarge("repeat('x', 65537)", "rpad('', 65536, 'y')");
+    }
+
+    @Test
+    public void testArrayJoinWhenResultSizeIsMaxInteger()
+    {
+        assertArrayJoinResultTooLarge("repeat(1, 42967)", "rpad('', 49980, 'y')");
+        assertArrayJoinResultTooLarge("repeat('x', 42967)", "rpad('', 49980, 'y')");
+    }
+
+    @Test
+    public void testArrayJoinWhenNullReplacementsMakeResultTooLarge()
+    {
+        assertArrayJoinResultTooLarge("repeat(CAST(NULL AS integer), 50000)", "CAST('' AS varchar)", "rpad('', 50000, 'y')");
+        assertArrayJoinResultTooLarge("repeat(CAST(NULL AS varchar), 50000)", "CAST('' AS varchar)", "rpad('', 50000, 'y')");
+    }
+
+    private void assertArrayJoinResultTooLarge(String... arguments)
+    {
+        assertTrinoExceptionThrownBy(assertions.function("array_join", arguments)::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Concatenated string is too large");
+    }
+
+    @Test
+    public void testTryArrayJoinReturnsNullWhenResultTooLarge()
+    {
+        assertThat(assertions.expression("TRY(array_join(a, delimiter))")
+                .binding("a", "repeat(1, 50000)")
+                .binding("delimiter", "rpad('', 50000, 'y')"))
+                .isNull(VARCHAR);
+    }
+
+    @Test
     public void testCardinality()
     {
         assertThat(assertions.function("cardinality", "ARRAY[]"))
