@@ -82,6 +82,9 @@ public final class StringFunctions
     public static final String OVERLAY_FUNCTION_NAME = "$overlay";
     public static final String SPACE_TRIMMED_LENGTH_FUNCTION_NAME = "$space_trimmed_length";
 
+    // See jdk.internal.util.ArraysSupport#SOFT_MAX_ARRAY_LENGTH for an explanation
+    private static final int MAX_PAD_RESULT_SIZE = Integer.MAX_VALUE - 8;
+
     private static final byte[] ASCII_IDENTITY = new byte[128];
 
     static {
@@ -1014,10 +1017,15 @@ public final class StringFunctions
         }
 
         // preallocate the result
-        int bufferSize = text.length();
-        for (int i = 0; i < resultLength - textLength; ++i) {
-            bufferSize += padStringCounts[i % padStringLength];
+        int padCodePoints = resultLength - textLength;
+        int fullRepeats = padCodePoints / padStringLength;
+        int remainingCodePoints = padCodePoints % padStringLength;
+        long resultBytes = text.length();
+        for (int i = 0; i < padStringLength; ++i) {
+            int repeats = i < remainingCodePoints ? fullRepeats + 1 : fullRepeats;
+            resultBytes += (long) repeats * padStringCounts[i];
         }
+        int bufferSize = checkPadResultSize(resultBytes);
 
         Slice buffer = Slices.allocate(bufferSize);
 
@@ -1055,6 +1063,12 @@ public final class StringFunctions
                 INVALID_FUNCTION_ARGUMENT,
                 "Target length must be in the range [0.." + Integer.MAX_VALUE + "]");
         checkCondition(padString.length() > 0, INVALID_FUNCTION_ARGUMENT, "Padding string must not be empty");
+    }
+
+    static int checkPadResultSize(long sizeInBytes)
+    {
+        checkCondition(sizeInBytes <= MAX_PAD_RESULT_SIZE, INVALID_FUNCTION_ARGUMENT, "Padded value is too large");
+        return (int) sizeInBytes;
     }
 
     @ColumnarScalar

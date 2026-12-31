@@ -2577,6 +2577,34 @@ public class TestStringFunctions
     }
 
     @Test
+    public void testPadResultTooLarge()
+    {
+        for (String function : ImmutableList.of("lpad", "rpad")) {
+            assertPadResultTooLarge(function, "''", "1073741825", "U&'\\+01F600'");
+            assertPadResultTooLarge(function, "''", "1431655766", "'\u20AC'");
+            assertPadResultTooLarge(function, "''", "1000000000", "'\u20AC'");
+            assertPadResultTooLarge(function, "'x'", "1431655766", "'a\u20AC'");
+            assertPadResultTooLarge(function, "'x'", "2147483640", "'y'");
+            assertPadResultTooLarge(function, "'x'", "2147483647", "'y'");
+        }
+        assertPadResultTooLarge("lpad", "CHAR 'x'", "1431655766", "'\u20AC'");
+    }
+
+    private void assertPadResultTooLarge(String function, String value, String targetLength, String padString)
+    {
+        assertTrinoExceptionThrownBy(assertions.function(function, value, targetLength, padString)::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Padded value is too large");
+
+        assertTrinoExceptionThrownBy(assertions.expression(function + "(value, target_length, pad_string)")
+                .binding("value", value)
+                .binding("target_length", "BIGINT '" + targetLength + "'")
+                .binding("pad_string", padString)::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Padded value is too large");
+    }
+
+    @Test
     public void testNormalize()
     {
         assertThat(assertions.expression("normalize(value, NFD)")

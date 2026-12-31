@@ -41,6 +41,7 @@ import java.util.zip.CRC32;
 
 import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.trino.operator.scalar.HmacFunctions.computeHash;
+import static io.trino.operator.scalar.StringFunctions.checkPadResultSize;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.util.Failures.checkCondition;
 
@@ -546,7 +547,7 @@ public final class VarbinaryFunctions
         }
 
         // preallocate the result
-        Slice buffer = Slices.allocate(resultLength);
+        Slice buffer = Slices.allocate(checkPadResultSize(resultLength));
 
         // fill in the existing string
         int fillLength = resultLength - inputLength;
