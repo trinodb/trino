@@ -1832,6 +1832,13 @@ public class TestLogicalPlanner
                                 // No orderstatus constraint, as it has been fully consumed by the connector, and orderstatus column is no longer referenced in the query
                                 ImmutableMap.of(),
                                 ImmutableMap.of("orderkey", "orderkey"))));
+        assertPlan(
+                "SELECT orderkey, orderstatus FROM orders WHERE contains(ARRAY['F', 'O'], orderstatus)",
+                output(
+                        strictConstrainedTableScan(
+                                "orders",
+                                ImmutableMap.of("orderkey", "orderkey", "orderstatus", "orderstatus"),
+                                ImmutableMap.of("orderstatus", multipleValues(createVarcharType(1), ImmutableList.of(utf8Slice("F"), utf8Slice("O")))))));
     }
 
     @Test

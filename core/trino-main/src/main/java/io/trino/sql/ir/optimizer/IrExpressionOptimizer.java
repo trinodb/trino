@@ -70,6 +70,7 @@ import io.trino.sql.ir.optimizer.rule.RemoveRedundantMatchClauses;
 import io.trino.sql.ir.optimizer.rule.RemoveRedundantTry;
 import io.trino.sql.ir.optimizer.rule.SimplifyCharLength;
 import io.trino.sql.ir.optimizer.rule.SimplifyComplementaryLogicalTerms;
+import io.trino.sql.ir.optimizer.rule.SimplifyConstantArrayContains;
 import io.trino.sql.ir.optimizer.rule.SimplifyContinuousInValues;
 import io.trino.sql.ir.optimizer.rule.SimplifyRedundantCase;
 import io.trino.sql.ir.optimizer.rule.SimplifyRedundantCast;
@@ -211,6 +212,7 @@ public class IrExpressionOptimizer
                 new RemoveRedundantMatchClauses(context),
                 new RemoveRedundantCaseClauses(),
                 new RemoveRedundantTry(context),
+                new SimplifyConstantArrayContains(),
                 new RemoveRedundantInItems(context),
                 new RemoveRedundantDateAdd(),
                 new RemoveRedundantArithmetic(),
