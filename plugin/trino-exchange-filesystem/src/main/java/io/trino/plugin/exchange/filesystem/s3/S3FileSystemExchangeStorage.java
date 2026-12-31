@@ -320,17 +320,35 @@ public class S3FileSystemExchangeStorage
         // GCS is not compatible with S3's multi-object delete API https://cloud.google.com/storage/docs/migrating#methods-comparison
         Storage storage = gcsClient.orElseThrow(() -> new IllegalStateException("gcsClient is expected to be initialized"));
         ListeningExecutorService deleteExecutor = gcsDeleteExecutor.orElseThrow(() -> new IllegalStateException("gcsDeleteExecutor is expected to be initialized"));
+        return deleteRecursivelyGcp(storage, deleteExecutor, stats, directories);
+    }
+
+    @VisibleForTesting
+    static ListenableFuture<Void> deleteRecursivelyGcp(
+            Storage storage,
+            ListeningExecutorService deleteExecutor,
+            S3FileSystemExchangeStorageStats stats,
+            List<URI> directories)
+    {
+        for (URI dir : directories) {
+            checkArgument(isDirectory(dir), "deleteRecursively called on file uri %s", dir);
+        }
+        if (directories.isEmpty()) {
+            return stats.getDeleteRecursively().record(immediateVoidFuture());
+        }
         return stats.getDeleteRecursively().record(translateFailures(deleteExecutor.submit(() -> {
             StorageBatch batch = storage.batch();
             List<StorageBatchResult<Boolean>> results = new ArrayList<>();
             for (URI dir : directories) {
-                Page<Blob> blobs = storage.list(getBucketName(dir), Storage.BlobListOption.prefix(keyFromUri(dir)));
+                Page<Blob> blobs = storage.list(getBucketName(dir), Storage.BlobListOption.prefix(keyFromUri(dir) + PATH_SEPARATOR));
                 for (Blob blob : blobs.iterateAll()) {
                     results.add(batch.delete(blob.getBlobId()));
                 }
             }
-            batch.submit();
-            results.forEach(StorageBatchResult::get);
+            if (!results.isEmpty()) {
+                batch.submit();
+                results.forEach(StorageBatchResult::get);
+            }
         })));
     }
 
