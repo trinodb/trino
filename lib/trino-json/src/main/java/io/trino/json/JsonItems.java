@@ -659,7 +659,7 @@ public final class JsonItems
         try {
             return new TypedValue(NumberType.NUMBER, TrinoNumber.from(value));
         }
-        catch (IllegalArgumentException e) {
+        catch (IllegalArgumentException | TrinoException e) {
             throw new StreamReadException(parser, "JSON number is outside the supported range: " + e.getMessage(), e);
         }
     }
