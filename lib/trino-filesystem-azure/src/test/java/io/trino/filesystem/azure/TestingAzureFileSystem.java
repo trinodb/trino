@@ -18,6 +18,7 @@ import com.azure.core.http.HttpHeaderName;
 import com.azure.core.http.HttpHeaders;
 import com.azure.core.http.HttpMethod;
 import com.azure.core.http.HttpRequest;
+import com.azure.core.http.policy.HttpPipelinePolicy;
 import com.azure.core.util.TracingOptions;
 import io.airlift.units.DataSize;
 
@@ -57,9 +58,14 @@ final class TestingAzureFileSystem
 
     static AzureFileSystem createFileSystem(HttpClient httpClient, ExecutorService executor)
     {
+        return createFileSystem(httpClient, executor, (_, next) -> next.process());
+    }
+
+    static AzureFileSystem createFileSystem(HttpClient httpClient, ExecutorService executor, HttpPipelinePolicy policy)
+    {
         return new AzureFileSystem(
                 httpClient,
-                (_, next) -> next.process(),
+                policy,
                 executor,
                 new TracingOptions(),
                 new AzureAuthAccessKey(DUMMY_KEY),

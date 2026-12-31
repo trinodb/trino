@@ -48,8 +48,11 @@ final class AzureUtils
         throw new IOException("Error %s file: %s".formatted(action, location), exception);
     }
 
-    private static boolean isRetryable(Throwable exception)
+    public static boolean isRetryable(Throwable exception)
     {
+        if (!(exception instanceof AzureException)) {
+            return true;
+        }
         OptionalInt statusCode = statusCode(exception);
         return statusCode.isPresent() && isRetryableStatusCode(statusCode.orElseThrow());
     }

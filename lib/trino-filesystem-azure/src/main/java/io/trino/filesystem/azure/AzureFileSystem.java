@@ -93,6 +93,7 @@ import static com.azure.core.http.HttpPipelinePosition.PER_CALL;
 import static com.azure.storage.common.implementation.Constants.HeaderConstants.ETAG_WILDCARD;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.Iterables.partition;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static io.airlift.concurrent.MoreFutures.toListenableFuture;
 import static io.trino.filesystem.TrinoFileSystem.checkStartingFrom;
@@ -100,6 +101,7 @@ import static io.trino.filesystem.azure.AzureUtils.blobCustomerProvidedKey;
 import static io.trino.filesystem.azure.AzureUtils.encodedKey;
 import static io.trino.filesystem.azure.AzureUtils.handleAzureException;
 import static io.trino.filesystem.azure.AzureUtils.isPathNotFoundForProperties;
+import static io.trino.filesystem.azure.AzureUtils.isRetryable;
 import static io.trino.filesystem.azure.AzureUtils.keySha256Checksum;
 import static io.trino.filesystem.azure.AzureUtils.lakeCustomerProvidedKey;
 import static java.lang.Math.toIntExact;
@@ -114,6 +116,8 @@ public class AzureFileSystem
 {
     @VisibleForTesting
     static final int DELETE_MAX_CONCURRENCY = 64;
+    @VisibleForTesting
+    static final int DELETE_BATCH_SIZE = 1_024;
 
     private final HttpClient httpClient;
     private final HttpPipelinePolicy concurrencyPolicy;
@@ -264,32 +268,43 @@ public class AzureFileSystem
             BlobContainerAsyncClient containerClient = containerClients.computeIfAbsent(
                     new ContainerKey(endpointUrl, azureLocation.container()),
                     _ -> createBlobContainerAsyncClient(azureLocation, Optional.empty()));
-            targets.add(new DeleteTarget(azureLocation, containerClient));
+            targets.add(new DeleteTarget(azureLocation.toString(), azureLocation.path(), containerClient));
         }
 
+        deleteTargets(targets);
+    }
+
+    private void deleteTargets(List<DeleteTarget> targets)
+            throws IOException
+    {
         Executor deleteExecutor = Context.current().wrap(uploadExecutor);
         ListenableFuture<List<Optional<DeleteFailure>>> deleteFuture = AsyncSemaphore.processAll(
                 targets,
                 target -> {
                     try {
                         return toListenableFuture(
-                                target.containerClient().getBlobAsyncClient(target.location().path())
+                                target.containerClient().getBlobAsyncClient(target.blobName())
                                         .deleteIfExists()
                                         .thenReturn(Optional.<DeleteFailure>empty())
-                                        .onErrorResume(RuntimeException.class, error -> Mono.just(Optional.of(new DeleteFailure(target.location(), deleteFailureMessage(error)))))
+                                        .onErrorResume(Exception.class, error -> Mono.just(Optional.of(new DeleteFailure(target.location(), error))))
                                         .toFuture());
                     }
                     catch (RuntimeException e) {
-                        return immediateFuture(Optional.of(new DeleteFailure(target.location(), deleteFailureMessage(e))));
+                        return immediateFuture(Optional.of(new DeleteFailure(target.location(), e)));
                     }
                 },
                 DELETE_MAX_CONCURRENCY,
                 deleteExecutor);
 
         Map<String, String> failures = new LinkedHashMap<>();
+        boolean retryable = false;
         try {
             for (Optional<DeleteFailure> result : deleteFuture.get()) {
-                result.ifPresent(failure -> failures.put(failure.location().toString(), failure.message()));
+                if (result.isPresent()) {
+                    DeleteFailure failure = result.orElseThrow();
+                    failures.put(failure.location(), failure.message());
+                    retryable |= failure.retryable();
+                }
             }
         }
         catch (InterruptedException _) {
@@ -302,7 +317,11 @@ public class AzureFileSystem
         }
 
         if (!failures.isEmpty()) {
-            throw new IOException("Failed to delete one or more files: " + failures);
+            String message = "Failed to delete one or more files: " + failures;
+            if (retryable) {
+                throw new IOException(message);
+            }
+            throw new TrinoFileSystemException(message);
         }
     }
 
@@ -353,11 +372,21 @@ public class AzureFileSystem
     }
 
     private void deleteBlobDirectory(AzureLocation location)
+            throws IOException
     {
         BlobContainerClient blobContainerClient = createBlobContainerClient(location, Optional.empty());
+        BlobContainerAsyncClient blobContainerAsyncClient = null;
+        String baseLocation = location.baseLocation().toString();
         PagedIterable<BlobItem> blobItems = blobContainerClient.listBlobs(new ListBlobsOptions().setPrefix(location.directoryPath()), null);
-        for (BlobItem item : blobItems) {
-            blobContainerClient.getBlobClient(item.getName()).deleteIfExists();
+        for (List<BlobItem> batch : partition(blobItems, DELETE_BATCH_SIZE)) {
+            if (blobContainerAsyncClient == null) {
+                blobContainerAsyncClient = createBlobContainerAsyncClient(location, Optional.empty());
+            }
+            List<DeleteTarget> targets = new ArrayList<>(batch.size());
+            for (BlobItem item : batch) {
+                targets.add(new DeleteTarget(baseLocation + item.getName(), item.getName(), blobContainerAsyncClient));
+            }
+            deleteTargets(targets);
         }
     }
 
@@ -961,7 +990,13 @@ public class AzureFileSystem
 
     private record ContainerKey(String blobEndpoint, Optional<String> container) {}
 
-    private record DeleteTarget(AzureLocation location, BlobContainerAsyncClient containerClient) {}
+    private record DeleteTarget(String location, String blobName, BlobContainerAsyncClient containerClient) {}
 
-    private record DeleteFailure(AzureLocation location, String message) {}
+    private record DeleteFailure(String location, String message, boolean retryable)
+    {
+        private DeleteFailure(String location, Exception error)
+        {
+            this(location, deleteFailureMessage(error), isRetryable(error));
+        }
+    }
 }
