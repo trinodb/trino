@@ -740,8 +740,9 @@ public class TestEngineParity
             .build();
 
     // A distributed sort: each sorting task sorts its share in parallel drivers and merges their sorted
-    // streams, and the output task merges the sorted streams of every sorting task
-    private static final QualificationCase ORDER_BY = statement("order_by", ORDERING, "SELECT orderkey, totalprice FROM orders WHERE orderkey < 2000 ORDER BY totalprice DESC, orderkey")
+    // streams, and the output task merges the sorted streams of every sorting task. It reads the whole
+    // table so the scan sends enough pages to reach several sorting tasks.
+    private static final QualificationCase ORDER_BY = statement("order_by", ORDERING, "SELECT orderkey, totalprice FROM orders ORDER BY totalprice DESC, orderkey")
             .ordered()
             .operators("OrderByOperator", "LocalMergeSourceOperator", "MergeOperator")
             .runsOnV2("OrderByOperator", "LocalExchangeSink", "LocalMergeSource", "RemoteMergeSource", "TaskOutputSink")
