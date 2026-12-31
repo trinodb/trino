@@ -43,10 +43,12 @@ import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.transaction.TestingTransactionManager;
 import io.trino.transaction.TransactionManager;
+import io.trino.type.LikePattern;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 import static io.trino.SessionTestUtils.TEST_SESSION;
@@ -76,6 +78,8 @@ import static io.trino.sql.planner.TestingPlannerContext.plannerContextBuilder;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.TransactionBuilder.transaction;
 import static io.trino.type.JsonType.JSON;
+import static io.trino.type.LikeFunctions.LIKE_FUNCTION_NAME;
+import static io.trino.type.LikePatternType.LIKE_PATTERN;
 import static java.lang.Double.NEGATIVE_INFINITY;
 import static java.lang.Double.NaN;
 import static java.lang.Double.POSITIVE_INFINITY;
@@ -352,6 +356,25 @@ public class TestFilterStatsCalculator
         assertExpression(new Call(SIN, ImmutableList.of(new Reference(DOUBLE, "x"))))
                 .outputRowsCountUnknown();
         assertExpression(comparison(EQUAL, new Reference(DOUBLE, "x"), new Call(SIN, ImmutableList.of(new Reference(DOUBLE, "x")))))
+                .outputRowsCountUnknown();
+    }
+
+    @Test
+    public void testPrefixFilterStats()
+    {
+        Reference column = new Reference(MEDIUM_VARCHAR_TYPE, "mediumVarchar");
+        Constant prefix = new Constant(MEDIUM_VARCHAR_TYPE, Slices.utf8Slice("abc"));
+        Expression lower = comparison(GREATER_THAN_OR_EQUAL, column, prefix);
+        Expression upper = comparison(LESS_THAN, column, new Constant(MEDIUM_VARCHAR_TYPE, Slices.utf8Slice("abd")));
+        ResolvedFunction like = FUNCTIONS.resolveFunction(LIKE_FUNCTION_NAME, fromTypes(MEDIUM_VARCHAR_TYPE, LIKE_PATTERN));
+        Expression likePrefix = new Call(like, ImmutableList.of(column, new Constant(LIKE_PATTERN, LikePattern.compile("abc%", Optional.empty()))));
+        Expression startsWith = new Call(FUNCTIONS.resolveFunction("starts_with", fromTypes(MEDIUM_VARCHAR_TYPE, MEDIUM_VARCHAR_TYPE)), ImmutableList.of(column, prefix));
+
+        PlanNodeStatsEstimate withBounds = filterStats(new Logical(AND, ImmutableList.of(lower, upper, likePrefix)), session, standardInputStatistics);
+        PlanNodeStatsAssertion.assertThat(withBounds).outputRowsCount(148.5);
+        assertExpression(likePrefix).equalTo(withBounds);
+        assertExpression(startsWith).equalTo(withBounds);
+        assertExpression(new Call(like, ImmutableList.of(column, new Constant(LIKE_PATTERN, LikePattern.compile("%abc", Optional.empty())))))
                 .outputRowsCountUnknown();
     }
 
