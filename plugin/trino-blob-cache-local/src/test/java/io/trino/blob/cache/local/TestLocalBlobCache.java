@@ -19,6 +19,7 @@ import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Tracer;
+import io.trino.blob.cache.local.PageFile.BlobMetadata;
 import io.trino.spi.cache.Blob;
 import io.trino.spi.cache.BlobCache;
 import io.trino.spi.cache.BlobCacheManager;
@@ -56,6 +57,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -270,11 +272,13 @@ final class TestLocalBlobCache
     void testDamagedPages(PageProtectionMode protection)
             throws IOException
     {
-        TestingSource source = new TestingSource("blob", 2 * PAGE_SIZE);
+        TestingSource source = new TestingSource("blob", 2 * PAGE_SIZE, true);
         try (TestingCache cache = new TestingCache(config().setPageProtection(protection))) {
             cache.assertRead(source, 0, 2 * PAGE_SIZE);
             source.takeLoads();
             Path page = cache.path(source, 0);
+            PageId firstPage = PageId.firstPage(source.key, cache.salt.value(), PAGE_SIZE);
+            assertThat(cache.cache.directory(firstPage).rememberedLength(firstPage)).isPresent();
             byte[] valid = Files.readAllBytes(page);
             byte[] otherPage = Files.readAllBytes(cache.path(source, 1));
 
@@ -305,11 +309,14 @@ final class TestLocalBlobCache
             // The high bits of the length of the blob
             byte[] damagedLength = valid.clone();
             damagedLength[protection == ENCRYPTED ? 4052 : 4080] ^= 0x40;
-            damagedContents.add(damagedLength);
             // Invalidating the blob would otherwise go through trillions of pages
             Files.write(page, damagedLength);
-            PageId firstPage = PageId.firstPage(source.key, cache.salt.value(), PAGE_SIZE);
             assertThat(cache.cache.directory(firstPage).blobLength(firstPage)).isEmpty();
+            assertThat(cache.cache.directory(firstPage).rememberedLength(firstPage)).isEmpty();
+            assertThat(page).doesNotExist();
+            assertThat(cache.cache.getDiskStats().getCorruptPages()).isEqualTo(1);
+            cache.assertRead(source, 0, PAGE_SIZE);
+            assertThat(source.takeLoads()).containsExactly(new Load(0, PAGE_SIZE));
 
             for (byte[] damaged : damagedContents) {
                 Files.write(page, damaged);
@@ -319,7 +326,7 @@ final class TestLocalBlobCache
                 cache.assertRead(source, 0, PAGE_SIZE);
                 assertThat(source.takeLoads()).isEmpty();
             }
-            assertThat(cache.cache.getDiskStats().getCorruptPages()).isEqualTo(damagedContents.size());
+            assertThat(cache.cache.getDiskStats().getCorruptPages()).isEqualTo(1 + damagedContents.size());
         }
     }
 
@@ -483,8 +490,8 @@ final class TestLocalBlobCache
     {
         try (TestingCache cache = open()) {
             cache.awaitInitialized();
-            TestingSource source = new TestingSource("blob", 3 * PAGE_SIZE);
-            TestingSource other = new TestingSource("other", PAGE_SIZE);
+            TestingSource source = new TestingSource("blob", 3 * PAGE_SIZE, true);
+            TestingSource other = new TestingSource("other", PAGE_SIZE, true);
             cache.assertRead(source, 0, 3 * PAGE_SIZE);
             cache.assertRead(other, 0, PAGE_SIZE);
             cache.cache.tryInvalidate(source.key, cache.salt);
@@ -492,6 +499,10 @@ final class TestLocalBlobCache
             assertThat(cache.cache.getCachedBytes()).isEqualTo(storedBytes());
             // Not cached
             cache.cache.tryInvalidate(source.key, cache.salt);
+            cache.assertRead(source, 0, PAGE_SIZE);
+            cache.assertRead(other, 0, PAGE_SIZE);
+            assertThat(source.lengthCalls).hasValue(2);
+            assertThat(other.lengthCalls).hasValue(1);
         }
     }
 
@@ -499,7 +510,7 @@ final class TestLocalBlobCache
     void testDropCatalog()
             throws Exception
     {
-        TestingSource source = new TestingSource("blob", PAGE_SIZE);
+        TestingSource source = new TestingSource("blob", PAGE_SIZE, true);
         BlobCacheManager manager = createManager();
         assertThat(manager.hasCapability(CAN_EXCEED_HEAP_SIZE)).isTrue();
         BlobCache cache = manager.create(CATALOG, Set.of(CAN_EXCEED_HEAP_SIZE));
@@ -570,12 +581,14 @@ final class TestLocalBlobCache
             throws IOException
     {
         source.takeLoads();
+        source.lengthCalls.set(0);
         try (Blob blob = cache.get(source.key, source).orElseThrow()) {
             byte[] buffer = new byte[source.content.length];
             blob.read(0, buffer, 0, buffer.length);
             assertThat(buffer).isEqualTo(source.content);
         }
         assertThat(!source.takeLoads().isEmpty()).isEqualTo(expected);
+        assertThat(source.lengthCalls).hasValue(expected ? 1 : 0);
     }
 
     @Test
@@ -773,6 +786,138 @@ final class TestLocalBlobCache
         }
     }
 
+    @Test
+    void testRememberLengthSkipsSourceOnWarmHit()
+            throws IOException
+    {
+        TestingSource remembered = new TestingSource("remembered", 2 * PAGE_SIZE, true);
+        TestingSource probed = new TestingSource("probed", 2 * PAGE_SIZE, false);
+        try (TestingCache cache = open()) {
+            // First open asks the source for its length and populates pages
+            cache.assertRead(remembered, 0, remembered.content.length);
+            assertThat(remembered.lengthCalls).hasValue(1);
+            cache.assertRead(probed, 0, probed.content.length);
+            assertThat(probed.lengthCalls).hasValue(1);
+
+            // Subsequent opens skip source.length() when canRememberLength() is true,
+            // and still call source.length() when canRememberLength() is false (e.g. Delta _delta_log)
+            remembered.takeLoads();
+            probed.takeLoads();
+            for (int i = 0; i < 5; i++) {
+                cache.assertRead(remembered, 0, remembered.content.length);
+                cache.assertRead(probed, 0, probed.content.length);
+            }
+            assertThat(remembered.lengthCalls).hasValue(1);
+            assertThat(remembered.loads).isEmpty();
+            assertThat(probed.lengthCalls).hasValue(6);
+            assertThat(probed.loads).isEmpty();
+        }
+
+        // The first page carries the length across restarts
+        try (TestingCache cache = open()) {
+            TestingSource afterRestart = new TestingSource("remembered", 2 * PAGE_SIZE, true);
+            cache.assertRead(afterRestart, 0, remembered.content.length);
+            cache.assertRead(afterRestart, 0, remembered.content.length);
+            assertThat(afterRestart.lengthCalls).hasValue(0);
+            assertThat(afterRestart.loads).isEmpty();
+        }
+    }
+
+    @Test
+    void testRememberLengthZeroByteFile()
+            throws IOException
+    {
+        TestingSource empty = new TestingSource("empty", 0, true);
+        try (TestingCache cache = open()) {
+            cache.assertRead(empty, 0, 0);
+            assertThat(empty.lengthCalls).hasValue(1);
+
+            // Empty blobs have no first page
+            cache.assertRead(empty, 0, 0);
+            assertThat(empty.lengthCalls).hasValue(2);
+        }
+    }
+
+    @Test
+    void testOnlyRememberEligibleFirstPage()
+            throws IOException
+    {
+        try (TestingCache cache = open()) {
+            TestingSource source = new TestingSource("blob", 2 * PAGE_SIZE, true);
+            cache.assertRead(source, PAGE_SIZE, PAGE_SIZE);
+            cache.assertRead(source, PAGE_SIZE, PAGE_SIZE);
+            assertThat(source.lengthCalls).hasValue(2);
+
+            cache.assertRead(new TestingSource("blob", PAGE_SIZE, false), 0, PAGE_SIZE);
+            cache.assertRead(source, 0, PAGE_SIZE);
+            assertThat(source.lengthCalls).hasValue(3);
+            cache.assertRead(source, 0, PAGE_SIZE);
+            assertThat(source.lengthCalls).hasValue(3);
+
+            TestingSource probed = new TestingSource("blob", 2 * PAGE_SIZE, false);
+            cache.assertRead(probed, 0, PAGE_SIZE);
+            assertThat(probed.lengthCalls).hasValue(1);
+            assertThat(probed.takeLoads()).isEmpty();
+        }
+    }
+
+    @Test
+    void testRememberLengthExpiration()
+            throws IOException
+    {
+        TestingSource source = new TestingSource("expiring", 10, true);
+        BlobMetadata metadata = new BlobMetadata(10, Instant.now().minusSeconds(1800).getEpochSecond(), true);
+        try (TestingCache cache = new TestingCache(config().setCacheTtl(Duration.valueOf("1h")))) {
+            cache.awaitInitialized();
+            PageId page = PageId.firstPage(source.key, cache.salt.value(), PAGE_SIZE);
+            CacheDirectory directory = cache.cache.directory(page);
+            assertThat(directory.write(page, metadata, source.content, 0, 10)).isTrue();
+
+            // Evict the first page between looking up the length and reading the data.
+            try (Blob blob = cache.get(source)) {
+                directory.delete(page);
+                blob.read(0, new byte[10], 0, 10);
+            }
+            assertThat(source.lengthCalls).hasValue(0);
+            assertThat(directory.rememberedLength(page)).contains(metadata);
+            assertThat(source.takeLoads()).containsExactly(new Load(0, 10));
+
+            // Only page zero inherits the lookup time.
+            TestingSource other = new TestingSource("two-pages", 2 * PAGE_SIZE, true);
+            PageId second = PageId.firstPage(other.key, cache.salt.value(), PAGE_SIZE).withIndex(1);
+            BlobMetadata older = new BlobMetadata(other.content.length, metadata.timestampSeconds(), true);
+            assertThat(cache.cache.directory(second).write(second, older, other.content, PAGE_SIZE, PAGE_SIZE)).isTrue();
+            BlobMetadata written = PageFile.readBlobMetadata(new PositionProtection(), cache.path(other, 1), second);
+            assertThat(written.canRememberLength()).isFalse();
+            assertThat(written.timestampSeconds()).isGreaterThan(metadata.timestampSeconds());
+        }
+
+        // Shorten the TTL so the stored timestamp is expired without waiting for the clock.
+        try (TestingCache cache = new TestingCache(config().setCacheTtl(Duration.valueOf("10m")))) {
+            cache.awaitInitialized();
+            PageId page = PageId.firstPage(source.key, cache.salt.value(), PAGE_SIZE);
+            CacheDirectory directory = cache.cache.directory(page);
+            assertThat(directory.blobLength(page)).hasValue(10);
+            try (Blob blob = cache.get(source)) {
+                assertThat(blob.length()).isEqualTo(10);
+            }
+            assertThat(source.lengthCalls).hasValue(1);
+
+            // A blob opened before expiry still has the old lookup time.
+            try (Blob blob = new LocalBlob(noopTracer(), cache.cache, source.key, page, source, metadata, cache.stats)) {
+                byte[] buffer = new byte[10];
+                blob.read(0, buffer, 0, 5);
+                blob.read(5, buffer, 5, 5);
+                assertThat(buffer).isEqualTo(source.content);
+            }
+            assertThat(source.takeLoads()).containsExactly(new Load(0, 10));
+            assertThat(directory.rememberedLength(page)).isEmpty();
+            cache.assertRead(source, 0, 10);
+            assertThat(source.lengthCalls).hasValue(2);
+            assertThat(source.takeLoads()).isEmpty();
+        }
+    }
+
     private LocalBlobCacheConfig config()
     {
         return new LocalBlobCacheConfig()
@@ -890,21 +1035,36 @@ final class TestLocalBlobCache
     {
         private final CacheKey key;
         private final byte[] content;
+        private final boolean canRememberLength;
         private final List<Load> loads = new ArrayList<>();
+        final AtomicInteger lengthCalls = new AtomicInteger();
         private int closes;
 
         public TestingSource(String name, int length)
         {
+            this(name, length, false);
+        }
+
+        public TestingSource(String name, int length, boolean canRememberLength)
+        {
             key = CacheKey.of(CATALOG.toString(), "data", name);
             content = new byte[length];
             new Random(name.hashCode()).nextBytes(content);
+            this.canRememberLength = canRememberLength;
         }
 
         @Override
         public long length()
                 throws IOException
         {
+            lengthCalls.incrementAndGet();
             return content.length;
+        }
+
+        @Override
+        public boolean canRememberLength()
+        {
+            return canRememberLength;
         }
 
         @Override

@@ -257,7 +257,6 @@ public class TestDeltaLakeLocalCacheFileOperations
                         .add(new CacheOperation("InputFile.length", "00000000000000000003.json"))
                         .add(new CacheOperation("LocalCache.readCached", "data", 0, 796))
                         .add(new CacheOperation("LocalCache.readCached", "deletion_vector", 1, 42))
-                        .add(new CacheOperation("InputFile.length", "deletion_vector"))
                         .add(new CacheOperation("InputFile.newStream", "extended_stats.json"))
                         .add(new CacheOperation("InputFile.newStream", "extendeded_stats.json"))
                         .add(new CacheOperation("InputFile.newStream", "_last_checkpoint"))

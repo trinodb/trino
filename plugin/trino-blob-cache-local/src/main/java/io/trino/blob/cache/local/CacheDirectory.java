@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.ThreadSafe;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
+import io.trino.blob.cache.local.PageFile.BlobMetadata;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -290,8 +291,8 @@ final class CacheDirectory
     boolean read(PageFile file, int position, byte[] buffer, int offset, int length)
             throws IOException
     {
-        long writeTimeSeconds = file.read(position, buffer, offset, length);
-        if (isExpired(SECONDS.toMillis(writeTimeSeconds))) {
+        long timestampSeconds = file.read(position, buffer, offset, length);
+        if (isExpired(SECONDS.toMillis(timestampSeconds))) {
             delete(file.page());
             return false;
         }
@@ -329,12 +330,33 @@ final class CacheDirectory
     }
 
     /**
+     * Returns the length and original lookup time if the first page allows reuse and is unexpired.
+     */
+    Optional<BlobMetadata> rememberedLength(PageId firstPage)
+            throws ClosedByInterruptException
+    {
+        try {
+            BlobMetadata metadata = PageFile.readBlobMetadata(protection, path(firstPage), firstPage);
+            if (metadata.canRememberLength() && !isExpired(SECONDS.toMillis(metadata.timestampSeconds()))) {
+                return Optional.of(metadata);
+            }
+        }
+        catch (NoSuchFileException _) {
+            return Optional.empty();
+        }
+        catch (IOException e) {
+            recordFailedRead(firstPage, e);
+        }
+        return Optional.empty();
+    }
+
+    /**
      * Returns the length of the blob according to its first page, if that page is cached.
      */
     OptionalLong blobLength(PageId firstPage)
     {
         try {
-            return OptionalLong.of(PageFile.readBlobLength(protection, path(firstPage), firstPage));
+            return OptionalLong.of(PageFile.readBlobMetadata(protection, path(firstPage), firstPage).length());
         }
         catch (IOException _) {
             return OptionalLong.empty();
@@ -345,7 +367,7 @@ final class CacheDirectory
      * Stores a page. Returns false when the page could not be stored, in which case the next read
      * is a miss again.
      */
-    boolean write(PageId page, long blobLength, byte[] data, int offset, int length)
+    boolean write(PageId page, BlobMetadata metadata, byte[] data, int offset, int length)
     {
         if (closed) {
             return false;
@@ -361,7 +383,10 @@ final class CacheDirectory
         boolean added = false;
         Path temporary = temporaryFile();
         try {
-            PageFile.write(protection, temporary, page, pageSize, blobLength, MILLISECONDS.toSeconds(System.currentTimeMillis()), data, offset, length);
+            // Keep the original lookup time without making a page reloaded after expiry immediately expire.
+            boolean rememberLength = page.index() == 0 && metadata.canRememberLength() && !isExpired(SECONDS.toMillis(metadata.timestampSeconds()));
+            long timestampSeconds = rememberLength ? metadata.timestampSeconds() : MILLISECONDS.toSeconds(System.currentTimeMillis());
+            PageFile.write(protection, temporary, page, pageSize, metadata.length(), rememberLength, timestampSeconds, data, offset, length);
             // Unlike a move, creating a link fails when another read published the page first
             Files.createLink(path(page), temporary);
             added = true;

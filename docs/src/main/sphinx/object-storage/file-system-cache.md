@@ -181,9 +181,11 @@ configuration.
     smaller values are less efficient since they result in more individual downloads.
 :::
 
-The `alluxio` cache manager serves files that the Iceberg and Delta Lake
-connectors treat as immutable from the cache, including their length, until
-`fs.cache.ttl` expires, even if they are deleted or overwritten outside Trino.
+The `alluxio` and `local` cache managers can serve the contents and lengths of
+files that Iceberg and Delta Lake treat as immutable until `fs.cache.ttl`
+expires, even if the files are deleted or overwritten outside Trino.
+When a connector supplies the file size, Trino uses it instead of a remembered
+length and does not remember it for later requests.
 Delta Lake transaction log files are always checked in storage when opened.
 
 The `local` cache manager uses the same properties and default values as the
@@ -222,9 +224,13 @@ The `local` cache manager uses the same properties and default values as the
 * Cached data is otherwise kept when Trino restarts. After changing the page
   size, or the number, order, or relative sizes of several directories, previously
   cached data is no longer used and is removed over time.
-* Trino does not remember the length of cached files. Opening a file whose length
-  is not known sends a request to object storage, even when all of its data is
-  cached.
+* Trino can reuse a length retrieved from storage while the page at offset
+  zero is cached and unexpired, provided the reader that cached the page
+  was allowed to remember the length. Otherwise, Trino requests the length
+  from storage when needed.
+* Deleting or renaming a directory through Trino does not invalidate remembered
+  file lengths beneath it, so cached files in that directory may remain readable
+  until `fs.cache.ttl` expires.
 * Setting `fs.cache.ttl` to `0s` turns off caching.
 
 To change from `alluxio` to `local`, set `cache-manager.name=local` on all nodes,

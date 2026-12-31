@@ -19,6 +19,7 @@ import io.airlift.slice.Slices;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.Tracer;
+import io.trino.blob.cache.local.PageFile.BlobMetadata;
 import io.trino.spi.cache.Blob;
 import io.trino.spi.cache.BlobSource;
 import io.trino.spi.cache.CacheKey;
@@ -64,7 +65,7 @@ final class LocalBlob
     // Sources are not thread safe. Only held to load missing pages and to close the source.
     private final ReentrantLock sourceLock = new ReentrantLock();
     private final String location;
-    private final long length;
+    private final BlobMetadata metadata;
     private final int pageSize;
     private final LocalBlobCacheStats statistics;
 
@@ -86,7 +87,7 @@ final class LocalBlob
             CacheKey key,
             PageId firstPage,
             BlobSource source,
-            long length,
+            BlobMetadata metadata,
             LocalBlobCacheStats statistics)
     {
         this.tracer = requireNonNull(tracer, "tracer is null");
@@ -95,7 +96,7 @@ final class LocalBlob
         this.firstPage = requireNonNull(firstPage, "firstPage is null");
         this.source = requireNonNull(source, "source is null");
         this.location = source.toString();
-        this.length = length;
+        this.metadata = requireNonNull(metadata, "metadata is null");
         this.pageSize = cache.pageSize();
         this.statistics = requireNonNull(statistics, "statistics is null");
     }
@@ -103,7 +104,7 @@ final class LocalBlob
     @Override
     public long length()
     {
-        return length;
+        return metadata.length();
     }
 
     @Override
@@ -117,8 +118,8 @@ final class LocalBlob
         if (position < 0) {
             throw new IOException("Negative seek offset");
         }
-        if (readLength > length - position) {
-            throw new EOFException("Read past end of file %s: position %s, length %s, file length %s".formatted(location, position, readLength, length));
+        if (readLength > length() - position) {
+            throw new EOFException("Read past end of file %s: position %s, length %s, file length %s".formatted(location, position, readLength, length()));
         }
 
         while (readLength > 0) {
@@ -172,7 +173,7 @@ final class LocalBlob
             file = null;
         }
         if (file == null) {
-            Optional<PageFile> opened = directory.open(page, length);
+            Optional<PageFile> opened = directory.open(page, length());
             if (opened.isEmpty()) {
                 return false;
             }
@@ -247,7 +248,7 @@ final class LocalBlob
         }
 
         long loadStart = firstIndex * pageSize;
-        long loadEnd = min(endIndex * pageSize, length);
+        long loadEnd = min(endIndex * pageSize, length());
         int loadLength = toIntExact(loadEnd - loadStart);
         int read = toIntExact(min(readLength, loadEnd - position));
         if (loadStart == position && loadLength == read) {
@@ -305,7 +306,7 @@ final class LocalBlob
                 if (markAccessed(page)) {
                     cache.directory(page).recordAccess(page);
                 }
-                boolean stored = cache.directory(page).write(page, length, data, offset + position, pageLength);
+                boolean stored = cache.directory(page).write(page, metadata, data, offset + position, pageLength);
                 if (!stored && partiallyRead && position + pageLength == dataLength) {
                     unstoredPage = new UnstoredPage(page.index(), Slices.wrappedBuffer(data, offset + position, pageLength).copy());
                 }
