@@ -1114,6 +1114,82 @@ public class TestPythonFunctions
     }
 
     @Test
+    public void testDateArgumentFarFromEpoch()
+    {
+        assertThat(pythonDateToString("DATE '2050-01-01'"))
+                .matches("VALUES VARCHAR '2050-01-01'");
+
+        assertThat(assertions.query(
+                """
+                WITH FUNCTION date_to_string(x date)
+                RETURNS varchar
+                LANGUAGE PYTHON
+                WITH (handler = 'date_to_string')
+                AS $$
+                def date_to_string(x):
+                    return x.isoformat()
+                $$
+                SELECT date_to_string(x)
+                FROM (VALUES
+                    DATE '0001-01-01',
+                    DATE '1582-10-15',
+                    DATE '1900-01-01',
+                    DATE '1901-12-13',
+                    DATE '1901-12-14',
+                    DATE '1969-12-31',
+                    DATE '1970-01-01',
+                    DATE '2038-01-19',
+                    DATE '2038-01-20',
+                    DATE '2050-01-01',
+                    DATE '9999-12-31') t(x)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            VARCHAR '0001-01-01',
+                            VARCHAR '1582-10-15',
+                            VARCHAR '1900-01-01',
+                            VARCHAR '1901-12-13',
+                            VARCHAR '1901-12-14',
+                            VARCHAR '1969-12-31',
+                            VARCHAR '1970-01-01',
+                            VARCHAR '2038-01-19',
+                            VARCHAR '2038-01-20',
+                            VARCHAR '2050-01-01',
+                            VARCHAR '9999-12-31'
+                        """);
+
+        assertThat(pythonIdentity("date", "date", "DATE '2050-01-01'"))
+                .matches("VALUES DATE '2050-01-01'");
+        assertThat(pythonIdentity("array(date)", "array(date)", "ARRAY[DATE '1900-01-01', DATE '2050-01-01']"))
+                .matches("VALUES ARRAY[DATE '1900-01-01', DATE '2050-01-01']");
+    }
+
+    @Test
+    public void testDateArgumentNotRepresentableInPython()
+    {
+        assertDateNotRepresentableInPython("-0001-12-31", -1);
+        assertDateNotRepresentableInPython("0000-12-31", 0);
+        assertDateNotRepresentableInPython("10000-01-01", 10000);
+        assertDateNotRepresentableInPython("20000-01-01", 20000);
+        assertDateNotRepresentableInPython("5881580-07-11", 5881580);
+        assertDateNotRepresentableInPython("-5877641-06-23", -5877641);
+    }
+
+    private void assertDateNotRepresentableInPython(String date, int year)
+    {
+        assertThat(pythonDateToString("DATE '%s'".formatted(date)))
+                .failure()
+                .hasErrorCode(FUNCTION_IMPLEMENTATION_ERROR)
+                .hasMessage(
+                        """
+                        Failed to invoke Python function:
+                        ValueError: year must be in 1..9999, not %s
+                        Failed to get Python object\
+                        """.formatted(year));
+    }
+
+    @Test
     public void testTypeTime()
     {
         assertThat(assertions.query(
@@ -1573,6 +1649,108 @@ public class TestPythonFunctions
     }
 
     @Test
+    public void testTimestampArgumentBeforeEpoch()
+    {
+        assertThat(assertions.query(
+                """
+                WITH FUNCTION timestamp_to_string(x timestamp(6))
+                RETURNS varchar
+                LANGUAGE PYTHON
+                WITH (handler = 'timestamp_to_string')
+                AS $$
+                def timestamp_to_string(x):
+                    return str(x)
+                $$
+                SELECT timestamp_to_string(x)
+                FROM (VALUES
+                    TIMESTAMP '0001-01-01 00:00:00.000001',
+                    TIMESTAMP '1950-06-01 12:34:56.789012',
+                    TIMESTAMP '1969-12-31 23:59:58.000000',
+                    TIMESTAMP '1969-12-31 23:59:58.999999',
+                    TIMESTAMP '1969-12-31 23:59:59.000000',
+                    TIMESTAMP '1969-12-31 23:59:59.000001',
+                    TIMESTAMP '1969-12-31 23:59:59.500000',
+                    TIMESTAMP '1969-12-31 23:59:59.999999',
+                    TIMESTAMP '1970-01-01 00:00:00.000000',
+                    TIMESTAMP '1970-01-01 00:00:00.000001') t(x)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            VARCHAR '0001-01-01 00:00:00.000001',
+                            VARCHAR '1950-06-01 12:34:56.789012',
+                            VARCHAR '1969-12-31 23:59:58',
+                            VARCHAR '1969-12-31 23:59:58.999999',
+                            VARCHAR '1969-12-31 23:59:59',
+                            VARCHAR '1969-12-31 23:59:59.000001',
+                            VARCHAR '1969-12-31 23:59:59.500000',
+                            VARCHAR '1969-12-31 23:59:59.999999',
+                            VARCHAR '1970-01-01 00:00:00',
+                            VARCHAR '1970-01-01 00:00:00.000001'
+                        """);
+
+        for (int precision = 0; precision <= 12; precision++) {
+            String type = "timestamp(%s)".formatted(precision);
+            String value = "CAST(TIMESTAMP '1950-06-01 12:34:56.500000' AS %s)".formatted(type);
+            assertThat(pythonIdentity(type, type, value))
+                    .matches("VALUES " + value);
+        }
+
+        String value = "TIMESTAMP '1969-12-31 23:59:59.500'";
+        assertThat(pythonIdentity("array(timestamp(3))", "array(timestamp(3))", "ARRAY[%s]".formatted(value)))
+                .matches("VALUES ARRAY[%s]".formatted(value));
+        assertThat(pythonIdentity("row(x timestamp(3))", "row(x timestamp(3))", "ROW(%s)".formatted(value)))
+                .matches("VALUES CAST(ROW(ROW(%s)) AS row(row(x timestamp(3))))".formatted(value));
+    }
+
+    @Test
+    public void testTimestampWithTimeZoneArgumentBeforeEpoch()
+    {
+        assertThat(assertions.query(
+                """
+                WITH FUNCTION timestamp_to_string(x timestamp(6) with time zone)
+                RETURNS varchar
+                LANGUAGE PYTHON
+                WITH (handler = 'timestamp_to_string')
+                AS $$
+                def timestamp_to_string(x):
+                    return str(x)
+                $$
+                SELECT timestamp_to_string(x)
+                FROM (VALUES
+                    TIMESTAMP '1950-06-01 12:34:56.789012 +05:30',
+                    TIMESTAMP '1969-12-31 16:59:59.000000 -07:00',
+                    TIMESTAMP '1969-12-31 16:59:59.000001 -07:00',
+                    TIMESTAMP '1969-12-31 23:59:59.500000 +00:00',
+                    TIMESTAMP '1970-01-01 05:29:59.999999 +05:30',
+                    TIMESTAMP '1970-01-01 05:30:00.000001 +05:30') t(x)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            VARCHAR '1950-06-01 12:34:56.789012+05:30',
+                            VARCHAR '1969-12-31 16:59:59-07:00',
+                            VARCHAR '1969-12-31 16:59:59.000001-07:00',
+                            VARCHAR '1969-12-31 23:59:59.500000+00:00',
+                            VARCHAR '1970-01-01 05:29:59.999999+05:30',
+                            VARCHAR '1970-01-01 05:30:00.000001+05:30'
+                        """);
+
+        for (int precision = 0; precision <= 12; precision++) {
+            String type = "timestamp(%s) with time zone".formatted(precision);
+            String value = "CAST(TIMESTAMP '1950-06-01 12:34:56.500000 +05:30' AS %s)".formatted(type);
+            assertThat(pythonIdentity(type, type, value))
+                    .matches("VALUES " + value);
+        }
+
+        String value = "TIMESTAMP '1969-12-31 23:59:59.500 +00:00'";
+        assertThat(pythonIdentity("array(timestamp(3) with time zone)", "array(timestamp(3) with time zone)", "ARRAY[%s]".formatted(value)))
+                .matches("VALUES ARRAY[%s]".formatted(value));
+        assertThat(pythonIdentity("row(x timestamp(3) with time zone)", "row(x timestamp(3) with time zone)", "ROW(%s)".formatted(value)))
+                .matches("VALUES CAST(ROW(ROW(%s)) AS row(row(x timestamp(3) with time zone)))".formatted(value));
+    }
+
+    @Test
     public void testTypeIntervalYearToMonth()
     {
         assertThat(assertions.query(
@@ -1642,6 +1820,81 @@ public class TestPythonFunctions
                 .hasErrorCode(FUNCTION_IMPLEMENTATION_ERROR)
                 .hasMessage("Failed to convert Python result type 'int' to Trino type INTERVAL DAY TO SECOND: " +
                         "TypeError: expected an instance of type 'datetime.timedelta'");
+    }
+
+    @Test
+    public void testReturnLargeIntervalDayToSecond()
+    {
+        assertThat(assertions.query(
+                """
+                WITH FUNCTION days_to_interval(x integer)
+                RETURNS interval day(9) to second
+                LANGUAGE PYTHON
+                WITH (handler = 'days_to_interval')
+                AS $$
+                from datetime import timedelta
+                def days_to_interval(x):
+                    return timedelta(days=x)
+                $$
+                SELECT CAST(days_to_interval(x) AS varchar)
+                FROM (VALUES -106751991, -50, -30, -25, -24, 0, 24, 25, 30, 50, 99, 106751991) t(x)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            VARCHAR '-106751991 00:00:00.000000',
+                            VARCHAR '-50 00:00:00.000000',
+                            VARCHAR '-30 00:00:00.000000',
+                            VARCHAR '-25 00:00:00.000000',
+                            VARCHAR '-24 00:00:00.000000',
+                            VARCHAR '0 00:00:00.000000',
+                            VARCHAR '24 00:00:00.000000',
+                            VARCHAR '25 00:00:00.000000',
+                            VARCHAR '30 00:00:00.000000',
+                            VARCHAR '50 00:00:00.000000',
+                            VARCHAR '99 00:00:00.000000',
+                            VARCHAR '106751991 00:00:00.000000'
+                        """);
+
+        assertThat(pythonTimedelta("interval day to second", "timedelta(days=30)"))
+                .matches("VALUES INTERVAL '30 00:00:00' DAY TO SECOND");
+        assertThat(pythonTimedelta("array(interval day to second)", "[timedelta(days=30), timedelta(days=-30)]"))
+                .matches("VALUES ARRAY[INTERVAL '30 00:00:00' DAY TO SECOND, INTERVAL '-30 00:00:00' DAY TO SECOND]");
+        assertThat(pythonTimedelta("interval day to second", "timedelta(days=30, microseconds=499)"))
+                .matches("VALUES INTERVAL '30 00:00:00' DAY TO SECOND");
+        assertThat(pythonTimedelta("interval day to second", "timedelta(days=30, microseconds=500)"))
+                .matches("VALUES INTERVAL '30 00:00:00.001' DAY TO SECOND");
+        assertThat(pythonTimedelta("interval day to second", "timedelta(days=-30, microseconds=-500)"))
+                .matches("VALUES INTERVAL '-30 00:00:00' DAY TO SECOND");
+        assertThat(pythonTimedelta("interval day to second", "timedelta(days=-30, microseconds=-501)"))
+                .matches("VALUES INTERVAL '-30 00:00:00.001' DAY TO SECOND");
+        assertThat(pythonTimedelta("interval day(9) to second", "timedelta(days=106751991, hours=4, seconds=54, milliseconds=775)"))
+                .matches("VALUES INTERVAL '106751991 04:00:54.775' DAY(9) TO SECOND");
+        assertThat(pythonTimedelta("interval day(9) to second", "timedelta(days=-106751991, hours=-4, seconds=-54, milliseconds=-775)"))
+                .matches("VALUES INTERVAL '-106751991 04:00:54.775' DAY(9) TO SECOND");
+    }
+
+    @Test
+    public void testReturnIntervalDayToSecondOutOfRange()
+    {
+        for (String timedelta : new String[] {"timedelta(days=100)", "timedelta(days=-100)"}) {
+            assertThat(pythonTimedelta("interval day(2) to second", timedelta))
+                    .failure()
+                    .hasErrorCode(FUNCTION_IMPLEMENTATION_ERROR)
+                    .hasMessage("Function result cannot be converted to interval day(2) to second(6)");
+        }
+
+        for (String timedelta : new String[] {
+                "timedelta(days=106751991, hours=4, seconds=54, milliseconds=776)",
+                "timedelta(days=-106751991, hours=-4, seconds=-54, milliseconds=-776)",
+                "timedelta.max",
+                "timedelta.min",
+        }) {
+            assertThat(pythonTimedelta("interval day(9) to second", timedelta))
+                    .failure()
+                    .hasErrorCode(FUNCTION_IMPLEMENTATION_ERROR)
+                    .hasMessage("Python function returned an interval outside the supported range");
+        }
     }
 
     @Test
@@ -2205,6 +2458,39 @@ public class TestPythonFunctions
                 $$
                 SELECT python_identity(%s)
                 """.formatted(argumentType, returnType, argument));
+    }
+
+    private AssertProvider<QueryAssert> pythonDateToString(String argument)
+    {
+        return assertions.query(
+                """
+                WITH FUNCTION date_to_string(x date)
+                RETURNS varchar
+                LANGUAGE PYTHON
+                WITH (handler = 'date_to_string')
+                AS $$
+                def date_to_string(x):
+                    return x.isoformat()
+                $$
+                SELECT date_to_string(%s)
+                """.formatted(argument));
+    }
+
+    private AssertProvider<QueryAssert> pythonTimedelta(String returnType, String expression)
+    {
+        return assertions.query(
+                """
+                WITH FUNCTION python_timedelta()
+                RETURNS %s
+                LANGUAGE PYTHON
+                WITH (handler = 'python_timedelta')
+                AS $$
+                from datetime import timedelta
+                def python_timedelta():
+                    return %s
+                $$
+                SELECT python_timedelta()
+                """.formatted(returnType, expression));
     }
 
     private AssertProvider<QueryAssert> pythonDatetimeAsTimestampWithTimeZone(int precision, String datetimeArguments)
