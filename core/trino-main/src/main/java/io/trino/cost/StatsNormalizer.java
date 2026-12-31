@@ -25,9 +25,12 @@ import io.trino.spi.type.Type;
 import io.trino.sql.planner.Symbol;
 
 import java.util.Collection;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.Predicate;
+import java.util.RandomAccess;
+import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.lang.Double.NaN;
@@ -36,7 +39,8 @@ import static java.lang.Math.floor;
 import static java.lang.Math.pow;
 
 /**
- * Makes stats consistent
+ * Makes stats consistent. Estimates without symbol statistics are returned unchanged,
+ * preserving the identity of PlanNodeStatsEstimate.unknown().
  */
 public class StatsNormalizer
 {
@@ -52,34 +56,85 @@ public class StatsNormalizer
 
     private PlanNodeStatsEstimate normalize(PlanNodeStatsEstimate stats, Optional<Collection<Symbol>> outputSymbols)
     {
-        PlanNodeStatsEstimate.Builder normalized = PlanNodeStatsEstimate.buildFrom(stats);
+        Map<Symbol, SymbolStatsEstimate> symbolStatistics = stats.getSymbolStatistics();
+        if (symbolStatistics.isEmpty()) {
+            return stats;
+        }
 
-        Predicate<Symbol> symbolFilter = outputSymbols
-                .map(ImmutableSet::copyOf)
-                .map(set -> (Predicate<Symbol>) set::contains)
-                .orElse(_ -> true);
+        Set<Symbol> outputSymbolSet = null;
+        if (outputSymbols.isPresent()) {
+            Collection<Symbol> symbols = outputSymbols.get();
+            if (symbols instanceof Set<Symbol> set) {
+                outputSymbolSet = set;
+            }
+            else if (!(symbols instanceof List<Symbol> list && list instanceof RandomAccess && allKeysInOrder(symbolStatistics, list))) {
+                outputSymbolSet = ImmutableSet.copyOf(symbols);
+            }
+        }
 
-        for (Symbol symbol : stats.getSymbolsWithKnownStatistics()) {
-            if (!symbolFilter.test(symbol)) {
+        PlanNodeStatsEstimate.Builder normalized = null;
+        double outputRowCount = stats.getOutputRowCount();
+
+        for (Map.Entry<Symbol, SymbolStatsEstimate> entry : symbolStatistics.entrySet()) {
+            Symbol symbol = entry.getKey();
+            if (outputSymbolSet != null && !outputSymbolSet.contains(symbol)) {
+                if (normalized == null) {
+                    normalized = PlanNodeStatsEstimate.buildFrom(stats);
+                }
                 normalized.removeSymbolStatistics(symbol);
                 continue;
             }
 
-            SymbolStatsEstimate symbolStats = stats.getSymbolStatistics(symbol);
-            SymbolStatsEstimate normalizedSymbolStats = stats.isOutputRowCountUnknown()
-                    ? normalizeSymbolStatsWithoutRowCount(symbol, symbolStats)
-                    : normalizeSymbolStats(symbol, symbolStats, stats);
-
+            SymbolStatsEstimate symbolStats = entry.getValue();
+            SymbolStatsEstimate normalizedSymbolStats = normalizeSymbolStats(symbol, symbolStats, outputRowCount);
             if (normalizedSymbolStats.isUnknown()) {
+                if (normalized == null) {
+                    normalized = PlanNodeStatsEstimate.buildFrom(stats);
+                }
                 normalized.removeSymbolStatistics(symbol);
                 continue;
             }
-            if (!Objects.equals(normalizedSymbolStats, symbolStats)) {
+            if (normalizedSymbolStats != symbolStats && !Objects.equals(normalizedSymbolStats, symbolStats)) {
+                if (normalized == null) {
+                    normalized = PlanNodeStatsEstimate.buildFrom(stats);
+                }
                 normalized.addSymbolStatistics(symbol, normalizedSymbolStats);
             }
         }
 
-        return normalized.build();
+        return normalized == null ? stats : normalized.build();
+    }
+
+    // Equi-join statistics follow output order, possibly skipping outputs without statistics.
+    // If any key is missing or out of order, fall back to set membership checks.
+    private static boolean allKeysInOrder(Map<Symbol, SymbolStatsEstimate> symbolStatistics, List<Symbol> outputSymbols)
+    {
+        int outputSize = outputSymbols.size();
+        if (symbolStatistics.size() > outputSize) {
+            return false;
+        }
+        int index = 0;
+        for (Symbol symbol : symbolStatistics.keySet()) {
+            while (index < outputSize && !outputSymbols.get(index).equals(symbol)) {
+                index++;
+            }
+            if (index == outputSize) {
+                return false;
+            }
+            index++;
+        }
+        return true;
+    }
+
+    /**
+     * Makes a symbol's statistics consistent with the available row count and value range.
+     */
+    SymbolStatsEstimate normalizeSymbolStats(Symbol symbol, SymbolStatsEstimate symbolStats, double outputRowCount)
+    {
+        if (isNaN(outputRowCount)) {
+            return normalizeSymbolStatsWithoutRowCount(symbol, symbolStats);
+        }
+        return normalizeSymbolStatsWithRowCount(symbol, symbolStats, outputRowCount);
     }
 
     /**
@@ -103,6 +158,10 @@ public class StatsNormalizer
             return SymbolStatsEstimate.zero();
         }
 
+        if (Double.compare(distinctValuesCount, symbolStats.getDistinctValuesCount()) == 0) {
+            return symbolStats;
+        }
+
         return SymbolStatsEstimate.buildFrom(symbolStats)
                 .setDistinctValuesCount(distinctValuesCount)
                 .build();
@@ -111,9 +170,9 @@ public class StatsNormalizer
     /**
      * Calculates consistent stats for a symbol when row count is available.
      */
-    private SymbolStatsEstimate normalizeSymbolStats(Symbol symbol, SymbolStatsEstimate symbolStats, PlanNodeStatsEstimate stats)
+    private SymbolStatsEstimate normalizeSymbolStatsWithRowCount(Symbol symbol, SymbolStatsEstimate symbolStats, double outputRowCount)
     {
-        if (stats.getOutputRowCount() == 0) {
+        if (outputRowCount == 0) {
             return SymbolStatsEstimate.zero();
         }
 
@@ -121,7 +180,6 @@ public class StatsNormalizer
             return SymbolStatsEstimate.unknown();
         }
 
-        double outputRowCount = stats.getOutputRowCount();
         checkArgument(outputRowCount > 0, "outputRowCount must be greater than zero: %s", outputRowCount);
         double distinctValuesCount = symbolStats.getDistinctValuesCount();
         double nullsFraction = symbolStats.getNullsFraction();
@@ -149,6 +207,11 @@ public class StatsNormalizer
             return SymbolStatsEstimate.zero();
         }
 
+        if (Double.compare(distinctValuesCount, symbolStats.getDistinctValuesCount()) == 0
+                && Double.compare(nullsFraction, symbolStats.getNullsFraction()) == 0) {
+            return symbolStats;
+        }
+
         return SymbolStatsEstimate.buildFrom(symbolStats)
                 .setDistinctValuesCount(distinctValuesCount)
                 .setNullsFraction(nullsFraction)
@@ -157,16 +220,12 @@ public class StatsNormalizer
 
     private double maxDistinctValuesByLowHigh(SymbolStatsEstimate symbolStats, Type type)
     {
-        if (symbolStats.statisticRange().length() == 0.0) {
+        double length = symbolStats.getHighValue() - symbolStats.getLowValue();
+        if (length == 0.0) {
             return 1;
         }
 
-        if (!isDiscrete(type)) {
-            return NaN;
-        }
-
-        double length = symbolStats.getHighValue() - symbolStats.getLowValue();
-        if (isNaN(length)) {
+        if (!isDiscrete(type) || isNaN(length)) {
             return NaN;
         }
 
