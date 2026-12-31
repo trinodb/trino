@@ -17,14 +17,17 @@ import com.google.common.collect.Range;
 import io.trino.sql.planner.iterative.GroupReference;
 import io.trino.sql.planner.iterative.Lookup;
 import io.trino.sql.planner.plan.AggregationNode;
+import io.trino.sql.planner.plan.DistinctLimitNode;
 import io.trino.sql.planner.plan.EnforceSingleRowNode;
 import io.trino.sql.planner.plan.ExchangeNode;
+import io.trino.sql.planner.plan.ExplainAnalyzeNode;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.LimitNode;
 import io.trino.sql.planner.plan.OffsetNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanVisitor;
 import io.trino.sql.planner.plan.ProjectNode;
+import io.trino.sql.planner.plan.RowNumberNode;
 import io.trino.sql.planner.plan.TopNNode;
 import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.sql.planner.plan.WindowNode;
@@ -195,6 +198,54 @@ public final class QueryCardinalityUtil
             }
 
             return applyLimit(node.getSource(), node.getCount());
+        }
+
+        @Override
+        public Range<Long> visitDistinctLimit(DistinctLimitNode node, Void context)
+        {
+            Range<Long> sourceCardinalityRange = node.getSource().accept(this, null);
+            long lower = min(1L, min(node.getLimit(), sourceCardinalityRange.lowerEndpoint()));
+            if (node.isPartial()) {
+                if (node.getLimit() == 0) {
+                    return Range.singleton(0L);
+                }
+                if (sourceCardinalityRange.hasUpperBound()) {
+                    return Range.closed(lower, sourceCardinalityRange.upperEndpoint());
+                }
+                return Range.atLeast(lower);
+            }
+
+            long upper = node.getLimit();
+            if (sourceCardinalityRange.hasUpperBound()) {
+                upper = min(upper, sourceCardinalityRange.upperEndpoint());
+            }
+            return Range.closed(lower, upper);
+        }
+
+        @Override
+        public Range<Long> visitExplainAnalyze(ExplainAnalyzeNode node, Void context)
+        {
+            return Range.singleton(1L);
+        }
+
+        @Override
+        public Range<Long> visitRowNumber(RowNumberNode node, Void context)
+        {
+            if (node.getMaxRowCountPerPartition().isEmpty()) {
+                return node.getSource().accept(this, null);
+            }
+
+            int maxRowCountPerPartition = node.getMaxRowCountPerPartition().get();
+            if (node.getPartitionBy().isEmpty()) {
+                return applyLimit(node.getSource(), maxRowCountPerPartition);
+            }
+
+            Range<Long> sourceCardinalityRange = node.getSource().accept(this, null);
+            long lower = min(sourceCardinalityRange.lowerEndpoint(), maxRowCountPerPartition);
+            if (sourceCardinalityRange.hasUpperBound()) {
+                return Range.closed(lower, sourceCardinalityRange.upperEndpoint());
+            }
+            return Range.atLeast(lower);
         }
 
         @Override

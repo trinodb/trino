@@ -707,6 +707,17 @@ public class TestSubqueries
     }
 
     @Test
+    public void testEmptyScalarSubqueryWithDistinctLimitAndRowNumber()
+    {
+        assertThat(assertions.query(
+                "SELECT (SELECT x FROM (SELECT DISTINCT x FROM (VALUES 1, 1, 1) t(x) LIMIT 2) OFFSET 1)"))
+                .matches("VALUES CAST(null AS INTEGER)");
+        assertThat(assertions.query(
+                "SELECT (SELECT any_value(ROW(x)) FROM (VALUES 1, 1, 1) t(x) GROUP BY x OFFSET 2) IS NULL"))
+                .matches("VALUES true");
+    }
+
+    @Test
     public void testRemoveUnreferencedScalarSubqueryOrInput()
     {
         // scalar unreferenced input, empty subquery, nonempty correlation
