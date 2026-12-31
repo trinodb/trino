@@ -62,6 +62,8 @@ import io.trino.sql.planner.plan.TopNRankingNode;
 import io.trino.sql.planner.plan.UnionNode;
 import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.WindowNode;
+import io.trino.sql.planner.rewrite.PredicateSplitter;
+import io.trino.sql.planner.rewrite.PredicateSplitter.SplitPredicate;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -86,8 +88,6 @@ import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
 import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
 import static io.trino.SystemSessionProperties.isPredicatePushdownUseTableProperties;
-import static io.trino.spi.type.DoubleType.DOUBLE;
-import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.TypeUtils.typeHasNaN;
 import static io.trino.sql.DynamicFilters.createDynamicFilterExpression;
@@ -105,7 +105,6 @@ import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.ir.IrUtils.filterDeterministicConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
-import static io.trino.sql.planner.EqualityInference.extractDistinguishingSymbols;
 import static io.trino.sql.planner.EqualityInference.isInferenceCandidate;
 import static io.trino.sql.planner.ExpressionSymbolInliner.inlineSymbols;
 import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
@@ -186,6 +185,7 @@ public class PredicatePushDown
         private final boolean dynamicFiltering;
         private final Function<PlanNode, Expression> effectivePredicate;
         private final boolean allowUnsafePushdown;
+        private final PredicateSplitter splitter;
 
         private Rewriter(
                 SymbolAllocator symbolAllocator,
@@ -212,6 +212,7 @@ public class PredicatePushDown
                     .memoizing(session, symbolAllocator);
             optimizer = plannerContext.getExpressionOptimizer();
             this.allowUnsafePushdown = SystemSessionProperties.isUnsafePushdownAllowed(session);
+            this.splitter = new PredicateSplitter(plannerContext, session);
         }
 
         @Override
@@ -1248,35 +1249,10 @@ public class PredicatePushDown
 
         private PlanNode visitNonFilteringSemiJoin(SemiJoinNode node, RewriteContext<Expression> context)
         {
-            Expression inheritedPredicate = context.get();
-            List<Expression> sourceConjuncts = new ArrayList<>();
-            List<Expression> postJoinConjuncts = new ArrayList<>();
-
-            // TODO: see if there are predicates that can be inferred from the semi join output
-
             PlanNode rewrittenFilteringSource = context.defaultRewrite(node.getFilteringSource(), TRUE);
 
-            // Push inheritedPredicates down to the source if they don't involve the semi join output
-            Set<Symbol> sourceScope = ImmutableSet.copyOf(node.getSource().getOutputSymbols());
-            EqualityInference inheritedInference = new EqualityInference(plannerContext, getCharVarcharCoercion(session), inheritedPredicate);
-            EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), inheritedPredicate).forEach(conjunct -> {
-                Expression rewrittenConjunct = inheritedInference.rewrite(conjunct, sourceScope);
-                // Since each source row is reflected exactly once in the output, ok to push non-deterministic predicates down
-                if (rewrittenConjunct != null) {
-                    sourceConjuncts.add(rewrittenConjunct);
-                }
-                else {
-                    postJoinConjuncts.add(conjunct);
-                }
-            });
-
-            // Add the inherited equality predicates back in
-            EqualityInference.EqualityPartition equalityPartition = inheritedInference.generateEqualitiesPartitionedBy(sourceScope);
-            sourceConjuncts.addAll(equalityPartition.scopeEqualities());
-            postJoinConjuncts.addAll(equalityPartition.scopeComplementEqualities());
-            postJoinConjuncts.addAll(equalityPartition.scopeStraddlingEqualities());
-
-            PlanNode rewrittenSource = context.rewrite(node.getSource(), combineConjuncts(sourceConjuncts));
+            SplitPredicate split = splitter.splitMarkingSemiJoin(context.get(), ImmutableSet.copyOf(node.getSource().getOutputSymbols()));
+            PlanNode rewrittenSource = context.rewrite(node.getSource(), split.below());
 
             PlanNode output = node;
             if (rewrittenSource != node.getSource() || rewrittenFilteringSource != node.getFilteringSource()) {
@@ -1290,8 +1266,8 @@ public class PredicatePushDown
                         node.getDistributionType(),
                         Optional.empty());
             }
-            if (!postJoinConjuncts.isEmpty()) {
-                output = new FilterNode(idAllocator.getNextId(), output, combineConjuncts(postJoinConjuncts));
+            if (!split.above().equals(TRUE)) {
+                output = new FilterNode(idAllocator.getNextId(), output, split.above());
             }
             return output;
         }
@@ -1406,62 +1382,8 @@ public class PredicatePushDown
                 return visitPlan(node, context);
             }
 
-            Expression inheritedPredicate = context.get();
-
-            EqualityInference equalityInference = new EqualityInference(plannerContext, getCharVarcharCoercion(session), inheritedPredicate);
-
-            List<Expression> pushdownConjuncts = new ArrayList<>();
-            List<Expression> postAggregationConjuncts = new ArrayList<>();
-
-            // Strip out non-deterministic conjuncts
-            extractConjuncts(inheritedPredicate).stream()
-                    .filter(expression -> !isDeterministic(expression))
-                    .forEach(postAggregationConjuncts::add);
-            inheritedPredicate = filterDeterministicConjuncts(inheritedPredicate);
-
-            Set<Symbol> groupingKeys = ImmutableSet.copyOf(node.getGroupingKeys());
-
-            // 0.0 and -0.0 share a group, so a conjunct that tells them apart, as 1 / k does,
-            // must see the key of the group rather than the key of each input row.
-            // Other types whose equal values differ are left as they were.
-            Predicate<Expression> isPushable = conjunct -> extractDistinguishingSymbols(conjunct).stream()
-                    .filter(groupingKeys::contains)
-                    .noneMatch(symbol -> symbol.type().equals(DOUBLE) || symbol.type().equals(REAL));
-
-            // Add the equality predicates back in
-            EqualityInference.EqualityPartition equalityPartition = equalityInference.generateEqualitiesPartitionedBy(groupingKeys);
-            for (Expression equality : equalityPartition.scopeEqualities()) {
-                if (isPushable.test(equality)) {
-                    pushdownConjuncts.add(equality);
-                }
-                else {
-                    postAggregationConjuncts.add(equality);
-                }
-            }
-            postAggregationConjuncts.addAll(equalityPartition.scopeComplementEqualities());
-            postAggregationConjuncts.addAll(equalityPartition.scopeStraddlingEqualities());
-
-            // Sort non-equality predicates by those that can be pushed down and those that cannot
-            EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), inheritedPredicate).forEach(conjunct -> {
-                if (node.getGroupIdSymbol().isPresent() && extractUnique(conjunct).contains(node.getGroupIdSymbol().get())) {
-                    // aggregation operator synthesizes outputs for group ids corresponding to the global grouping set (i.e., ()), so we
-                    // need to preserve any predicates that evaluate the group id to run after the aggregation
-                    // TODO: we should be able to infer if conditions on grouping() correspond to global grouping sets to determine whether
-                    // we need to do this for each specific case
-                    postAggregationConjuncts.add(conjunct);
-                }
-                else {
-                    Expression rewrittenConjunct = equalityInference.rewrite(conjunct, groupingKeys);
-                    if (rewrittenConjunct != null && isPushable.test(rewrittenConjunct)) {
-                        pushdownConjuncts.add(rewrittenConjunct);
-                    }
-                    else {
-                        postAggregationConjuncts.add(conjunct);
-                    }
-                }
-            });
-
-            PlanNode rewrittenSource = context.rewrite(node.getSource(), combineConjuncts(pushdownConjuncts));
+            SplitPredicate split = splitter.splitAtAggregation(node, context.get());
+            PlanNode rewrittenSource = context.rewrite(node.getSource(), split.below());
 
             PlanNode output = node;
             if (rewrittenSource != node.getSource()) {
@@ -1470,8 +1392,8 @@ public class PredicatePushDown
                         .setPreGroupedSymbols(ImmutableList.of())
                         .build();
             }
-            if (!postAggregationConjuncts.isEmpty()) {
-                output = new FilterNode(idAllocator.getNextId(), output, combineConjuncts(postAggregationConjuncts));
+            if (!split.above().equals(TRUE)) {
+                output = new FilterNode(idAllocator.getNextId(), output, split.above());
             }
             return output;
         }
@@ -1479,50 +1401,20 @@ public class PredicatePushDown
         @Override
         public PlanNode visitUnnest(UnnestNode node, RewriteContext<Expression> context)
         {
-            Expression inheritedPredicate = context.get();
             if (node.getJoinType() == RIGHT || node.getJoinType() == FULL) {
-                return new FilterNode(idAllocator.getNextId(), node, inheritedPredicate);
+                return new FilterNode(idAllocator.getNextId(), node, context.get());
             }
 
             // TODO for LEFT or INNER join type, push down UnnestNode's filter on replicate symbols
-            EqualityInference equalityInference = new EqualityInference(plannerContext, getCharVarcharCoercion(session), inheritedPredicate);
-
-            List<Expression> pushdownConjuncts = new ArrayList<>();
-            List<Expression> postUnnestConjuncts = new ArrayList<>();
-
-            // Strip out non-deterministic conjuncts
-            extractConjuncts(inheritedPredicate).stream()
-                    .filter(expression -> !isDeterministic(expression))
-                    .forEach(postUnnestConjuncts::add);
-            inheritedPredicate = filterDeterministicConjuncts(inheritedPredicate);
-
-            Set<Symbol> replicatedSymbols = ImmutableSet.copyOf(node.getReplicateSymbols());
-
-            // Add the equality predicates back in
-            EqualityInference.EqualityPartition equalityPartition = equalityInference.generateEqualitiesPartitionedBy(replicatedSymbols);
-            pushdownConjuncts.addAll(equalityPartition.scopeEqualities());
-            postUnnestConjuncts.addAll(equalityPartition.scopeComplementEqualities());
-            postUnnestConjuncts.addAll(equalityPartition.scopeStraddlingEqualities());
-
-            // Sort non-equality predicates by those that can be pushed down and those that cannot
-            EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), inheritedPredicate).forEach(conjunct -> {
-                Expression rewrittenConjunct = equalityInference.rewrite(conjunct, replicatedSymbols);
-                if (rewrittenConjunct != null) {
-                    pushdownConjuncts.add(rewrittenConjunct);
-                }
-                else {
-                    postUnnestConjuncts.add(conjunct);
-                }
-            });
-
-            PlanNode rewrittenSource = context.rewrite(node.getSource(), combineConjuncts(pushdownConjuncts));
+            SplitPredicate split = splitter.splitByScope(context.get(), ImmutableSet.copyOf(node.getReplicateSymbols()));
+            PlanNode rewrittenSource = context.rewrite(node.getSource(), split.below());
 
             PlanNode output = node;
             if (rewrittenSource != node.getSource()) {
                 output = new UnnestNode(node.getId(), rewrittenSource, node.getReplicateSymbols(), node.getMappings(), node.getOrdinalitySymbol(), node.getJoinType());
             }
-            if (!postUnnestConjuncts.isEmpty()) {
-                output = new FilterNode(idAllocator.getNextId(), output, combineConjuncts(postUnnestConjuncts));
+            if (!split.above().equals(TRUE)) {
+                output = new FilterNode(idAllocator.getNextId(), output, split.above());
             }
             return output;
         }
