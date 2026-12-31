@@ -707,6 +707,50 @@ class TestVariantOperators
     }
 
     @Test
+    void testCastDateAtTimestampBound()
+    {
+        for (int precision : List.of(0, 3, 6, 7, 9, 12)) {
+            String type = "TIMESTAMP(%s)".formatted(precision);
+
+            for (String date : List.of("DATE '294247-01-10'", "DATE '-290308-12-22'")) {
+                String expected = "CAST(%s AS %s)".formatted(date, type);
+                assertThat(assertions.expression("CAST(CAST(%s AS VARIANT) AS %s)".formatted(date, type)))
+                        .matches(expected);
+                assertThat(assertions.expression("CAST(CAST(a AS VARIANT) AS %s)".formatted(type))
+                        .binding("a", date))
+                        .matches(expected);
+            }
+
+            assertCastDateToTimestampOutOfRange("DATE '294247-01-11'", 106751992, type);
+            assertCastDateToTimestampOutOfRange("DATE '-290308-12-21'", -106751992, type);
+        }
+    }
+
+    private void assertCastDateToTimestampOutOfRange(String date, long epochDay, String type)
+    {
+        String message = "Date cannot be represented as timestamp: " + epochDay;
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(a AS %s)".formatted(type))
+                .binding("a", date)::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage(message);
+
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(CAST(%s AS VARIANT) AS %s)".formatted(date, type))::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage(message);
+
+        for (String expression : List.of(
+                "CAST(CAST(a AS VARIANT) AS %s)",
+                "CAST(CAST(ARRAY[a] AS VARIANT) AS ARRAY(%s))",
+                "CAST(CAST(MAP(ARRAY['k'], ARRAY[a]) AS VARIANT) AS MAP(VARCHAR, %s))",
+                "CAST(CAST(CAST(ROW(a) AS ROW(x DATE)) AS VARIANT) AS ROW(x %s))")) {
+            assertTrinoExceptionThrownBy(assertions.expression(expression.formatted(type))
+                    .binding("a", date)::evaluate)
+                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                    .hasMessage(message);
+        }
+    }
+
+    @Test
     void testCastWithTimestampNanosBoundariesAndFallback()
     {
         // In-range values
