@@ -29,6 +29,7 @@ import io.trino.security.AccessControl;
 import io.trino.server.protocol.PreparedStatementEncoder;
 import io.trino.server.protocol.spooling.QueryDataEncoder;
 import io.trino.spi.security.AccessDeniedException;
+import io.trino.spi.security.ExtraCredentialsProvider;
 import io.trino.spi.security.GroupProvider;
 import io.trino.spi.security.Identity;
 import io.trino.spi.security.SelectedRole;
@@ -70,6 +71,7 @@ public class HttpRequestSessionContextFactory
     private final PreparedStatementEncoder preparedStatementEncoder;
     private final Metadata metadata;
     private final GroupProvider groupProvider;
+    private final ExtraCredentialsProvider extraCredentialsProvider;
     private final AccessControl accessControl;
     private final Optional<String> alternateHeaderName;
     private final QueryDataEncoder.EncoderSelector encoderSelector;
@@ -79,6 +81,7 @@ public class HttpRequestSessionContextFactory
             PreparedStatementEncoder preparedStatementEncoder,
             Metadata metadata,
             GroupProvider groupProvider,
+            ExtraCredentialsProvider extraCredentialsProvider,
             AccessControl accessControl,
             ProtocolConfig protocolConfig,
             QueryDataEncoder.EncoderSelector encoderSelector)
@@ -87,6 +90,7 @@ public class HttpRequestSessionContextFactory
         this.preparedStatementEncoder = requireNonNull(preparedStatementEncoder, "preparedStatementEncoder is null");
         this.metadata = requireNonNull(metadata, "metadata is null");
         this.groupProvider = requireNonNull(groupProvider, "groupProvider is null");
+        this.extraCredentialsProvider = requireNonNull(extraCredentialsProvider, "extraCredentialsProvider is null");
         this.accessControl = requireNonNull(accessControl, "accessControl is null");
         this.encoderSelector = requireNonNull(encoderSelector, "encoderSelector is null");
     }
@@ -226,6 +230,11 @@ public class HttpRequestSessionContextFactory
             accessControl.checkCanSetUser(originalIdentity.getPrincipal(), identity.getUser());
             accessControl.checkCanImpersonateUser(originalIdentity, identity.getUser());
         }
+
+        // Resolved only once the user is authorized, so a denied user name never reaches the provider
+        identity = Identity.from(identity)
+                .withAdditionalExtraCredentials(extraCredentialsProvider.getExtraCredentials(identity.getUser()))
+                .build();
 
         return addEnabledRoles(identity, parseSystemRoleHeaders(protocolHeaders, headers), metadata);
     }
