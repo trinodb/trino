@@ -604,15 +604,15 @@ public class TestUnwrapCastInComparison
                 inLists.add(asList(first, second));
             }
         }
-        validateInBatch(fromType, fromValue, toType, inLists);
+        validateInBatch(assertions.getDefaultSession(), fromType, fromValue, toType, inLists);
     }
 
     private void validateIn(String fromType, Object fromValue, String toType, List<?> toValues)
     {
-        validateInBatch(fromType, fromValue, toType, List.of(toValues));
+        validateInBatch(assertions.getDefaultSession(), fromType, fromValue, toType, List.of(toValues));
     }
 
-    private void validateInBatch(String fromType, Object fromValue, String toType, List<List<?>> toValueLists)
+    private void validateInBatch(Session session, String fromType, Object fromValue, String toType, List<List<?>> toValueLists)
     {
         // A list whose items cover a continuous range is collapsed into a BETWEEN before the cast in an IN is
         // unwrapped, so the pools above are kept sparse.
@@ -637,7 +637,7 @@ public class TestUnwrapCastInComparison
                 fromValue,
                 fromType);
 
-        List<Object> fields = assertions.execute(assertions.getDefaultSession(), query)
+        List<Object> fields = assertions.execute(session, query)
                 .getMaterializedRows()
                 .get(0)
                 .getFields();
@@ -694,6 +694,57 @@ public class TestUnwrapCastInComparison
             validateIn("timestamp(3)", fromLiteral, "date", IntStream.rangeClosed(1, 11)
                     .mapToObj(day -> format("DATE '1981-06-%02d'", 2 * day - 1))
                     .collect(toImmutableList()));
+        }
+    }
+
+    @Test
+    public void testUnwrapTimestampToDateNearTimestampRangeLimitsWithoutPreimages()
+    {
+        Session session = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(FUNCTION_PREIMAGES_ENABLED, "false")
+                .build();
+        List<String> dates = List.of("DATE '-300000-01-01'", "DATE '-290308-12-21'", "DATE '294247-01-10'", "DATE '300000-01-01'");
+        List<List<?>> ranges = new ArrayList<>();
+        List<List<?>> inLists = new ArrayList<>();
+        for (String date : dates) {
+            ranges.add(List.of(date, "DATE '2020-05-10'"));
+            ranges.add(List.of("DATE '2020-05-10'", date));
+            inLists.add(List.of("DATE '2020-05-10'", date));
+        }
+
+        for (int precision : List.of(0, 6, 9)) {
+            String fromType = "timestamp(%s)".formatted(precision);
+            for (String from : List.of(
+                    "NULL",
+                    "TIMESTAMP '-290308-12-21 19:59:06'",
+                    "TIMESTAMP '2020-05-10 12:34:56'",
+                    "TIMESTAMP '294247-01-09 23:59:59'",
+                    "TIMESTAMP '294247-01-10 04:00:54'")) {
+                validateComparisons(session, fromType, from, "date", dates);
+                validateBetweenBatch(session, fromType, from, "date", ranges);
+                validateInBatch(session, fromType, from, "date", inLists);
+            }
+
+            assertThat(assertions.query(session, "SELECT a FROM (VALUES CAST(TIMESTAMP '2020-05-10 12:34:56' AS %s), NULL) t(a) WHERE CAST(a AS date) < DATE '300000-01-01'".formatted(fromType)))
+                    .matches("VALUES CAST(TIMESTAMP '2020-05-10 12:34:56' AS %s)".formatted(fromType));
+        }
+    }
+
+    @Test
+    public void testLiteralNotRoundTrippingNearRangeLimitsWithoutPreimages()
+    {
+        Session session = Session.builder(assertions.getDefaultSession())
+                .setTimeZoneKey(TimeZoneKey.UTC_KEY)
+                .setSystemProperty(FUNCTION_PREIMAGES_ENABLED, "false")
+                .build();
+
+        for (String from : List.of("NULL", "DATE '2020-05-10'")) {
+            validateComparisons(session, "date", from, "timestamp(6)", List.of("TIMESTAMP '-290308-12-21 19:59:06'"));
+            validateComparisons(session, "date", from, "timestamp(9)", List.of("TIMESTAMP '-290308-12-21 19:59:06'"));
+            validateComparisons(session, "date", from, "timestamp(3) with time zone", List.of("TIMESTAMP '-69387-04-22 04:00:00 UTC'"));
+        }
+        for (String from : List.of("NULL", "TIMESTAMP '2020-05-10 12:34:56'")) {
+            validateComparisons(session, "timestamp(3)", from, "timestamp(6) with time zone", List.of("TIMESTAMP '73326-09-11 20:14:45.247900 UTC'"));
         }
     }
 

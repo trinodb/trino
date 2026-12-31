@@ -558,7 +558,14 @@ public class UnwrapCastInComparison
             }
 
             if (targetType.isOrderable()) {
-                Object roundtripLiteral = coerce(literalInSourceType, sourceToTarget);
+                Object roundtripLiteral;
+                try {
+                    roundtripLiteral = coerce(literalInSourceType, sourceToTarget);
+                }
+                catch (TrinoException _) {
+                    // The literal rounded to a source value outside the target type range
+                    return Optional.empty();
+                }
 
                 int literalVsRoundtripped = compare(targetType, rightValue, roundtripLiteral);
 
@@ -696,8 +703,16 @@ public class UnwrapCastInComparison
                 throw new TrinoException(GENERIC_INTERNAL_ERROR, e);
             }
 
-            Expression dateTimestamp = new Constant(sourceType, coerce(date, targetToSource));
-            Expression nextDateTimestamp = new Constant(sourceType, coerce(date + 1, targetToSource));
+            Expression dateTimestamp;
+            Expression nextDateTimestamp;
+            try {
+                dateTimestamp = new Constant(sourceType, coerce(date, targetToSource));
+                nextDateTimestamp = new Constant(sourceType, coerce(date + 1, targetToSource));
+            }
+            catch (TrinoException _) {
+                // The date or the next one is outside the timestamp range
+                return Optional.empty();
+            }
 
             return switch (operator) {
                 case EQUAL -> Optional.of(bindSourceIfNecessary(timestampExpression, operand ->
