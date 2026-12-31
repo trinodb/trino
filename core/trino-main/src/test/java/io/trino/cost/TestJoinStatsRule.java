@@ -49,6 +49,7 @@ import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static io.trino.sql.planner.plan.JoinType.RIGHT;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.lang.Double.NaN;
+import static java.lang.Double.POSITIVE_INFINITY;
 
 public class TestJoinStatsRule
         extends BaseStatsCalculatorTest
@@ -101,7 +102,6 @@ public class TestJoinStatsRule
     private static final JoinStatsRule JOIN_STATS_RULE = new JoinStatsRule(
             new FilterStatsCalculator(PLANNER_CONTEXT, new ScalarStatsCalculator(PLANNER_CONTEXT), NORMALIZER),
             NORMALIZER,
-            PLANNER_CONTEXT.getMetadata(),
             1.0);
 
     @Test
@@ -407,6 +407,47 @@ public class TestJoinStatsRule
         Assertions.assertThat(joinStats(join -> join.withDistributionType(REPLICATED))).isEqualTo(expected);
         Assertions.assertThat(joinStats(join -> join.flipChildren().withDistributionType(PARTITIONED))).isEqualTo(expected);
         Assertions.assertThat(joinStats(join -> join.flipChildren().withDistributionType(REPLICATED))).isEqualTo(expected);
+    }
+
+    @Test
+    public void testSelfEqualityUsesRightInputStatistics()
+    {
+        tester().assertStatsFor(builder -> {
+                    Symbol shared = builder.symbol("shared", DOUBLE);
+                    return builder.join(
+                            INNER,
+                            builder.values(shared),
+                            builder.values(shared),
+                            ImmutableList.of(new EquiJoinClause(shared, shared)),
+                            ImmutableList.of(shared),
+                            ImmutableList.of(),
+                            Optional.empty());
+                })
+                .withSourceStats(0, planNodeStats(100, symbolStatistics("shared", 0, 10, 0.2, 5)))
+                .withSourceStats(1, planNodeStats(200, symbolStatistics("shared", 1, 5, 0.3, 4)))
+                .check(JOIN_STATS_RULE, stats -> stats.equalTo(planNodeStats(14_000, symbolStatistics("shared", 1, 5, 0, 4))));
+    }
+
+    @Test
+    public void testSingleValueOutsideJoinRange()
+    {
+        assertJoinStats(
+                INNER,
+                planNodeStats(100, symbolStatistics(LEFT_JOIN_COLUMN, 0, 10, 0, 10)),
+                planNodeStats(10, symbolStatistics(RIGHT_JOIN_COLUMN, 50, 50, 0, 1)),
+                planNodeStats(
+                        0,
+                        new SymbolStatistics(LEFT_JOIN_COLUMN, SymbolStatsEstimate.zero()),
+                        new SymbolStatistics(RIGHT_JOIN_COLUMN, SymbolStatsEstimate.zero())));
+    }
+
+    @Test
+    public void testInfiniteJoinRowCount()
+    {
+        PlanNodeStatsEstimate infiniteLeft = planNodeStats(POSITIVE_INFINITY, LEFT_JOIN_COLUMN_STATS);
+        for (double rightRowCount : new double[] {100, 0, POSITIVE_INFINITY}) {
+            assertJoinStats(INNER, infiniteLeft, planNodeStats(rightRowCount, RIGHT_JOIN_COLUMN_STATS), PlanNodeStatsEstimate.unknown());
+        }
     }
 
     /**

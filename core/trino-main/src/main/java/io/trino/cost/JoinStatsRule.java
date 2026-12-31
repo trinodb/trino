@@ -14,32 +14,35 @@
 package io.trino.cost;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import io.trino.Session;
 import io.trino.cost.StatsCalculator.Context;
 import io.trino.matching.Pattern;
-import io.trino.metadata.Metadata;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.JoinNode.EquiJoinClause;
 import io.trino.util.MoreMath;
 
-import java.util.Collection;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
-import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Sets.difference;
-import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.getJoinMultiClauseIndependenceFactor;
+import static io.trino.cost.ComparisonStatsCalculator.estimateSymbolEqualityRowCount;
+import static io.trino.cost.ComparisonStatsCalculator.symbolEquality;
 import static io.trino.cost.FilterStatsCalculator.UNKNOWN_FILTER_COEFFICIENT;
-import static io.trino.cost.PlanNodeStatsEstimateMath.estimateCorrelatedConjunctionRowCount;
+import static io.trino.cost.PlanNodeStatsEstimateMath.combineCorrelatedConjunctionRowCounts;
 import static io.trino.cost.SymbolStatsEstimate.buildFrom;
-import static io.trino.sql.ir.ComparisonOperator.EQUAL;
-import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
+import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.Patterns.join;
 import static io.trino.util.MoreMath.firstNonNaN;
 import static java.lang.Double.NaN;
@@ -56,21 +59,19 @@ public class JoinStatsRule
 
     private final FilterStatsCalculator filterStatsCalculator;
     private final StatsNormalizer normalizer;
-    private final Metadata metadata;
     private final double unmatchedJoinComplementNdvsCoefficient;
 
-    public JoinStatsRule(FilterStatsCalculator filterStatsCalculator, StatsNormalizer normalizer, Metadata metadata)
+    public JoinStatsRule(FilterStatsCalculator filterStatsCalculator, StatsNormalizer normalizer)
     {
-        this(filterStatsCalculator, normalizer, metadata, DEFAULT_UNMATCHED_JOIN_COMPLEMENT_NDVS_COEFFICIENT);
+        this(filterStatsCalculator, normalizer, DEFAULT_UNMATCHED_JOIN_COMPLEMENT_NDVS_COEFFICIENT);
     }
 
     @VisibleForTesting
-    JoinStatsRule(FilterStatsCalculator filterStatsCalculator, StatsNormalizer normalizer, Metadata metadata, double unmatchedJoinComplementNdvsCoefficient)
+    JoinStatsRule(FilterStatsCalculator filterStatsCalculator, StatsNormalizer normalizer, double unmatchedJoinComplementNdvsCoefficient)
     {
         super(normalizer);
         this.filterStatsCalculator = requireNonNull(filterStatsCalculator, "filterStatsCalculator is null");
         this.normalizer = normalizer;
-        this.metadata = requireNonNull(metadata, "metadata is null");
         this.unmatchedJoinComplementNdvsCoefficient = unmatchedJoinComplementNdvsCoefficient;
     }
 
@@ -85,14 +86,109 @@ public class JoinStatsRule
     {
         PlanNodeStatsEstimate leftStats = context.statsProvider().getStats(node.getLeft());
         PlanNodeStatsEstimate rightStats = context.statsProvider().getStats(node.getRight());
-        PlanNodeStatsEstimate crossJoinStats = crossJoinStats(node, leftStats, rightStats);
-
+        PlanNodeStatsEstimate innerJoinStats = computeInnerJoinStats(node, leftStats, rightStats, context.session());
         return switch (node.getType()) {
-            case INNER -> Optional.of(computeInnerJoinStats(node, crossJoinStats, context.session()));
-            case LEFT -> Optional.of(computeLeftJoinStats(node, leftStats, rightStats, crossJoinStats, context.session()));
-            case RIGHT -> Optional.of(computeRightJoinStats(node, leftStats, rightStats, crossJoinStats, context.session()));
-            case FULL -> Optional.of(computeFullJoinStats(node, leftStats, rightStats, crossJoinStats, context.session()));
+            case INNER -> Optional.of(innerJoinStats);
+            case LEFT -> Optional.of(computeLeftJoinStats(node, leftStats, rightStats, innerJoinStats));
+            case RIGHT -> Optional.of(computeRightJoinStats(node, leftStats, rightStats, innerJoinStats));
+            case FULL -> Optional.of(computeFullJoinStats(node, leftStats, rightStats, innerJoinStats));
         };
+    }
+
+    private PlanNodeStatsEstimate computeEquiJoinStats(
+            JoinNode node,
+            PlanNodeStatsEstimate leftStats,
+            PlanNodeStatsEstimate rightStats,
+            Session session)
+    {
+        // Filters and outer join complements can use symbols pruned from the join output.
+        boolean outputOnly = node.getType() == INNER && node.getFilter().isEmpty();
+        List<Symbol> rightInputs = node.getRight().getOutputSymbols();
+        Iterable<Symbol> symbols = outputOnly ? node.getOutputSymbols() : Iterables.concat(node.getLeft().getOutputSymbols(), rightInputs);
+        double crossJoinRowCount = leftStats.getOutputRowCount() * rightStats.getOutputRowCount();
+        if (isNaN(crossJoinRowCount)) {
+            return PlanNodeStatsEstimate.unknown();
+        }
+        if (crossJoinRowCount == 0) {
+            ImmutableMap.Builder<Symbol, SymbolStatsEstimate> result = ImmutableMap.builder();
+            for (Symbol symbol : symbols) {
+                result.put(symbol, SymbolStatsEstimate.zero());
+            }
+            return new PlanNodeStatsEstimate(0, result.buildKeepingLast());
+        }
+
+        List<EquiJoinClause> clauses = node.getCriteria();
+        // The right input wins for symbols present on both sides, even when its statistics are unknown.
+        Set<Symbol> rightSymbols = ImmutableSet.copyOf(rightInputs);
+        Map<Symbol, SymbolStatsEstimate> clauseStats = HashMap.newHashMap(clauses.size() * 2);
+        double[] rowCounts = new double[clauses.size()];
+        int knownCount = 0;
+        for (EquiJoinClause clause : clauses) {
+            Symbol left = clause.getLeft();
+            Symbol right = clause.getRight();
+            PlanNodeStatsEstimate leftSource = rightSymbols.contains(left) ? rightStats : leftStats;
+            SymbolStatsEstimate leftCross = normalizer.normalizeSymbolStats(left, leftSource.getSymbolStatistics(left), crossJoinRowCount);
+            SymbolStatsEstimate rightCross = normalizer.normalizeSymbolStats(right, rightStats.getSymbolStatistics(right), crossJoinRowCount);
+            double rowCount = estimateSymbolEqualityRowCount(crossJoinRowCount, symbolEquality(left, right, rightCross), leftCross, rightCross);
+            if (!isNaN(rowCount)) {
+                rowCounts[knownCount++] = rowCount;
+            }
+            addIntersectedJoinClauseStats(clause, leftCross, rightCross, clauseStats);
+        }
+
+        double outputRowCount = combineCorrelatedConjunctionRowCounts(crossJoinRowCount, rowCounts, knownCount, getJoinMultiClauseIndependenceFactor(session));
+        if (isNaN(outputRowCount)) {
+            return PlanNodeStatsEstimate.unknown();
+        }
+
+        ImmutableMap.Builder<Symbol, SymbolStatsEstimate> result = ImmutableMap.builderWithExpectedSize(node.getOutputSymbols().size());
+        for (Symbol symbol : symbols) {
+            SymbolStatsEstimate stats = clauseStats.get(symbol);
+            if (stats == null) {
+                PlanNodeStatsEstimate source = rightSymbols.contains(symbol) ? rightStats : leftStats;
+                stats = normalizer.normalizeSymbolStats(symbol, source.getSymbolStatistics(symbol), crossJoinRowCount);
+                if (stats.isUnknown()) {
+                    continue;
+                }
+            }
+            stats = normalizer.normalizeSymbolStats(symbol, stats, outputRowCount);
+            if (!stats.isUnknown()) {
+                result.put(symbol, stats);
+            }
+        }
+        return new PlanNodeStatsEstimate(outputRowCount, result.buildKeepingLast());
+    }
+
+    private static void addIntersectedJoinClauseStats(
+            EquiJoinClause clause,
+            SymbolStatsEstimate leftStats,
+            SymbolStatsEstimate rightStats,
+            Map<Symbol, SymbolStatsEstimate> output)
+    {
+        StatisticRange leftRange = StatisticRange.from(leftStats);
+        StatisticRange rightRange = StatisticRange.from(rightStats);
+
+        StatisticRange intersect = leftRange.intersect(rightRange);
+        double leftFilterValue = firstNonNaN(leftRange.overlapPercentWith(intersect), 1);
+        double rightFilterValue = firstNonNaN(rightRange.overlapPercentWith(intersect), 1);
+        double leftNdvInRange = leftFilterValue * leftRange.getDistinctValuesCount();
+        double rightNdvInRange = rightFilterValue * rightRange.getDistinctValuesCount();
+        double retainedNdv = MoreMath.min(leftNdvInRange, rightNdvInRange);
+
+        SymbolStatsEstimate newLeftStats = buildFrom(leftStats)
+                .setNullsFraction(0)
+                .setStatisticsRange(intersect)
+                .setDistinctValuesCount(retainedNdv)
+                .build();
+
+        SymbolStatsEstimate newRightStats = buildFrom(rightStats)
+                .setNullsFraction(0)
+                .setStatisticsRange(intersect)
+                .setDistinctValuesCount(retainedNdv)
+                .build();
+
+        output.put(clause.getLeft(), newLeftStats);
+        output.put(clause.getRight(), newRightStats);
     }
 
     @SuppressWarnings("ArgumentSelectionDefectChecker")
@@ -100,13 +196,12 @@ public class JoinStatsRule
             JoinNode node,
             PlanNodeStatsEstimate leftStats,
             PlanNodeStatsEstimate rightStats,
-            PlanNodeStatsEstimate crossJoinStats,
-            Session session)
+            PlanNodeStatsEstimate innerJoinStats)
     {
         PlanNodeStatsEstimate rightJoinComplementStats = calculateJoinComplementStats(node.getFilter(), flippedCriteria(node), rightStats, leftStats);
         return addJoinComplementStats(
                 rightStats,
-                computeLeftJoinStats(node, leftStats, rightStats, crossJoinStats, session),
+                computeLeftJoinStats(node, leftStats, rightStats, innerJoinStats),
                 rightJoinComplementStats);
     }
 
@@ -114,10 +209,8 @@ public class JoinStatsRule
             JoinNode node,
             PlanNodeStatsEstimate leftStats,
             PlanNodeStatsEstimate rightStats,
-            PlanNodeStatsEstimate crossJoinStats,
-            Session session)
+            PlanNodeStatsEstimate innerJoinStats)
     {
-        PlanNodeStatsEstimate innerJoinStats = computeInnerJoinStats(node, crossJoinStats, session);
         PlanNodeStatsEstimate leftJoinComplementStats = calculateJoinComplementStats(node.getFilter(), node.getCriteria(), leftStats, rightStats);
         return addJoinComplementStats(
                 leftStats,
@@ -130,10 +223,8 @@ public class JoinStatsRule
             JoinNode node,
             PlanNodeStatsEstimate leftStats,
             PlanNodeStatsEstimate rightStats,
-            PlanNodeStatsEstimate crossJoinStats,
-            Session session)
+            PlanNodeStatsEstimate innerJoinStats)
     {
-        PlanNodeStatsEstimate innerJoinStats = computeInnerJoinStats(node, crossJoinStats, session);
         PlanNodeStatsEstimate rightJoinComplementStats = calculateJoinComplementStats(node.getFilter(), flippedCriteria(node), rightStats, leftStats);
         return addJoinComplementStats(
                 rightStats,
@@ -141,11 +232,10 @@ public class JoinStatsRule
                 rightJoinComplementStats);
     }
 
-    private PlanNodeStatsEstimate computeInnerJoinStats(JoinNode node, PlanNodeStatsEstimate crossJoinStats, Session session)
+    private PlanNodeStatsEstimate computeInnerJoinStats(JoinNode node, PlanNodeStatsEstimate leftStats, PlanNodeStatsEstimate rightStats, Session session)
     {
-        List<EquiJoinClause> equiJoinCriteria = node.getCriteria();
-
-        if (equiJoinCriteria.isEmpty()) {
+        if (node.getCriteria().isEmpty()) {
+            PlanNodeStatsEstimate crossJoinStats = crossJoinStats(node, leftStats, rightStats);
             if (node.getFilter().isEmpty()) {
                 return crossJoinStats;
             }
@@ -153,7 +243,7 @@ public class JoinStatsRule
             return filterStatsCalculator.filterStats(crossJoinStats, node.getFilter().get(), session);
         }
 
-        PlanNodeStatsEstimate equiJoinEstimate = filterByEquiJoinClauses(crossJoinStats, node.getCriteria(), session);
+        PlanNodeStatsEstimate equiJoinEstimate = computeEquiJoinStats(node, leftStats, rightStats, session);
 
         if (equiJoinEstimate.isOutputRowCountUnknown()) {
             return PlanNodeStatsEstimate.unknown();
@@ -170,72 +260,6 @@ public class JoinStatsRule
         }
 
         return filteredEquiJoinEstimate;
-    }
-
-    private PlanNodeStatsEstimate filterByEquiJoinClauses(
-            PlanNodeStatsEstimate stats,
-            Collection<EquiJoinClause> clauses,
-            Session session)
-    {
-        checkArgument(!clauses.isEmpty(), "clauses is empty");
-        // Join equality clauses are usually correlated. Therefore, we shouldn't treat each join equality
-        // clause separately because stats estimates would be way off.
-        List<PlanNodeStatsEstimateWithClause> knownEstimates = clauses.stream()
-                .map(clause -> {
-                    Expression predicate = comparison(metadata, getCharVarcharCoercion(session), EQUAL, clause.getLeft().toSymbolReference(), clause.getRight().toSymbolReference());
-                    return new PlanNodeStatsEstimateWithClause(filterStatsCalculator.filterStats(stats, predicate, session), clause);
-                })
-                .collect(toImmutableList());
-
-        double outputRowCount = estimateCorrelatedConjunctionRowCount(
-                stats,
-                knownEstimates.stream().map(PlanNodeStatsEstimateWithClause::getEstimate).collect(toImmutableList()),
-                getJoinMultiClauseIndependenceFactor(session));
-        if (isNaN(outputRowCount)) {
-            return PlanNodeStatsEstimate.unknown();
-        }
-        return normalizer.normalize(new PlanNodeStatsEstimate(outputRowCount, intersectCorrelatedJoinClause(stats, knownEstimates)));
-    }
-
-    private static Map<Symbol, SymbolStatsEstimate> intersectCorrelatedJoinClause(
-            PlanNodeStatsEstimate stats,
-            List<PlanNodeStatsEstimateWithClause> equiJoinClauseEstimates)
-    {
-        // Add initial statistics (including stats for columns which are not part of equi-join clauses)
-        PlanNodeStatsEstimate.Builder result = PlanNodeStatsEstimate.builder()
-                .addSymbolStatistics(stats.getSymbolStatistics());
-
-        for (PlanNodeStatsEstimateWithClause estimateWithClause : equiJoinClauseEstimates) {
-            EquiJoinClause clause = estimateWithClause.getClause();
-            // we just clear null fraction and adjust ranges here, selectivity is handled outside this function
-            SymbolStatsEstimate leftStats = stats.getSymbolStatistics(clause.getLeft());
-            SymbolStatsEstimate rightStats = stats.getSymbolStatistics(clause.getRight());
-            StatisticRange leftRange = StatisticRange.from(leftStats);
-            StatisticRange rightRange = StatisticRange.from(rightStats);
-
-            StatisticRange intersect = leftRange.intersect(rightRange);
-            double leftFilterValue = firstNonNaN(leftRange.overlapPercentWith(intersect), 1);
-            double rightFilterValue = firstNonNaN(rightRange.overlapPercentWith(intersect), 1);
-            double leftNdvInRange = leftFilterValue * leftRange.getDistinctValuesCount();
-            double rightNdvInRange = rightFilterValue * rightRange.getDistinctValuesCount();
-            double retainedNdv = MoreMath.min(leftNdvInRange, rightNdvInRange);
-
-            SymbolStatsEstimate newLeftStats = buildFrom(leftStats)
-                    .setNullsFraction(0)
-                    .setStatisticsRange(intersect)
-                    .setDistinctValuesCount(retainedNdv)
-                    .build();
-
-            SymbolStatsEstimate newRightStats = buildFrom(rightStats)
-                    .setNullsFraction(0)
-                    .setStatisticsRange(intersect)
-                    .setDistinctValuesCount(retainedNdv)
-                    .build();
-
-            result.addSymbolStatistics(clause.getLeft(), newLeftStats)
-                    .addSymbolStatistics(clause.getRight(), newRightStats);
-        }
-        return result.build().getSymbolStatistics();
     }
 
     /**
@@ -372,13 +396,35 @@ public class JoinStatsRule
 
     private PlanNodeStatsEstimate crossJoinStats(JoinNode node, PlanNodeStatsEstimate leftStats, PlanNodeStatsEstimate rightStats)
     {
-        PlanNodeStatsEstimate.Builder builder = PlanNodeStatsEstimate.builder()
-                .setOutputRowCount(leftStats.getOutputRowCount() * rightStats.getOutputRowCount());
+        double outputRowCount = leftStats.getOutputRowCount() * rightStats.getOutputRowCount();
+        List<Symbol> leftOutputSymbols = node.getLeft().getOutputSymbols();
+        List<Symbol> rightOutputSymbols = node.getRight().getOutputSymbols();
+        Map<Symbol, SymbolStatsEstimate> symbolStatistics = LinkedHashMap.newLinkedHashMap(leftOutputSymbols.size() + rightOutputSymbols.size());
+        for (Symbol symbol : leftOutputSymbols) {
+            SymbolStatsEstimate stats = leftStats.getSymbolStatistics(symbol);
+            if (outputRowCount == 0) {
+                symbolStatistics.put(symbol, SymbolStatsEstimate.zero());
+            }
+            else if (!stats.isUnknown()) {
+                symbolStatistics.put(symbol, stats);
+            }
+        }
+        for (Symbol symbol : rightOutputSymbols) {
+            SymbolStatsEstimate stats = rightStats.getSymbolStatistics(symbol);
+            if (outputRowCount == 0) {
+                symbolStatistics.put(symbol, SymbolStatsEstimate.zero());
+            }
+            else if (!stats.isUnknown()) {
+                symbolStatistics.put(symbol, stats);
+            }
+            else {
+                // An unknown right-side estimate supersedes any left-side estimate for the same symbol.
+                symbolStatistics.remove(symbol);
+            }
+        }
 
-        node.getLeft().getOutputSymbols().forEach(symbol -> builder.addSymbolStatistics(symbol, leftStats.getSymbolStatistics(symbol)));
-        node.getRight().getOutputSymbols().forEach(symbol -> builder.addSymbolStatistics(symbol, rightStats.getSymbolStatistics(symbol)));
-
-        return normalizer.normalize(builder.build());
+        PlanNodeStatsEstimate estimate = new PlanNodeStatsEstimate(outputRowCount, symbolStatistics);
+        return outputRowCount == 0 ? estimate : normalizer.normalize(estimate);
     }
 
     private List<JoinNode.EquiJoinClause> flippedCriteria(JoinNode node)
@@ -386,27 +432,5 @@ public class JoinStatsRule
         return node.getCriteria().stream()
                 .map(EquiJoinClause::flip)
                 .collect(toImmutableList());
-    }
-
-    private static class PlanNodeStatsEstimateWithClause
-    {
-        private final PlanNodeStatsEstimate estimate;
-        private final EquiJoinClause clause;
-
-        private PlanNodeStatsEstimateWithClause(PlanNodeStatsEstimate estimate, EquiJoinClause clause)
-        {
-            this.estimate = requireNonNull(estimate, "estimate is null");
-            this.clause = requireNonNull(clause, "clause is null");
-        }
-
-        private PlanNodeStatsEstimate getEstimate()
-        {
-            return estimate;
-        }
-
-        private EquiJoinClause getClause()
-        {
-            return clause;
-        }
     }
 }

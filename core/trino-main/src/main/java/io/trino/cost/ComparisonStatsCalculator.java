@@ -15,6 +15,7 @@ package io.trino.cost;
 
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.planner.Symbol;
+import jakarta.annotation.Nullable;
 
 import java.util.Optional;
 import java.util.OptionalDouble;
@@ -40,6 +41,43 @@ public final class ComparisonStatsCalculator
 
     private ComparisonStatsCalculator() {}
 
+    enum SymbolEquality
+    {
+        SAME_SYMBOL,
+        SINGLE_VALUE,
+        EXPRESSION,
+    }
+
+    static SymbolEquality symbolEquality(Symbol left, Symbol right, SymbolStatsEstimate rightStats)
+    {
+        if (left.equals(right)) {
+            return SymbolEquality.SAME_SYMBOL;
+        }
+        return rightStats.isSingleValue() ? SymbolEquality.SINGLE_VALUE : SymbolEquality.EXPRESSION;
+    }
+
+    static double estimateSymbolEqualityRowCount(
+            double inputRowCount,
+            SymbolEquality equality,
+            SymbolStatsEstimate left,
+            SymbolStatsEstimate right)
+    {
+        return switch (equality) {
+            case SAME_SYMBOL -> inputRowCount * left.getValuesFraction();
+            case SINGLE_VALUE -> {
+                StatisticRange range = left.statisticRange();
+                StatisticRange point = equalityRange(left, singleValue(right));
+                yield point == null ? NaN : filterRangeRowCount(inputRowCount, left, range, range.intersect(point));
+            }
+            case EXPRESSION -> expressionEqualityRowCount(inputRowCount, left, right);
+        };
+    }
+
+    static OptionalDouble singleValue(SymbolStatsEstimate stats)
+    {
+        return isNaN(stats.getLowValue()) ? OptionalDouble.empty() : OptionalDouble.of(stats.getLowValue());
+    }
+
     public static PlanNodeStatsEstimate estimateExpressionToLiteralComparison(
             PlanNodeStatsEstimate inputStatistics,
             SymbolStatsEstimate expressionStatistics,
@@ -62,13 +100,22 @@ public final class ComparisonStatsCalculator
             Optional<Symbol> expressionSymbol,
             OptionalDouble literalValue)
     {
-        StatisticRange filterRange;
+        StatisticRange filterRange = equalityRange(expressionStatistics, literalValue);
+        if (filterRange == null) {
+            return PlanNodeStatsEstimate.unknown();
+        }
+        return estimateFilterRange(inputStatistics, expressionStatistics, expressionSymbol, filterRange);
+    }
+
+    @Nullable
+    private static StatisticRange equalityRange(SymbolStatsEstimate expressionStatistics, OptionalDouble literalValue)
+    {
         if (isNaNLiteral(literalValue)) {
             // NaN equals no value
-            filterRange = StatisticRange.empty();
+            return StatisticRange.empty();
         }
         else if (literalValue.isPresent()) {
-            filterRange = new StatisticRange(literalValue.orElseThrow(), literalValue.orElseThrow(), 1);
+            return new StatisticRange(literalValue.orElseThrow(), literalValue.orElseThrow(), 1);
         }
         else {
             // When the literal cannot be represented as a double and the column has no NDV
@@ -78,11 +125,10 @@ public final class ComparisonStatsCalculator
             if (isNaN(expressionStatistics.getDistinctValuesCount())
                     && !isFinite(expressionStatistics.getLowValue())
                     && !isFinite(expressionStatistics.getHighValue())) {
-                return PlanNodeStatsEstimate.unknown();
+                return null;
             }
-            filterRange = new StatisticRange(NEGATIVE_INFINITY, POSITIVE_INFINITY, 1);
+            return new StatisticRange(NEGATIVE_INFINITY, POSITIVE_INFINITY, 1);
         }
-        return estimateFilterRange(inputStatistics, expressionStatistics, expressionSymbol, filterRange);
     }
 
     private static PlanNodeStatsEstimate estimateExpressionNotEqualToLiteral(
@@ -171,9 +217,7 @@ public final class ComparisonStatsCalculator
         StatisticRange expressionRange = StatisticRange.from(expressionStatistics);
         StatisticRange intersectRange = expressionRange.intersect(filterRange);
 
-        double filterFactor = expressionRange.overlapPercentWith(intersectRange);
-
-        PlanNodeStatsEstimate estimate = inputStatistics.mapOutputRowCount(rowCount -> filterFactor * (1 - expressionStatistics.getNullsFraction()) * rowCount);
+        PlanNodeStatsEstimate estimate = inputStatistics.mapOutputRowCount(rowCount -> filterRangeRowCount(rowCount, expressionStatistics, expressionRange, intersectRange));
         if (expressionSymbol.isPresent()) {
             SymbolStatsEstimate symbolNewEstimate =
                     SymbolStatsEstimate.builder()
@@ -184,6 +228,18 @@ public final class ComparisonStatsCalculator
             estimate = estimate.mapSymbolColumnStatistics(expressionSymbol.get(), _ -> symbolNewEstimate);
         }
         return estimate;
+    }
+
+    private static double filterRangeRowCount(double rowCount, SymbolStatsEstimate stats, StatisticRange range, StatisticRange intersection)
+    {
+        return range.overlapPercentWith(intersection) * stats.getValuesFraction() * rowCount;
+    }
+
+    private static double expressionEqualityRowCount(double rowCount, SymbolStatsEstimate left, SymbolStatsEstimate right)
+    {
+        double nullsFilterFactor = left.getValuesFraction() * right.getValuesFraction();
+        double filterFactor = 1.0 / max(left.getDistinctValuesCount(), right.getDistinctValuesCount(), 1);
+        return rowCount * nullsFilterFactor * filterFactor;
     }
 
     public static PlanNodeStatsEstimate estimateExpressionToExpressionComparison(
@@ -224,14 +280,9 @@ public final class ComparisonStatsCalculator
 
         StatisticRange intersect = leftExpressionRange.intersect(rightExpressionRange);
 
-        double nullsFilterFactor = (1 - leftExpressionStatistics.getNullsFraction()) * (1 - rightExpressionStatistics.getNullsFraction());
-        double leftNdv = leftExpressionRange.getDistinctValuesCount();
-        double rightNdv = rightExpressionRange.getDistinctValuesCount();
-        double filterFactor = 1.0 / max(leftNdv, rightNdv, 1);
-        double retainedNdv = min(leftNdv, rightNdv);
-
+        double retainedNdv = min(leftExpressionStatistics.getDistinctValuesCount(), rightExpressionStatistics.getDistinctValuesCount());
         PlanNodeStatsEstimate.Builder estimate = PlanNodeStatsEstimate.buildFrom(inputStatistics)
-                .setOutputRowCount(inputStatistics.getOutputRowCount() * nullsFilterFactor * filterFactor);
+                .setOutputRowCount(expressionEqualityRowCount(inputStatistics.getOutputRowCount(), leftExpressionStatistics, rightExpressionStatistics));
 
         SymbolStatsEstimate equalityStats = SymbolStatsEstimate.builder()
                 .setAverageRowSize(averageExcludingNaNs(leftExpressionStatistics.getAverageRowSize(), rightExpressionStatistics.getAverageRowSize()))
