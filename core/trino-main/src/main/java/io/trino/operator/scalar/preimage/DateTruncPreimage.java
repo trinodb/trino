@@ -14,6 +14,7 @@
 package io.trino.operator.scalar.preimage;
 
 import io.airlift.slice.Slice;
+import io.trino.spi.TrinoException;
 import io.trino.spi.function.DomainPreimage;
 import io.trino.spi.function.DomainPreimage.Context;
 import io.trino.spi.function.PreimageResult;
@@ -33,6 +34,7 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 
+import static io.trino.operator.scalar.preimage.CastPreimages.conversionFailure;
 import static io.trino.spi.function.PreimageResult.Exactness.EXACT;
 import static io.trino.spi.type.DateType.DATE;
 import static java.lang.Math.floorDiv;
@@ -49,8 +51,15 @@ public final class DateTruncPreimage
             return project(context, resultDomain);
         }
         catch (ArithmeticException _) {
-            // A planning constant can truncate or advance beyond the timestamp range.
+            // A planning constant can advance beyond the timestamp range.
             // Leave evaluation to the original expression instead of failing a valid query.
+            return Optional.empty();
+        }
+        catch (TrinoException e) {
+            // The same holds for a constant that truncates below the minimum timestamp
+            if (!conversionFailure(e)) {
+                throw e;
+            }
             return Optional.empty();
         }
     }

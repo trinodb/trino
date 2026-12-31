@@ -22,7 +22,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.List;
+
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -209,5 +213,47 @@ public class TestDateTrunc
         assertThat(assertions.expression("date_trunc('millisecond', TIMESTAMP '2020-05-10 12:34:56.1234567890')")).matches("TIMESTAMP '2020-05-10 12:34:56.1230000000'");
         assertThat(assertions.expression("date_trunc('millisecond', TIMESTAMP '2020-05-10 12:34:56.12345678901')")).matches("TIMESTAMP '2020-05-10 12:34:56.12300000000'");
         assertThat(assertions.expression("date_trunc('millisecond', TIMESTAMP '2020-05-10 12:34:56.123456789012')")).matches("TIMESTAMP '2020-05-10 12:34:56.123000000000'");
+    }
+
+    @Test
+    public void testDateTruncBelowMinimumTimestamp()
+    {
+        assertThat(assertions.expression("date_trunc('second', TIMESTAMP '-290308-12-21 19:59:06.123')")).matches("TIMESTAMP '-290308-12-21 19:59:06.000'");
+        assertThat(assertions.expression("date_trunc('second', TIMESTAMP '-290308-12-21 19:59:06.123456789')")).matches("TIMESTAMP '-290308-12-21 19:59:06.000000000'");
+
+        for (String unit : List.of("minute", "hour", "day", "week", "month", "quarter", "year")) {
+            assertDateTruncOutOfRange(unit, "TIMESTAMP '-290308-12-21 19:59:06'");
+            assertDateTruncOutOfRange(unit, "TIMESTAMP '-290308-12-21 19:59:06.123456'");
+            assertDateTruncOutOfRange(unit, "TIMESTAMP '-290308-12-21 19:59:06.123456789'");
+        }
+        for (String unit : List.of("millisecond", "second")) {
+            assertDateTruncOutOfRange(unit, "TIMESTAMP '-290308-12-21 19:59:06.000192' - INTERVAL '0.776' SECOND");
+            assertDateTruncOutOfRange(unit, "TIMESTAMP '-290308-12-21 19:59:06.000192000' - INTERVAL '0.776' SECOND");
+        }
+    }
+
+    private void assertDateTruncOutOfRange(String unit, String timestamp)
+    {
+        assertTrinoExceptionThrownBy(assertions.expression("date_trunc('%s', %s)".formatted(unit, timestamp))::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp out of range");
+        assertTrinoExceptionThrownBy(assertions.expression("date_trunc('%s', a)".formatted(unit)).binding("a", timestamp)::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp out of range");
+    }
+
+    @Test
+    public void testDateTruncComparisonWithConstantTruncatedBelowMinimumTimestamp()
+    {
+        for (String fraction : List.of("", ".000000", ".000000000")) {
+            for (String unit : List.of("hour", "day", "week", "month", "quarter", "year")) {
+                String constant = "TIMESTAMP '-290308-12-21 19:59:06%s'".formatted(fraction);
+                String values = "(VALUES TIMESTAMP '2020-05-10 12:34:56%s', TIMESTAMP '2021-05-10 12:34:56%1$s') t(a)".formatted(fraction);
+                assertThat(assertions.query("SELECT count(*) FROM %s WHERE date_trunc('%s', a) > %s".formatted(values, unit, constant)))
+                        .matches("VALUES BIGINT '2'");
+                assertThat(assertions.query("SELECT count(*) FROM %s WHERE date_trunc('%s', a) <= %s".formatted(values, unit, constant)))
+                        .matches("VALUES BIGINT '0'");
+            }
+        }
     }
 }
