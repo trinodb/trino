@@ -1002,7 +1002,8 @@ class TestVariantOperators
             assertCastStringThroughVariantFails("80000-01-01 00:00:00", type);
             assertCastStringThroughVariantFails("300000000-01-01 00:00:00", type);
             assertCastStringThroughVariantFails("99999999999-01-01", type);
-            assertCastStringThroughVariantFails("2020-01-01 00:00:00." + "1".repeat(50), type);
+            // the fraction is cut to 18 digits before it is parsed, so a fraction of any length rounds
+            assertCastThroughVariant("VARCHAR '2020-01-01 00:00:00.%s'".formatted("1".repeat(50)), type, "TIMESTAMP '2020-01-01 00:00:00.111111111111 UTC'");
         }
     }
 
@@ -1014,7 +1015,8 @@ class TestVariantOperators
 
             assertCastStringThroughVariantFails("99999999999-01-01", type);
             assertCastStringThroughVariantFails("-99999999999-01-01 00:00:00", type);
-            assertCastStringThroughVariantFails("2020-01-01 00:00:00." + "1".repeat(50), type);
+            // the fraction is cut to 18 digits before it is parsed, so a fraction of any length rounds
+            assertCastThroughVariant("VARCHAR '2020-01-01 00:00:00.%s'".formatted("1".repeat(50)), type, "TIMESTAMP '2020-01-01 00:00:00.111111111111'");
         }
     }
 

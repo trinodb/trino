@@ -43,6 +43,7 @@ import static io.trino.type.DateTimes.longTimestampWithTimeZone;
 import static io.trino.type.DateTimes.parsePlainDateTime;
 import static io.trino.type.DateTimes.rescale;
 import static io.trino.type.DateTimes.toEpochMillis;
+import static io.trino.type.DateTimes.truncateFraction;
 
 // fallible
 @ScalarOperator(CAST)
@@ -157,6 +158,7 @@ public final class VarcharToTimestampWithTimeZoneCast
         int actualPrecision = 0;
         long fractionValue = 0;
         if (fraction != null) {
+            fraction = truncateFraction(fraction);
             actualPrecision = fraction.length();
             fractionValue = Long.parseLong(fraction);
         }
@@ -240,6 +242,7 @@ public final class VarcharToTimestampWithTimeZoneCast
         int actualPrecision = 0;
         long fractionValue = 0;
         if (fraction != null) {
+            fraction = truncateFraction(fraction);
             actualPrecision = fraction.length();
             fractionValue = Long.parseLong(fraction);
         }

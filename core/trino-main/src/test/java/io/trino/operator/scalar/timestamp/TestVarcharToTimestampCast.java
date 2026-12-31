@@ -32,8 +32,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The cast reads {@code yyyy-MM-dd[ HH:mm[:ss[.fraction]]]} straight from the bytes, and falls back
- * to the general pattern for everything else. The pattern based path is unchanged, so it is the
- * oracle: for every value the two must agree, on the result and on the failure.
+ * to the general pattern for everything else. The pattern based path handles every shape, so it is
+ * the oracle for the byte parser: for every value the two must agree, on the result and on the failure.
  */
 public class TestVarcharToTimestampCast
 {
@@ -59,7 +59,7 @@ public class TestVarcharToTimestampCast
             "999999999-12-31",
             // leap day
             "2020-02-29 00:00:00",
-            // a fraction long enough to overflow the pattern based path's Long.parseLong
+            // a fraction past 18 digits, which the byte parser hands back to the pattern
             "2020-01-01 12:34:56.1234567890123456789012",
             // the end of the range, and past it
             "294247-01-10 04:00:54.775807",

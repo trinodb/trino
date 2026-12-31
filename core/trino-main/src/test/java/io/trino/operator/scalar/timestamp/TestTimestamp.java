@@ -1816,6 +1816,18 @@ public class TestTimestamp
                 .hasMessage("Value cannot be cast to timestamp: 2020-05-10T12:34:56");
         assertThatThrownBy(assertions.expression("CAST('2020-05-10T12:34:56' AS TIMESTAMP(12))")::evaluate)
                 .hasMessage("Value cannot be cast to timestamp: 2020-05-10T12:34:56");
+
+        // fraction longer than the maximum precision
+        assertThat(assertions.expression("CAST('2020-05-01 12:34:56.9999999999999999' AS TIMESTAMP(0))")).matches("TIMESTAMP '2020-05-01 12:34:57'");
+        // the offset sends the value to the pattern based path
+        assertThat(assertions.expression("CAST('2020-05-01 12:34:56.500000000000000000 +01:23' AS TIMESTAMP(0))")).matches("TIMESTAMP '2020-05-01 12:34:57'");
+        assertThat(assertions.expression("CAST('2020-05-01 12:34:56.123456789012500000 +01:23' AS TIMESTAMP(12))")).matches("TIMESTAMP '2020-05-01 12:34:56.123456789013'");
+        // a fraction past 18 digits is cut before rounding
+        assertThat(assertions.expression("CAST('2020-05-01 12:34:56.5000000000000000000' AS TIMESTAMP(0))")).matches("TIMESTAMP '2020-05-01 12:34:57'");
+        assertThat(assertions.expression("CAST('2020-05-01 12:34:56.5000000000000000000 +01:23' AS TIMESTAMP(0))")).matches("TIMESTAMP '2020-05-01 12:34:57'");
+        assertThat(assertions.expression("CAST('2020-05-01 12:34:56.9300000000000000000' AS TIMESTAMP(3))")).matches("TIMESTAMP '2020-05-01 12:34:56.930'");
+        assertThat(assertions.expression("CAST('2020-05-01 12:34:56.000000000000500000000001' AS TIMESTAMP(12))")).matches("TIMESTAMP '2020-05-01 12:34:56.000000000001'");
+        assertThat(assertions.expression("CAST('2020-05-01 12:34:56.1234567890125000000' AS TIMESTAMP(12))")).matches("TIMESTAMP '2020-05-01 12:34:56.123456789013'");
     }
 
     @Test
