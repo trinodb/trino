@@ -174,8 +174,8 @@ public class VariantBlockBuilder
         Block rawValuesBlock = variantBlock.getRawValues();
         int startOffset = variantBlock.getOffsetBase();
 
-        appendRangeToField(rawMetadataBlock, startOffset + offset, length, metadataBlockBuilder);
-        appendRangeToField(rawValuesBlock, startOffset + offset, length, valuesBlockBuilder);
+        metadataBlockBuilder.appendBlockRange(rawMetadataBlock, startOffset + offset, length);
+        valuesBlockBuilder.appendBlockRange(rawValuesBlock, startOffset + offset, length);
 
         long[] rawValueIsValid = variantBlock.getRawValueIsValid();
         if (rawValueIsValid == null || !hasUnsetBit(rawValueIsValid, startOffset + offset, length)) {
@@ -194,19 +194,6 @@ public class VariantBlockBuilder
 
         if (blockBuilderStatus != null) {
             blockBuilderStatus.addBytes(VARIANT_ENTRY_SIZE * length);
-        }
-    }
-
-    private static void appendRangeToField(Block fieldBlock, int offset, int length, BlockBuilder fieldBlockBuilder)
-    {
-        switch (fieldBlock) {
-            case RunLengthEncodedBlock rleBlock -> fieldBlockBuilder.appendRepeated(rleBlock.getValue(), 0, length);
-            case DictionaryBlock dictionaryBlock -> {
-                int[] rawIds = dictionaryBlock.getRawIds();
-                int rawIdsOffset = dictionaryBlock.getRawIdsOffset();
-                fieldBlockBuilder.appendPositions(dictionaryBlock.getDictionary(), rawIds, rawIdsOffset + offset, length);
-            }
-            case ValueBlock valueBlock -> fieldBlockBuilder.appendRange(valueBlock, offset, length);
         }
     }
 
