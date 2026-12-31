@@ -48,7 +48,8 @@ public final class HumanReadableSeconds
     @SqlType(StandardTypes.VARCHAR)
     public static Slice humanReadableSeconds(@SqlType(StandardTypes.DOUBLE) double inputSeconds)
     {
-        if (Double.isNaN(inputSeconds) || Double.isInfinite(inputSeconds)) {
+        // 0x1p63 is the smallest positive double that does not fit in a long
+        if (Double.isNaN(inputSeconds) || Math.abs(inputSeconds) >= 0x1p63) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, format("Invalid argument found: %s", inputSeconds));
         }
 
