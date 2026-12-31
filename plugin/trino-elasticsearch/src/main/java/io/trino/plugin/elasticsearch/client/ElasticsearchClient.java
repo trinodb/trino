@@ -121,8 +121,8 @@ public class ElasticsearchClient
     private static final Pattern ADDRESS_PATTERN = Pattern.compile("((?<cname>[^/]+)/)?(?<ip>.+):(?<port>\\d+)");
     private static final Set<String> NODE_ROLES = ImmutableSet.of("data", "data_content", "data_hot", "data_warm", "data_cold", "data_frozen");
 
-    // _cat/indices fails when an index is deleted while the response is being built
-    private static final RetryPolicy<List<String>> INDEX_LISTING_RETRY_POLICY = RetryPolicy.<List<String>>builder()
+    // _cat/indices and _aliases fail when an index is deleted while the response is being built
+    private static final RetryPolicy<Object> INDEX_LISTING_RETRY_POLICY = RetryPolicy.builder()
             .withMaxAttempts(3)
             .withBackoff(10, 100, MILLIS)
             .handleIf(ElasticsearchClient::isIndexNotFound)
@@ -437,6 +437,11 @@ public class ElasticsearchClient
     }
 
     public Map<String, List<String>> getAliases()
+    {
+        return Failsafe.with(INDEX_LISTING_RETRY_POLICY).get(this::listAliases);
+    }
+
+    private Map<String, List<String>> listAliases()
     {
         return doRequest("/_aliases", body -> {
             try {
