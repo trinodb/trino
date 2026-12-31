@@ -40,7 +40,29 @@ public final class ArrayVectorFunctions
             double diff = DOUBLE.getDouble(first, i) - DOUBLE.getDouble(second, i);
             sum += diff * diff;
         }
+        if (sum < Double.MIN_NORMAL || sum == Double.POSITIVE_INFINITY) {
+            return scaledEuclideanDistance(first, second);
+        }
         return Math.sqrt(sum);
+    }
+
+    private static double scaledEuclideanDistance(Block first, Block second)
+    {
+        double max = 0.0;
+        for (int i = 0; i < first.getPositionCount(); i++) {
+            max = Math.max(max, Math.abs(DOUBLE.getDouble(first, i) - DOUBLE.getDouble(second, i)));
+        }
+        if (max == 0) {
+            return 0.0;
+        }
+
+        double scale = scaleForMaximum(max);
+        double sum = 0.0;
+        for (int i = 0; i < first.getPositionCount(); i++) {
+            double diff = (DOUBLE.getDouble(first, i) - DOUBLE.getDouble(second, i)) * scale;
+            sum += diff * diff;
+        }
+        return Math.sqrt(sum) / scale;
     }
 
     @Description("Calculates the dot product between two vectors")
@@ -80,6 +102,31 @@ public final class ArrayVectorFunctions
             dotProduct += firstValue * secondValue;
         }
 
+        double magnitudeProduct = firstMagnitude * secondMagnitude;
+        // When all of these are in the normal range, the dot product did not overflow (Cauchy-Schwarz inequality),
+        // and precision lost to underflow of individual products is within the regular rounding error
+        if (firstMagnitude >= Double.MIN_NORMAL && secondMagnitude >= Double.MIN_NORMAL && magnitudeProduct >= Double.MIN_NORMAL && magnitudeProduct <= Double.MAX_VALUE) {
+            return dotProduct / Math.sqrt(magnitudeProduct);
+        }
+        return scaledCosineSimilarity(first, second);
+    }
+
+    private static double scaledCosineSimilarity(Block first, Block second)
+    {
+        double firstScale = vectorScale(first, 0, first.getPositionCount());
+        double secondScale = vectorScale(second, 0, second.getPositionCount());
+
+        double firstMagnitude = 0.0;
+        double secondMagnitude = 0.0;
+        double dotProduct = 0.0;
+        for (int i = 0; i < first.getPositionCount(); i++) {
+            double firstValue = DOUBLE.getDouble(first, i) * firstScale;
+            double secondValue = DOUBLE.getDouble(second, i) * secondScale;
+            firstMagnitude += firstValue * firstValue;
+            secondMagnitude += secondValue * secondValue;
+            dotProduct += firstValue * secondValue;
+        }
+
         checkCondition(firstMagnitude != 0 && secondMagnitude != 0, INVALID_FUNCTION_ARGUMENT, "Vector magnitude cannot be zero");
         return dotProduct / Math.sqrt(firstMagnitude * secondMagnitude);
     }
@@ -95,5 +142,21 @@ public final class ArrayVectorFunctions
             return null;
         }
         return 1.0 - cosineSimilarity;
+    }
+
+    /// Returns a power of two that brings the largest absolute value in the vector close to 1,
+    /// so that squares of the scaled values can be summed without overflow or underflow.
+    static double vectorScale(Block block, int offset, int length)
+    {
+        double max = 0.0;
+        for (int i = 0; i < length; i++) {
+            max = Math.max(max, Math.abs(DOUBLE.getDouble(block, offset + i)));
+        }
+        return scaleForMaximum(max);
+    }
+
+    private static double scaleForMaximum(double max)
+    {
+        return Math.scalb(1.0, -Math.getExponent(max));
     }
 }
