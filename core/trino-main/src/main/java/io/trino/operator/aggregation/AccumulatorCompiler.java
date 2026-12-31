@@ -36,7 +36,6 @@ import io.trino.operator.aggregation.state.CompactableGroupedState;
 import io.trino.operator.aggregation.state.CorrelationState;
 import io.trino.operator.aggregation.state.CovarianceState;
 import io.trino.operator.aggregation.state.LongAndDoubleState;
-import io.trino.operator.aggregation.state.LongDecimalWithOverflowAndLongState;
 import io.trino.operator.aggregation.state.NullableLongState;
 import io.trino.operator.aggregation.state.RegressionState;
 import io.trino.operator.aggregation.state.TriStateBooleanState;
@@ -123,7 +122,6 @@ public final class AccumulatorCompiler
             CorrelationState.class,
             CovarianceState.class,
             LongAndDoubleState.class,
-            LongDecimalWithOverflowAndLongState.class,
             NullableLongState.class,
             RegressionState.class,
             TriStateBooleanState.class,

@@ -252,6 +252,9 @@ public class AggregateWindowFunction
         int newCount = survivingIntervals(frameStart, frameEnd, excludedStart, excludedEnd, keptRow, newStarts, newEnds);
         if (newCount == 0) {
             resetAccumulator();
+            // Like buildExcludedFrame, count this frame even when no rows survive. The next rebuild
+            // must use the segment tree to preserve the order of floating-point additions.
+            hasBuiltFrame = true;
             return;
         }
         int oldCount = survivingIntervals(currentStart, currentEnd, holeStart, holeEnd, holeKeptRow, oldStarts, oldEnds);
@@ -534,8 +537,12 @@ public class AggregateWindowFunction
             int prefixRemoveLength = overlapStart - currentStart;
             int suffixRemoveLength = currentEnd - overlapEnd;
 
-            if ((overlapEnd - overlapStart + 1) > (prefixRemoveLength + suffixRemoveLength)) {
-                // It's worth keeping the overlap, and removing the now-unused prefix
+            // A backward jump can keep the entire previous frame but add a large prefix.
+            // Reuse the segment tree instead of repeatedly scanning those rows.
+            int overlap = overlapEnd - overlapStart + 1;
+            int addedRows = frameEnd - frameStart + 1 - overlap;
+            boolean largeAddition = addedRows > overlap || addedRows > 4 * WindowSegmentTree.LEAF_ROWS;
+            if (overlap > prefixRemoveLength + suffixRemoveLength && !(largeAddition && canCombineWithSegmentTree())) {
                 if (currentStart < frameStart && !remove(currentStart, frameStart - 1)) {
                     resetNewFrame(frameStart, frameEnd);
                     return;

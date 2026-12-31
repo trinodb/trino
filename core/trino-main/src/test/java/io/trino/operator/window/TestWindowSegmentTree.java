@@ -29,6 +29,7 @@ import io.trino.spi.type.Int128;
 import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.FrameExclusion;
+import io.trino.type.LongInterval;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -56,6 +57,7 @@ import static io.trino.spi.type.NumberType.NUMBER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
 import static io.trino.type.IntervalDayTimeType.createIntervalDayTimeType;
 import static io.trino.type.IntervalYearMonthType.INTERVAL_YEAR_MONTH;
 import static io.trino.type.TDigestType.TDIGEST;
@@ -116,14 +118,45 @@ public class TestWindowSegmentTree
         assertMatchesFreshAggregation("bitwise_and_agg", new Column(BIGINT, withNulls(row -> row % 16 == 0 ? ~(1L << (row / 16)) : -1L)));
         assertMatchesFreshAggregation("sum", new Column(INTERVAL_YEAR_MONTH, withNulls(row -> random(row, 1000))));
         assertMatchesFreshAggregation("checksum", new Column(VARCHAR, withNulls(row -> utf8Slice("value %03d".formatted(random(row, 1000))))));
-        // the sum of a few values overflows 128 bits
-        assertMatchesFreshAggregation("avg", new Column(createDecimalType(38), withNulls(row -> Int128.valueOf(LARGE_DECIMAL.add(BigInteger.valueOf(random(row, 1000)))))));
+        // the sum of a few values overflows 128 bits; run all frame sequences (including jumping) to exercise combine()
+        assertIsCloseToFreshAggregation(
+                "avg",
+                0,
+                FRAME_SEQUENCES,
+                ImmutableList.copyOf(FrameExclusion.values()),
+                new Column(createDecimalType(38), withNulls(row -> Int128.valueOf(LARGE_DECIMAL.add(BigInteger.valueOf(random(row, 1000)))))));
         assertIsCloseToFreshAggregation(
                 "count",
                 0,
                 FRAME_SEQUENCES,
                 ImmutableList.copyOf(FrameExclusion.values()),
                 new Column(BIGINT, withNulls(row -> random(row, 1000))));
+        assertIsCloseToFreshAggregation(
+                "sum",
+                0,
+                FRAME_SEQUENCES,
+                ImmutableList.copyOf(FrameExclusion.values()),
+                new Column(INTERVAL_YEAR_MONTH, withNulls(row -> random(row, 1000) - 500)));
+        assertIsCloseToFreshAggregation(
+                "avg",
+                0,
+                FRAME_SEQUENCES,
+                ImmutableList.copyOf(FrameExclusion.values()),
+                new Column(INTERVAL_YEAR_MONTH, withNulls(row -> random(row, 1000) - 500)));
+        assertIsCloseToFreshAggregation(
+                "avg",
+                0,
+                FRAME_SEQUENCES,
+                ImmutableList.copyOf(FrameExclusion.values()),
+                new Column(INTERVAL_DAY_TIME, withNulls(row -> (random(row, 2000) - 1000) * 1_000L)));
+        assertIsCloseToFreshAggregation(
+                "avg",
+                0,
+                FRAME_SEQUENCES,
+                ImmutableList.copyOf(FrameExclusion.values()),
+                new Column(
+                        createIntervalDayTimeType(DAY, SECOND, 9, 12),
+                        withNulls(row -> new LongInterval(random(row, 2000) - 1000, (int) random(row, 1_000_000)))));
     }
 
     @Test
@@ -146,6 +179,51 @@ public class TestWindowSegmentTree
         assertMatchesFreshAggregation("skewness", equalValues);
         assertMatchesFreshAggregation("corr", y, equalValues);
         assertMatchesFreshAggregation("regr_slope", y, equalValues);
+    }
+
+    @Test
+    public void testBigintAverageMatchesNonRemovableExecution()
+    {
+        // Below 2^53 in absSum, avg(bigint) is exact in every evaluation order
+        assertMatchesFreshAggregation(
+                "avg",
+                new Column(BIGINT, withNulls(row -> random(row, 1_000_000_000) - 500_000_000)));
+
+        // Across all frame sequences and exclusions — including values straddling 2^53 with sign cancellation
+        // and extreme Long.MAX_VALUE spikes — removable execution must match non-removable segment-tree execution
+        // bit-for-bit (0 ULP) with no path-dependent drift or re-association.
+        ResolvedFunction resolvedFunction = resolveFunction("avg", BIGINT);
+        AggregationWindowFunctionSupplier supplier = createSupplier(resolvedFunction, resolvedFunction.signature());
+        Supplier<WindowAccumulator> accumulatorFactory = () -> supplier.createWindowAccumulator(ImmutableList.of());
+
+        List<Column> distributions = ImmutableList.of(
+                new Column(BIGINT, row -> ((row % 2 == 0) ? 1L : -1L) * ((1L << 47) + random(row, 1 << 20)) + ((row % 29 == 0) ? (1L << 52) : 0L)),
+                new Column(BIGINT, withNulls(row -> ((row % 3 == 0) ? -1L : 1L) * ((1L << 48) + random(row, 1 << 20)))),
+                new Column(BIGINT, row -> (row % 19 == 0) ? Long.MAX_VALUE : (row % 19 == 2) ? -Long.MAX_VALUE : (random(row, 21) - 10)));
+
+        int totalRows = PARTITION_SIZES.stream().mapToInt(Integer::intValue).sum();
+        for (Column column : distributions) {
+            PagesIndex pagesIndex = createPagesIndex(totalRows, column);
+            WindowFunction removable = new AggregateWindowFunction(accumulatorFactory, true, DOUBLE);
+            WindowFunction nonRemovable = new AggregateWindowFunction(accumulatorFactory, false, DOUBLE);
+
+            for (FrameSequence sequence : FRAME_SEQUENCES) {
+                for (FrameExclusion exclusion : FrameExclusion.values()) {
+                    int partitionStart = 0;
+                    for (int partitionSize : PARTITION_SIZES) {
+                        WindowIndex partition = new PagesWindowIndex(pagesIndex, partitionStart, partitionStart + partitionSize);
+                        partitionStart += partitionSize;
+
+                        List<Frame> frames = createFrames(partitionSize, sequence.function());
+                        List<Object> actual = evaluate(removable, DOUBLE, partition, frames, exclusion);
+                        List<Object> expected = evaluate(nonRemovable, DOUBLE, partition, frames, exclusion);
+                        assertThat(actual)
+                                .describedAs("avg(bigint) bit-for-bit parity over %s frames of %s rows, exclude %s", sequence.name(), partitionSize, exclusion)
+                                .containsExactlyElementsOf(expected);
+                    }
+                }
+            }
+        }
     }
 
     @Test
@@ -236,6 +314,14 @@ public class TestWindowSegmentTree
         assertWorkPerRow(countWork(rows, (row, last) -> new Frame(max(row - 2_000, 0), min(row + 2_000, last)), FrameExclusion.NO_OTHERS), rows, 1);
         assertWorkPerRow(countWork(rows, (row, last) -> new Frame(row, last), FrameExclusion.NO_OTHERS), rows, 1);
         assertWorkPerRow(countWork(rows, (_, last) -> new Frame(0, last), FrameExclusion.CURRENT_ROW), rows, 2);
+
+        // Alternate single rows with growing prefixes. Adding each prefix directly would be quadratic.
+        AtomicLong addedRows = new AtomicLong();
+        AtomicLong combines = new AtomicLong();
+        WindowFunction function = new AggregateWindowFunction(() -> new CountingAccumulator(addedRows, combines), true, BIGINT);
+        WindowIndex partition = new PagesWindowIndex(createPagesIndex(rows, new Column(BIGINT, row -> (long) row)), 0, rows);
+        evaluate(function, BIGINT, partition, createFrames(rows, (row, _) -> new Frame(row % 2 == 0 ? row : 0, row)), FrameExclusion.NO_OTHERS);
+        assertWorkPerRow(new Work(addedRows.get(), combines.get()), rows, 1);
 
         // large peer-group exclusions (1 group, 2 equal half-partition groups, and 10 groups) on removable
         // accumulators stay linear even without a segment tree instead of restoring/removing the group per row

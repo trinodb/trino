@@ -15,7 +15,6 @@ package io.trino.operator.aggregation;
 
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.operator.aggregation.state.LongDecimalWithOverflowState;
-import io.trino.operator.window.ReusableWindowAccumulator.ExactRemoval;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.Int128ArrayBlock;
@@ -33,14 +32,13 @@ import io.trino.spi.function.OutputFunction;
 import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.function.WindowAccumulator;
-import io.trino.spi.function.WindowIndex;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.Int128;
 
-import static io.trino.operator.window.InternalWindowIndex.mayHaveNull;
+import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
-import static io.trino.spi.type.Int128Math.addWithOverflow;
 
 @AggregationFunction(value = "sum", windowAccumulator = DecimalSumAggregation.DecimalSumWindowAccumulator.class)
 @Description("Calculates the sum over the input values")
@@ -104,13 +102,9 @@ public final class DecimalSumAggregation
     }
 
     public static class DecimalSumWindowAccumulator
-            implements ExactRemoval
+            extends AbstractDecimalWindowAccumulator
     {
-        // sum[0] is the high 64 bits, sum[1] the low 64 bits of the running 128-bit sum
-        private final long[] sum;
-        private long overflow;
-        private long count;
-        private final boolean longDecimal;
+        private static final int INSTANCE_SIZE = instanceSize(DecimalSumWindowAccumulator.class);
 
         @UsedByGeneratedCode
         public DecimalSumWindowAccumulator(BoundSignature boundSignature)
@@ -120,79 +114,19 @@ public final class DecimalSumAggregation
 
         private DecimalSumWindowAccumulator(long[] sum, long overflow, long count, boolean longDecimal)
         {
-            this.sum = sum;
-            this.overflow = overflow;
-            this.count = count;
-            this.longDecimal = longDecimal;
+            super(sum, overflow, count, longDecimal);
         }
 
         @Override
         public long getEstimatedSize()
         {
-            return Long.BYTES // count
-                    + Long.BYTES // overflow
-                    + Long.BYTES * 2L; // sum
+            return INSTANCE_SIZE + sizeOf(sum);
         }
 
         @Override
         public WindowAccumulator copy()
         {
             return new DecimalSumWindowAccumulator(sum.clone(), overflow, count, longDecimal);
-        }
-
-        @Override
-        public void addInput(WindowIndex index, int startPosition, int endPosition)
-        {
-            accumulate(index, startPosition, endPosition, false);
-        }
-
-        @Override
-        public boolean removeInput(WindowIndex index, int startPosition, int endPosition)
-        {
-            // Removal is addition of the negated value: because the accumulator is plain modular 128-bit
-            // arithmetic, this exactly reverses a prior addInput, including the overflow count.
-            accumulate(index, startPosition, endPosition, true);
-            return true;
-        }
-
-        private void accumulate(WindowIndex index, int startPosition, int endPosition, boolean subtract)
-        {
-            boolean checkNulls = mayHaveNull(index, 0);
-            for (int i = startPosition; i <= endPosition; i++) {
-                if (checkNulls && index.isNull(0, i)) {
-                    continue;
-                }
-
-                long high;
-                long low;
-                if (longDecimal) {
-                    Int128 value = (Int128) index.getObject(0, i);
-                    high = value.getHigh();
-                    low = value.getLow();
-                }
-                else {
-                    long value = index.getLong(0, i);
-                    high = value >> 63;
-                    low = value;
-                }
-
-                if (subtract) {
-                    // Two's-complement negation of the 128-bit addend; decimal magnitudes never reach
-                    // Int128.MIN, so negation cannot overflow.
-                    long negatedHigh = ~high;
-                    if (low == 0) {
-                        negatedHigh++;
-                    }
-                    high = negatedHigh;
-                    low = -low;
-                    count--;
-                }
-                else {
-                    count++;
-                }
-
-                overflow += addWithOverflow(sum[0], sum[1], high, low, sum, 0);
-            }
         }
 
         @Override
