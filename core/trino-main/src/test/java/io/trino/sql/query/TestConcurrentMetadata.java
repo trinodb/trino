@@ -20,9 +20,11 @@ import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.MockConnectorPlugin;
 import io.trino.connector.MockConnectorTableHandle;
 import io.trino.spi.TrinoException;
+import io.trino.spi.connector.CatalogSchemaTableName;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.ConnectorViewDefinition.ViewColumn;
+import io.trino.spi.connector.ReferencingView;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.testing.QueryRunner;
@@ -37,6 +39,8 @@ import org.junit.jupiter.api.TestInstance;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
@@ -65,6 +69,9 @@ final class TestConcurrentMetadata
 
     private final CallTracker tableHandleCalls = new CallTracker();
     private final CallTracker statisticsCalls = new CallTracker();
+    private final Set<List<ReferencingView>> tableHandleReferencingViews = ConcurrentHashMap.newKeySet();
+    private final Multiset<SchemaTableName> viewLookups = ConcurrentHashMultiset.create();
+    private final Set<String> managingCatalogUsers = ConcurrentHashMap.newKeySet();
     private final AtomicInteger flakyFailures = new AtomicInteger();
     private final QueryAssertions assertions = new QueryAssertions(new StandaloneQueryRunner(
             testSessionBuilder()
@@ -96,19 +103,41 @@ final class TestConcurrentMetadata
                     }
                     default -> new MockConnectorTableHandle(name);
                 }))
+                .withGetTableHandleObserver((_, referencingViews) -> tableHandleReferencingViews.add(referencingViews))
+                .withGetViewObserver((name, _) -> viewLookups.add(name))
                 .withGetColumns(_ -> List.of(new ColumnMetadata("x", BIGINT)))
                 .withGetTableStatistics(name -> statisticsCalls.call(name, TableStatistics::empty))
-                .withGetViews((_, _) -> Map.of(new SchemaTableName("default", "joined_view"), new ConnectorViewDefinition(
+                .withGetViews((_, _) -> Map.of(
+                        new SchemaTableName("default", "joined_view"), view("SELECT t0.x FROM " + JOINED_TABLES),
+                        new SchemaTableName("default", "nested_view"), view("SELECT v.x FROM joined_view v JOIN outer_table o ON v.x = o.x")))
+                .build()));
+        runner.createCatalog("mock", "mock", Map.of());
+        runner.installPlugin(new MockConnectorPlugin(MockConnectorFactory.builder()
+                .withName("managing")
+                .withConcurrentMetadata()
+                .withManagesViewSecurity(true)
+                .withSessionObserver(session -> managingCatalogUsers.add(session.getUser()))
+                .withGetMaterializedViews((session, _) -> {
+                    managingCatalogUsers.add(session.getUser());
+                    return Map.of();
+                })
+                .withRedirectTable((session, _) -> {
+                    managingCatalogUsers.add(session.getUser());
+                    return Optional.empty();
+                })
+                .withGetTableHandle((_, name) -> tableHandleCalls.call(name, () -> new MockConnectorTableHandle(name)))
+                .withGetColumns(_ -> List.of(new ColumnMetadata("x", BIGINT)))
+                .withGetViews((_, _) -> Map.of(new SchemaTableName("default", "definer_view"), new ConnectorViewDefinition(
                         "SELECT t0.x FROM " + JOINED_TABLES,
-                        Optional.of("mock"),
+                        Optional.of("managing"),
                         Optional.of("default"),
                         List.of(new ViewColumn("x", BIGINT.getTypeId(), Optional.empty())),
                         Optional.empty(),
-                        Optional.empty(),
-                        true,
+                        Optional.of("view_owner"),
+                        false,
                         List.of())))
                 .build()));
-        runner.createCatalog("mock", "mock", Map.of());
+        runner.createCatalog("managing", "managing", Map.of());
         runner.installPlugin(new MockConnectorPlugin(MockConnectorFactory.builder()
                 .withName("unavailable")
                 .withMetadataWrapper(_ -> {
@@ -116,6 +145,19 @@ final class TestConcurrentMetadata
                 })
                 .build()));
         runner.createCatalog("unavailable", "unavailable", Map.of());
+    }
+
+    private static ConnectorViewDefinition view(String sql)
+    {
+        return new ConnectorViewDefinition(
+                sql,
+                Optional.of("mock"),
+                Optional.of("default"),
+                List.of(new ViewColumn("x", BIGINT.getTypeId(), Optional.empty())),
+                Optional.empty(),
+                Optional.empty(),
+                true,
+                List.of());
     }
 
     @AfterAll
@@ -153,13 +195,49 @@ final class TestConcurrentMetadata
     {
         try {
             setRoundTripMillis(ROUND_TRIP_MILLIS);
+            tableHandleReferencingViews.clear();
             assertions.execute(concurrentSession, "EXPLAIN SELECT * FROM joined_view");
             assertThat(tableHandleCalls.maxInFlight()).isEqualTo(MAX_TOTAL_CONCURRENCY);
             assertThat(tableHandleCalls.callsPerTable()).hasSize(TABLE_COUNT).containsOnly(1);
+            assertThat(tableHandleReferencingViews)
+                    .containsExactly(List.of(new ReferencingView(new CatalogSchemaTableName("mock", "default", "joined_view"), true)));
         }
         finally {
             setRoundTripMillis(0);
         }
+    }
+
+    @Test
+    void testDefinerViewLookupsUseInvokerIdentity()
+    {
+        try {
+            setRoundTripMillis(ROUND_TRIP_MILLIS);
+            managingCatalogUsers.clear();
+
+            assertions.execute(concurrentSession, "EXPLAIN SELECT * FROM managing.default.definer_view");
+
+            assertThat(tableHandleCalls.maxInFlight()).isEqualTo(MAX_TOTAL_CONCURRENCY);
+            assertThat(tableHandleCalls.callsPerTable()).hasSize(TABLE_COUNT).containsOnly(1);
+            assertThat(managingCatalogUsers).containsExactly(concurrentSession.getUser());
+        }
+        finally {
+            setRoundTripMillis(0);
+        }
+    }
+
+    @Test
+    void testNestedViewRelationsAreLookedUpOnce()
+    {
+        tableHandleCalls.reset(0);
+        viewLookups.clear();
+
+        assertions.execute(concurrentSession, "EXPLAIN SELECT * FROM nested_view");
+
+        // the analysis reuses what was prefetched with the views each relation is read through
+        assertThat(tableHandleCalls.callsPerTable()).hasSize(TABLE_COUNT + 1).containsOnly(1);
+        // every relation is checked for being a view, the two views and all the tables
+        assertThat(viewLookups.elementSet()).hasSize(TABLE_COUNT + 3);
+        assertThat(viewLookups.entrySet()).allMatch(entry -> entry.getCount() == 1);
     }
 
     @Test

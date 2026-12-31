@@ -743,7 +743,8 @@ class TestIcebergPageSourceProvider
                 false,
                 Optional.empty(),
                 ImmutableSet.of(),
-                Optional.of(false));
+                Optional.of(false),
+                ImmutableList.of());
         return createPageSourceProvider(MemoryContext.NO_LIMIT).createPageSource(
                 new HiveTransactionHandle(false),
                 createSession(),
