@@ -14,12 +14,17 @@
 package io.trino.sql.ir;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.slice.Slice;
 import io.trino.json.JsonItems;
+import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.function.OperatorType;
+import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SqlType;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
 import io.trino.sql.ir.IrExpressions.Between;
@@ -182,6 +187,55 @@ public class TestIrExpressions
     private static boolean mayFailWithConstant(OperatorType operator, Type leftType, Constant right)
     {
         ResolvedFunction function = PLANNER_CONTEXT.getMetadata().resolveOperator(CHAR_VARCHAR_COERCION, operator, ImmutableList.of(leftType, right.type()));
+        return mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(function, ImmutableList.of(new Reference(leftType, "x"), right)));
+    }
+
+    @Test
+    public void testMayFailModFunctionByConstant()
+    {
+        assertThat(modMayFailWithConstant(BIGINT, new Constant(BIGINT, 10L))).isFalse();
+        assertThat(modMayFailWithConstant(BIGINT, new Constant(BIGINT, -1L))).isFalse();
+        assertThat(modMayFailWithConstant(BIGINT, new Constant(BIGINT, 0L))).isTrue();
+
+        assertThat(modMayFailWithConstant(createDecimalType(38, 0), new Constant(createDecimalType(2, 2), 1L))).isFalse();
+        assertThat(modMayFailWithConstant(createDecimalType(38, 0), new Constant(createDecimalType(2, 2), 0L))).isTrue();
+
+        assertThat(modMayFailWithConstant(NUMBER, new Constant(NUMBER, TrinoNumber.from(new BigDecimal("9e16383"))))).isFalse();
+        assertThat(modMayFailWithConstant(NUMBER, new Constant(NUMBER, TrinoNumber.from(new BigDecimal("1e16384"))))).isTrue();
+    }
+
+    @Test
+    public void testMayFailModFunctionByReference()
+    {
+        ResolvedFunction mod = FUNCTIONS.resolveFunction("mod", fromTypes(BIGINT, BIGINT));
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(mod, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))))).isTrue();
+    }
+
+    @Test
+    public void testMayFailCustomModOverload()
+    {
+        TestingFunctionResolution functions = new TestingFunctionResolution(InternalFunctionBundle.builder()
+                .scalars(CustomMod.class)
+                .build());
+        ResolvedFunction mod = functions.resolveFunction("mod", fromTypes(VARCHAR, BIGINT));
+        assertThat(mayFail(functions.getPlannerContext(), CHAR_VARCHAR_COERCION, new Call(mod, ImmutableList.of(new Reference(VARCHAR, "x"), new Constant(BIGINT, 10L))))).isTrue();
+    }
+
+    public static final class CustomMod
+    {
+        private CustomMod() {}
+
+        @ScalarFunction("mod")
+        @SqlType(StandardTypes.BIGINT)
+        public static long mod(@SqlType(StandardTypes.VARCHAR) Slice value, @SqlType(StandardTypes.BIGINT) long divisor)
+        {
+            return Long.parseLong(value.toStringUtf8()) % divisor;
+        }
+    }
+
+    private static boolean modMayFailWithConstant(Type leftType, Constant right)
+    {
+        ResolvedFunction function = FUNCTIONS.resolveFunction("mod", fromTypes(leftType, right.type()));
         return mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(function, ImmutableList.of(new Reference(leftType, "x"), right)));
     }
 

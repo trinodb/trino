@@ -552,15 +552,28 @@ public final class IrExpressions
             return false;
         }
         List<Expression> arguments = call.arguments();
-        if (isModulsOrDivide(function) && arguments.get(1) instanceof Constant divisor && !canCauseDivisionByZeroError(divisor) && !canOverflowDivision(function, divisor)) {
+        if (isModuloOrDivide(function) && arguments.get(1) instanceof Constant divisor && !canCauseDivisionByZeroError(divisor) && !canOverflowDivision(function, divisor)) {
             return false;
         }
         return true;
     }
 
-    private static boolean isModulsOrDivide(ResolvedFunction function)
+    private static boolean isModuloOrDivide(ResolvedFunction function)
     {
-        return (function.name().equals(builtinFunctionName(MODULO)) || function.name().equals(builtinFunctionName(DIVIDE))) && function.signature().getArity() == 2;
+        return (isModulo(function) || function.name().equals(builtinFunctionName(DIVIDE))) &&
+                function.signature().getArity() == 2 &&
+                isSameNumericKind(function.signature().getArgumentType(0), function.signature().getArgumentType(1));
+    }
+
+    /// Plugins can add overloads for other argument types, and nothing is known about how these fail.
+    private static boolean isSameNumericKind(Type dividend, Type divisor)
+    {
+        return dividend.equals(divisor) || (dividend instanceof DecimalType && divisor instanceof DecimalType);
+    }
+
+    private static boolean isModulo(ResolvedFunction function)
+    {
+        return function.name().equals(builtinFunctionName(MODULO)) || function.name().equals(builtinFunctionName("mod"));
     }
 
     private static boolean canOverflowDivision(ResolvedFunction function, Constant divisor)
@@ -569,7 +582,7 @@ public final class IrExpressions
         if (value == null) {
             return false;
         }
-        boolean modulo = function.name().equals(builtinFunctionName(MODULO));
+        boolean modulo = isModulo(function);
         return switch (divisor.type()) {
             case TinyintType _, SmallintType _, IntegerType _, BigintType _ -> !modulo && (long) value == -1; // the minimum value has no positive counterpart
             case DecimalType divisorType -> {
