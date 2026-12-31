@@ -339,8 +339,6 @@ import static io.trino.SystemSessionProperties.isAdaptiveFilterReorderingEnabled
 import static io.trino.SystemSessionProperties.isAdaptivePartialAggregationEnabled;
 import static io.trino.SystemSessionProperties.isColumnarFilterEvaluationEnabled;
 import static io.trino.SystemSessionProperties.isColumnarProjectionEnabled;
-import static io.trino.SystemSessionProperties.isEnableBloomDynamicFiltering;
-import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
 import static io.trino.SystemSessionProperties.isEnableDynamicRowFiltering;
 import static io.trino.SystemSessionProperties.isFlatSortBufferEnabled;
 import static io.trino.SystemSessionProperties.isForceSpillingOperator;
@@ -362,6 +360,7 @@ import static io.trino.operator.WindowFunctionDefinition.window;
 import static io.trino.operator.aggregation.AccumulatorCompiler.generateAccumulatorFactory;
 import static io.trino.operator.join.JoinUtils.findBloomFilterSemiJoins;
 import static io.trino.operator.join.JoinUtils.isBloomFilterJoin;
+import static io.trino.operator.join.JoinUtils.isBloomFilterJoinEnabled;
 import static io.trino.operator.join.JoinUtils.isBuildSideReplicated;
 import static io.trino.operator.output.SkewedPartitionRebalancer.getMaxWritersBasedOnMemory;
 import static io.trino.operator.window.FrameInfo.Ordering.ASCENDING;
@@ -622,7 +621,7 @@ public class LocalExecutionPlanner
         Visitor visitor = new Visitor(
                 session,
                 partitionCount,
-                isRuntimeConstraintWiringEnabled(session) ? findBloomFilterSemiJoins(plan) : ImmutableSet.of());
+                isBloomFilterJoinEnabled(session) ? findBloomFilterSemiJoins(plan) : ImmutableSet.of());
         try {
             PhysicalOperation physicalOperation = plan.accept(visitor, context);
 
@@ -646,7 +645,8 @@ public class LocalExecutionPlanner
                     context);
 
             List<DriverFactory> driverFactories = context.getDriverFactories();
-            if (isRuntimeConstraintWiringEnabled(session)) {
+            // the check reads only the session, so a task with no join to filter is wired with nothing to route
+            if (isBloomFilterJoinEnabled(session)) {
                 wireRuntimeConstraints(taskContext, driverFactories);
             }
             return new LocalExecutionPlan(driverFactories, partitionedSourceOrder);
@@ -662,14 +662,6 @@ public class LocalExecutionPlanner
             // Operator factories can retain the visitor through callbacks.
             visitor.scanOperatorFactories.clear();
         }
-    }
-
-    /// A task is wired for runtime constraints when its session enables dynamic filtering and Bloom dynamic filtering, and its
-    /// query runs without retries. The check reads only session properties, so a task with no join to filter is wired with
-    /// nothing to route.
-    private static boolean isRuntimeConstraintWiringEnabled(Session session)
-    {
-        return isEnableDynamicFiltering(session) && isEnableBloomDynamicFiltering(session) && getRetryPolicy(session) == NONE;
     }
 
     /// Wires the task's operators while the task is planned, as the task reports its wiring only in its task info and the
@@ -2864,7 +2856,7 @@ public class LocalExecutionPlanner
         /// stage's partition count.
         private Optional<BloomFilterBuildSource> createBloomFilterSource(PlanNodeId nodeId, List<Integer> buildKeyChannels, List<Type> buildKeyTypes, int buildDriverCount)
         {
-            if (!isRuntimeConstraintWiringEnabled(session) || stagePartitionCount.isEmpty()) {
+            if (!isBloomFilterJoinEnabled(session) || stagePartitionCount.isEmpty()) {
                 return Optional.empty();
             }
             int partitionCount = stagePartitionCount.orElseThrow();
