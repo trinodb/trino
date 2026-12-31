@@ -18,10 +18,13 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.Session;
+import io.trino.metadata.Metadata;
+import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
+import io.trino.spi.function.OperatorType;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.FloatingPointValueSet;
 import io.trino.spi.predicate.Range;
@@ -33,6 +36,7 @@ import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
+import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.ComparisonOperator;
@@ -45,6 +49,8 @@ import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.TestingIr;
 import io.trino.sql.planner.DomainTranslator.ExtractionResult;
+import io.trino.tracing.TracingMetadata;
+import io.trino.type.CharVarcharCoercion;
 import io.trino.type.LikePattern;
 import io.trino.type.LikePatternType;
 import io.trino.util.DateTimeUtils;
@@ -55,6 +61,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.math.BigDecimal;
 import java.util.Arrays;
@@ -63,9 +71,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.FUNCTION_PREIMAGES_ENABLED;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
@@ -104,6 +115,7 @@ import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
 import static io.trino.sql.ir.IrUtils.and;
 import static io.trino.sql.ir.IrUtils.or;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
+import static io.trino.sql.planner.TestingPlannerContext.plannerContextBuilder;
 import static io.trino.type.ColorType.COLOR;
 import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
 import static io.trino.type.LikeFunctions.LIKE_FUNCTION_NAME;
@@ -113,6 +125,7 @@ import static io.trino.util.StructuralTestUtil.arrayBlockOf;
 import static io.trino.util.StructuralTestUtil.mapType;
 import static io.trino.util.StructuralTestUtil.sqlMapOf;
 import static io.trino.util.StructuralTestUtil.sqlRowOf;
+import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.math.BigDecimal.ONE;
 import static java.math.BigDecimal.TWO;
@@ -1731,6 +1744,14 @@ public class TestDomainTranslator
     }
 
     @Test
+    public void testFromStructuralTypeNotInPredicate()
+    {
+        Expression withNull = not(in(C_ROW, List.of(ROW_VALUE_1, nullLiteral(ROW_TYPE))));
+        assertThat(extractWithExpectedEqualityResolutions(withNull, 0)).isEqualTo(new ExtractionResult(TupleDomain.none(), TRUE));
+        assertUnexpandedIn(not(in(C_ROW, List.of(ROW_VALUE_1, ROW_VALUE_2))));
+    }
+
+    @Test
     public void testFromStructuralTypeComparisonsWithNullResult()
     {
         // These comparisons are NULL for some values with a nested NULL that their domains contain, e.g. the domain
@@ -2440,11 +2461,140 @@ public class TestDomainTranslator
                 greaterThan(columnOffset, lowLiteral));
     }
 
+    @Test
+    public void testAtTimeZoneInPredicate()
+    {
+        List<Long> timestamps = IntStream.range(0, 50)
+                .mapToObj(i -> packDateTimeWithZone(TIMESTAMP_VALUE + i * 86_400_000L, UTC_KEY))
+                .collect(toImmutableList());
+        Expression atTimeZone = atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), C_VARCHAR.toSymbolReference());
+        for (Expression operand : List.of(atTimeZone, atTimeZone(atTimeZone, stringLiteral("UTC")))) {
+            Expression predicate = in(operand, TIMESTAMP_TZ_MILLIS, timestamps);
+            assertThat(fromPredicate(predicate).tupleDomain()).isEqualTo(tupleDomain(C_TIMESTAMP_TZ, Domain.multipleValues(TIMESTAMP_TZ_MILLIS, timestamps)));
+            assertUnsupportedPredicate(not(predicate));
+        }
+
+        // A constant zone gives an exact NOT IN domain with no remainder.
+        assertPredicateTranslates(
+                not(in(atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), stringLiteral("UTC")), TIMESTAMP_TZ_MILLIS, timestamps)),
+                tupleDomain(C_TIMESTAMP_TZ, Domain.create(ValueSet.copyOf(TIMESTAMP_TZ_MILLIS, timestamps).complement(), false)));
+
+        Expression truncated = new Call(
+                functionResolution.resolveFunction("date_trunc", fromTypes(VARCHAR, TIMESTAMP_TZ_MILLIS)),
+                ImmutableList.of(new Constant(VARCHAR, utf8Slice("day")), C_TIMESTAMP_TZ.toSymbolReference()));
+        assertUnexpandedIn(in(atTimeZone(truncated, C_VARCHAR.toSymbolReference()), TIMESTAMP_TZ_MILLIS, timestamps));
+    }
+
+    @Test
+    public void testInWithLegacyCast()
+    {
+        assertPredicateTranslates(
+                LEGACY_PREIMAGES_SESSION,
+                in(cast(C_INTEGER, BIGINT), BIGINT, List.of(1L, 2L)),
+                tupleDomain(C_INTEGER, Domain.multipleValues(INTEGER, List.of(1L, 2L))),
+                TRUE);
+    }
+
+    @Test
+    public void testNotInWithCastAndNonConstantItem()
+    {
+        Expression value = cast(C_INTEGER, BIGINT);
+        assertPredicateTranslates(
+                not(in(value, BIGINT, List.of(1L, C_BIGINT.toSymbolReference()))),
+                tupleDomain(C_INTEGER, Domain.create(ValueSet.of(INTEGER, 1L).complement(), false)),
+                not(equal(value, C_BIGINT.toSymbolReference())));
+    }
+
+    @ParameterizedTest
+    @MethodSource("unprojectableOperands")
+    public void testInWithUnprojectableOperand(Expression operand)
+    {
+        List<Slice> values = IntStream.range(0, 5000)
+                .mapToObj(i -> utf8Slice("v" + i))
+                .collect(toImmutableList());
+        Expression predicate = in(operand, operand.type(), values);
+        assertUnexpandedIn(predicate);
+        assertUnexpandedIn(not(predicate));
+    }
+
+    private List<Expression> unprojectableOperands()
+    {
+        Expression lower = new Call(
+                functionResolution.resolveFunction("lower", fromTypes(VARCHAR)),
+                ImmutableList.of(C_VARCHAR.toSymbolReference()));
+        return List.of(lower, cast(lower, createVarcharType(10)));
+    }
+
+    @Test
+    public void testInWithCastAndNonConstantItem()
+    {
+        assertUnexpandedIn(in(cast(C_VARCHAR, DATE), DATE, List.of(DATE_VALUE, C_DATE.toSymbolReference())));
+    }
+
+    @Test
+    public void testNotInResolvesEqualityOnce()
+    {
+        // More than 10 items bypass the preimage for the whole NOT IN and require expansion.
+        List<Long> dates = IntStream.range(0, 50)
+                .mapToObj(i -> DATE_VALUE + 2L * i)
+                .collect(toImmutableList());
+        ExtractionResult result = extractWithExpectedEqualityResolutions(not(in(cast(C_VARCHAR, DATE), DATE, dates)), 1);
+        Domain domain = result.tupleDomain().getDomain(C_VARCHAR, VARCHAR);
+        assertThat(domain.includesNullableValue(DateTimeUtils.printDate(toIntExact(DATE_VALUE)))).isFalse();
+        assertThat(domain.includesNullableValue(DateTimeUtils.printDate(toIntExact(DATE_VALUE + 1)))).isTrue();
+    }
+
+    @Test
+    public void testConstantLeftHandSideInPredicate()
+    {
+        assertPredicateTranslates(
+                not(new In(bigintLiteral(1L), ImmutableList.of(C_BIGINT.toSymbolReference(), C_BIGINT_1.toSymbolReference()))),
+                tupleDomain(
+                        C_BIGINT,
+                        Domain.create(ValueSet.of(BIGINT, 1L).complement(), false),
+                        C_BIGINT_1,
+                        Domain.create(ValueSet.of(BIGINT, 1L).complement(), false)),
+                TRUE);
+
+        Expression add = new Call(
+                functionResolution.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT)),
+                ImmutableList.of(C_BIGINT_1.toSymbolReference(), bigintLiteral(1L)));
+        assertPredicateTranslates(
+                not(new In(bigintLiteral(1L), ImmutableList.of(C_BIGINT.toSymbolReference(), add))),
+                tupleDomain(C_BIGINT, Domain.create(ValueSet.of(BIGINT, 1L).complement(), false)),
+                not(equal(bigintLiteral(1L), add)));
+    }
+
     private Expression atTimeZone(Expression timestamp, Expression zone)
     {
         return new Call(
                 functionResolution.resolveFunction("at_timezone", fromTypes(timestamp.type(), zone.type())),
                 ImmutableList.of(timestamp, zone));
+    }
+
+    private static void assertUnexpandedIn(Expression predicate)
+    {
+        assertThat(extractWithExpectedEqualityResolutions(predicate, 0)).isEqualTo(new ExtractionResult(TupleDomain.all(), predicate));
+    }
+
+    private static ExtractionResult extractWithExpectedEqualityResolutions(Expression predicate, int expectedResolutions)
+    {
+        AtomicInteger resolutions = new AtomicInteger();
+        Metadata metadata = new TracingMetadata(noopTracer(), PLANNER_CONTEXT.getMetadata())
+        {
+            @Override
+            public ResolvedFunction resolveOperator(CharVarcharCoercion charVarcharCoercion, OperatorType operatorType, List<? extends Type> argumentTypes)
+            {
+                if (operatorType == OperatorType.EQUAL) {
+                    resolutions.incrementAndGet();
+                }
+                return super.resolveOperator(charVarcharCoercion, operatorType, argumentTypes);
+            }
+        };
+        PlannerContext context = plannerContextBuilder().withMetadata(metadata).build();
+        ExtractionResult result = DomainTranslator.getExtractionResult(context, TEST_SESSION, predicate);
+        assertThat(resolutions.get()).as("EQUAL resolutions").isEqualTo(expectedResolutions);
+        return result;
     }
 
     private void assertPredicateIsAlwaysTrue(Expression expression)
