@@ -65,6 +65,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.output;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.semiJoin;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.unnest;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.assertions.SemiJoinDynamicFilterProducer.dynamicFilter;
 import static io.trino.sql.planner.assertions.SemiJoinDynamicFilterProducer.noDynamicFilter;
@@ -543,6 +544,19 @@ public abstract class AbstractPredicatePushdownTest
                                                 filter(
                                                         comparison(GREATER_THAN, new Reference(DOUBLE, "TOTAL_PRICE"), new Constant(DOUBLE, 5.0)),
                                                         tableScan("orders", ImmutableMap.of("TOTAL_PRICE", "totalprice"))))))));
+    }
+
+    @Test
+    public void testPredicateOnReplicatedSymbolsPushedThroughUnnest()
+    {
+        assertPlan(
+                "SELECT orderkey, x FROM orders CROSS JOIN UNNEST(ARRAY[custkey, orderkey]) t(x) WHERE orderkey > 5",
+                output(
+                        unnest(
+                                project(
+                                        filter(
+                                                comparison(GREATER_THAN, new Reference(BIGINT, "ORDER_KEY"), new Constant(BIGINT, 5L)),
+                                                tableScan("orders", ImmutableMap.of("ORDER_KEY", "orderkey")))))));
     }
 
     @Test
