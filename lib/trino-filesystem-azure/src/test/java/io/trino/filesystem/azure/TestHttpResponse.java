@@ -22,17 +22,26 @@ import reactor.core.publisher.Mono;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 
-final class EmptyHttpResponse
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+final class TestHttpResponse
         extends HttpResponse
 {
     private final int statusCode;
     private final HttpHeaders headers;
+    private final byte[] body;
 
-    EmptyHttpResponse(HttpRequest request, int statusCode, HttpHeaders headers)
+    TestHttpResponse(HttpRequest request, int statusCode, HttpHeaders headers)
+    {
+        this(request, statusCode, headers, "");
+    }
+
+    TestHttpResponse(HttpRequest request, int statusCode, HttpHeaders headers, String body)
     {
         super(request);
         this.statusCode = statusCode;
         this.headers = headers;
+        this.body = body.getBytes(UTF_8);
     }
 
     @Override
@@ -57,24 +66,24 @@ final class EmptyHttpResponse
     @Override
     public Flux<ByteBuffer> getBody()
     {
-        return Flux.empty();
+        return body.length == 0 ? Flux.empty() : Flux.just(ByteBuffer.wrap(body));
     }
 
     @Override
     public Mono<byte[]> getBodyAsByteArray()
     {
-        return Mono.just(new byte[0]);
+        return Mono.just(body);
     }
 
     @Override
     public Mono<String> getBodyAsString()
     {
-        return Mono.just("");
+        return Mono.just(new String(body, UTF_8));
     }
 
     @Override
     public Mono<String> getBodyAsString(Charset charset)
     {
-        return Mono.just("");
+        return Mono.just(new String(body, charset));
     }
 }

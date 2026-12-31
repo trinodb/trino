@@ -84,6 +84,13 @@ final class AzureUtils
         return false;
     }
 
+    public static boolean isPathNotFoundForProperties(DataLakeStorageException exception)
+    {
+        // DataLake getProperties can use the Blob endpoint, which returns BlobNotFound instead of PathNotFound.
+        return exception.getStatusCode() == 404 &&
+                ("PathNotFound".equals(exception.getErrorCode()) || "BlobNotFound".equals(exception.getErrorCode()));
+    }
+
     private static <T extends Throwable> T withCause(T throwable, Throwable cause)
     {
         throwable.initCause(cause);

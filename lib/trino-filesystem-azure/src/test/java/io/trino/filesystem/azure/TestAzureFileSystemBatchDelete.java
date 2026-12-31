@@ -87,8 +87,8 @@ final class TestAzureFileSystemBatchDelete
             deletedPaths.add(path);
             boolean missing = path.endsWith("0");
             HttpResponse response = missing
-                    ? new EmptyHttpResponse(request, 404, new HttpHeaders().set(HttpHeaderName.fromString("x-ms-error-code"), "BlobNotFound"))
-                    : new EmptyHttpResponse(request, 202, new HttpHeaders());
+                    ? new TestHttpResponse(request, 404, new HttpHeaders().set(HttpHeaderName.fromString("x-ms-error-code"), "BlobNotFound"))
+                    : new TestHttpResponse(request, 202, new HttpHeaders());
             return Mono.delay(Duration.ofMillis(10))
                     .map(_ -> {
                         active.decrementAndGet();
@@ -112,7 +112,7 @@ final class TestAzureFileSystemBatchDelete
         HttpClient httpClient = request -> {
             String path = request.getUrl().getPath();
             if (path.endsWith("forbidden")) {
-                return Mono.just(new EmptyHttpResponse(
+                return Mono.just(new TestHttpResponse(
                         request,
                         403,
                         new HttpHeaders().set(HttpHeaderName.fromString("x-ms-error-code"), "AuthorizationFailure")));
@@ -121,7 +121,7 @@ final class TestAzureFileSystemBatchDelete
                 return Mono.error(new RuntimeException("Simulated transient failure"));
             }
             deletedPaths.add(path);
-            return Mono.just(new EmptyHttpResponse(request, 202, new HttpHeaders()));
+            return Mono.just(new TestHttpResponse(request, 202, new HttpHeaders()));
         };
 
         AzureFileSystem fileSystem = createFileSystem(httpClient);
@@ -160,7 +160,7 @@ final class TestAzureFileSystemBatchDelete
                 executor.execute(() -> {
                     try {
                         release.await(10, SECONDS);
-                        sink.success(new EmptyHttpResponse(request, 202, new HttpHeaders()));
+                        sink.success(new TestHttpResponse(request, 202, new HttpHeaders()));
                     }
                     catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
@@ -231,7 +231,7 @@ final class TestAzureFileSystemBatchDelete
             calls.incrementAndGet();
             String value = Context.current().get(TRACE_KEY);
             observedValues.add(value == null ? "<missing>" : value);
-            return Mono.just(new EmptyHttpResponse(request, 202, new HttpHeaders()));
+            return Mono.just(new TestHttpResponse(request, 202, new HttpHeaders()));
         };
 
         AzureFileSystem fileSystem = createFileSystem(httpClient);
@@ -252,7 +252,7 @@ final class TestAzureFileSystemBatchDelete
         AtomicInteger calls = new AtomicInteger();
         HttpClient httpClient = request -> {
             calls.incrementAndGet();
-            return Mono.just(new EmptyHttpResponse(request, 202, new HttpHeaders()));
+            return Mono.just(new TestHttpResponse(request, 202, new HttpHeaders()));
         };
 
         AzureFileSystem fileSystem = createFileSystem(httpClient);
