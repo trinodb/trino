@@ -112,10 +112,12 @@ import io.trino.sql.tree.MaterializedViewExecute;
 import io.trino.sql.tree.Merge;
 import io.trino.sql.tree.NodeRef;
 import io.trino.sql.tree.Query;
+import io.trino.sql.tree.QuerySpecification;
 import io.trino.sql.tree.RefreshMaterializedView;
 import io.trino.sql.tree.Statement;
 import io.trino.sql.tree.Table;
 import io.trino.sql.tree.TableExecute;
+import io.trino.sql.tree.TableSubquery;
 import io.trino.sql.tree.Update;
 import io.trino.tracing.ScopedSpan;
 import io.trino.tracing.TrinoAttributes;
@@ -1007,7 +1009,27 @@ public class LogicalPlanner
 
             columnNumber++;
         }
-        return new OutputNode(idAllocator.getNextId(), plan.getRoot(), names.build(), outputs.build());
+        return new OutputNode(idAllocator.getNextId(), plan.getRoot(), names.build(), outputs.build(), hasOutermostOrderBy(analysis.getStatement()));
+    }
+
+    private static boolean hasOutermostOrderBy(Statement statement)
+    {
+        if (!(statement instanceof Query query)) {
+            return false;
+        }
+        while (true) {
+            if (query.getOrderBy().isPresent()) {
+                return true;
+            }
+            if (query.getQueryBody() instanceof QuerySpecification querySpecification) {
+                return querySpecification.getOrderBy().isPresent();
+            }
+            if (query.getQueryBody() instanceof TableSubquery tableSubquery) {
+                query = tableSubquery.getQuery();
+                continue;
+            }
+            return false;
+        }
     }
 
     private RelationPlan createRelationPlan(Analysis analysis, Query query)
