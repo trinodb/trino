@@ -48,6 +48,7 @@ import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.JoinType;
 import io.trino.sql.planner.plan.OutputNode;
 import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.testing.PlanTester;
 import org.junit.jupiter.api.Test;
@@ -290,6 +291,11 @@ public class TestUnaliasSymbolReferences
             Symbol copiedLeft = getOnlyElement(copiedJoin.getLeftOutputSymbols());
             Symbol copiedRight = getOnlyElement(copiedJoin.getRightOutputSymbols());
             assertThat(copy.getFields()).containsExactly(copiedRight, copiedRight, copiedLeft);
+
+            // The former target is no longer a mapped value. Reusing its name must not prevent unaliasing.
+            Symbol result = p.symbol("result", BIGINT);
+            ProjectNode project = p.project(Assignments.of(left, new Constant(BIGINT, 42L), result, alias.toSymbolReference()), correlated);
+            assertThat(new UnaliasSymbolReferences().optimize(project, context).getOutputSymbols()).containsExactly(left, right);
         });
     }
 
@@ -363,6 +369,88 @@ public class TestUnaliasSymbolReferences
             assertThat(optimized.getCorrelation()).containsExactly(outer);
             assertThat(subquery.getCorrelation()).containsExactly(inner);
             assertThat(((FilterNode) subquery.getSubquery()).getPredicate()).isEqualTo(comparison(EQUAL, outer.toSymbolReference(), inner.toSymbolReference()));
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testReassigningEitherEqualKeyInvalidatesComparison(boolean reassignLeft)
+    {
+        withPlanBuilder((p, context) -> {
+            Symbol left = p.symbol("left", DOUBLE);
+            Symbol right = p.symbol("right", DOUBLE);
+            Symbol other = p.symbol("other", DOUBLE);
+            JoinNode first = p.join(INNER, p.values(left), p.values(right), new JoinNode.EquiJoinClause(left, right));
+            Assignments.Builder assignments = Assignments.builder();
+            if (reassignLeft) {
+                assignments.put(left, new Constant(DOUBLE, 1.0)).putIdentity(right);
+            }
+            else {
+                assignments.putIdentity(left).put(right, new Constant(DOUBLE, 1.0));
+            }
+            JoinNode second = p.join(INNER, p.project(assignments.build(), first), p.values(other), new JoinNode.EquiJoinClause(right, other));
+
+            JoinNode optimized = (JoinNode) new UnaliasSymbolReferences().optimize(second, context);
+            assertThat(optimized.getCriteria()).containsExactly(new JoinNode.EquiJoinClause(right, other));
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testProjectReassignsMappingKeyOrValue(boolean reassignKey)
+    {
+        withPlanBuilder((p, context) -> {
+            Symbol input = p.symbol("input", BIGINT);
+            Symbol alias = p.symbol("alias", BIGINT);
+            Symbol output = p.symbol("output", BIGINT);
+            Symbol reassigned = reassignKey ? alias : input;
+            Constant replacement = new Constant(BIGINT, 42L);
+            ProjectNode project = p.project(
+                    Assignments.of(reassigned, replacement, output, alias.toSymbolReference()),
+                    p.project(Assignments.of(alias, input.toSymbolReference()), p.values(input)));
+
+            ProjectNode optimized = (ProjectNode) new UnaliasSymbolReferences().optimize(project, context);
+            assertThat(optimized.getAssignments()).isEqualTo(Assignments.of(reassigned, replacement, output, input.toSymbolReference()));
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testProjectRecognizesValuesFromEitherSideOfMerge(boolean largerLeftMapping)
+    {
+        withPlanBuilder((p, context) -> {
+            Symbol input = p.symbol("input", BIGINT);
+            Symbol first = p.symbol("first", BIGINT);
+            Symbol second = p.symbol("second", BIGINT);
+            Symbol firstAlias = p.symbol("first_alias", BIGINT);
+            Symbol secondAlias = p.symbol("second_alias", BIGINT);
+            Symbol output = p.symbol("output", BIGINT);
+
+            // The larger mapping has fewer distinct values, so the two indexes merge in opposite directions.
+            ProjectNode repeated = p.project(
+                    Assignments.builder()
+                            .put(p.symbol("alias1", BIGINT), input.toSymbolReference())
+                            .put(p.symbol("alias2", BIGINT), input.toSymbolReference())
+                            .put(p.symbol("alias3", BIGINT), input.toSymbolReference())
+                            .build(),
+                    p.values(input));
+            ProjectNode distinct = p.project(
+                    Assignments.of(firstAlias, first.toSymbolReference(), secondAlias, second.toSymbolReference()),
+                    p.values(first, second));
+            JoinNode join;
+            if (largerLeftMapping) {
+                join = p.join(INNER, repeated, distinct);
+            }
+            else {
+                join = p.join(INNER, distinct, repeated);
+            }
+
+            for (Symbol reassigned : ImmutableList.of(input, second)) {
+                Constant replacement = new Constant(BIGINT, 9L);
+                ProjectNode project = p.project(Assignments.of(reassigned, replacement, output, firstAlias.toSymbolReference()), join);
+                ProjectNode optimized = (ProjectNode) new UnaliasSymbolReferences().optimize(project, context);
+                assertThat(optimized.getAssignments()).isEqualTo(Assignments.of(reassigned, replacement, output, first.toSymbolReference()));
+            }
         });
     }
 
