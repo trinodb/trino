@@ -30,9 +30,14 @@ import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.In;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.optimizer.IrExpressionEvaluator;
+import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
+import io.trino.sql.planner.plan.FilterNode;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -50,13 +55,16 @@ import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.IrExpressions.ifExpression;
+import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.ir.Logical.Operator.OR;
-import static io.trino.sql.ir.TestingIr.between;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.BuiltinFunctionCallBuilder.resolve;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.constrainedTableScanWithTableLayout;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestRemoveRedundantPredicateAboveTableScan
         extends BaseRuleTest
@@ -136,24 +144,81 @@ public class TestRemoveRedundantPredicateAboveTableScan
     }
 
     @Test
-    public void consumesDeterministicPredicateIfNewDomainIsNarrower()
+    public void testPartiallyEnforcedConjunctIsKept()
     {
-        ColumnHandle columnHandle = new TpchColumnHandle("nationkey", BIGINT);
+        ColumnHandle column = new TpchColumnHandle("nationkey", BIGINT);
+        // The intersection is {44, 45}, but the scan still admits 46.
         tester().assertThat(removeRedundantPredicateAboveTableScan)
-                .on(p -> p.filter(
-                        new Logical(OR, ImmutableList.of(comparison(EQUAL, new Reference(BIGINT, "nationkey"), new Constant(BIGINT, 44L)), comparison(EQUAL, new Reference(BIGINT, "nationkey"), new Constant(BIGINT, 45L)), comparison(EQUAL, new Reference(BIGINT, "nationkey"), new Constant(BIGINT, 47L)))),
-                        p.tableScan(
-                                nationTableHandle,
-                                ImmutableList.of(p.symbol("nationkey", BIGINT)),
-                                ImmutableMap.of(p.symbol("nationkey", BIGINT), columnHandle),
-                                TupleDomain.withColumnDomains(ImmutableMap.of(columnHandle, Domain.multipleValues(BIGINT, ImmutableList.of(44L, 45L, 46L)))))))
-                .matches(
-                        filter(
-                                between(new Reference(BIGINT, "nationkey"), new Constant(BIGINT, 44L), new Constant(BIGINT, 45L)),
-                                constrainedTableScanWithTableLayout(
-                                        "nation",
-                                        ImmutableMap.of("nationkey", Domain.multipleValues(BIGINT, ImmutableList.of(44L, 45L, 46L))),
-                                        ImmutableMap.of("nationkey", "nationkey"))));
+                .on(p -> {
+                    var key = p.symbol("nationkey", BIGINT);
+                    return p.filter(
+                            new Logical(OR, ImmutableList.of(
+                                    comparison(EQUAL, key.toSymbolReference(), new Constant(BIGINT, 44L)),
+                                    comparison(EQUAL, key.toSymbolReference(), new Constant(BIGINT, 45L)),
+                                    comparison(EQUAL, key.toSymbolReference(), new Constant(BIGINT, 47L)))),
+                            p.tableScan(
+                                    nationTableHandle,
+                                    ImmutableList.of(key),
+                                    ImmutableMap.of(key, column),
+                                    TupleDomain.withColumnDomains(ImmutableMap.of(column, Domain.multipleValues(BIGINT, ImmutableList.of(44L, 45L, 46L))))));
+                })
+                .doesNotFire();
+    }
+
+    @Test
+    public void testContradictionWithEnforcedConstraint()
+    {
+        ColumnHandle column = new TpchColumnHandle("nationkey", BIGINT);
+        tester().assertThat(removeRedundantPredicateAboveTableScan)
+                .on(p -> {
+                    var key = p.symbol("nationkey", BIGINT);
+                    return p.filter(
+                            comparison(EQUAL, key.toSymbolReference(), new Constant(BIGINT, 1L)),
+                            p.tableScan(
+                                    nationTableHandle,
+                                    ImmutableList.of(key),
+                                    ImmutableMap.of(key, column),
+                                    TupleDomain.withColumnDomains(ImmutableMap.of(column, singleValue(BIGINT, 2L)))));
+                })
+                .matches(PlanMatchPattern.values("nationkey"));
+    }
+
+    @Test
+    public void testRemovingSiblingPreservesPartiallyExtractedConjunct()
+    {
+        TableHandle lineitem = new TableHandle(tester().getCurrentCatalogHandle(), new TpchTableHandle("sf1", "lineitem", 1.0), new TpchTransactionHandle());
+        ColumnHandle partKey = new TpchColumnHandle("partkey", BIGINT);
+        Reference order = new Reference(BIGINT, "orderkey");
+        Reference supplier = new Reference(BIGINT, "suppkey");
+        Expression mixed = not(tester().getMetadata(), getCharVarcharCoercion(tester().getSession()), new In(order, ImmutableList.of(new Constant(BIGINT, 1L), supplier)));
+        Expression common = comparison(LESS_THAN, order, supplier);
+        Expression factored = Logical.or(
+                Logical.and(comparison(EQUAL, order, new Constant(BIGINT, 2L)), common),
+                Logical.and(comparison(EQUAL, order, new Constant(BIGINT, 4L)), common));
+
+        IrExpressionEvaluator evaluator = new IrExpressionEvaluator(tester().getPlannerContext());
+        for (Expression conjunct : ImmutableList.of(mixed, factored)) {
+            tester().assertThat(removeRedundantPredicateAboveTableScan)
+                    .on(p -> {
+                        var part = p.symbol("partkey", BIGINT);
+                        var orderKey = p.symbol("orderkey", BIGINT);
+                        var supplierKey = p.symbol("suppkey", BIGINT);
+                        return p.filter(
+                                Logical.and(comparison(EQUAL, part.toSymbolReference(), new Constant(BIGINT, 42L)), conjunct),
+                                p.tableScan(
+                                        lineitem,
+                                        ImmutableList.of(part, orderKey, supplierKey),
+                                        ImmutableMap.of(part, partKey, orderKey, new TpchColumnHandle("orderkey", BIGINT), supplierKey, new TpchColumnHandle("suppkey", BIGINT)),
+                                        TupleDomain.withColumnDomains(ImmutableMap.of(partKey, singleValue(BIGINT, 42L)))));
+                    })
+                    .matches(node(FilterNode.class, tableScan("lineitem"))
+                            .with(FilterNode.class, filter -> {
+                                // The remainder alone accepts orderkey = 1 in both cases.
+                                assertThat(evaluator.evaluate(filter.getPredicate(), tester().getSession(), ImmutableMap.of("orderkey", 1L, "suppkey", 3L))).isEqualTo(false);
+                                assertThat(evaluator.evaluate(filter.getPredicate(), tester().getSession(), ImmutableMap.of("orderkey", 2L, "suppkey", 3L))).isEqualTo(true);
+                                return true;
+                            }));
+        }
     }
 
     @Test

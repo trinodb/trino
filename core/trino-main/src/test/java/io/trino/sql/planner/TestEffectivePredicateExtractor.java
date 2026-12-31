@@ -285,6 +285,44 @@ public class TestEffectivePredicateExtractor
     }
 
     @Test
+    public void testCorrelatedDisjunctionExposesIndividualBounds()
+    {
+        Reference a = new Reference(BIGINT, "a");
+        Reference b = new Reference(BIGINT, "b");
+        Expression predicate = or(
+                and(equals(a, bigintLiteral(1)), equals(b, bigintLiteral(10))),
+                and(equals(a, bigintLiteral(3)), equals(b, bigintLiteral(30))));
+
+        // A join on a alone can use its domain, but both columns must still match the same disjunct.
+        Expression effective = effectivePredicateExtractor.extract(SESSION, emptySymbolAllocator(), filter(baseTableScan, predicate));
+        assertThat(normalizeConjuncts(effective)).contains(
+                predicate,
+                new In(a, ImmutableList.of(bigintLiteral(1), bigintLiteral(3))),
+                new In(b, ImmutableList.of(bigintLiteral(10), bigintLiteral(30))));
+    }
+
+    @Test
+    public void testTablePropertiesSubsumeFilterBounds()
+    {
+        Symbol key = new Symbol(BIGINT, "a");
+        ColumnHandle column = scanAssignments.get(key);
+        TableScanNode scan = new TableScanNode(
+                newId(),
+                makeTableHandle(TupleDomain.withColumnDomains(ImmutableMap.of(column, Domain.multipleValues(BIGINT, ImmutableList.of(2L, 4L))))),
+                ImmutableList.of(key),
+                ImmutableMap.of(key, column),
+                TupleDomain.all(),
+                Optional.empty(),
+                false,
+                Optional.empty());
+
+        Expression bounds = between(key.toSymbolReference(), bigintLiteral(2), bigintLiteral(4));
+        Expression values = new In(key.toSymbolReference(), ImmutableList.of(bigintLiteral(2), bigintLiteral(4)));
+        assertThat(effectivePredicateExtractor.extract(SESSION, emptySymbolAllocator(), filter(scan, bounds))).isEqualTo(values);
+        assertThat(effectivePredicateExtractor.extract(SESSION, emptySymbolAllocator(), filter(baseTableScan, and(bounds, values)))).isEqualTo(values);
+    }
+
+    @Test
     public void testProject()
     {
         PlanNode node = new ProjectNode(

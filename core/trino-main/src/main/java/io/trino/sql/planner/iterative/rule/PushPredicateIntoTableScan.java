@@ -14,7 +14,6 @@
 package io.trino.sql.planner.iterative.rule;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.collect.ImmutableBiMap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
@@ -39,18 +38,16 @@ import io.trino.sql.ir.Booleans;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.ConnectorExpressionTranslator;
 import io.trino.sql.planner.ConnectorExpressionTranslator.ConnectorExpressionTranslation;
-import io.trino.sql.planner.DomainTranslator;
 import io.trino.sql.planner.EngineExpressions;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
+import io.trino.sql.planner.TableScanPredicate;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.ValuesNode;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
@@ -61,13 +58,9 @@ import java.util.function.Function;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
-import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.isAllowPushdownIntoConnectors;
 import static io.trino.matching.Capture.newCapture;
-import static io.trino.sql.DynamicFilters.isDynamicFilter;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
-import static io.trino.sql.ir.IrUtils.extractConjuncts;
-import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.sql.planner.iterative.rule.Rules.deriveTableStatisticsForPushdown;
 import static io.trino.sql.planner.plan.Patterns.filter;
 import static io.trino.sql.planner.plan.Patterns.source;
@@ -188,40 +181,28 @@ public class PushPredicateIntoTableScan
             return Optional.empty();
         }
 
-        SplitExpression splitExpression = splitExpression(filterNode.getPredicate());
-
-        DomainTranslator.ExtractionResult decomposedPredicate = DomainTranslator.getExtractionResult(
-                plannerContext,
-                session,
-                splitExpression.deterministicPredicate());
-
-        TupleDomain<ColumnHandle> newDomain = decomposedPredicate.tupleDomain()
-                .transformKeys(node.getAssignments()::get)
-                .intersect(node.getEnforcedConstraint());
+        TableScanPredicate predicate = new TableScanPredicate(plannerContext, session, filterNode.getPredicate(), node);
+        TupleDomain<ColumnHandle> newDomain = predicate.constraint();
+        if (newDomain.isNone()) {
+            return Optional.of(new ValuesNode(node.getId(), node.getOutputSymbols()));
+        }
 
         Map<String, ColumnHandle> connectorExpressionAssignments = node.getAssignments()
                 .entrySet().stream()
                 .collect(toImmutableMap(entry -> entry.getKey().name(), Entry::getValue));
         ConnectorExpressionTranslation expressionTranslation = ConnectorExpressionTranslator.translateConjuncts(
                 session,
-                decomposedPredicate.remainingExpression(),
+                predicate.connectorPredicate(),
                 connectorExpressionAssignments.keySet());
-
-        Map<ColumnHandle, Symbol> assignments = ImmutableBiMap.copyOf(node.getAssignments()).inverse();
 
         ConnectorExpression connectorExpression = expressionTranslation.connectorExpression();
 
         Constraint constraint;
         // use engine expression only when there is some predicate which could not be translated into tuple domain
-        if (pruneWithPredicateExpression && !Booleans.TRUE.equals(decomposedPredicate.remainingExpression())) {
-            Expression predicate = combineConjuncts(
-                    splitExpression.deterministicPredicate(),
-                    // Simplify the tuple domain to avoid creating an expression with too many nodes,
-                    // which would be expensive to evaluate in the call to isCandidate below.
-                    new DomainTranslator(plannerContext.getMetadata()).toPredicate(getCharVarcharCoercion(session), newDomain.simplify().transformKeys(assignments::get)));
+        if (pruneWithPredicateExpression && !Booleans.TRUE.equals(predicate.connectorPredicate())) {
             ConnectorExpression expression = ConnectorExpressions.and(
                     connectorExpression,
-                    EngineExpressions.buildEngineExpression(predicate, plannerContext.getExpressionCodec()));
+                    EngineExpressions.buildEngineExpression(predicate.enginePredicate(), plannerContext.getExpressionCodec()));
             constraint = new Constraint(newDomain, expression, connectorExpressionAssignments);
         }
         else {
@@ -233,27 +214,7 @@ public class PushPredicateIntoTableScan
         // check if new domain is wider than domain already provided by table scan
         // TODO do we need to track enforced ConnectorExpression in TableScanNode?
         if (Constant.TRUE.equals(constraint.getExpression()) && newDomain.contains(node.getEnforcedConstraint())) {
-            Expression resultingPredicate = createResultingPredicate(
-                    plannerContext,
-                    session,
-                    symbolAllocator,
-                    splitExpression.dynamicFilter(),
-                    Booleans.TRUE,
-                    splitExpression.nonDeterministicPredicate(),
-                    decomposedPredicate.remainingExpression());
-
-            if (!Booleans.TRUE.equals(resultingPredicate)) {
-                return Optional.of(new FilterNode(filterNode.getId(), node, resultingPredicate));
-            }
-
-            return Optional.of(node);
-        }
-
-        if (newDomain.isNone()) {
-            // TODO: DomainTranslator.fromPredicate can infer that the expression is "false" in some cases (TupleDomain.none()).
-            // This should move to another rule that simplifies the filter using that logic and then rely on RemoveTrivialFilters
-            // to turn the subtree into a Values node
-            return Optional.of(new ValuesNode(node.getId(), node.getOutputSymbols()));
+            return Optional.of(filterIfNeeded(plannerContext, session, symbolAllocator, filterNode, node, predicate.remainingPredicate()));
         }
 
         Optional<ConstraintApplicationResult<TableHandle>> result = plannerContext.getMetadata().applyFilter(session, node.getTable(), constraint);
@@ -287,12 +248,12 @@ public class PushPredicateIntoTableScan
                 node.isUpdateTarget(),
                 node.getUseConnectorNodePartitioning());
 
-        Expression remainingDecomposedPredicate;
+        Expression remainingExpression;
         if (remainingConnectorExpression.isEmpty() || remainingConnectorExpression.get().equals(constraint.getExpression())) {
-            remainingDecomposedPredicate = decomposedPredicate.remainingExpression();
+            remainingExpression = predicate.connectorPredicate();
         }
         else {
-            Map<String, Symbol> variableMappings = assignments.values().stream()
+            Map<String, Symbol> variableMappings = node.getOutputSymbols().stream()
                     .collect(toImmutableMap(Symbol::name, Function.identity()));
             // translate inlines the IR predicate wrapped by any $engine_expression the connector
             // echoed back, regardless of where it appears in the expression tree
@@ -301,23 +262,21 @@ public class PushPredicateIntoTableScan
             // ConnectorExpressionTranslator may or may not preserve optimized form of expressions during round-trip. Avoid potential optimizer loop
             // by ensuring expression is optimized.
             translatedExpression = plannerContext.getExpressionOptimizer().process(translatedExpression, session, symbolAllocator, ImmutableMap.of()).orElse(translatedExpression);
-            remainingDecomposedPredicate = combineConjuncts(translatedExpression, expressionTranslation.remainingExpression());
+            remainingExpression = combineConjuncts(translatedExpression, expressionTranslation.remainingExpression());
         }
 
-        Expression resultingPredicate = createResultingPredicate(
-                plannerContext,
-                session,
-                symbolAllocator,
-                splitExpression.dynamicFilter(),
-                new DomainTranslator(plannerContext.getMetadata()).toPredicate(getCharVarcharCoercion(session), remainingFilter.transformKeys(assignments::get)),
-                splitExpression.nonDeterministicPredicate(),
-                remainingDecomposedPredicate);
+        Expression remaining = predicate.remainingPredicate(remainingFilter, remainingExpression);
+        return Optional.of(filterIfNeeded(plannerContext, session, symbolAllocator, filterNode, tableScan, remaining));
+    }
 
-        if (!Booleans.TRUE.equals(resultingPredicate)) {
-            return Optional.of(new FilterNode(filterNode.getId(), tableScan, resultingPredicate));
+    static PlanNode filterIfNeeded(PlannerContext plannerContext, Session session, SymbolAllocator symbolAllocator, FilterNode filter, TableScanNode scan, Expression predicate)
+    {
+        // Keep the canonical form used by other optimizations to avoid optimizer loops.
+        Expression simplified = SimplifyExpressions.rewrite(predicate, session, plannerContext.getMetadata(), symbolAllocator, plannerContext.getExpressionOptimizer());
+        if (simplified.equals(Booleans.TRUE)) {
+            return scan;
         }
-
-        return Optional.of(tableScan);
+        return new FilterNode(filter.getId(), scan, simplified);
     }
 
     // PushPredicateIntoTableScan might be executed after AddExchanges and DetermineTableScanNodePartitioning.
@@ -336,59 +295,6 @@ public class PushPredicateIntoTableScan
 
         Optional<TablePartitioning> oldTablePartitioning = metadata.getTableProperties(session, oldTableScan.getTable()).getTablePartitioning();
         verify(newTablePartitioning.equals(oldTablePartitioning), "Partitioning must not change after predicate is pushed down");
-    }
-
-    private static SplitExpression splitExpression(Expression predicate)
-    {
-        List<Expression> dynamicFilters = new ArrayList<>();
-        List<Expression> deterministicPredicates = new ArrayList<>();
-        List<Expression> nonDeterministicPredicate = new ArrayList<>();
-
-        for (Expression conjunct : extractConjuncts(predicate)) {
-            if (isDynamicFilter(conjunct)) {
-                // dynamic filters have no meaning for connectors, so don't pass them
-                dynamicFilters.add(conjunct);
-            }
-            else if (isDeterministic(conjunct)) {
-                deterministicPredicates.add(conjunct);
-            }
-            else {
-                // don't include non-deterministic predicates
-                nonDeterministicPredicate.add(conjunct);
-            }
-        }
-
-        return new SplitExpression(
-                combineConjuncts(dynamicFilters),
-                combineConjuncts(deterministicPredicates),
-                combineConjuncts(nonDeterministicPredicate));
-    }
-
-    static Expression createResultingPredicate(
-            PlannerContext plannerContext,
-            Session session,
-            SymbolAllocator symbolAllocator,
-            Expression dynamicFilter,
-            Expression unenforcedConstraints,
-            Expression nonDeterministicPredicate,
-            Expression remainingDecomposedPredicate)
-    {
-        // The order of the arguments to combineConjuncts matters:
-        // * Dynamic filters go first because they cannot fail,
-        // * Unenforced constraints go next because they can only be simple column references,
-        //   which are not prone to logic errors such as out-of-bound access, div-by-zero, etc.
-        // * Conjuncts in non-deterministic expressions and non-TupleDomain-expressible expressions should
-        //   retain their original (maybe intermixed) order from the input predicate. However, this is not implemented yet.
-        // * Short of implementing the previous bullet point, the current order of non-deterministic expressions
-        //   and non-TupleDomain-expressible expressions should be retained. Changing the order can lead
-        //   to failures of previously successful queries.
-        Expression expression = combineConjuncts(dynamicFilter, unenforcedConstraints, nonDeterministicPredicate, remainingDecomposedPredicate);
-
-        // Make sure we produce an expression whose terms are consistent with the canonical form used in other optimizations
-        // Otherwise, we'll end up ping-ponging among rules
-        expression = SimplifyExpressions.rewrite(expression, session, plannerContext.getMetadata(), symbolAllocator, plannerContext.getExpressionOptimizer());
-
-        return expression;
     }
 
     public static TupleDomain<ColumnHandle> computeEnforced(TupleDomain<ColumnHandle> predicate, TupleDomain<ColumnHandle> unenforced)
@@ -423,15 +329,5 @@ public class PushPredicateIntoTableScan
             }
         }
         return TupleDomain.withColumnDomains(enforcedDomainsBuilder.buildOrThrow());
-    }
-
-    private record SplitExpression(Expression dynamicFilter, Expression deterministicPredicate, Expression nonDeterministicPredicate)
-    {
-        private SplitExpression
-        {
-            requireNonNull(dynamicFilter, "dynamicFilter is null");
-            requireNonNull(deterministicPredicate, "deterministicPredicate is null");
-            requireNonNull(nonDeterministicPredicate, "nonDeterministicPredicate is null");
-        }
     }
 }

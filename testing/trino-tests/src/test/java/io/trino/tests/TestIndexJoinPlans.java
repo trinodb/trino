@@ -17,7 +17,10 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.plugin.tpch.TpchMetadata;
+import io.trino.sql.ir.In;
+import io.trino.sql.ir.Logical;
 import io.trino.sql.planner.assertions.BasePlanTest;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.IndexJoinNode;
 import io.trino.testing.PlanTester;
 import io.trino.testing.tpch.IndexedTpchConnectorFactory;
@@ -26,6 +29,7 @@ import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
+import static io.trino.sql.ir.IrUtils.preOrder;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -63,6 +67,26 @@ public class TestIndexJoinPlans
                   ON l.orderkey = o.orderkey
                 """))
                 .isTrue();
+    }
+
+    @Test
+    public void testIndexJoinKeepsOriginalUnresolvedPredicate()
+    {
+        IndexJoinNode join = (IndexJoinNode) searchFrom(plan(
+                """
+                SELECT *
+                FROM (SELECT orderkey FROM lineitem WHERE partkey % 8 = 0) l
+                JOIN (
+                    SELECT * FROM orders
+                    WHERE CAST(clerk AS date) NOT IN (DATE '2025-01-01', DATE '2025-01-03')
+                ) o ON l.orderkey = o.orderkey
+                """).getRoot())
+                .whereIsInstanceOfAny(IndexJoinNode.class)
+                .findOnlyElement();
+
+        FilterNode filter = (FilterNode) searchFrom(join.getIndexSource()).whereIsInstanceOfAny(FilterNode.class).findOnlyElement();
+        assertThat(preOrder(filter.getPredicate())).filteredOn(In.class::isInstance).hasSize(1);
+        assertThat(preOrder(filter.getPredicate())).noneMatch(Logical.class::isInstance);
     }
 
     @Test

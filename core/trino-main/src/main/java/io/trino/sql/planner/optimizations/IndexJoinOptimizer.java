@@ -14,7 +14,6 @@
 package io.trino.sql.planner.optimizations;
 
 import com.google.common.base.Functions;
-import com.google.common.collect.ImmutableBiMap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -24,15 +23,14 @@ import io.trino.Session;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.ResolvedIndex;
 import io.trino.spi.connector.ColumnHandle;
-import io.trino.spi.predicate.TupleDomain;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Booleans;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.DeterminismEvaluator;
-import io.trino.sql.planner.DomainTranslator;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.TableScanPredicate;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.Assignments;
 import io.trino.sql.planner.plan.FilterNode;
@@ -59,10 +57,8 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Predicates.in;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
-import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.function.FunctionKind.AGGREGATE;
 import static io.trino.sql.ir.Booleans.TRUE;
-import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.planner.plan.WindowFrameType.RANGE;
 import static java.util.Objects.requireNonNull;
 import static java.util.function.Function.identity;
@@ -229,7 +225,6 @@ public class IndexJoinOptimizer
         private final PlanNodeIdAllocator idAllocator;
         private final PlannerContext plannerContext;
         private final Session session;
-        private final DomainTranslator domainTranslator;
 
         private IndexSourceRewriter(
                 PlanNodeIdAllocator idAllocator,
@@ -239,7 +234,6 @@ public class IndexJoinOptimizer
             this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
             this.idAllocator = requireNonNull(idAllocator, "idAllocator is null");
             this.session = requireNonNull(session, "session is null");
-            this.domainTranslator = new DomainTranslator(plannerContext.getMetadata());
         }
 
         /// A subtree rewritten into an index source is re-executed for every probe-side lookup, so
@@ -276,14 +270,7 @@ public class IndexJoinOptimizer
 
         private PlanNode planTableScan(TableScanNode node, Expression predicate, Context context)
         {
-            DomainTranslator.ExtractionResult decomposedPredicate = DomainTranslator.getExtractionResult(
-                    plannerContext,
-                    session,
-                    predicate);
-
-            TupleDomain<ColumnHandle> simplifiedConstraint = decomposedPredicate.tupleDomain()
-                    .transformKeys(node.getAssignments()::get)
-                    .intersect(node.getEnforcedConstraint());
+            TableScanPredicate scanPredicate = new TableScanPredicate(plannerContext, session, predicate, node);
 
             checkState(node.getOutputSymbols().containsAll(context.getLookupSymbols()));
 
@@ -293,14 +280,12 @@ public class IndexJoinOptimizer
 
             Set<ColumnHandle> outputColumns = node.getOutputSymbols().stream().map(node.getAssignments()::get).collect(toImmutableSet());
 
-            Optional<ResolvedIndex> optionalResolvedIndex = plannerContext.getMetadata().resolveIndex(session, node.getTable(), lookupColumns, outputColumns, simplifiedConstraint);
+            Optional<ResolvedIndex> optionalResolvedIndex = plannerContext.getMetadata().resolveIndex(session, node.getTable(), lookupColumns, outputColumns, scanPredicate.constraint());
             if (optionalResolvedIndex.isEmpty()) {
                 // No index available, so give up by returning something
                 return node;
             }
             ResolvedIndex resolvedIndex = optionalResolvedIndex.get();
-
-            Map<ColumnHandle, Symbol> inverseAssignments = ImmutableBiMap.copyOf(node.getAssignments()).inverse();
 
             PlanNode source = new IndexSourceNode(
                     idAllocator.getNextId(),
@@ -310,10 +295,7 @@ public class IndexJoinOptimizer
                     node.getOutputSymbols(),
                     node.getAssignments());
 
-            Expression resultingPredicate = combineConjuncts(
-                    domainTranslator.toPredicate(getCharVarcharCoercion(session), resolvedIndex.getUnresolvedTupleDomain().transformKeys(inverseAssignments::get)),
-                    decomposedPredicate.remainingExpression());
-
+            Expression resultingPredicate = scanPredicate.remainingPredicate(resolvedIndex.getUnresolvedTupleDomain(), scanPredicate.connectorPredicate());
             if (!resultingPredicate.equals(TRUE)) {
                 // todo it is likely we end up with redundant filters here because the predicate push down has already been run... the fix is to run predicate push down again
                 source = new FilterNode(idAllocator.getNextId(), source, resultingPredicate);
