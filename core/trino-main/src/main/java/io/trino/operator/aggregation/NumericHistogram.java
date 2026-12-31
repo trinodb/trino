@@ -18,6 +18,7 @@ import io.airlift.slice.SizeOf;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceInput;
 import io.airlift.slice.Slices;
+import io.trino.spi.TrinoException;
 import it.unimi.dsi.fastutil.Arrays;
 
 import java.util.LinkedHashMap;
@@ -28,6 +29,7 @@ import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static java.util.Objects.requireNonNull;
 
 public class NumericHistogram
@@ -187,8 +189,14 @@ public class NumericHistogram
             checkState(right.isValid(), "Expected right to be valid");
 
             // merge "current" with "right"
-            double newWeight = current.getWeight() + right.getWeight();
+            double newWeight = addWeights(current.getWeight(), right.getWeight());
             double newValue = (current.getValue() * current.getWeight() + right.getValue() * right.getWeight()) / newWeight;
+            if (!Double.isFinite(newValue)) {
+                // the weighted sum overflowed
+                newValue = current.getValue() * (current.getWeight() / newWeight) + right.getValue() * (right.getWeight() / newWeight);
+                // rounding can move the result outside the merged values, and past the double range
+                newValue = Math.max(current.getValue(), Math.min(newValue, right.getValue()));
+            }
 
             // mark "right" as invalid so we can skip it if it shows up as we poll from the head of the queue
             right.invalidate();
@@ -248,7 +256,7 @@ public class NumericHistogram
         int current = 0;
         for (int i = 1; i < nextIndex; i++) {
             if (values[current] == values[i]) {
-                weights[current] += weights[i];
+                weights[current] = addWeights(weights[current], weights[i]);
             }
             else {
                 current++;
@@ -296,18 +304,60 @@ public class NumericHistogram
         });
     }
 
-    private static double computePenalty(double value1, double value2, double weight1, double weight2)
+    private static double addWeights(double weight1, double weight2)
     {
-        double weight = value2 + weight2;
-        double squaredDifference = (value1 - weight1) * (value1 - weight1);
-        double proportionsProduct = (value2 * weight2) / ((value2 + weight2) * (value2 + weight2));
-        return weight * squaredDifference * proportionsProduct;
+        double sum = weight1 + weight2;
+        if (Double.isInfinite(sum) && Double.isFinite(weight1) && Double.isFinite(weight2)) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "numeric_histogram bucket weight is out of range");
+        }
+        return sum;
+    }
+
+    private static double computePenalty(double value1, double weight1, double value2, double weight2)
+    {
+        double weight = weight1 + weight2;
+        double squaredWeight = weight * weight;
+        double squaredDifference = (value1 - value2) * (value1 - value2);
+        double weightsProduct = weight1 * weight2;
+        double proportionsProduct = weightsProduct / squaredWeight;
+        double penalty = weight * squaredDifference * proportionsProduct;
+
+        // squaredWeight is larger than weightsProduct, and proportionsProduct is zero or NaN when squaredWeight overflows
+        boolean accurate = Double.isFinite(penalty) && weightsProduct >= Double.MIN_NORMAL && proportionsProduct >= Double.MIN_NORMAL;
+        if (!accurate && isPositiveFinite(weight1) && isPositiveFinite(weight2)) {
+            // an intermediate result overflowed or underflowed
+            double difference = value1 - value2;
+            return difference * combineWeights(weight1, weight2) * difference;
+        }
+        return penalty;
+    }
+
+    /// Logarithm of the penalty, which is finite for finite values even when the penalty itself overflows
+    private static double computePenaltyLogarithm(double value1, double weight1, double value2, double weight2)
+    {
+        // halve the values so that their difference cannot overflow
+        return 2 * (Math.log(Math.abs(value1 / 2 - value2 / 2)) + Math.log(2)) + Math.log(combineWeights(weight1, weight2));
+    }
+
+    /// Computes `weight1 * weight2 / (weight1 + weight2)` without overflow or underflow in the intermediate results
+    private static double combineWeights(double weight1, double weight2)
+    {
+        double min = Math.min(weight1, weight2);
+        double max = Math.max(weight1, weight2);
+        return min / (1 + min / max);
+    }
+
+    private static boolean isPositiveFinite(double weight)
+    {
+        return weight > 0 && Double.isFinite(weight);
     }
 
     private static class Entry
             implements Comparable<Entry>
     {
         private final double penalty;
+        // orders the entries whose penalty overflows to infinity
+        private final double penaltyLogarithm;
 
         private final int id;
         private final double value;
@@ -322,7 +372,6 @@ public class NumericHistogram
             this(id, value, weight, null, right);
         }
 
-        @SuppressWarnings("ArgumentSelectionDefectChecker")
         private Entry(int id, double value, double weight, Entry left, Entry right)
         {
             this.id = id;
@@ -334,9 +383,11 @@ public class NumericHistogram
             if (right != null) {
                 right.left = this;
                 penalty = computePenalty(value, weight, right.value, right.weight);
+                penaltyLogarithm = penalty == Double.POSITIVE_INFINITY ? computePenaltyLogarithm(value, weight, right.value, right.weight) : 0;
             }
             else {
                 penalty = Double.POSITIVE_INFINITY;
+                penaltyLogarithm = Double.POSITIVE_INFINITY;
             }
 
             if (left != null) {
@@ -383,6 +434,9 @@ public class NumericHistogram
         public int compareTo(Entry other)
         {
             int result = Double.compare(penalty, other.penalty);
+            if (result == 0) {
+                result = Double.compare(penaltyLogarithm, other.penaltyLogarithm);
+            }
             if (result == 0) {
                 result = Integer.compare(id, other.id);
             }
