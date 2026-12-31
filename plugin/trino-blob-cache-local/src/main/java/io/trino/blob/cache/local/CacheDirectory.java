@@ -120,7 +120,8 @@ final class CacheDirectory
     private final List<Shard> shards;
     private final AccessSketch sketch;
 
-    // Every page is charged to its shard and to the total. The two are updated one after the other,
+    // Every page is charged to its shard and to the total. A write charges the total when it reserves
+    // its space, and the shard only once the page is stored. The two are updated one after the other,
     // so a sweep can be off by a concurrent write or delete, which the next sweep corrects.
     private final AtomicLongArray shardBytes = new AtomicLongArray(SHARD_COUNT);
     private final AtomicLong usedBytes = new AtomicLong();
@@ -537,8 +538,16 @@ final class CacheDirectory
                 if (fruitlessBatches > batchCount) {
                     // Every batch is within its limit or fails to delete pages, so do not spin
                     fruitlessBatches = 0;
-                    evictionRetryTime = System.nanoTime() + retryDelay;
-                    retryDelay = min(retryDelay * 2, SWEEP_INTERVAL_NANOS);
+                    if (storedBytes() <= evictionTarget) {
+                        // Writes in progress hold the space above the target. Retry soon, as their pages
+                        // can be evicted once they are stored.
+                        evictionRetryTime = System.nanoTime() + MIN_RETRY_DELAY_NANOS;
+                        retryDelay = MIN_RETRY_DELAY_NANOS;
+                    }
+                    else {
+                        evictionRetryTime = System.nanoTime() + retryDelay;
+                        retryDelay = min(retryDelay * 2, SWEEP_INTERVAL_NANOS);
+                    }
                 }
 
                 if (nextBatch == 0) {
@@ -646,6 +655,18 @@ final class CacheDirectory
         for (UnreadableFile file : unreadable) {
             delete(file.path(), shard, file.charge());
         }
+    }
+
+    /**
+     * Bytes charged to the shards, without the space reserved by writes in progress.
+     */
+    private long storedBytes()
+    {
+        long storedBytes = 0;
+        for (int shard = 0; shard < SHARD_COUNT; shard++) {
+            storedBytes += shardBytes.get(shard);
+        }
+        return storedBytes;
     }
 
     private void logFullDisk(long usedBytes)
