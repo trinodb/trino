@@ -13,6 +13,7 @@
  */
 package io.trino.operator.window;
 
+import io.trino.spi.connector.SortOrder;
 import io.trino.sql.planner.plan.FrameBoundType;
 import io.trino.sql.planner.plan.FrameExclusion;
 import io.trino.sql.planner.plan.WindowFrameType;
@@ -38,7 +39,7 @@ public class FrameInfo
     private final int endChannel;
     private final int sortKeyChannelForEndComparison;
     private final int sortKeyChannel;
-    private final Optional<Ordering> ordering;
+    private final Optional<SortOrder> sortOrder;
     private final FrameExclusion exclusion;
     private final boolean sharedByPeerGroup;
 
@@ -51,7 +52,7 @@ public class FrameInfo
             Optional<Integer> endChannel,
             Optional<Integer> sortKeyChannelForEndComparison,
             Optional<Integer> sortKeyChannel,
-            Optional<Ordering> ordering,
+            Optional<SortOrder> sortOrder,
             FrameExclusion exclusion)
     {
         this.type = requireNonNull(type, "type is null");
@@ -62,7 +63,7 @@ public class FrameInfo
         this.endChannel = endChannel.orElse(-1);
         this.sortKeyChannelForEndComparison = sortKeyChannelForEndComparison.orElse(-1);
         this.sortKeyChannel = sortKeyChannel.orElse(-1);
-        this.ordering = requireNonNull(ordering, "ordering is null");
+        this.sortOrder = requireNonNull(sortOrder, "sortOrder is null");
         this.exclusion = requireNonNull(exclusion, "exclusion is null");
 
         boolean wholePartition = startType == UNBOUNDED_PRECEDING && endType == UNBOUNDED_FOLLOWING;
@@ -112,9 +113,9 @@ public class FrameInfo
         return sortKeyChannel;
     }
 
-    public Optional<Ordering> getOrdering()
+    public Optional<SortOrder> getSortOrder()
     {
-        return ordering;
+        return sortOrder;
     }
 
     public FrameExclusion getExclusion()
@@ -133,7 +134,7 @@ public class FrameInfo
     @Override
     public int hashCode()
     {
-        return Objects.hash(type, startType, startChannel, sortKeyChannelForStartComparison, endType, endChannel, sortKeyChannelForEndComparison, sortKeyChannel, ordering, exclusion);
+        return Objects.hash(type, startType, startChannel, sortKeyChannelForStartComparison, endType, endChannel, sortKeyChannelForEndComparison, sortKeyChannel, sortOrder, exclusion);
     }
 
     @Override
@@ -157,7 +158,7 @@ public class FrameInfo
                 this.endChannel == other.endChannel &&
                 this.sortKeyChannelForEndComparison == other.sortKeyChannelForEndComparison &&
                 this.sortKeyChannel == other.sortKeyChannel &&
-                Objects.equals(this.ordering, other.ordering) &&
+                Objects.equals(this.sortOrder, other.sortOrder) &&
                 this.exclusion == other.exclusion;
     }
 
@@ -173,14 +174,8 @@ public class FrameInfo
                 .add("endChannel", endChannel)
                 .add("sortKeyChannelForEndComparison", sortKeyChannelForEndComparison)
                 .add("sortKeyChannel", sortKeyChannel)
-                .add("ordering", ordering)
+                .add("sortOrder", sortOrder)
                 .add("exclusion", exclusion)
                 .toString();
-    }
-
-    public enum Ordering
-    {
-        ASCENDING,
-        DESCENDING,
     }
 }

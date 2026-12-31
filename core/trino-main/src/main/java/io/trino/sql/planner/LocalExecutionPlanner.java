@@ -365,8 +365,6 @@ import static io.trino.operator.join.JoinUtils.isBloomFilterJoin;
 import static io.trino.operator.join.JoinUtils.isBloomFilterJoinEnabled;
 import static io.trino.operator.join.JoinUtils.isBuildSideReplicated;
 import static io.trino.operator.output.SkewedPartitionRebalancer.getMaxWritersBasedOnMemory;
-import static io.trino.operator.window.FrameInfo.Ordering.ASCENDING;
-import static io.trino.operator.window.FrameInfo.Ordering.DESCENDING;
 import static io.trino.operator.window.pattern.PhysicalValuePointer.CLASSIFIER;
 import static io.trino.operator.window.pattern.PhysicalValuePointer.MATCH_NUMBER;
 import static io.trino.plugin.base.util.Closables.closeAllSuppress;
@@ -1157,7 +1155,7 @@ public class LocalExecutionPlanner
                 Optional<Integer> frameEndChannel = Optional.empty();
                 Optional<Integer> sortKeyChannelForEndComparison = Optional.empty();
                 Optional<Integer> sortKeyChannel = Optional.empty();
-                Optional<FrameInfo.Ordering> ordering = Optional.empty();
+                Optional<SortOrder> frameSortOrder = Optional.empty();
 
                 Frame frame = entry.getValue().getFrame();
                 if (frame.getStartValue().isPresent()) {
@@ -1176,7 +1174,7 @@ public class LocalExecutionPlanner
                     // the following fields are only used for frame type RANGE
                     // in such case, there is a single sort channel
                     sortKeyChannel = Optional.of(sortChannels.get(0));
-                    ordering = Optional.of(sortOrder.get(0).isAscending() ? ASCENDING : DESCENDING);
+                    frameSortOrder = Optional.of(sortOrder.get(0));
                 }
                 FrameInfo frameInfo = new FrameInfo(
                         frame.getType(),
@@ -1187,7 +1185,7 @@ public class LocalExecutionPlanner
                         frameEndChannel,
                         sortKeyChannelForEndComparison,
                         sortKeyChannel,
-                        ordering,
+                        frameSortOrder,
                         frame.getExclusion());
 
                 windowFunctionsBuilder.add(createWindowFunctionDefinition(

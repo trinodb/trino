@@ -230,8 +230,6 @@ import static io.trino.operator.MergeProcessorOperator.createRowChangeProcessor;
 import static io.trino.operator.RetryPolicy.NONE;
 import static io.trino.operator.aggregation.AccumulatorCompiler.generateAccumulatorFactory;
 import static io.trino.operator.join.JoinUtils.isBuildSideReplicated;
-import static io.trino.operator.window.FrameInfo.Ordering.ASCENDING;
-import static io.trino.operator.window.FrameInfo.Ordering.DESCENDING;
 import static io.trino.server.DynamicFilterService.getOutboundDynamicFilters;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -3967,7 +3965,7 @@ public final class V2LocalExecutionPlanner
                     frame.getEndValue().map(input::channel),
                     frame.getSortKeyCoercedForFrameEndComparison().map(input::channel),
                     sortChannels.stream().findFirst(),
-                    sortOrders.stream().findFirst().map(order -> order.isAscending() ? ASCENDING : DESCENDING),
+                    sortOrders.stream().findFirst(),
                     frame.getExclusion());
         }
 

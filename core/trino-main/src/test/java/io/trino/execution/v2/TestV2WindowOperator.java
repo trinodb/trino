@@ -107,8 +107,6 @@ import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.operator.PageAssertions.assertPageEquals;
 import static io.trino.operator.PageAssertions.assertSameDataInOrder;
 import static io.trino.operator.WindowFunctionDefinition.window;
-import static io.trino.operator.window.FrameInfo.Ordering.ASCENDING;
-import static io.trino.operator.window.FrameInfo.Ordering.DESCENDING;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_LAST;
@@ -209,11 +207,11 @@ final class TestV2WindowOperator
                 .row(200L, 1L, 12L, 1L, 7L, 17L)
                 .build();
 
-        FrameInfo rowsBounded = new FrameInfo(ROWS, PRECEDING, Optional.of(3), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), Optional.of(2), Optional.of(ASCENDING), NO_OTHERS);
-        FrameInfo rangeBounded = new FrameInfo(RANGE, PRECEDING, Optional.of(4), Optional.of(2), FOLLOWING, Optional.of(5), Optional.of(2), Optional.of(2), Optional.of(ASCENDING), NO_OTHERS);
-        FrameInfo groupsBounded = new FrameInfo(GROUPS, PRECEDING, Optional.of(3), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.of(2), Optional.of(ASCENDING), NO_OTHERS);
-        FrameInfo excludeGroup = new FrameInfo(ROWS, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), Optional.of(2), Optional.of(ASCENDING), GROUP);
-        FrameInfo excludeTies = new FrameInfo(ROWS, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), Optional.of(2), Optional.of(ASCENDING), TIES);
+        FrameInfo rowsBounded = new FrameInfo(ROWS, PRECEDING, Optional.of(3), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), Optional.of(2), Optional.of(ASC_NULLS_LAST), NO_OTHERS);
+        FrameInfo rangeBounded = new FrameInfo(RANGE, PRECEDING, Optional.of(4), Optional.of(2), FOLLOWING, Optional.of(5), Optional.of(2), Optional.of(2), Optional.of(ASC_NULLS_LAST), NO_OTHERS);
+        FrameInfo groupsBounded = new FrameInfo(GROUPS, PRECEDING, Optional.of(3), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.of(2), Optional.of(ASC_NULLS_LAST), NO_OTHERS);
+        FrameInfo excludeGroup = new FrameInfo(ROWS, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), Optional.of(2), Optional.of(ASC_NULLS_LAST), GROUP);
+        FrameInfo excludeTies = new FrameInfo(ROWS, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), Optional.of(2), Optional.of(ASC_NULLS_LAST), TIES);
 
         // Input is pre-grouped on partition=1 (2 before 1) and pre-sorted on sortKey=2: must preserve partition arrival order.
         OperatorFactory operator = WindowOperator.createOperatorFactory(
@@ -284,7 +282,7 @@ final class TestV2WindowOperator
                 ImmutableList.of(1, 2),
                 ImmutableList.of(ASC_NULLS_LAST, DESC_NULLS_LAST),
                 1,
-                ImmutableList.of(aggregate("sum", BIGINT, new FrameInfo(ROWS, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.of(1), Optional.of(ASCENDING), NO_OTHERS))),
+                ImmutableList.of(aggregate("sum", BIGINT, new FrameInfo(ROWS, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.of(1), Optional.of(ASC_NULLS_LAST), NO_OTHERS))),
                 INDEX_FACTORY,
                 Optional.empty());
         // Two presorted sortKey values (10 then 15) inside partition 2 ensure the prefix is respected.
@@ -989,7 +987,7 @@ final class TestV2WindowOperator
         }
         List<Page> input = pages(allRows);
         FrameInfo frame = new FrameInfo(
-                RANGE, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.of(2), Optional.of(ASCENDING), NO_OTHERS);
+                RANGE, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.of(2), Optional.of(ASC_NULLS_LAST), NO_OTHERS);
         var rank = FUNCTIONS.resolveFunction("rank", ImmutableList.of());
         var supplier = FUNCTIONS.getPlannerContext().getFunctionManager().getWindowFunctionSupplier(rank);
         List<WindowFunctionDefinition> functions = ImmutableList.of(window(supplier, BIGINT, frame, false, ImmutableList.of()), aggregate("sum", BIGINT, frame));
@@ -1059,7 +1057,7 @@ final class TestV2WindowOperator
     private static OperatorFactory rankAndSum(Optional<SpillPlan> spill)
     {
         FrameInfo frame = new FrameInfo(
-                RANGE, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.of(2), Optional.of(ASCENDING), NO_OTHERS);
+                RANGE, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.of(2), Optional.of(ASC_NULLS_LAST), NO_OTHERS);
         var rank = FUNCTIONS.resolveFunction("rank", ImmutableList.of());
         var supplier = FUNCTIONS.getPlannerContext().getFunctionManager().getWindowFunctionSupplier(rank);
         return WindowOperator.createOperatorFactory(
@@ -1190,7 +1188,7 @@ final class TestV2WindowOperator
         var function = FUNCTIONS.resolveFunction("rank", ImmutableList.of());
         var supplier = FUNCTIONS.getPlannerContext().getFunctionManager().getWindowFunctionSupplier(function);
         FrameInfo frame = new FrameInfo(
-                RANGE, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.of(sortChannel), Optional.of(order.isAscending() ? ASCENDING : DESCENDING), NO_OTHERS);
+                RANGE, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.of(sortChannel), Optional.of(order), NO_OTHERS);
         var rank = window(supplier, BIGINT, frame, false, ImmutableList.of());
         return WindowOperator.createOperatorFactory(
                 operatorId, ID, types, partitions, ImmutableList.of(), ImmutableList.of(sortChannel), ImmutableList.of(order), 0, ImmutableList.of(rank), pagesIndexFactory, Optional.empty());

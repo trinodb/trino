@@ -55,7 +55,6 @@ import static io.trino.operator.BenchmarkWindowOperator.Context.TOTAL_PAGES;
 import static io.trino.operator.TestWindowOperator.ROW_NUMBER;
 import static io.trino.operator.TestWindowOperator.createFactoryUnbounded;
 import static io.trino.operator.WindowFunctionDefinition.window;
-import static io.trino.operator.window.FrameInfo.Ordering.ASCENDING;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
@@ -199,7 +198,7 @@ public class BenchmarkWindowOperator
                             Optional.empty(),
                             Optional.empty(),
                             Optional.of(3),
-                            Optional.of(ASCENDING),
+                            Optional.of(SortOrder.ASC_NULLS_LAST),
                             NO_OTHERS);
                     yield ImmutableList.of(window(
                             new AggregationWindowFunctionSupplier(

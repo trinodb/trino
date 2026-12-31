@@ -582,11 +582,11 @@ public class WindowOperator
             if (frame.isPresent() && frame.get().getType() == RANGE) {
                 FrameInfo frameInfo = frame.get();
                 if (frameInfo.getStartType() == PRECEDING || frameInfo.getStartType() == FOLLOWING) {
-                    PagesIndexComparator comparator = pagesIndex.createChannelComparator(frameInfo.getSortKeyChannelForStartComparison(), frameInfo.getStartChannel());
+                    PagesIndexComparator comparator = pagesIndex.createChannelComparator(frameInfo.getSortKeyChannelForStartComparison(), frameInfo.getStartChannel(), frameInfo.getSortOrder().orElseThrow());
                     builder.put(new FrameBoundKey(i, FrameBoundKey.Type.START), comparator);
                 }
                 if (frameInfo.getEndType() == PRECEDING || frameInfo.getEndType() == FOLLOWING) {
-                    PagesIndexComparator comparator = pagesIndex.createChannelComparator(frameInfo.getSortKeyChannelForEndComparison(), frameInfo.getEndChannel());
+                    PagesIndexComparator comparator = pagesIndex.createChannelComparator(frameInfo.getSortKeyChannelForEndComparison(), frameInfo.getEndChannel(), frameInfo.getSortOrder().orElseThrow());
                     builder.put(new FrameBoundKey(i, FrameBoundKey.Type.END), comparator);
                 }
             }

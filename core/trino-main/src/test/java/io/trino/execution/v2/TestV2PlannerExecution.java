@@ -56,6 +56,7 @@ import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.testing.MaterializedRow;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.testing.StandaloneQueryRunner;
 import org.junit.jupiter.api.AfterAll;
@@ -420,6 +421,34 @@ final class TestV2PlannerExecution
         // The join stages its build from the local hash exchange, and its grouped probe scan waits for it
         assertThat(join.getRight()).isInstanceOfSatisfying(ExchangeNode.class, build -> assertThat(build.getScope()).isEqualTo(ExchangeNode.Scope.LOCAL));
         assertEventually(() -> assertThat(spans(runner, query, "task"))
+                .isNotEmpty()
+                .allSatisfy(task -> assertThat(task.getAttributes().get(EXECUTION_ENGINE)).isEqualTo("v2")));
+    }
+
+    @Test
+    void testRangeFrameWithNanSortKey()
+    {
+        Session v2 = Session.builder(TEST_SESSION)
+                .setSystemProperty(V2_EXECUTION_ENABLED, "true")
+                .build();
+        // NaN sorts before finite values
+        var result = runner.executeWithPlan(
+                v2,
+                """
+                SELECT nationkey, count(*) OVER (ORDER BY x ASC NULLS FIRST RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+                FROM (
+                    SELECT nationkey, CASE nationkey WHEN 0 THEN NULL WHEN 1 THEN nan() ELSE CAST(nationkey AS double) END x
+                    FROM %s.tiny.nation
+                    WHERE nationkey < 5)
+                """.formatted(LineitemLayout.NO_SORTING.catalog()));
+        assertCompleted(runner, result.queryId());
+        assertThat(result.result().getMaterializedRows()).containsExactlyInAnyOrder(
+                new MaterializedRow(List.of(0L, 1L)),
+                new MaterializedRow(List.of(1L, 1L)),
+                new MaterializedRow(List.of(2L, 2L)),
+                new MaterializedRow(List.of(3L, 3L)),
+                new MaterializedRow(List.of(4L, 2L)));
+        assertEventually(() -> assertThat(spans(runner, result, "task"))
                 .isNotEmpty()
                 .allSatisfy(task -> assertThat(task.getAttributes().get(EXECUTION_ENGINE)).isEqualTo("v2")));
     }

@@ -15,7 +15,7 @@ package io.trino.operator;
 
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
-import io.trino.type.BlockTypeOperators.BlockPositionComparison;
+import io.trino.type.BlockTypeOperators.BlockPositionOrdering;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static io.trino.operator.SyntheticAddress.decodePosition;
@@ -28,9 +28,9 @@ public class SimpleChannelComparator
 {
     private final int leftChannel;
     private final int rightChannel;
-    private final BlockPositionComparison comparator;
+    private final BlockPositionOrdering comparator;
 
-    public SimpleChannelComparator(int leftChannel, int rightChannel, BlockPositionComparison comparator)
+    public SimpleChannelComparator(int leftChannel, int rightChannel, BlockPositionOrdering comparator)
     {
         this.leftChannel = leftChannel;
         this.rightChannel = rightChannel;
@@ -51,7 +51,7 @@ public class SimpleChannelComparator
         try {
             Block leftBlock = pagesIndex.getChannel(leftChannel).get(leftBlockIndex);
             Block rightBlock = pagesIndex.getChannel(rightChannel).get(rightBlockIndex);
-            return (int) comparator.compare(leftBlock, leftBlockPosition, rightBlock, rightBlockPosition);
+            return comparator.order(leftBlock, leftBlockPosition, rightBlock, rightBlockPosition);
         }
         catch (Throwable throwable) {
             throwIfUnchecked(throwable);
