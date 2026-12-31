@@ -214,6 +214,7 @@ class TestRuntimeConstraintPipelineInitialization
         DriverFactory build = new DriverFactory(0, true, false, ImmutableList.of(new SourceRegisteringFactory(source)), OptionalInt.empty());
 
         build.initializeRuntimeConstraints(context);
+        build.completeRuntimeConstraintWiring(context);
         SplitBlockBloomFilterBuilder filter = new SplitBlockBloomFilterBuilder(BLOCK_BYTES);
         filter.insert(new long[] {42}, 1);
         context.addContribution(source, PartitionedBloomPayload.ofPartition(1, ImmutableList.of(BIGINT), context.taskId().partitionId(), filter.build()));

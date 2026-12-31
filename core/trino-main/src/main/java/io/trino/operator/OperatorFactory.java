@@ -43,7 +43,9 @@ public interface OperatorFactory
     }
 
     /**
-     * Called once while the task is planned, after the factory received the requests its plan originates.
+     * Called once while the task is planned, after every pipeline of the task routed its runtime constraint requests. A
+     * join's build checks here whether the probe's request for the build's constraint left the task, as only then can
+     * the values the build contributes filter any row.
      */
     default void completeRuntimeConstraintWiring(RuntimeConstraintWiringContext context) {}
 

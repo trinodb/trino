@@ -680,6 +680,11 @@ public class LocalExecutionPlanner
         for (DriverFactory driverFactory : driverFactories) {
             driverFactory.initializeRuntimeConstraints(context);
         }
+        // a build's pipeline is wired before its probe's, whose request decides whether the build's filter leaves the
+        // task, so operators complete their wiring only once every pipeline routed its requests
+        for (DriverFactory driverFactory : driverFactories) {
+            driverFactory.completeRuntimeConstraintWiring(context);
+        }
         context.registerOutput(driverFactories.stream()
                 .filter(DriverFactory::isOutputDriver)
                 .collect(toImmutableList()));
