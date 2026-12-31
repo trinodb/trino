@@ -14,6 +14,7 @@
 package io.trino.sql.planner.optimizations;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
 import io.trino.cost.CachingTableStatsProvider;
@@ -43,13 +44,17 @@ import io.trino.sql.planner.plan.ApplyNode;
 import io.trino.sql.planner.plan.Assignments;
 import io.trino.sql.planner.plan.CorrelatedJoinNode;
 import io.trino.sql.planner.plan.DynamicFilterId;
+import io.trino.sql.planner.plan.ExceptNode;
+import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.IntersectNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.JoinType;
 import io.trino.sql.planner.plan.OutputNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.plan.UnionNode;
 import io.trino.testing.PlanTester;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -470,6 +475,69 @@ public class TestUnaliasSymbolReferences
             OutputNode optimized = (OutputNode) new UnaliasSymbolReferences().optimize(output, context);
             assertThat(optimized.getOutputSymbols()).containsExactly(first, first);
             assertThat(((ProjectNode) optimized.getSource()).getAssignments()).isEqualTo(Assignments.of(first, new IsNull(input.toSymbolReference())));
+        });
+    }
+
+    @Test
+    public void testExchangeDeduplicatesOnlyIdenticalInputColumns()
+    {
+        withPlanBuilder((p, context) -> {
+            Symbol a = p.symbol("a", BIGINT);
+            Symbol b = p.symbol("b", BIGINT);
+            Symbol c = p.symbol("c", BIGINT);
+            Symbol d = p.symbol("d", BIGINT);
+            Symbol first = p.symbol("first", BIGINT);
+            Symbol second = p.symbol("second", BIGINT);
+            Symbol third = p.symbol("third", BIGINT);
+            Symbol fourth = p.symbol("fourth", BIGINT);
+
+            ExchangeNode exchange = p.exchange(builder -> builder
+                    .type(ExchangeNode.Type.GATHER)
+                    .scope(ExchangeNode.Scope.LOCAL)
+                    .singleDistributionPartitioningScheme(first, second, third, fourth)
+                    .addSource(p.values(a, b))
+                    .addInputsSet(a, a, b, a)
+                    .addSource(p.values(c, d))
+                    .addInputsSet(c, d, d, c));
+            OutputNode output = p.output(ImmutableList.of("first", "second", "third", "fourth"), exchange.getOutputSymbols(), exchange);
+
+            OutputNode optimized = (OutputNode) new UnaliasSymbolReferences().optimize(output, context);
+            ExchangeNode optimizedExchange = (ExchangeNode) optimized.getSource();
+            assertThat(optimized.getOutputSymbols()).containsExactly(first, second, third, first);
+            assertThat(optimizedExchange.getOutputSymbols()).containsExactly(first, second, third);
+            assertThat(optimizedExchange.getInputs()).containsExactly(ImmutableList.of(a, a, b), ImmutableList.of(c, d, d));
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSetOperationsPreserveInputOrderAndDistinctness(boolean distinct)
+    {
+        withPlanBuilder((p, context) -> {
+            Symbol left = p.symbol("left", BIGINT);
+            Symbol alias = p.symbol("alias", BIGINT);
+            Symbol right = p.symbol("right", BIGINT);
+            Symbol output = p.symbol("output", BIGINT);
+            List<PlanNode> sources = ImmutableList.of(p.project(Assignments.of(alias, left.toSymbolReference()), p.values(left)), p.values(right));
+            var mapping = ImmutableListMultimap.of(output, alias, output, right);
+            var expected = ImmutableListMultimap.of(output, left, output, right);
+            UnaliasSymbolReferences optimizer = new UnaliasSymbolReferences();
+
+            IntersectNode intersect = (IntersectNode) optimizer.optimize(p.intersect(mapping, sources, distinct), context);
+            assertThat(intersect.isDistinct()).isEqualTo(distinct);
+            assertThat(intersect.getSymbolMapping()).isEqualTo(expected);
+            ExceptNode except = (ExceptNode) optimizer.optimize(p.except(mapping, sources, distinct), context);
+            assertThat(except.isDistinct()).isEqualTo(distinct);
+            assertThat(except.getSymbolMapping()).isEqualTo(expected);
+
+            UnionNode union = p.union(mapping, sources);
+            NodeAndMappings copy = copyPlan(union, ImmutableList.of(output), new SymbolAllocator(SymbolsExtractor.extractOutputSymbols(union)), context.idAllocator());
+            UnionNode copiedUnion = (UnionNode) copy.getNode();
+            Symbol copiedOutput = getOnlyElement(copy.getFields());
+            assertThat(copiedOutput).isNotEqualTo(output);
+            assertThat(copiedUnion.getSymbolMapping().get(copiedOutput)).containsExactly(
+                    getOnlyElement(copiedUnion.getSources().getFirst().getOutputSymbols()),
+                    getOnlyElement(copiedUnion.getSources().getLast().getOutputSymbols()));
         });
     }
 

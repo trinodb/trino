@@ -63,6 +63,7 @@ import io.trino.sql.planner.plan.RemoteSourceNode;
 import io.trino.sql.planner.plan.RowNumberNode;
 import io.trino.sql.planner.plan.SampleNode;
 import io.trino.sql.planner.plan.SemiJoinNode;
+import io.trino.sql.planner.plan.SetOperationNode;
 import io.trino.sql.planner.plan.SimplePlanRewriter;
 import io.trino.sql.planner.plan.SimpleTableExecuteNode;
 import io.trino.sql.planner.plan.SortNode;
@@ -424,11 +425,12 @@ public class UnaliasSymbolReferences
         @Override
         public PlanAndMappings visitExchange(ExchangeNode node, UnaliasContext context)
         {
-            ImmutableList.Builder<PlanNode> rewrittenChildren = ImmutableList.builder();
-            ImmutableList.Builder<List<Symbol>> rewrittenInputsBuilder = ImmutableList.builder();
+            int sourceCount = node.getSources().size();
+            ImmutableList.Builder<PlanNode> rewrittenChildren = ImmutableList.builderWithExpectedSize(sourceCount);
+            ImmutableList.Builder<List<Symbol>> rewrittenInputsBuilder = ImmutableList.builderWithExpectedSize(sourceCount);
 
             // rewrite child and map corresponding input list accordingly to the child's mapping
-            for (int i = 0; i < node.getSources().size(); i++) {
+            for (int i = 0; i < sourceCount; i++) {
                 PlanAndMappings rewrittenChild = node.getSources().get(i).accept(this, context);
                 rewrittenChildren.add(rewrittenChild.getRoot());
                 SymbolMapper mapper = symbolMapper(rewrittenChild.getMappings());
@@ -441,67 +443,69 @@ public class UnaliasSymbolReferences
             SymbolMapper mapper = symbolMapper(mapping);
             List<Symbol> rewrittenOutputs = mapper.map(node.getOutputSymbols());
 
-            // sanity check: assert that duplicate outputs result from same inputs
-            Map<Symbol, List<Symbol>> outputsToInputs = new HashMap<>();
-            for (int i = 0; i < rewrittenOutputs.size(); i++) {
-                ImmutableList.Builder<Symbol> inputsBuilder = ImmutableList.builder();
-                for (List<Symbol> inputs : rewrittenInputs) {
-                    inputsBuilder.add(inputs.get(i));
-                }
-                List<Symbol> inputs = inputsBuilder.build();
-                List<Symbol> previous = outputsToInputs.put(rewrittenOutputs.get(i), inputs);
-                checkState(previous == null || inputs.equals(previous), "different inputs mapped to the same output symbol");
-            }
-
-            // derive new mappings for ExchangeNode output symbols
-            // 1. for a single ExchangeNode source, map outputs to inputs
-            if (rewrittenInputs.size() == 1) {
+            // sanity check: assert that duplicate outputs result from same inputs,
+            // and derive new mappings for ExchangeNode output symbols
+            if (sourceCount == 1) {
+                List<Symbol> singleInputs = rewrittenInputs.get(0);
+                Map<Symbol, Symbol> outputsToInput = HashMap.newHashMap(rewrittenOutputs.size());
                 for (int i = 0; i < rewrittenOutputs.size(); i++) {
                     Symbol output = rewrittenOutputs.get(i);
-                    Symbol input = rewrittenInputs.get(0).get(i);
-                    if (!output.equals(input)) {
+                    Symbol input = singleInputs.get(i);
+                    Symbol previous = outputsToInput.put(output, input);
+                    checkState(previous == null || input.equals(previous), "different inputs mapped to the same output symbol");
+                    // 1. for a single ExchangeNode source, map outputs to inputs
+                    if (previous == null && !output.equals(input)) {
                         mapping.put(output, input);
                     }
                 }
             }
             else {
-                // 2. for multiple ExchangeNode sources, if different output symbols result from the same lists of canonical input symbols, map all those outputs to the same symbol
-                Map<List<Symbol>, Symbol> inputsToOutputs = new HashMap<>();
+                Map<Symbol, List<Symbol>> outputsToInputs = HashMap.newHashMap(rewrittenOutputs.size());
+                Map<List<Symbol>, Symbol> inputsToOutputs = HashMap.newHashMap(rewrittenOutputs.size());
                 for (int i = 0; i < rewrittenOutputs.size(); i++) {
-                    ImmutableList.Builder<Symbol> inputsBuilder = ImmutableList.builder();
+                    ImmutableList.Builder<Symbol> inputsBuilder = ImmutableList.builderWithExpectedSize(sourceCount);
                     for (List<Symbol> inputs : rewrittenInputs) {
                         inputsBuilder.add(inputs.get(i));
                     }
                     List<Symbol> inputs = inputsBuilder.build();
-                    Symbol previous = inputsToOutputs.get(inputs);
-                    if (previous == null || rewrittenOutputs.get(i).equals(previous)) {
-                        inputsToOutputs.put(inputs, rewrittenOutputs.get(i));
-                    }
-                    else {
-                        mapping.put(rewrittenOutputs.get(i), previous);
+                    Symbol output = rewrittenOutputs.get(i);
+                    List<Symbol> previousInputs = outputsToInputs.put(output, inputs);
+                    checkState(previousInputs == null || inputs.equals(previousInputs), "different inputs mapped to the same output symbol");
+                    // 2. for multiple ExchangeNode sources, if different output symbols result from the same lists of canonical input symbols, map all those outputs to the same symbol
+                    Symbol previous = inputsToOutputs.putIfAbsent(inputs, output);
+                    if (previous != null && !output.equals(previous)) {
+                        mapping.put(output, previous);
                     }
                 }
             }
 
             // deduplicate outputs and prune input symbols lists accordingly
-            List<List<Symbol>> newInputs = new ArrayList<>();
-            for (int i = 0; i < node.getInputs().size(); i++) {
-                newInputs.add(new ArrayList<>());
+            List<List<Symbol>> newInputs = new ArrayList<>(sourceCount);
+            for (int i = 0; i < sourceCount; i++) {
+                newInputs.add(new ArrayList<>(rewrittenOutputs.size()));
             }
-            ImmutableList.Builder<Symbol> newOutputs = ImmutableList.builder();
-            Set<Symbol> addedOutputs = new HashSet<>();
+            ImmutableList.Builder<Symbol> newOutputsBuilder = ImmutableList.builderWithExpectedSize(rewrittenOutputs.size());
+            Set<Symbol> addedOutputs = HashSet.newHashSet(rewrittenOutputs.size());
             for (int i = 0; i < rewrittenOutputs.size(); i++) {
                 Symbol output = mapper.map(rewrittenOutputs.get(i));
                 if (addedOutputs.add(output)) {
-                    newOutputs.add(output);
-                    for (int j = 0; j < rewrittenInputs.size(); j++) {
+                    newOutputsBuilder.add(output);
+                    for (int j = 0; j < sourceCount; j++) {
                         newInputs.get(j).add(rewrittenInputs.get(j).get(i));
                     }
                 }
             }
+            List<Symbol> newOutputs = newOutputsBuilder.build();
 
-            // rewrite PartitioningScheme
-            PartitioningScheme newPartitioningScheme = mapper.map(node.getPartitioningScheme(), newOutputs.build());
+            // rewrite PartitioningScheme (newOutputs is already mapped and distinct)
+            PartitioningScheme oldPartitioningScheme = node.getPartitioningScheme();
+            PartitioningScheme newPartitioningScheme = new PartitioningScheme(
+                    oldPartitioningScheme.getPartitioning().translate(mapper::map),
+                    newOutputs,
+                    oldPartitioningScheme.isReplicateNullsAndAny(),
+                    oldPartitioningScheme.getBucketToPartition(),
+                    oldPartitioningScheme.getBucketCount(),
+                    oldPartitioningScheme.getPartitionCount());
 
             // rewrite OrderingScheme
             Optional<OrderingScheme> newOrderingScheme = node.getOrderingScheme().map(mapper::map);
@@ -593,25 +597,31 @@ public class UnaliasSymbolReferences
                 return new PlanAndMappings(node, mapping);
             }
 
+            List<Expression> rows = node.getRows().get();
             // if any of ValuesNode's rows is specified by expression other than Row, we cannot reason about individual fields
-            if (node.getRows().get().stream().anyMatch(row -> !(row instanceof Row))) {
-                List<Expression> newRows = node.getRows().get().stream()
-                        .map(mapper::map)
-                        .collect(toImmutableList());
-                List<Symbol> newOutputs = node.getOutputSymbols().stream()
-                        .map(mapper::map)
-                        .distinct()
-                        .collect(toImmutableList());
+            boolean hasNonRow = false;
+            for (Expression row : rows) {
+                if (!(row instanceof Row)) {
+                    hasNonRow = true;
+                    break;
+                }
+            }
+            if (hasNonRow) {
+                ImmutableList.Builder<Expression> newRows = ImmutableList.builderWithExpectedSize(rows.size());
+                for (Expression row : rows) {
+                    newRows.add(mapper.map(row));
+                }
+                List<Symbol> newOutputs = mapper.mapAndDistinct(node.getOutputSymbols());
                 checkState(newOutputs.size() == node.getOutputSymbols().size(), "duplicate output symbol in Values");
                 return new PlanAndMappings(
-                        new ValuesNode(node.getId(), newOutputs, newRows),
+                        new ValuesNode(node.getId(), newOutputs, newRows.build()),
                         mapping);
             }
 
-            ImmutableList.Builder<SimpleEntry<Symbol, List<Expression>>> rewrittenAssignmentsBuilder = ImmutableList.builder();
+            ImmutableList.Builder<SimpleEntry<Symbol, List<Expression>>> rewrittenAssignmentsBuilder = ImmutableList.builderWithExpectedSize(node.getOutputSymbols().size());
             for (int i = 0; i < node.getOutputSymbols().size(); i++) {
-                ImmutableList.Builder<Expression> expressionsBuilder = ImmutableList.builder();
-                for (Expression row : node.getRows().get()) {
+                ImmutableList.Builder<Expression> expressionsBuilder = ImmutableList.builderWithExpectedSize(rows.size());
+                for (Expression row : rows) {
                     expressionsBuilder.add(mapper.map(((Row) row).items().get(i)));
                 }
                 rewrittenAssignmentsBuilder.add(new SimpleEntry<>(mapper.map(node.getOutputSymbols().get(i)), expressionsBuilder.build()));
@@ -629,7 +639,7 @@ public class UnaliasSymbolReferences
 
             List<ImmutableList.Builder<Expression>> newRows = new ArrayList<>(node.getRowCount());
             for (int i = 0; i < node.getRowCount(); i++) {
-                newRows.add(ImmutableList.builder());
+                newRows.add(ImmutableList.builderWithExpectedSize(newOutputs.size()));
             }
             for (List<Expression> expressions : deduplicateAssignments.values()) {
                 for (int i = 0; i < expressions.size(); i++) {
@@ -1255,70 +1265,37 @@ public class UnaliasSymbolReferences
         @Override
         public PlanAndMappings visitUnion(UnionNode node, UnaliasContext context)
         {
-            List<PlanAndMappings> rewrittenSources = node.getSources().stream()
-                    .map(source -> source.accept(this, context))
-                    .collect(toImmutableList());
-
-            List<SymbolMapper> inputMappers = rewrittenSources.stream()
-                    .map(source -> symbolMapper(source.getMappings()))
-                    .collect(toImmutableList());
-
-            SymbolMapping mapping = context.copyCorrelationMapping();
-            SymbolMapper outputMapper = symbolMapper(mapping);
-
-            ListMultimap<Symbol, Symbol> newOutputToInputs = rewriteOutputToInputsMap(node.getSymbolMapping(), outputMapper, inputMappers);
-            List<Symbol> newOutputs = outputMapper.mapAndDistinct(node.getOutputSymbols());
-
-            return new PlanAndMappings(
-                    new UnionNode(
-                            node.getId(),
-                            rewrittenSources.stream()
-                                    .map(PlanAndMappings::getRoot)
-                                    .collect(toImmutableList()),
-                            newOutputToInputs,
-                            newOutputs),
-                    mapping);
+            return visitSetOperation(node, context, (sources, mapping, outputs) -> new UnionNode(node.getId(), sources, mapping, outputs));
         }
 
         @Override
         public PlanAndMappings visitIntersect(IntersectNode node, UnaliasContext context)
         {
-            List<PlanAndMappings> rewrittenSources = node.getSources().stream()
-                    .map(source -> source.accept(this, context))
-                    .collect(toImmutableList());
-
-            List<SymbolMapper> inputMappers = rewrittenSources.stream()
-                    .map(source -> symbolMapper(source.getMappings()))
-                    .collect(toImmutableList());
-
-            SymbolMapping mapping = context.copyCorrelationMapping();
-            SymbolMapper outputMapper = symbolMapper(mapping);
-
-            ListMultimap<Symbol, Symbol> newOutputToInputs = rewriteOutputToInputsMap(node.getSymbolMapping(), outputMapper, inputMappers);
-            List<Symbol> newOutputs = outputMapper.mapAndDistinct(node.getOutputSymbols());
-
-            return new PlanAndMappings(
-                    new IntersectNode(
-                            node.getId(),
-                            rewrittenSources.stream()
-                                    .map(PlanAndMappings::getRoot)
-                                    .collect(toImmutableList()),
-                            newOutputToInputs,
-                            newOutputs,
-                            node.isDistinct()),
-                    mapping);
+            return visitSetOperation(node, context, (sources, mapping, outputs) -> new IntersectNode(node.getId(), sources, mapping, outputs, node.isDistinct()));
         }
 
         @Override
         public PlanAndMappings visitExcept(ExceptNode node, UnaliasContext context)
         {
-            List<PlanAndMappings> rewrittenSources = node.getSources().stream()
-                    .map(source -> source.accept(this, context))
-                    .collect(toImmutableList());
+            return visitSetOperation(node, context, (sources, mapping, outputs) -> new ExceptNode(node.getId(), sources, mapping, outputs, node.isDistinct()));
+        }
 
-            List<SymbolMapper> inputMappers = rewrittenSources.stream()
-                    .map(source -> symbolMapper(source.getMappings()))
-                    .collect(toImmutableList());
+        @FunctionalInterface
+        private interface SetOperationFactory
+        {
+            SetOperationNode create(List<PlanNode> sources, ListMultimap<Symbol, Symbol> mapping, List<Symbol> outputs);
+        }
+
+        private PlanAndMappings visitSetOperation(SetOperationNode node, UnaliasContext context, SetOperationFactory factory)
+        {
+            List<PlanNode> sources = node.getSources();
+            ImmutableList.Builder<PlanNode> rewrittenRoots = ImmutableList.builderWithExpectedSize(sources.size());
+            List<SymbolMapper> inputMappers = new ArrayList<>(sources.size());
+            for (PlanNode source : sources) {
+                PlanAndMappings rewrittenSource = source.accept(this, context);
+                rewrittenRoots.add(rewrittenSource.getRoot());
+                inputMappers.add(symbolMapper(rewrittenSource.getMappings()));
+            }
 
             SymbolMapping mapping = context.copyCorrelationMapping();
             SymbolMapper outputMapper = symbolMapper(mapping);
@@ -1326,31 +1303,20 @@ public class UnaliasSymbolReferences
             ListMultimap<Symbol, Symbol> newOutputToInputs = rewriteOutputToInputsMap(node.getSymbolMapping(), outputMapper, inputMappers);
             List<Symbol> newOutputs = outputMapper.mapAndDistinct(node.getOutputSymbols());
 
-            return new PlanAndMappings(
-                    new ExceptNode(
-                            node.getId(),
-                            rewrittenSources.stream()
-                                    .map(PlanAndMappings::getRoot)
-                                    .collect(toImmutableList()),
-                            newOutputToInputs,
-                            newOutputs,
-                            node.isDistinct()),
-                    mapping);
+            return new PlanAndMappings(factory.create(rewrittenRoots.build(), newOutputToInputs, newOutputs), mapping);
         }
 
         private ListMultimap<Symbol, Symbol> rewriteOutputToInputsMap(ListMultimap<Symbol, Symbol> oldMapping, SymbolMapper outputMapper, List<SymbolMapper> inputMappers)
         {
             ImmutableListMultimap.Builder<Symbol, Symbol> newMappingBuilder = ImmutableListMultimap.builder();
-            Set<Symbol> addedSymbols = new HashSet<>();
+            Set<Symbol> addedSymbols = HashSet.newHashSet(oldMapping.keySet().size());
             for (Entry<Symbol, Collection<Symbol>> entry : oldMapping.asMap().entrySet()) {
                 Symbol rewrittenOutput = outputMapper.map(entry.getKey());
                 if (addedSymbols.add(rewrittenOutput)) {
-                    List<Symbol> inputs = ImmutableList.copyOf(entry.getValue());
-                    ImmutableList.Builder<Symbol> rewrittenInputs = ImmutableList.builder();
-                    for (int i = 0; i < inputs.size(); i++) {
-                        rewrittenInputs.add(inputMappers.get(i).map(inputs.get(i)));
+                    int sourceIndex = 0;
+                    for (Symbol input : entry.getValue()) {
+                        newMappingBuilder.put(rewrittenOutput, inputMappers.get(sourceIndex++).map(input));
                     }
-                    newMappingBuilder.putAll(rewrittenOutput, rewrittenInputs.build());
                 }
             }
             return newMappingBuilder.build();
