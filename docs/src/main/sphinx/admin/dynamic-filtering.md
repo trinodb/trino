@@ -280,9 +280,11 @@ cannot match before they are sent over the network to the join. This applies
 to inner and right joins on equality conditions between keys of the same type,
 and to `IN` predicates on keys of the same type that filter the rows of a
 query. Inner joins do not use Bloom filters when [spilling to disk](/admin/spill)
-is enabled, even if they never spill. Bloom filters require dynamic filtering to be enabled, and
-are not used for queries with a retry policy other than `NONE`, such as queries
-that run with [](/admin/fault-tolerant-execution).
+is enabled, even if they never spill, except with the experimental execution
+engine that is enabled with the `experimental.v2-execution-enabled`
+configuration property. Bloom filters require dynamic filtering to be enabled,
+and are not used for queries with a retry policy other than `NONE`, such as
+queries that run with [](/admin/fault-tolerant-execution).
 
 Bloom filters are disabled by default. They can be enabled by setting either
 the `dynamic-filtering.bloom-filter.enabled` configuration property, or the

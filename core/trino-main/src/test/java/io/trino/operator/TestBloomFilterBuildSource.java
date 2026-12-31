@@ -24,10 +24,12 @@ import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.Source;
+import io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilter;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.OptionalInt;
 import java.util.concurrent.ExecutorService;
@@ -76,7 +78,7 @@ class TestBloomFilterBuildSource
         TaskContext taskContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION);
         TaskRuntimeConstraintManager manager = taskContext.getRuntimeConstraintManager();
         PipelineContext pipelineContext = taskContext.addPipelineContext(0, true, true, false);
-        BloomFilterBuildSource source = wiredSource(manager);
+        BloomFilterBuildSource source = wiredSource(manager, OptionalInt.of(2));
         BloomFilterBuildSource.Collector first = collector(source, pipelineContext);
         BloomFilterBuildSource.Collector second = collector(source, pipelineContext);
         Page firstPage = new Page(createLongSequenceBlock(0, 100), createLongSequenceBlock(1_000, 1_100));
@@ -110,12 +112,44 @@ class TestBloomFilterBuildSource
     }
 
     @Test
+    void testBuildOfUnknownDriverCountContributesOnceEveryDriverFinished()
+    {
+        Page page = new Page(createLongSequenceBlock(0, 100), createLongSequenceBlock(1_000, 1_100));
+        for (int driverCount = 0; driverCount <= 2; driverCount++) {
+            for (int finishedFirst = 0; finishedFirst <= driverCount; finishedFirst++) {
+                TaskContext taskContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION);
+                TaskRuntimeConstraintManager manager = taskContext.getRuntimeConstraintManager();
+                BloomFilterBuildSource source = wiredSource(manager, OptionalInt.empty());
+                PipelineContext pipelineContext = taskContext.addPipelineContext(0, true, true, false);
+                List<BloomFilterBuildSource.Collector> collectors = new ArrayList<>();
+                for (int driver = 0; driver < driverCount; driver++) {
+                    collectors.add(collector(source, pipelineContext));
+                }
+                collectors.forEach(collector -> collector.addInput(page));
+
+                collectors.subList(0, finishedFirst).forEach(BloomFilterBuildSource.Collector::finish);
+                // more drivers may follow those that finished
+                assertThat(manager.acknowledgeContributionsAndGetBatch(0).contributions()).isEmpty();
+                source.noMoreCollectors(driverCount);
+                collectors.subList(finishedFirst, driverCount).forEach(collector -> {
+                    assertThat(manager.acknowledgeContributionsAndGetBatch(0).contributions()).isEmpty();
+                    collector.finish();
+                });
+
+                PartitionedBloomPayload filter = (PartitionedBloomPayload) getOnlyElement(manager.acknowledgeContributionsAndGetBatch(0).contributions()).payload();
+                assertThat(filter.isPassAll(taskContext.getTaskId().partitionId())).isFalse();
+                assertThat(filter.partitions().getFirst().filter().map(SplitBlockBloomFilter::keyCount).orElse(0L)).isEqualTo(driverCount * 100L);
+            }
+        }
+    }
+
+    @Test
     void testAbandonedBuildPassesEveryKeyAndReleasesItsMemory()
     {
         TaskContext taskContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION);
         TaskRuntimeConstraintManager manager = taskContext.getRuntimeConstraintManager();
         PipelineContext pipelineContext = taskContext.addPipelineContext(0, true, true, false);
-        BloomFilterBuildSource source = wiredSource(manager);
+        BloomFilterBuildSource source = wiredSource(manager, OptionalInt.of(2));
         BloomFilterBuildSource.Collector first = collector(source, pipelineContext);
         BloomFilterBuildSource.Collector second = collector(source, pipelineContext);
         first.addInput(new Page(createLongSequenceBlock(0, 100), createLongSequenceBlock(1_000, 1_100)));
@@ -136,7 +170,7 @@ class TestBloomFilterBuildSource
         TaskContext taskContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION);
         TaskRuntimeConstraintManager manager = taskContext.getRuntimeConstraintManager();
         PipelineContext pipelineContext = taskContext.addPipelineContext(0, true, true, false);
-        BloomFilterBuildSource source = wiredSource(manager);
+        BloomFilterBuildSource source = wiredSource(manager, OptionalInt.of(2));
         BloomFilterBuildSource.Collector collector = collector(source, pipelineContext);
         collector.addInput(new Page(createLongSequenceBlock(0, 100), createLongSequenceBlock(1_000, 1_100)));
         collector.finish();
@@ -156,7 +190,7 @@ class TestBloomFilterBuildSource
         TaskContext taskContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION, DataSize.of(1, KILOBYTE));
         TaskRuntimeConstraintManager manager = taskContext.getRuntimeConstraintManager();
         PipelineContext pipelineContext = taskContext.addPipelineContext(0, true, true, false);
-        BloomFilterBuildSource source = wiredSource(manager);
+        BloomFilterBuildSource source = wiredSource(manager, OptionalInt.of(2));
         BloomFilterBuildSource.Collector collector = collector(source, pipelineContext);
 
         collector.addInput(new Page(createLongSequenceBlock(0, 100), createLongSequenceBlock(1_000, 1_100)));
@@ -170,8 +204,8 @@ class TestBloomFilterBuildSource
         TaskContext taskContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION);
         TaskRuntimeConstraintManager manager = taskContext.getRuntimeConstraintManager();
         RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(manager, TEST_SESSION);
-        BloomFilterBuildSource lower = new BloomFilterBuildSource(JOIN_ID, KEY_TYPES, ImmutableList.of(0, 1), PARTITION_COUNT, MAX_SIZE, 1, HASH_COMPILER);
-        BloomFilterBuildSource upper = new BloomFilterBuildSource(UPPER_JOIN_ID, KEY_TYPES, ImmutableList.of(0, 1), PARTITION_COUNT, MAX_SIZE, 1, HASH_COMPILER);
+        BloomFilterBuildSource lower = new BloomFilterBuildSource(JOIN_ID, KEY_TYPES, ImmutableList.of(0, 1), PARTITION_COUNT, MAX_SIZE, OptionalInt.of(1), HASH_COMPILER);
+        BloomFilterBuildSource upper = new BloomFilterBuildSource(UPPER_JOIN_ID, KEY_TYPES, ImmutableList.of(0, 1), PARTITION_COUNT, MAX_SIZE, OptionalInt.of(1), HASH_COMPILER);
         // two joins stacked in one stage: the lower join's probe reads a remote exchange, and the upper join's probe reads
         // the lower join's output, which stops the upper join's request
         DriverFactory probe = new DriverFactory(
@@ -201,10 +235,10 @@ class TestBloomFilterBuildSource
         assertThat(manager.acknowledgeContributionsAndGetBatch(0).contributions()).isEmpty();
     }
 
-    /// A source of two build drivers, in a task whose wiring sends the join's request out of the task.
-    private static BloomFilterBuildSource wiredSource(TaskRuntimeConstraintManager manager)
+    /// A source in a task whose wiring sends the join's request out of the task.
+    private static BloomFilterBuildSource wiredSource(TaskRuntimeConstraintManager manager, OptionalInt buildDriverCount)
     {
-        BloomFilterBuildSource source = new BloomFilterBuildSource(JOIN_ID, KEY_TYPES, ImmutableList.of(0, 1), PARTITION_COUNT, MAX_SIZE, 2, HASH_COMPILER);
+        BloomFilterBuildSource source = new BloomFilterBuildSource(JOIN_ID, KEY_TYPES, ImmutableList.of(0, 1), PARTITION_COUNT, MAX_SIZE, buildDriverCount, HASH_COMPILER);
         RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(manager, TEST_SESSION);
         source.completeWiring(context);
         context.bindRemoteSource(ImmutableList.of(PROBE_FRAGMENT), RuntimeConstraintRequest.bloomFilter(JOIN_ID, ImmutableList.of(0, 1)));

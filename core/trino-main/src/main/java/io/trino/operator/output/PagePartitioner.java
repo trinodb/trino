@@ -249,7 +249,7 @@ public class PagePartitioner
     /// function: `partitions[i]` is the partition of position `positions[i]`. The positions are distinct and ascending, and
     /// may leave out positions the caller drops, even all of them. Only a partitioner that never replicates a row takes
     /// precomputed partitions.
-    void partitionPositions(Page page, int[] positions, int[] partitions, int count, OperatorContext operatorContext)
+    void partitionPositions(Page page, int[] positions, int[] partitions, int count, OutputRecorder outputRecorder)
     {
         checkState(!replicatesAnyRow && nullChannel == -1, "a partitioner that replicates rows cannot take precomputed partitions");
         checkArgument(count >= 0 && count <= page.getPositionCount(), "invalid count %s for %s positions", count, page.getPositionCount());
@@ -276,7 +276,7 @@ public class PagePartitioner
         }
         outputSizeInBytes += flushPositionsAppenders(false);
         updateMemoryUsage();
-        operatorContext.recordOutput(outputSizeInBytes, count);
+        outputRecorder.recordOutput(outputSizeInBytes, count);
     }
 
     /// Partitions the rows of the page that may match a build row of the join task their partition goes to, by the Bloom
@@ -285,7 +285,7 @@ public class PagePartitioner
     /// the partitioning's columns. The rows that pass are appended from the page itself, by position. The partitions of
     /// the filter stop testing by the task's short-circuit (see [AppliedBloomFilter]), and once no partition of the
     /// partitioner's view tests, the page is partitioned as if there were no filter.
-    void partitionPage(Page page, PartitionedOutputBloomFilter.Binding binding, AppliedBloomFilter filter, BloomFilterStats stats, OperatorContext operatorContext)
+    void partitionPage(Page page, PartitionedOutputBloomFilter.Binding binding, AppliedBloomFilter filter, BloomFilterStats stats, OutputRecorder outputRecorder)
     {
         int positionCount = page.getPositionCount();
         if (positionCount == 0) {
@@ -298,7 +298,7 @@ public class PagePartitioner
             bloomStoppedPartitions = filter.copyTesting(bloomTesting);
         }
         if (bloomStoppedPartitions == bloomTesting.length) {
-            partitionPage(page, operatorContext);
+            partitionPage(page, outputRecorder);
             return;
         }
         int[] partitions = IntArrays.ensureCapacity(partitionPerPosition, positionCount, 0);
@@ -352,7 +352,7 @@ public class PagePartitioner
             droppedBytes = (pageBytes / positionCount) * dropped + (pageBytes % positionCount) * dropped / positionCount;
         }
         stats.recordTested(tested, dropped, droppedBytes);
-        partitionPositions(page, positions, partitions, retained, operatorContext);
+        partitionPositions(page, positions, partitions, retained, outputRecorder);
     }
 
     /// Adds the rows the partitioner tested and passed since it last added them to the task's counts. An operator does this
