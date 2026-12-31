@@ -1102,6 +1102,30 @@ public class TestDecimalOperators
     }
 
     @Test
+    public void testNegationNeverFails()
+    {
+        assertThat(assertions.expression("-a")
+                .binding("a", "DECIMAL '999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("-999999999999999999", createDecimalType(18)));
+
+        assertThat(assertions.expression("-a")
+                .binding("a", "DECIMAL '-999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("999999999999999999", createDecimalType(18)));
+
+        assertThat(assertions.expression("-a")
+                .binding("a", "DECIMAL '99999999999999999999999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("-99999999999999999999999999999999999999", createDecimalType(38)));
+
+        assertThat(assertions.expression("-a")
+                .binding("a", "DECIMAL '-99999999999999999999999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("99999999999999999999999999999999999999", createDecimalType(38)));
+    }
+
+    @Test
     public void testEqual()
     {
         // short short
