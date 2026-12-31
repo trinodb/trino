@@ -18,7 +18,6 @@ import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
-import com.google.common.collect.Sets;
 import io.trino.cost.PlanNodeStatsEstimate;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.sql.DynamicFilters;
@@ -87,6 +86,7 @@ import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.sql.planner.plan.WindowNode;
 import io.trino.util.LookupSet;
+import jakarta.annotation.Nullable;
 
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
@@ -843,12 +843,20 @@ public class UnaliasSymbolReferences
 
             Assignments assignments = node.getAssignments();
             SymbolMapping mapping = rewrittenSource.getMappings();
-            Set<Symbol> newlyAssignedSymbols = assignments.filter(output -> !assignments.isIdentity(output)).outputs();
-            Set<Symbol> symbolsInSourceMapping = mapping.symbols();
-            Set<Symbol> symbolsInCorrelationMapping = context.correlationSymbols();
-            boolean ambiguousSymbolsPresent = !Sets.intersection(newlyAssignedSymbols, Sets.difference(symbolsInSourceMapping, symbolsInCorrelationMapping)).isEmpty();
-            // a reassigned symbol no longer holds the join key it was recorded for
-            equalKeys.entrySet().removeIf(entry -> newlyAssignedSymbols.contains(entry.getKey()) || newlyAssignedSymbols.contains(entry.getValue()));
+            boolean ambiguousSymbolsPresent = false;
+            if (!mapping.isEmpty()) {
+                for (Symbol output : assignments.outputs()) {
+                    if (!assignments.isIdentity(output) && mapping.containsSymbol(output) && !context.containsCorrelationSymbol(output)) {
+                        ambiguousSymbolsPresent = true;
+                        break;
+                    }
+                }
+            }
+
+            // A reassigned symbol no longer holds the join key it was recorded for.
+            if (!equalKeys.isEmpty()) {
+                equalKeys.entrySet().removeIf(entry -> isReassigned(assignments, entry.getKey()) || isReassigned(assignments, entry.getValue()));
+            }
 
             SymbolMapper mapper = symbolMapper(mapping);
 
@@ -881,6 +889,11 @@ public class UnaliasSymbolReferences
             return new PlanAndMappings(
                     new ProjectNode(node.getId(), rewrittenSource.getRoot(), newAssignments.build()),
                     outputMapping);
+        }
+
+        private static boolean isReassigned(Assignments assignments, Symbol symbol)
+        {
+            return assignments.outputs().contains(symbol) && !assignments.isIdentity(symbol);
         }
 
         private void addMappingsFromAssignments(Map<Symbol, Expression> assignments, boolean ambiguousSymbolsPresent, SymbolMapping outputMapping)
@@ -1350,20 +1363,31 @@ public class UnaliasSymbolReferences
     private static final class SymbolMapping
     {
         private final Map<Symbol, Symbol> map;
+        // Superset of values that are not keys. Overwrites can leave stale entries, so verify hits against the map.
+        // symbolReallocator writes directly to the map, but also maps each new symbol to itself,
+        // so those symbols are always found as keys.
+        @Nullable
+        private Set<Symbol> values;
 
-        private SymbolMapping(Map<Symbol, Symbol> map)
+        private SymbolMapping(Map<Symbol, Symbol> map, @Nullable Set<Symbol> values)
         {
             this.map = map;
+            this.values = values;
         }
 
         public static SymbolMapping empty()
         {
-            return new SymbolMapping(new HashMap<>());
+            return new SymbolMapping(new HashMap<>(), null);
         }
 
         public static SymbolMapping copyOf(SymbolMapping other)
         {
-            return new SymbolMapping(new HashMap<>(other.map));
+            if (other.map.isEmpty()) {
+                return empty();
+            }
+            return new SymbolMapping(
+                    new HashMap<>(other.map),
+                    other.values == null ? null : new HashSet<>(other.values));
         }
 
         public Map<Symbol, Symbol> map()
@@ -1381,17 +1405,26 @@ public class UnaliasSymbolReferences
             return map.containsKey(symbol);
         }
 
-        public Set<Symbol> symbols()
+        public boolean containsSymbol(Symbol symbol)
         {
-            return ImmutableSet.<Symbol>builder()
-                    .addAll(map.keySet())
-                    .addAll(map.values())
-                    .build();
+            if (map.isEmpty()) {
+                return false;
+            }
+            if (map.containsKey(symbol)) {
+                return true;
+            }
+            return values != null && values.contains(symbol) && map.containsValue(symbol);
         }
 
         public void put(Symbol from, Symbol to)
         {
             map.put(from, to);
+            if (!from.equals(to)) {
+                if (values == null) {
+                    values = new HashSet<>();
+                }
+                values.add(to);
+            }
         }
 
         /// Merges the mappings, giving `second` precedence for keys present in both.
@@ -1408,18 +1441,37 @@ public class UnaliasSymbolReferences
 
             if (first.map.size() >= second.map.size()) {
                 first.map.putAll(second.map);
+                first.values = mergeValues(first.values, second.values);
                 return first;
             }
             for (Entry<Symbol, Symbol> entry : first.map.entrySet()) {
                 second.map.putIfAbsent(entry.getKey(), entry.getValue());
             }
+            second.values = mergeValues(second.values, first.values);
+            return second;
+        }
+
+        @Nullable
+        private static Set<Symbol> mergeValues(@Nullable Set<Symbol> first, @Nullable Set<Symbol> second)
+        {
+            if (first == null) {
+                return second;
+            }
+            if (second == null) {
+                return first;
+            }
+            if (first.size() >= second.size()) {
+                first.addAll(second);
+                return first;
+            }
+            second.addAll(first);
             return second;
         }
     }
 
     private static class UnaliasContext
     {
-        private static final UnaliasContext EMPTY = new UnaliasContext(new SymbolMapping(ImmutableMap.of()));
+        private static final UnaliasContext EMPTY = new UnaliasContext(new SymbolMapping(ImmutableMap.of(), null));
 
         // Correlation mapping is a record of how correlation symbols have been mapped in the subplan which provides them.
         // All occurrences of correlation symbols within the correlated subquery must be remapped accordingly.
@@ -1441,9 +1493,9 @@ public class UnaliasSymbolReferences
             return SymbolMapping.copyOf(correlationMapping);
         }
 
-        public Set<Symbol> correlationSymbols()
+        public boolean containsCorrelationSymbol(Symbol symbol)
         {
-            return correlationMapping.symbols();
+            return correlationMapping.containsSymbol(symbol);
         }
     }
 
