@@ -62,7 +62,7 @@ public final class RuntimeConstraintWiringContext
     @GuardedBy("this")
     private final Map<Object, List<Consumer<List<RuntimeConstraintRequest>>>> localConsumers = new HashMap<>();
     @GuardedBy("this")
-    private final Set<RuntimeConstraintId> subscribedConstraints = new HashSet<>();
+    private final Set<RuntimeConstraintRequest> subscribedRequests = new HashSet<>();
     @GuardedBy("this")
     private final List<StoppedRequest> stoppedRequests = new ArrayList<>();
     // the constraints whose requests leave the task through a remote exchange
@@ -179,15 +179,16 @@ public final class RuntimeConstraintWiringContext
     {
         RuntimeConstraintId constraintId = request.constraintId();
         synchronized (this) {
-            subscribedConstraints.add(constraintId);
+            subscribedRequests.add(request);
         }
         manager.registerConsumer(constraintId);
         return manager.waitForUpdate(constraintId, 0);
     }
 
     /// Makes the last operators of the task's output drivers the consumers of the requests the coordinator sends the task.
-    /// The output applies a request once one of them subscribes to the request's constraint, and rejects it otherwise; a
-    /// request goes no further than the output. The task registers its output once every pipeline is wired, before it
+    /// The output applies a request once one of them subscribes to that request, and rejects it otherwise, even when it
+    /// subscribed to another request for the same constraint, such as one on other channels; a request goes no further
+    /// than the output. The task registers its output once every pipeline is wired, before it
     /// receives any request, so no later request reaches a local exchange, and the routes through the task's local
     /// exchanges are dropped. This completes the task's wiring. The coordinator may send a request again, so routing a
     /// request twice must leave the output as routing it once does.
@@ -214,7 +215,7 @@ public final class RuntimeConstraintWiringContext
                     output.propagateRuntimeConstraint(request, inputRequest -> stop(output, inputRequest), this);
                 }
                 synchronized (this) {
-                    return subscribedConstraints.contains(request.constraintId());
+                    return subscribedRequests.contains(request);
                 }
             }
         });

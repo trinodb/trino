@@ -157,11 +157,13 @@ class TestRuntimeConstraintPipelineInitialization
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("runtime constraints are wired only while the task is planned");
 
-        manager.addWiringRequests(ImmutableList.of(consumed, stopped));
+        // a request for the subscribed join's constraint on other channels is not the request the output applies
+        RuntimeConstraintRequest otherChannels = bloomFilter(JOIN, ImmutableList.of(1));
+        manager.addWiringRequests(ImmutableList.of(consumed, otherChannels, stopped));
         manager.addWiringRequests(ImmutableList.of(consumed));
 
         assertThat(manager.getWiringReport().appliedOutputRequests()).containsExactly(consumed);
-        assertThat(manager.getWiringReport().rejectedOutputRequests()).containsExactly(stopped);
+        assertThat(manager.getWiringReport().rejectedOutputRequests()).containsExactly(otherChannels, stopped);
         assertThat(manager.getSnapshot(consumed.constraintId())).isPresent();
         assertThat(manager.getSnapshot(stopped.constraintId())).isEmpty();
     }
