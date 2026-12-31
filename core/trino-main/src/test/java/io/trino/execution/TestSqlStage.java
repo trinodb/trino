@@ -29,6 +29,8 @@ import io.trino.Session;
 import io.trino.connector.CatalogHandle;
 import io.trino.cost.StatsAndCosts;
 import io.trino.execution.NodeTaskMap.PartitionedSplitCountTracker;
+import io.trino.execution.StateMachine.StateChangeListener;
+import io.trino.execution.TestingRemoteTaskFactory.TestingRemoteTask;
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.scheduler.SplitSchedulerStats;
@@ -79,6 +81,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.tracing.Tracing.noopTracer;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.execution.SqlStage.createSqlStage;
 import static io.trino.execution.TaskTestUtils.PLAN_FRAGMENT;
@@ -396,6 +399,94 @@ public class TestSqlStage
                 .isEqualTo(stageInfo.stageStats().getOutputDataSize().toBytes());
 
         stage.finish();
+    }
+
+    @Test
+    public void testFinalStageInfoReportsNoTaskMemory()
+    {
+        DataSize taskMemory = DataSize.of(1, MEGABYTE);
+        List<StateChangeListener<TaskStatus>> statusListeners = new ArrayList<>();
+        List<StateChangeListener<TaskInfo>> finalTaskInfoListeners = new ArrayList<>();
+        AtomicReference<RemoteTask> remoteTask = new AtomicReference<>();
+        // the task reports a memory reservation, and its status and final info reach the stage only when the test delivers them
+        RemoteTaskFactory memoryReportingFactory = new RemoteTaskFactory()
+        {
+            @Override
+            public RemoteTask createRemoteTask(
+                    Session session,
+                    Span stageSpan,
+                    TaskId taskId,
+                    InternalNode node,
+                    boolean speculative,
+                    PlanFragment fragment,
+                    Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
+                    Multimap<PlanNodeId, Split> initialSplits,
+                    OutputBuffers outputBuffers,
+                    PartitionedSplitCountTracker partitionedSplitCountTracker,
+                    Set<DynamicFilterId> outboundDynamicFilterIds,
+                    Optional<DataSize> estimatedMemory,
+                    boolean summarizeTaskInfo)
+            {
+                TestingRemoteTask task = new TestingRemoteTask(taskId, node.getNodeIdentifier(), fragment)
+                {
+                    @Override
+                    public void addStateChangeListener(StateChangeListener<TaskStatus> stateChangeListener)
+                    {
+                        statusListeners.add(stateChangeListener);
+                    }
+
+                    @Override
+                    public void addFinalTaskInfoListener(StateChangeListener<TaskInfo> stateChangeListener)
+                    {
+                        finalTaskInfoListeners.add(stateChangeListener);
+                    }
+                };
+                task.setMemoryReservation(taskMemory);
+                remoteTask.set(task);
+                return task;
+            }
+        };
+
+        SqlStage stage = createSqlStage(
+                dummyMetadata(),
+                new StageId(new QueryId("query"), 0),
+                createScanPlanFragment(),
+                ImmutableMap.of(),
+                memoryReportingFactory,
+                TEST_SESSION,
+                true,
+                new NodeTaskMap(new FinalizerService()),
+                TestingInternalNodeManager.createDefault(),
+                executor,
+                noopTracer(),
+                Span.getInvalid(),
+                new SplitSchedulerStats(),
+                (_, _) -> OptionalInt.empty());
+
+        createTestTask(stage, 0);
+        RemoteTask task = remoteTask.get();
+        statusListeners.forEach(listener -> listener.stateChanged(task.getTaskStatus()));
+        assertThat(stage.getUserMemoryReservation()).isEqualTo(taskMemory.toBytes());
+
+        // cancels the task, whose done status has not reached the stage yet
+        stage.finish();
+
+        // a stage info taken before the done status is processed looks final
+        StageInfo liveStageInfo = stage.getStageInfo();
+        assertThat(liveStageInfo.isFinalStageInfo()).isTrue();
+        assertThat(liveStageInfo.stageStats().getUserMemoryReservation().toBytes()).isZero();
+        assertThat(liveStageInfo.stageStats().getTotalMemoryReservation().toBytes()).isZero();
+
+        // the final task info can arrive before the done status, and freezes the stage info
+        finalTaskInfoListeners.forEach(listener -> listener.stateChanged(task.getTaskInfo()));
+        StageInfo finalStageInfo = stage.getStageInfo();
+        assertThat(finalStageInfo.isFinalStageInfo()).isTrue();
+        assertThat(finalStageInfo.stageStats().getUserMemoryReservation().toBytes()).isZero();
+        assertThat(finalStageInfo.stageStats().getTotalMemoryReservation().toBytes()).isZero();
+
+        // the done status arrives last and leaves the frozen stage info unchanged
+        statusListeners.forEach(listener -> listener.stateChanged(task.getTaskStatus()));
+        assertThat(stage.getStageInfo()).isSameAs(finalStageInfo);
     }
 
     @Test

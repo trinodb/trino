@@ -305,6 +305,7 @@ public class StageStateMachine
 
         boolean fullyBlocked = true;
         Set<BlockedReason> blockedReasons = new HashSet<>();
+        boolean allTasksDone = true;
 
         for (TaskInfo taskInfo : taskInfos) {
             TaskState taskState = taskInfo.taskStatus().state();
@@ -341,6 +342,7 @@ public class StageStateMachine
             if (!taskState.isDone()) {
                 fullyBlocked &= taskStats.fullyBlocked();
                 blockedReasons.addAll(taskStats.blockedReasons());
+                allTasksDone = false;
             }
 
             physicalInputDataSize += taskStats.physicalInputDataSize().toBytes();
@@ -354,6 +356,12 @@ public class StageStateMachine
             processedInputPositions += taskStats.processedInputPositions();
 
             spilledDataSize += taskStats.spilledDataSize().toBytes();
+        }
+
+        // a done stage whose tasks are all done holds no memory, though a done task info can still carry the task's last reservation
+        if (state.isDone() && allTasksDone) {
+            userMemoryReservation = 0;
+            totalMemoryReservation = 0;
         }
 
         OptionalDouble progressPercentage = OptionalDouble.empty();
@@ -592,6 +600,14 @@ public class StageStateMachine
                 taskOperatorSummaries += pipeline.getOperatorSummaries().size();
             }
             maxTaskOperatorSummaries = max(taskOperatorSummaries, maxTaskOperatorSummaries);
+        }
+
+        // a done stage whose tasks are all done holds no memory, but the stage memory counters still hold
+        // a task's reservation until its done status is processed, which can be after this snapshot becomes final
+        if (state.isDone() && completedTasks == totalTasks) {
+            userMemoryReservation = 0;
+            revocableMemoryReservation = 0;
+            totalMemoryReservation = 0;
         }
 
         // Create merged operatorStats list if any operator summaries are present. Summarized task stats have empty operator summary lists
