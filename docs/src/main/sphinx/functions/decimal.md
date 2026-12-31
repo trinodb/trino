@@ -34,43 +34,51 @@ Assuming `x` is of type `DECIMAL(xp, xs)` and `y` is of type `DECIMAL(yp, ys)`.
 :header-rows: 1
 
 * - Operation
-  - Result type precision
-  - Result type scale
+  - Precision
+  - Scale
 * - `x + y` and `x - y`
   -
     ```
-    min(38,
-        1 +
-        max(xs, ys) +
-        max(xp - xs, yp - ys)
-    )
+    1 +
+    max(xs, ys) +
+    max(xp - xs, yp - ys)
     ```
   - `max(xs, ys)`
 * - `x * y`
-  - ```
-    min(38, xp + yp)
-    ```
+  - `xp + yp`
   - `xs + ys`
 * - `x / y`
   -
     ```
-    min(38,
-        xp + ys-xs
-        + max(0, ys-xs)
-        )
+    xp - xs + ys +
+    max(6, xs + yp + 1)
     ```
-  - `max(xs, ys)`
+  - `max(6, xs + yp + 1)`
 * - `x % y`
   - ```
     min(xp - xs, yp - ys) +
-    max(xs, bs)
+    max(xs, ys)
     ```
   - `max(xs, ys)`
 :::
 
-If the mathematical result of the operation is not exactly representable with
-the precision and scale of the result data type,
-then an exception condition is raised: `Value is out of range`.
+If the precision is greater than 38, the result precision is 38, and the scale
+is reduced so that the integer digits fit:
+
+- `x + y` and `x - y`: `min(scale, 38 - max(xp - xs, yp - ys))`
+- `x * y` and `x / y`: `min(scale, max(6, 38 - (precision - scale)))`
+
+Digits beyond the result scale are rounded half up. A division keeps at least 6
+digits after the decimal point. In the following example, the integer `60` is
+coerced to `DECIMAL(10, 0)`, and the result type is `DECIMAL(13, 12)`:
+
+```sql
+SELECT 3.0 / 60;
+-- 0.050000000000
+```
+
+If the integer digits of the result do not fit, the query fails with a
+`Decimal overflow` error.
 
 When operating on decimal types with different scale and precision, the values are
 first coerced to a common super type. For types near the largest representable precision (38),
