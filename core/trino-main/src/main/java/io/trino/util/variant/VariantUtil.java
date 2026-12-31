@@ -19,6 +19,7 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
 import io.airlift.slice.Slices;
 import io.trino.operator.scalar.time.TimeOperators;
+import io.trino.operator.scalar.timestamp.DateToTimestampCast;
 import io.trino.operator.scalar.timestamp.VarcharToTimestampCast;
 import io.trino.operator.scalar.timestamptz.VarcharToTimestampWithTimeZoneCast;
 import io.trino.spi.TrinoException;
@@ -757,7 +758,7 @@ public final class VariantUtil
                 PrimitiveType primitiveType = Header.getPrimitiveType(header);
                 yield switch (primitiveType) {
                     case NULL -> null;
-                    case DATE -> TimeUnit.DAYS.toMicros(VariantDecoder.getDate(data, offset));
+                    case DATE -> DateToTimestampCast.castToShort(VariantDecoder.getDate(data, offset));
                     case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> {
                         long micros = VariantDecoder.getTimestampMicros(data, offset);
                         if (precision == 6) {
@@ -804,7 +805,7 @@ public final class VariantUtil
                 PrimitiveType primitiveType = Header.getPrimitiveType(header);
                 yield switch (primitiveType) {
                     case NULL -> null;
-                    case DATE -> new LongTimestamp(TimeUnit.DAYS.toMicros(VariantDecoder.getDate(data, offset)), 0);
+                    case DATE -> DateToTimestampCast.castToLong(VariantDecoder.getDate(data, offset));
                     case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> new LongTimestamp(VariantDecoder.getTimestampMicros(data, offset), 0);
                     case TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> {
                         long nanos = VariantDecoder.getTimestampNanos(data, offset);
