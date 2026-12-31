@@ -211,6 +211,11 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
+    @Tag("hive4_http_thrift_metastore")
+    @interface Hive4HttpThriftMetastore {}
+
+    @Target({TYPE, METHOD})
+    @Retention(RUNTIME)
     @Tag("hive_spark")
     @interface HiveSpark {}
 
