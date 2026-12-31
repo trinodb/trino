@@ -170,6 +170,7 @@ public final class HashJoin
     @Nullable
     private final TypeOperators sortTypeOperators;
     final boolean outer;
+    final boolean outputSingleMatch;
     private final boolean deterministicFilter;
     @Nullable
     final SpillStorage spillStorage;
@@ -338,7 +339,8 @@ public final class HashJoin
     /// {@code outer}: it tracks the build rows its probes match, and emits the rest from one outer
     /// source. With a {@code sortedSearch}, the tables sort equal-key build chains on its build
     /// channel, so probes binary-search lower bounds and stop at the first failed upper bound
-    /// before running the residual filter.
+    /// before running the residual filter. With {@code outputSingleMatch}, each probe row joins only
+    /// its first match, for a consumer that ignores duplicate rows.
     /// The filter reads compact build filter pages (channels `0..buildFilterChannels.size() - 1`)
     /// and loaded probe pages (channels `0..probeFilterChannels.size() - 1`) directly in place.
     public HashJoin(
@@ -353,7 +355,8 @@ public final class HashJoin
             boolean outer,
             Optional<SpillStorage> spillStorage,
             boolean deterministicFilter,
-            Optional<SortedSearchSpec> sortedSearch)
+            Optional<SortedSearchSpec> sortedSearch,
+            boolean outputSingleMatch)
     {
         checkArgument(partitionCount > 0 && Integer.bitCount(partitionCount) == 1, "Partition count must be a power of two: %s", partitionCount);
         boolean zeroKey = buildJoinChannels.isEmpty();
@@ -370,6 +373,7 @@ public final class HashJoin
             internalJoinChannels = ImmutableList.copyOf(buildJoinChannels);
         }
         checkArgument(JoinRowFormat.supports(internalBuildTypes, internalJoinChannels), "Unsupported join keys %s of %s", internalJoinChannels, internalBuildTypes);
+        checkArgument(!outer || !outputSingleMatch, "An outer join must match every build row");
         checkArgument(filterFactory != null || buildFilterChannels.isEmpty(), "Build filter channels require a join filter");
         requireNonNull(sortedSearch, "sortedSearch is null");
         if (sortedSearch.isPresent()) {
@@ -398,6 +402,7 @@ public final class HashJoin
                 .sorted()
                 .toArray();
         this.outer = outer;
+        this.outputSingleMatch = outputSingleMatch;
         this.deterministicFilter = deterministicFilter;
         this.spillStorage = spillStorage.orElse(null);
         this.partitionCount = partitionCount;

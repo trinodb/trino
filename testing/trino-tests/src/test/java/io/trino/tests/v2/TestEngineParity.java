@@ -114,6 +114,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -3354,6 +3355,26 @@ public class TestEngineParity
         assertThat(drivers(comparison.v2(), joining, "HashBuildStagingSink")).describedAs(plan).hasSize(joining.tasks().size()).containsOnly(4);
         assertThat(drivers(comparison.v2(), joining, "HashBuildFinalizer")).describedAs(plan).hasSize(joining.tasks().size()).containsOnly(4);
         assertThat(drivers(comparison.v2(), joining, "HashJoinOperator")).describedAs(plan).hasSize(joining.tasks().size()).containsOnly(4);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"JOIN", "LEFT JOIN"})
+    public void testDistinctJoinSkipsDuplicateMatches(String joinType)
+    {
+        // Every order has a line item, so a join that stops at the first match returns each order once
+        for (String filter : ImmutableList.of("", " AND l.shipdate > o.orderdate")) {
+            QualificationCase distinctJoin = statement("distinct_join", JOIN, "SELECT DISTINCT o.orderkey FROM tpch_unpartitioned.tiny.orders o %s tpch_unpartitioned.tiny.lineitem l ON o.orderkey = l.orderkey%s".formatted(joinType, filter))
+                    .session(JOIN_DISTRIBUTION_TYPE, "PARTITIONED")
+                    .session(JOIN_REORDERING_STRATEGY, "NONE")
+                    .operators("HashBuilderOperator", "LookupJoinOperator")
+                    .runsOnV2("HashJoinOperator")
+                    .build();
+            Comparison comparison = parity.assertParity(distinctJoin);
+            String plan = distributedPlan(distinctJoin);
+            StageInfo joining = getOnlyElement(stages(comparison.stock()).stream().filter(stage -> searchFrom(stage.plan().getRoot()).whereIsInstanceOfAny(JoinNode.class).matches()).toList());
+            assertThat(operatorRows(comparison.stock(), joining, "LookupJoinOperator")).describedAs(plan).containsExactly(15_000L, 15_000L);
+            assertThat(operatorRows(comparison.v2(), joining, "HashJoinOperator")).describedAs(plan).containsExactly(15_000L, 15_000L);
+        }
     }
 
     @Test

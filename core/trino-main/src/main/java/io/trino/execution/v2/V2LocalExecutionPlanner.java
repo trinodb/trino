@@ -4488,6 +4488,11 @@ public final class V2LocalExecutionPlanner
                         plannerContext.getTypeOperators(),
                         bounds.bounds().stream().map(bound -> compileProbeBound(bound, probeFilterLayout)).collect(toImmutableList()));
             });
+            // As in stock, a join whose duplicates may be skipped stops at a probe row's first match when the
+            // build columns it outputs are join keys, which are the same in every match
+            boolean outputSingleMatch = (join.getType() == INNER || join.getType() == LEFT) &&
+                    join.isMaySkipOutputDuplicates() &&
+                    ImmutableSet.copyOf(keys.build()).containsAll(join.getRightOutputSymbols());
             var shared = new HashJoin(
                     hashStrategyCompiler,
                     partitions,
@@ -4500,7 +4505,8 @@ public final class V2LocalExecutionPlanner
                     join.getType() == RIGHT || join.getType() == FULL,
                     canSpill ? spillStorage : Optional.empty(),
                     join.getFilter().isEmpty() || isDeterministic(join.getFilter().get()),
-                    sortedSearch);
+                    sortedSearch,
+                    outputSingleMatch);
             UncheckedCloseable noMoreProbes = onFailure.register(shared::noMoreProbes);
             if (staged) {
                 // Each producer stages the exchange's input columns, in the order of its outputs

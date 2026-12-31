@@ -154,6 +154,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.ObjLongConsumer;
@@ -2711,6 +2712,73 @@ final class TestHashJoin
     }
 
     @ParameterizedTest
+    @CsvSource({"INNER, false", "INNER, true", "PROBE_OUTER, false", "PROBE_OUTER, true"})
+    void testOutputSingleMatch(JoinType joinType, boolean filtered)
+            throws Exception
+    {
+        // Each probe row joins the first of its matches that passes the filter, both in the resident
+        // partition and in the partitions replayed from spill
+        var spilling = new SpillTask(SPILL_AT_BUDGET);
+        var spill = spillCase(joinType, 4, 20_000);
+        BiPredicate<Long, Long> matches = (probeId, payload) -> !filtered || (probeId + payload) % 3 != 0;
+        Optional<JoinFilterFunctionFactory> filter = filtered
+                ? Optional.of((_, _, pages) -> (leftPosition, rightPosition, rightPage) ->
+                matches.test(BIGINT.getLong(rightPage.getBlock(0), rightPosition), BIGINT.getLong(pages.getFirst().getBlock(1), leftPosition)))
+                : Optional.empty();
+        var join = hashJoin(
+                STRATEGY_COMPILER,
+                4,
+                ImmutableList.of(BIGINT, BIGINT),
+                ImmutableList.of(0),
+                ImmutableList.of(0),
+                Optional.empty(),
+                filter,
+                filtered ? ImmutableList.of(1) : ImmutableList.of(),
+                false,
+                Optional.of(spilling.storage),
+                true,
+                Optional.empty(),
+                true);
+        var probe = join.probeFactory(1, ID, joinType, ImmutableList.of(BIGINT, BIGINT), ImmutableList.of(0), filtered ? ImmutableList.of(1) : ImmutableList.of(), ImmutableList.of(1));
+
+        List<Page> probePages = new ArrayList<>(spill.probe().stream().flatMap(List::stream).toList());
+        List<OuterRow> candidates = new ArrayList<>(spill.expected());
+        // Pages of one constant key. A multiple of 56 has two build rows in every partition.
+        for (long key = 56; key <= 448; key += 56) {
+            long firstId = 100_000 + key * 10;
+            probePages.add(new Page(RunLengthEncodedBlock.create(BIGINT, key, 4), createLongSequenceBlock((int) firstId, (int) firstId + 4)));
+            for (long id = firstId; id < firstId + 4; id++) {
+                candidates.add(new OuterRow(id, key * 10));
+                candidates.add(new OuterRow(id, key * 10 + 1));
+            }
+        }
+        // Each payload is ten times its key, plus the number of the copy
+        Map<Long, Long> expected = new HashMap<>();
+        for (OuterRow candidate : candidates) {
+            if (candidate.build() != null && matches.test(candidate.probe(), candidate.build())) {
+                expected.put(candidate.probe(), candidate.build() / 10);
+            }
+            else if (joinType == PROBE_OUTER) {
+                expected.putIfAbsent(candidate.probe(), null);
+            }
+        }
+
+        var input = values(probePages.toArray(Page[]::new));
+        List<OuterRow> rows = new ArrayList<>();
+        var output = new EndpointFactory<>(2, ID, "Result", collectOuterRows(rows));
+        var driver = TestingExchangeDriver.submit(scheduler, spilling.readers.addDriverContext(), input, ImmutableList.of(probe), output, () -> {
+            input.close();
+            output.close();
+            join.noMoreProbes();
+        });
+        buildSpilling(spilling, join, spill.build(), SpillTrigger.FULL_POOL);
+        driver.awaitSuccess();
+        assertThat(join.spilledPartitions()).isNotEmpty();
+        assertEqualsIgnoreOrder(rows, expected.entrySet().stream().map(row -> new OuterRow(row.getKey(), row.getValue())).toList());
+        spilling.assertReleased();
+    }
+
+    @ParameterizedTest
     @CsvSource({
             "4,  0,  192,  0",
             "32, 0,  192,  0",
@@ -3496,7 +3564,8 @@ final class TestHashJoin
                 false,
                 Optional.of(storage),
                 true,
-                Optional.empty());
+                Optional.empty(),
+                false);
         List<Page> buildPages = spillCase(INNER, 1, 0).build().getFirst();
         var budget = spilling.task.getQueryContext().getDynamicQueryBudget().orElseThrow();
         var taskId = spilling.task.getTaskId();
@@ -4608,8 +4677,8 @@ final class TestHashJoin
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testDirectFilterOutOfOrderMixedTypesAndSortedReload(boolean spillAndReload)
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void testDirectFilterOutOfOrderMixedTypesAndSortedReload(boolean spillAndReload, boolean outputSingleMatch)
             throws Exception
     {
         // Build [key(0:BIGINT), unused(1:VARCHAR), bTag(2:VARCHAR), bPrice(3:DOUBLE)]
@@ -4642,7 +4711,8 @@ final class TestHashJoin
                 false,
                 spillAndReload ? Optional.of(spilling.storage) : Optional.empty(),
                 true,
-                Optional.of(sortedSpec));
+                Optional.of(sortedSpec),
+                outputSingleMatch);
 
         Page buildPage1 = new Page(
                 createLongsBlock(1L, 1L),
@@ -4655,10 +4725,10 @@ final class TestHashJoin
                 createStringsBlock("keepB", "skip"),
                 createDoublesBlock(10.0, 20.0));
         Page probePage = new Page(
-                createStringsBlock("unused0", "unused1"),
-                createLongsBlock(1L, 1L),
-                createDoublesBlock(15.0, 25.0),
-                createStringsBlock("skip", "keepA"));
+                createStringsBlock("unused0", "unused1", "unused2"),
+                createLongsBlock(1L, 1L, 1L),
+                createDoublesBlock(15.0, 25.0, 5.0),
+                createStringsBlock("skip", "keepA", "none"));
         var probe = join.probeFactory(
                 1,
                 ID,
@@ -4700,7 +4770,12 @@ final class TestHashJoin
 
         // Probe row 0 (pPrice=15.0, pTag=skip): sorted bPrice>=15 -> 20(skip), 30(keepA), 50(skip) => only 30:keepA
         // Probe row 1 (pPrice=25.0, pTag=keepA): sorted bPrice>=25 -> 30(keepA), 50(skip) => only 50:skip
-        assertEqualsIgnoreOrder(actual, ImmutableList.of("15.0:skip:keepA:30.0", "25.0:keepA:skip:50.0"));
+        // Probe row 2 (pPrice=5.0, pTag=none): every build row, or only the first in the sorted order
+        var expected = ImmutableList.<String>builder().add("15.0:skip:keepA:30.0", "25.0:keepA:skip:50.0", "5.0:none:keepB:10.0");
+        if (!outputSingleMatch) {
+            expected.add("5.0:none:skip:20.0", "5.0:none:keepA:30.0", "5.0:none:skip:50.0");
+        }
+        assertEqualsIgnoreOrder(actual, expected.build());
     }
 
     @Test
@@ -4728,7 +4803,7 @@ final class TestHashJoin
 
         var spilling = new SpillTask(SPILL_AT_BUDGET);
         DirectJoinFilterFunctionFactory filterFactory = _ -> (leftPos, leftPage, _, _) -> VARCHAR.getSlice(leftPage.getBlock(0), leftPos).length() == 400;
-        var join = new HashJoin(STRATEGY_COMPILER, 1, types, ImmutableList.of(0), ImmutableList.of(1), Optional.empty(), filterFactory, ImmutableList.of(1), false, Optional.of(spilling.storage), true, Optional.empty());
+        var join = new HashJoin(STRATEGY_COMPILER, 1, types, ImmutableList.of(0), ImmutableList.of(1), Optional.empty(), filterFactory, ImmutableList.of(1), false, Optional.of(spilling.storage), true, Optional.empty(), false);
         // Leave headroom above unfilteredPeak but strictly below filteredPeak so filterPages tips into spill
         long margin = (filteredPeak - unfilteredPeak) / 2;
         var ballast = spilling.task.aggregateUserMemoryContext().newLocalMemoryContext("ballast");
@@ -4815,7 +4890,8 @@ final class TestHashJoin
                 false,
                 Optional.of(spilling.storage),
                 true,
-                Optional.of(sortedSpec));
+                Optional.of(sortedSpec),
+                false);
         var build = join.buildFactory(1, ID);
         var buildSource = values(buildPage);
         var builder = TestingExchangeDriver.submit(scheduler, spilling.builders.addDriverContext(), buildSource, build, () -> {
@@ -5083,7 +5159,7 @@ final class TestHashJoin
         DirectJoinFilterFunctionFactory filter = _ -> {
             throw failure;
         };
-        var join = new HashJoin(STRATEGY_COMPILER, 1, ImmutableList.of(BIGINT, BIGINT), ImmutableList.of(0), ImmutableList.of(1), Optional.empty(), filter, ImmutableList.of(), false, Optional.of(spilling.storage), true, Optional.empty());
+        var join = new HashJoin(STRATEGY_COMPILER, 1, ImmutableList.of(BIGINT, BIGINT), ImmutableList.of(0), ImmutableList.of(1), Optional.empty(), filter, ImmutableList.of(), false, Optional.of(spilling.storage), true, Optional.empty(), false);
         var tablesLent = join.localTablesLent();
         var build = join.buildFactory(1, ID);
         var source = onePageSource(new Page(createLongsBlock(7, 9), createLongsBlock(70, 90)));

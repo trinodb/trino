@@ -92,6 +92,8 @@ final class HashJoinCursor
     private final boolean probeOnOuterSide;
     // A FULL join marks every build row it matches
     private final boolean markMatches;
+    // Joins each probe row to its first match only, for a consumer that ignores duplicate rows
+    private final boolean outputSingleMatch;
     private final IntArrayList probePositions = new IntArrayList();
     // The build row of each output row not yet gathered, or NO_ROW for a row without one. The
     // byte limits of an output page see a row once it is gathered.
@@ -132,6 +134,7 @@ final class HashJoinCursor
             DriverYieldSignal yieldSignal,
             List<Type> buildOutputTypes,
             JoinType joinType,
+            boolean outputSingleMatch,
             int[] keyChannels,
             int partitionCount,
             @Nullable InternalJoinFilterFunction filter,
@@ -149,6 +152,7 @@ final class HashJoinCursor
         this.buildBuilders = blockBuilders(buildPageBuilder, buildOutputChannelCount);
         this.probeOnOuterSide = joinType == PROBE_OUTER || joinType == FULL_OUTER;
         this.markMatches = joinType == FULL_OUTER || joinType == LOOKUP_OUTER;
+        this.outputSingleMatch = outputSingleMatch;
     }
 
     /// Bytes a new cursor allocates
@@ -616,6 +620,13 @@ final class HashJoinCursor
 
     private boolean joinCurrentPosition()
     {
+        if (outputSingleMatch) {
+            if (joinPosition == NO_ROW) {
+                return true;
+            }
+            appendMatch(position, joinPosition, joinPointer);
+            return finishSingleMatch();
+        }
         while (joinPosition != NO_ROW) {
             appendMatch(position, joinPosition, joinPointer);
             joinPosition = tables.next(joinPosition);
@@ -625,6 +636,14 @@ final class HashJoinCursor
             }
         }
         return true;
+    }
+
+    // Drops the rest of the current probe row's chain, so a pause or an eviction finds nothing left to resume
+    private boolean finishSingleMatch()
+    {
+        joinPosition = NO_ROW;
+        joinPointer = NO_POINTER;
+        return !yieldSignal.isSet() && !isFull();
     }
 
     // Single-pass in-place filter evaluation against the partition's pre-materialized filterPages.
@@ -651,6 +670,9 @@ final class HashJoinCursor
                     joinPosition = next;
                     if (filter.filter(0, EMPTY_FILTER_PAGE, probePos, probe)) {
                         appendMatch(probePos, candidate, NO_POINTER);
+                        if (outputSingleMatch) {
+                            return finishSingleMatch();
+                        }
                         if (yieldSignal.isSet() || isFull()) {
                             return false;
                         }
@@ -671,6 +693,9 @@ final class HashJoinCursor
                 joinPosition = next;
                 if (filter.filter(localRow & FILTER_PAGE_MASK, filterPages[localRow >>> FILTER_PAGE_SHIFT], probePos, probe)) {
                     appendMatch(probePos, candidate, NO_POINTER);
+                    if (outputSingleMatch) {
+                        return finishSingleMatch();
+                    }
                     if (yieldSignal.isSet() || isFull()) {
                         return false;
                     }
@@ -694,6 +719,9 @@ final class HashJoinCursor
             int buildPos = filterPages == null ? 0 : (localRow & FILTER_PAGE_MASK);
             if (filter.filter(buildPos, buildPage, probePos, probe)) {
                 appendMatch(probePos, candidate, NO_POINTER);
+                if (outputSingleMatch) {
+                    return finishSingleMatch();
+                }
                 if (yieldSignal.isSet() || isFull()) {
                     return false;
                 }

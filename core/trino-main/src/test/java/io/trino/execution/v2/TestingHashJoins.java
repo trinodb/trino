@@ -161,6 +161,24 @@ final class TestingHashJoins
             boolean deterministicFilter,
             Optional<SortedSearchSpec> sortedSearch)
     {
+        return hashJoin(strategyCompiler, partitionCount, buildTypes, buildJoinChannels, buildOutputChannels, collector, filterFunctionFactory, buildFilterChannels, outer, spillStorage, deterministicFilter, sortedSearch, false);
+    }
+
+    static HashJoin hashJoin(
+            FlatHashStrategyCompiler strategyCompiler,
+            int partitionCount,
+            List<Type> buildTypes,
+            List<Integer> buildJoinChannels,
+            List<Integer> buildOutputChannels,
+            Optional<JoinDomainCollector> collector,
+            Optional<JoinFilterFunctionFactory> filterFunctionFactory,
+            List<Integer> buildFilterChannels,
+            boolean outer,
+            Optional<SpillStorage> spillStorage,
+            boolean deterministicFilter,
+            Optional<SortedSearchSpec> sortedSearch,
+            boolean outputSingleMatch)
+    {
         return new HashJoin(
                 strategyCompiler,
                 partitionCount,
@@ -173,7 +191,8 @@ final class TestingHashJoins
                 outer,
                 spillStorage,
                 deterministicFilter,
-                sortedSearch);
+                sortedSearch,
+                outputSingleMatch);
     }
 
     static OperatorFactory probeFactory(HashJoin join, int operatorId, PlanNodeId id, int probeJoinChannel, List<Integer> probeOutputChannels)
