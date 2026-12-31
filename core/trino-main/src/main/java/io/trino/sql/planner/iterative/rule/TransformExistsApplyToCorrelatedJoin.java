@@ -133,7 +133,7 @@ public class TransformExistsApplyToCorrelatedJoin
                         false),
                 Assignments.of(subqueryTrue, TRUE));
 
-        PlanNodeDecorrelator decorrelator = new PlanNodeDecorrelator(plannerContext, getCharVarcharCoercion(context.getSession()), context.getSymbolAllocator(), context.getLookup());
+        PlanNodeDecorrelator decorrelator = new PlanNodeDecorrelator(plannerContext, getCharVarcharCoercion(context.getSession()), context.getIdAllocator(), context.getSymbolAllocator(), context.getLookup());
         if (decorrelator.decorrelateFilters(subquery, applyNode.getCorrelation()).isEmpty()) {
             return Optional.empty();
         }
