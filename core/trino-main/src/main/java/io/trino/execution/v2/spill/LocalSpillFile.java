@@ -14,6 +14,7 @@
 package io.trino.execution.v2.spill;
 
 import com.google.common.io.Closer;
+import io.airlift.log.Logger;
 import io.trino.operator.SpillContext;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.QueryId;
@@ -35,6 +36,8 @@ import static java.util.Objects.requireNonNull;
 /// file, and has the spill paths checked again before their next use.
 final class LocalSpillFile
 {
+    private static final Logger log = Logger.get(LocalSpillFile.class);
+
     // Matches stock's spill file glob, so its startup cleanup also removes runs left by a crash.
     private static final String FILE_PREFIX = "spill-v2-";
     private static final String FILE_SUFFIX = ".bin";
@@ -110,6 +113,14 @@ final class LocalSpillFile
         }
     }
 
+    void readFully(FileChannel channel, long position, ByteBuffer destination)
+    {
+        long endOffset = position + destination.remaining();
+        while (destination.hasRemaining()) {
+            position += read(channel, position, endOffset, destination);
+        }
+    }
+
     void close(FileChannel channel)
     {
         try {
@@ -132,12 +143,25 @@ final class LocalSpillFile
         }
     }
 
+    /// Any thread may delete the file. Closing the charge can lead far, so hold
+    /// no lock.
     void delete()
     {
         // Release the spill space even when the file cannot be deleted.
         try (UncheckedCloser closer = UncheckedCloser.create()) {
             closer.register(spillContext);
             closer.register(this::deleteFile);
+        }
+    }
+
+    /// Delete the file for someone who did not ask for it, and so should not fail.
+    void deleteQuietly()
+    {
+        try {
+            delete();
+        }
+        catch (RuntimeException e) {
+            log.warn(e, "Failed to delete spill file %s", path);
         }
     }
 

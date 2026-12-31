@@ -91,7 +91,7 @@ final class BufferedRunWriter
             for (Slice part : frame) {
                 frameBytes = addExact(frameBytes, part.length());
             }
-            // Charge the disk before writing, so a query or node over its spill limit fails here.
+            // Charge the bytes before writing them, so a run stops or moves before it passes a spill limit.
             output.charge(frameBytes);
             diskBytes += frameBytes;
             maxFrameBytes = max(maxFrameBytes, frameBytes);

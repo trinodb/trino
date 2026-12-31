@@ -14,6 +14,7 @@
 package io.trino.execution.v2;
 
 import io.trino.execution.v2.spill.SpillRunHandle;
+import io.trino.execution.v2.spill.SpillRunHints;
 import io.trino.execution.v2.spill.SpillRunReader;
 import io.trino.execution.v2.spill.SpillRunWriter;
 import io.trino.execution.v2.spill.SpillStorage;
@@ -67,10 +68,10 @@ final class FailingSpillStorage
     }
 
     @Override
-    public SpillRunWriter createRun(List<Type> types, long bufferBytes, ExecutionContext context)
+    public SpillRunWriter createRun(List<Type> types, long bufferBytes, SpillRunHints hints, ExecutionContext context)
     {
         at(SpillFailure.CREATE);
-        SpillRunWriter writer = super.createRun(types, bufferBytes, context);
+        SpillRunWriter writer = super.createRun(types, bufferBytes, hints, context);
         return new SpillRunWriter()
         {
             @Override

@@ -36,6 +36,7 @@ import io.trino.execution.v2.memory.SpillableOwner;
 import io.trino.execution.v2.scheduler.DriverScheduler;
 import io.trino.execution.v2.scheduler.DriverScheduler.DownstreamFinishedException;
 import io.trino.execution.v2.spill.SpillRunHandle;
+import io.trino.execution.v2.spill.SpillRunHints;
 import io.trino.execution.v2.spill.SpillRunReader;
 import io.trino.execution.v2.spill.SpillRunWriter;
 import io.trino.execution.v2.spill.SpillStorage;
@@ -1570,7 +1571,7 @@ final class TestOperatorMemory
                 }
 
                 @Override
-                public SpillRunWriter createRun(List<Type> types, long bufferBytes, ExecutionContext context)
+                public SpillRunWriter createRun(List<Type> types, long bufferBytes, SpillRunHints hints, ExecutionContext context)
                 {
                     if (pausedOnce.compareAndSet(false, true)) {
                         inSelfSpill.countDown();
@@ -1648,6 +1649,12 @@ final class TestOperatorMemory
                 public void deleteTaskRuns(TaskId taskId)
                 {
                     storedRuns.clear();
+                }
+
+                @Override
+                public boolean isRemote(SpillRunHandle handle)
+                {
+                    return false;
                 }
             };
 

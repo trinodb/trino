@@ -36,6 +36,7 @@ import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
 import io.trino.execution.executor.scheduler.FairScheduler;
 import io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode;
 import io.trino.execution.v2.spill.SpillRunHandle;
+import io.trino.execution.v2.spill.SpillRunHints;
 import io.trino.execution.v2.spill.SpillRunReader;
 import io.trino.execution.v2.spill.SpillRunWriter;
 import io.trino.execution.v2.spill.SpillStorage;
@@ -328,7 +329,7 @@ final class TestV2TaskPlanning
             }
 
             @Override
-            public SpillRunWriter createRun(List<Type> types, long bufferBytes, ExecutionContext context)
+            public SpillRunWriter createRun(List<Type> types, long bufferBytes, SpillRunHints hints, ExecutionContext context)
             {
                 throw new UnsupportedOperationException();
             }
@@ -355,6 +356,12 @@ final class TestV2TaskPlanning
             public void deleteTaskRuns(TaskId taskId)
             {
                 deleted.add(taskId);
+            }
+
+            @Override
+            public boolean isRemote(SpillRunHandle handle)
+            {
+                throw new UnsupportedOperationException();
             }
         };
         var taskExecutor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), FairScheduler.newInstance(1), 1, Integer.MAX_VALUE, 1);

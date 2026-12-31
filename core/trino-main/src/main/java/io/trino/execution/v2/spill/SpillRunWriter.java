@@ -21,7 +21,8 @@ public interface SpillRunWriter
         extends UncheckedCloseable
 {
     /// Copies or serializes the page before returning, so the caller can
-    /// release it. May wait on the driver for IO.
+    /// release it. May wait on the driver for IO, for local disk space, or for
+    /// memory that remote spill shares.
     void append(Page page);
 
     /// Serialized bytes written so far, updated synchronously on each [#append].
@@ -29,7 +30,8 @@ public interface SpillRunWriter
     /// offsets and read segments back with [SpillStorage#openRunRange].
     long writtenDiskBytes();
 
-    /// Flush and close the run, and return its handle. No append may follow.
+    /// Flush and close the run, waiting on the driver for IO, and return its
+    /// handle. No append may follow.
     SpillRunHandle seal();
 
     /// Without a seal, delete the partial run. Return only after in-flight

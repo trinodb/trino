@@ -45,6 +45,7 @@ import io.trino.execution.v2.memory.V2OperatorMemory.Slot;
 import io.trino.execution.v2.scheduler.DriverScheduler;
 import io.trino.execution.v2.spill.LocalSpillStorage;
 import io.trino.execution.v2.spill.SpillRunHandle;
+import io.trino.execution.v2.spill.SpillRunHints;
 import io.trino.execution.v2.spill.SpillRunReader;
 import io.trino.execution.v2.spill.SpillRunWriter;
 import io.trino.execution.v2.spill.SpillStorage;
@@ -2987,9 +2988,9 @@ final class TestV2HashAggregationSpill
         return new ForwardingSpillStorage(delegate)
         {
             @Override
-            public SpillRunWriter createRun(List<Type> types, long bufferBytes, ExecutionContext context)
+            public SpillRunWriter createRun(List<Type> types, long bufferBytes, SpillRunHints hints, ExecutionContext context)
             {
-                SpillRunWriter writer = super.createRun(types, bufferBytes, context);
+                SpillRunWriter writer = super.createRun(types, bufferBytes, hints, context);
                 return new SpillRunWriter()
                 {
                     @Override

@@ -21,12 +21,15 @@ import java.util.List;
 
 /// Where operators write and read sealed spill runs. Operators only see run
 /// handles, so a durable store can replace local disk without changing them.
+/// [LocalSpillStorage] keeps the runs on local disk, and [TieredSpillStorage]
+/// moves them on to object storage.
 ///
-/// A writer or reader keeps its IO buffers within `bufferBytes`, next to the
-/// [#writerSerdeBufferBytes] or [#readerSerdeBufferBytes] of its pages. The
-/// caller funds both until `close()` returns: from a maintenance headroom ticket
-/// when writing a run or merging runs into a run, and from its own query
-/// allocation when a final merge emits output.
+/// A writer or reader keeps the IO buffers its caller funds within
+/// `bufferBytes`, next to the [#writerSerdeBufferBytes] or
+/// [#readerSerdeBufferBytes] of its pages. The caller funds both until
+/// `close()` returns: from a maintenance headroom ticket when writing a run or
+/// merging runs into a run, and from its own query allocation when a final
+/// merge emits output.
 public interface SpillStorage
 {
     /// The memory a writer needs, next to its IO buffers, to serialize, compress
@@ -38,7 +41,15 @@ public interface SpillStorage
     long readerSerdeBufferBytes(long pageBytes);
 
     /// Start a run. The writer waits for IO on the driver through `context`.
-    SpillRunWriter createRun(List<Type> types, long bufferBytes, ExecutionContext context);
+    /// Close it before starting another one: open writers may hold shared memory
+    /// that the next one waits for.
+    default SpillRunWriter createRun(List<Type> types, long bufferBytes, ExecutionContext context)
+    {
+        return createRun(types, bufferBytes, SpillRunHints.DEFAULT, context);
+    }
+
+    /// Start a run whose use the caller knows something about.
+    SpillRunWriter createRun(List<Type> types, long bufferBytes, SpillRunHints hints, ExecutionContext context);
 
     /// Read a sealed run. The reader waits for IO on the driver through
     /// `context`.
@@ -54,4 +65,7 @@ public interface SpillStorage
     /// Backstop for task teardown, once every driver of the task has ended:
     /// release whatever runs, writers and readers the task left.
     void deleteTaskRuns(TaskId taskId);
+
+    /// Whether reading the run now goes to remote storage.
+    boolean isRemote(SpillRunHandle handle);
 }

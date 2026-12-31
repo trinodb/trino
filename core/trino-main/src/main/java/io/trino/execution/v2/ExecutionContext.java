@@ -246,6 +246,12 @@ public final class ExecutionContext
         stats.recordPhysicalWrittenData(sizeInBytes);
     }
 
+    /// Count spill that takes no local spill space. A [SpillContext] counts what it reserves.
+    public void recordSpilledData(long sizeInBytes)
+    {
+        stats.recordSpilledData(sizeInBytes);
+    }
+
     DriverMemoryLease memoryLease()
     {
         return memoryLease;

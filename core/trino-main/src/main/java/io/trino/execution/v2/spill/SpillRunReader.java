@@ -27,9 +27,9 @@ public interface SpillRunReader
     @Nullable
     Page nextPage();
 
-    /// Compressed bytes read from disk by this reader so far.
-    /// After [#close], reflects all bytes read before closing (including any
-    /// in-flight prefetch settled on close).
+    /// Compressed bytes read by this reader so far, from wherever the run is
+    /// stored. After [#close], reflects all bytes read before closing (including
+    /// any in-flight prefetch settled on close).
     long readDiskBytes();
 
     /// Return only after in-flight IO has dropped every page, so the caller
