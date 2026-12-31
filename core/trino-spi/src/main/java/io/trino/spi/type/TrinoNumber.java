@@ -48,6 +48,8 @@ public class TrinoNumber
 
     private static final int INSTANCE_SIZE = instanceSize(TrinoNumber.class);
 
+    public static final TrinoNumber ZERO = from(BigDecimal.ZERO);
+
     // visible for testing
     static short header(boolean negated, int scale)
     {
