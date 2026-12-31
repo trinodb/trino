@@ -228,13 +228,18 @@ public final class EngineParity
     }
 
     /**
-     * The same tasks per stage, and the same drivers per pipeline in each task that received every
-     * split of its stage. Used when the query fails, or when a {@link QualificationCase#stopsEarly()}
-     * query actually ended at least one task canceled; otherwise exact summed driver counts are
-     * compared. A failure or an early stop aborts or cancels tasks while splits are still on their
-     * way, and a pipeline that reads splits runs one driver per split, so a task cut off before its
-     * splits arrived runs fewer drivers there. Such a task runs no pipeline wider than a task of
-     * its stage that received every split.
+     * The same tasks per stage, or for a failed query some task on each engine, and the same
+     * drivers per pipeline in each task that received every split of its stage. Used when the query
+     * fails, or when a {@link QualificationCase#stopsEarly()} query actually ended at least one
+     * task canceled; otherwise exact summed driver counts are compared. A failure or an early stop
+     * aborts or cancels tasks while splits are still on their way, and a pipeline that reads splits
+     * runs one driver per split, so a task cut off before its splits arrived runs fewer drivers
+     * there. Such a task runs no pipeline wider than a task of its stage that received every split.
+     * <p>
+     * A failed query needs only some task on each engine. The scheduler creates the tasks of a
+     * stage one at a time and creates none once the query has failed, so either engine can end a
+     * stage with fewer tasks than the other, or with none at all when the failure arrives before
+     * its first task, and neither engine's stages or counts bound the other's.
      * <p>
      * A task that ended aborted or canceled counts as cut off even when it reports every split: the
      * abort can land while its splits are being added, and its final task info can then show every
@@ -247,7 +252,13 @@ public final class EngineParity
      */
     private static void assertSameWidths(String description, Outcome expected, Outcome actual)
     {
-        assertThat(taskCounts(actual.route())).describedAs(description).isEqualTo(taskCounts(expected.route()));
+        if (expected.errorCode().isPresent()) {
+            assertThat(taskCounts(expected.route())).describedAs(description).isNotEmpty();
+            assertThat(taskCounts(actual.route())).describedAs(description).isNotEmpty();
+        }
+        else {
+            assertThat(taskCounts(actual.route())).describedAs(description).isEqualTo(taskCounts(expected.route()));
+        }
 
         // The sources of a stage whose last split any of its tasks received, on either engine
         Map<Integer, Set<PlanNodeId>> sources = new HashMap<>();
