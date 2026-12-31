@@ -42,7 +42,7 @@ public class GcsFileSystemConfig
 
     private DataSize readBlockSize = DataSize.of(2, MEGABYTE);
     private DataSize writeBlockSize = DataSize.of(16, MEGABYTE);
-    private int pageSize = 100;
+    private int pageSize = 1000;
     private int batchSize = 100;
 
     private String projectId;

@@ -48,7 +48,7 @@ Storage file system support:
   - Minimum [data size](prop-type-data-size) for blocks written per RPC. The
     Defaults to `16MiB`. See `com.google.cloud.BaseStorageWriteChannel`.
 * - `gcs.page-size`
-  - Maximum number of blobs to return per page. Defaults to 100.
+  - Maximum number of blobs to return per page. Defaults to 1000.
 * - `gcs.batch-size`
   - Number of blobs to delete per batch. Defaults to 100. [Recommended batch
     size](https://cloud.google.com/storage/docs/batch) is 100.
