@@ -15,6 +15,7 @@ package io.trino.blob.cache.local;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.hash.HashCode;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.OpenTelemetry;
@@ -50,6 +51,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -57,6 +59,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -67,6 +70,7 @@ import java.util.stream.Stream;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.blob.cache.local.PageProtectionMode.CHECKSUM;
 import static io.trino.blob.cache.local.PageProtectionMode.ENCRYPTED;
@@ -802,6 +806,47 @@ final class TestLocalBlobCache
         }
     }
 
+    // Writes that are slow to store their pages fill the cache. Once they finish, eviction resumes promptly.
+    @Test
+    @Timeout(60)
+    void testEvictionAfterSlowWrites()
+            throws Exception
+    {
+        long maxSize = 20 * CacheDirectory.charge(PageFile.fileSize(new PositionProtection(), PAGE_SIZE));
+        DiskStats stats = new DiskStats();
+        try (ExecutorService executor = newVirtualThreadPerTaskExecutor();
+                SlowWrites protection = new SlowWrites();
+                CacheDirectory cache = new CacheDirectory(directory, maxSize, PAGE_SIZE, Duration.valueOf("1d"), protection, stats)) {
+            assertEventually(() -> assertThat(cache.isInitialized()).isTrue());
+            // The 16 cached pages are within the eviction target of 18, and the 4 slow writes fill the
+            // remaining space. The sweeper lists the shards in order, so the slow pages are in earlier
+            // shards than any cached page, and a pass that has listed every cached page misses them.
+            List<PageId> pages = pages(20).stream()
+                    .sorted(Comparator.comparing(cache::path))
+                    .collect(toImmutableList());
+            List<PageId> slowPages = pages.subList(0, 4);
+            List<PageId> cachedPages = pages.subList(4, 20);
+            cachedPages.forEach(page -> assertThat(write(cache, page)).isTrue());
+
+            protection.holdWrites();
+            List<Future<Boolean>> slowWrites = slowPages.stream()
+                    .map(page -> executor.submit(() -> write(cache, page)))
+                    .collect(toImmutableList());
+            protection.awaitHeldWrites(slowPages.size());
+            assertThat(write(cache, new PageId(0, 0, 0))).isFalse();
+
+            // Released once the sweeper found nothing to evict in 8 passes, after which a delay that
+            // grows with each fruitless round would have reached 8 seconds
+            protection.awaitListedFiles(8 * cachedPages.size());
+            protection.finish();
+            for (Future<Boolean> slowWrite : slowWrites) {
+                assertThat(slowWrite.get()).isTrue();
+            }
+            // Evicted after the minimum retry delay, not one that grew
+            assertEventually(Duration.valueOf("5s"), () -> assertThat(stats.getEvictedPages()).isGreaterThan(0));
+        }
+    }
+
     @Test
     void testMultipleDirectories()
             throws IOException
@@ -1239,6 +1284,19 @@ final class TestLocalBlobCache
                 .collect(toImmutableList());
     }
 
+    private static List<PageId> pages(int count)
+    {
+        return Stream.iterate(0, i -> i + 1)
+                .limit(count)
+                .map(i -> PageId.firstPage(CacheKey.of("page" + i), HashCode.fromInt(0), PAGE_SIZE))
+                .collect(toImmutableList());
+    }
+
+    private static boolean write(CacheDirectory cache, PageId page)
+    {
+        return cache.write(page, new BlobMetadata(PAGE_SIZE, Instant.now().getEpochSecond(), false), new byte[PAGE_SIZE], 0, PAGE_SIZE);
+    }
+
     private List<Path> storedPages()
     {
         return storedPages(directory);
@@ -1330,6 +1388,84 @@ final class TestLocalBlobCache
         public void close()
         {
             cache.shutdown();
+        }
+    }
+
+    /**
+     * Once holding starts, holds every write after it reserved its space, as a slow disk would, until
+     * the writes are allowed to finish. The held writes have not created any file yet, so until then
+     * only the sweeper checks the suffix of file names, once for each page file it lists.
+     */
+    private static class SlowWrites
+            implements PageProtection, AutoCloseable
+    {
+        private final PageProtection delegate = new PositionProtection();
+        private final AtomicInteger heldWrites = new AtomicInteger();
+        private final AtomicInteger listedFiles = new AtomicInteger();
+        private final CountDownLatch finished = new CountDownLatch(1);
+        private volatile boolean holding;
+
+        public void holdWrites()
+        {
+            holding = true;
+        }
+
+        public void awaitHeldWrites(int count)
+        {
+            assertEventually(() -> assertThat(heldWrites.get()).isEqualTo(count));
+        }
+
+        public void awaitListedFiles(int count)
+        {
+            assertEventually(() -> assertThat(listedFiles.get()).isGreaterThanOrEqualTo(count));
+        }
+
+        public void finish()
+        {
+            finished.countDown();
+        }
+
+        @Override
+        public int sealSize()
+        {
+            return delegate.sealSize();
+        }
+
+        @Override
+        public String fileSuffix()
+        {
+            if (holding) {
+                listedFiles.incrementAndGet();
+            }
+            return delegate.fileSuffix();
+        }
+
+        @Override
+        public HashCode protectHash(String purpose, HashCode hash)
+        {
+            return delegate.protectHash(purpose, hash);
+        }
+
+        @Override
+        public BlockSealer sealer(PageId page)
+        {
+            if (holding) {
+                heldWrites.incrementAndGet();
+                awaitUninterruptibly(finished);
+            }
+            return delegate.sealer(page);
+        }
+
+        @Override
+        public BlockOpener opener(PageId page)
+        {
+            return delegate.opener(page);
+        }
+
+        @Override
+        public void close()
+        {
+            finish();
         }
     }
 
