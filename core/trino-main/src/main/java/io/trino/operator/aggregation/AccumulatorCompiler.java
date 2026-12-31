@@ -129,6 +129,13 @@ public final class AccumulatorCompiler
             TriStateBooleanState.class,
             VarianceState.class);
 
+    // Prefer the existing lambda constructor when both are present so providers are never discarded.
+    static final List<List<Class<?>>> SUPPORTED_WINDOW_ACCUMULATOR_CONSTRUCTORS = ImmutableList.of(
+            ImmutableList.of(List.class),
+            ImmutableList.of(BoundSignature.class),
+            ImmutableList.of());
+    static final String SUPPORTED_WINDOW_ACCUMULATOR_CONSTRUCTORS_DESCRIPTION = "no-arg, (List), or (BoundSignature)";
+
     // InOut is part of the SPI, so only the functions that are known to meet the requirements above are listed
     private static final Set<CatalogSchemaFunctionName> COMBINABLE_IN_OUT_FUNCTIONS = ImmutableSet.of(
             builtinFunctionName("any_value"),
@@ -292,7 +299,7 @@ public final class AccumulatorCompiler
     {
         Optional<Class<? extends WindowAccumulator>> windowAccumulator = implementation.getWindowAccumulator();
         if (windowAccumulator.isPresent()) {
-            return createWindowAccumulatorFactory(windowAccumulator.orElseThrow());
+            return createWindowAccumulatorFactory(boundSignature, windowAccumulator.orElseThrow());
         }
 
         // change types used in Aggregation methods to types used in the core Trino engine to simplify code generation
@@ -334,7 +341,7 @@ public final class AccumulatorCompiler
         generateGetEstimatedSize(definition, stateFields);
 
         Class<? extends WindowAccumulator> windowAccumulatorClass = defineHiddenClass(definition.build(), WindowAccumulator.class);
-        return createWindowAccumulatorFactory(windowAccumulatorClass);
+        return createGeneratedWindowAccumulatorFactory(windowAccumulatorClass);
     }
 
     private static boolean isCombinable(BoundSignature boundSignature, AggregationImplementation implementation)
@@ -387,40 +394,51 @@ public final class AccumulatorCompiler
         return fields.build();
     }
 
-    /**
-     * @return a factory for window accumulators with provided lambda parameter providers
-     */
-    private static Function<List<Supplier<Object>>, WindowAccumulator> createWindowAccumulatorFactory(Class<? extends WindowAccumulator> windowAccumulator)
+    private static Function<List<Supplier<Object>>, WindowAccumulator> createGeneratedWindowAccumulatorFactory(
+            Class<? extends WindowAccumulator> windowAccumulator)
     {
         try {
             Constructor<? extends WindowAccumulator> constructor = windowAccumulator.getConstructor(List.class);
-            return lambdaProviders -> {
-                try {
-                    return constructor.newInstance(lambdaProviders);
-                }
-                catch (ReflectiveOperationException e) {
-                    throw new RuntimeException(e);
-                }
-            };
+            return lambdaProviders -> instantiateWindowAccumulator(constructor, lambdaProviders);
         }
-        catch (ReflectiveOperationException _) {
+        catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
         }
+    }
 
+    /**
+     * @return a factory for window accumulators with provided lambda parameter providers
+     */
+    private static Function<List<Supplier<Object>>, WindowAccumulator> createWindowAccumulatorFactory(
+            BoundSignature boundSignature,
+            Class<? extends WindowAccumulator> windowAccumulator)
+    {
+        for (List<Class<?>> parameterTypes : SUPPORTED_WINDOW_ACCUMULATOR_CONSTRUCTORS) {
+            try {
+                Constructor<? extends WindowAccumulator> constructor = windowAccumulator.getConstructor(parameterTypes.toArray(Class<?>[]::new));
+                if (parameterTypes.equals(ImmutableList.of(BoundSignature.class))) {
+                    return _ -> instantiateWindowAccumulator(constructor, boundSignature);
+                }
+                if (parameterTypes.equals(ImmutableList.of(List.class))) {
+                    return lambdaProviders -> instantiateWindowAccumulator(constructor, lambdaProviders);
+                }
+                return _ -> instantiateWindowAccumulator(constructor);
+            }
+            catch (NoSuchMethodException _) {
+            }
+        }
+        throw new RuntimeException("Window accumulator '%s' must have a public %s constructor"
+                .formatted(windowAccumulator.getName(), SUPPORTED_WINDOW_ACCUMULATOR_CONSTRUCTORS_DESCRIPTION));
+    }
+
+    private static WindowAccumulator instantiateWindowAccumulator(Constructor<? extends WindowAccumulator> constructor, Object... arguments)
+    {
         try {
-            Constructor<? extends WindowAccumulator> constructor = windowAccumulator.getConstructor();
-            return _ -> {
-                try {
-                    return constructor.newInstance();
-                }
-                catch (ReflectiveOperationException e) {
-                    throw new RuntimeException(e);
-                }
-            };
+            return constructor.newInstance(arguments);
         }
-        catch (ReflectiveOperationException _) {
+        catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
         }
-        throw new RuntimeException("Window accumulator class %s does not have a constructor with a single List argument or a no-argument constructor"
-                .formatted(windowAccumulator.getName()));
     }
 
     private static void generateConstructor(

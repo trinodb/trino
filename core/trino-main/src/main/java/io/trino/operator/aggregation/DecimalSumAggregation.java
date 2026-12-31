@@ -24,6 +24,7 @@ import io.trino.spi.function.AggregationFunction;
 import io.trino.spi.function.AggregationState;
 import io.trino.spi.function.BlockIndex;
 import io.trino.spi.function.BlockPosition;
+import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.CombineFunction;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.InputFunction;
@@ -33,6 +34,7 @@ import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.function.WindowAccumulator;
 import io.trino.spi.function.WindowIndex;
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.Int128;
 
@@ -108,23 +110,20 @@ public final class DecimalSumAggregation
         private final long[] sum;
         private long overflow;
         private long count;
-
-        // The window accumulator is shared by the short- and long-decimal signatures and is not told which one
-        // it serves, so the backing type is detected once from the argument block.
-        private boolean typeResolved;
-        private boolean longDecimal;
+        private final boolean longDecimal;
 
         @UsedByGeneratedCode
-        public DecimalSumWindowAccumulator()
+        public DecimalSumWindowAccumulator(BoundSignature boundSignature)
         {
-            this(new long[2], 0, 0);
+            this(new long[2], 0, 0, !((DecimalType) boundSignature.getArgumentType(0)).isShort());
         }
 
-        private DecimalSumWindowAccumulator(long[] sum, long overflow, long count)
+        private DecimalSumWindowAccumulator(long[] sum, long overflow, long count, boolean longDecimal)
         {
             this.sum = sum;
             this.overflow = overflow;
             this.count = count;
+            this.longDecimal = longDecimal;
         }
 
         @Override
@@ -138,7 +137,7 @@ public final class DecimalSumAggregation
         @Override
         public WindowAccumulator copy()
         {
-            return new DecimalSumWindowAccumulator(sum.clone(), overflow, count);
+            return new DecimalSumWindowAccumulator(sum.clone(), overflow, count, longDecimal);
         }
 
         @Override
@@ -166,7 +165,7 @@ public final class DecimalSumAggregation
 
                 long high;
                 long low;
-                if (longDecimal(index, i)) {
+                if (longDecimal) {
                     Int128 value = (Int128) index.getObject(0, i);
                     high = value.getHigh();
                     low = value.getLow();
@@ -207,15 +206,6 @@ public final class DecimalSumAggregation
                 throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Decimal overflow");
             }
             ((Int128ArrayBlockBuilder) blockBuilder).writeInt128(sum[0], sum[1]);
-        }
-
-        private boolean longDecimal(WindowIndex index, int position)
-        {
-            if (!typeResolved) {
-                longDecimal = index.getSingleValueBlock(0, position).getUnderlyingValueBlock() instanceof Int128ArrayBlock;
-                typeResolved = true;
-            }
-            return longDecimal;
         }
     }
 }
