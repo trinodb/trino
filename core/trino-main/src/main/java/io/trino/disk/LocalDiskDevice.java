@@ -20,7 +20,7 @@ import java.nio.file.Path;
 
 import static java.util.Objects.requireNonNull;
 
-final class LocalDiskDevice
+public final class LocalDiskDevice
         implements DiskDevice
 {
     private final Object key;
