@@ -704,7 +704,7 @@ public final class EngineParity
                         pipeline.completedDrivers(),
                         pipeline.driverStartedEvents(),
                         pipeline.nativeOperators().map(Object::toString).orElse("-"),
-                        incompleteStartup(task, pipeline) ? " incomplete startup: canceled before any driver bound its sink" : ""));
+                        incompleteStartup(task, pipeline) ? " incomplete startup: stopped before any driver bound its sink" : ""));
                 for (OperatorStep operator : pipeline.operators()) {
                     description.append("      %s drivers=%s input=%s output=%s rows%n".formatted(operator.label(), operator.drivers(), operator.inputPositions(), operator.outputPositions()));
                 }

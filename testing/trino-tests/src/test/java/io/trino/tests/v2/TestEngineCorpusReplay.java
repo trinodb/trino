@@ -542,9 +542,10 @@ public class TestEngineCorpusReplay
     }
 
     /**
-     * Whether canceling the task stopped this pipeline during startup, before any driver bound its
-     * sink, as {@link ExecutionEvidence#incompleteStartup(TaskRoute, PipelineRoute)} reads it from
-     * the outcome's route.
+     * Whether canceling, aborting or failing the task stopped this pipeline during startup, before
+     * any driver bound its sink, as
+     * {@link ExecutionEvidence#incompleteStartup(TaskRoute, PipelineRoute)} reads it from the
+     * outcome's route.
      */
     private static boolean incompleteStartup(ExecutionRoute route, TaskId taskId, int pipelineId)
     {
