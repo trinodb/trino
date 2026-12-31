@@ -26,6 +26,7 @@ import io.trino.plugin.tpch.TpchColumnHandle;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.type.BigintType;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.planner.NodeAndMappings;
 import io.trino.sql.planner.Plan;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
@@ -37,10 +38,13 @@ import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.Assignments;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.testing.PlanTester;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Optional;
+import java.util.function.BiConsumer;
 
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
@@ -50,6 +54,7 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.DynamicFilters.createDynamicFilterExpression;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.IrUtils.and;
+import static io.trino.sql.planner.PlanCopier.copyPlan;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.groupId;
@@ -59,6 +64,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestUnaliasSymbolReferences
         extends BasePlanTest
@@ -142,7 +148,38 @@ public class TestUnaliasSymbolReferences
                         project(values("symbol"))));
     }
 
+    @Test
+    public void testTableScanReuseRequiresIdentityMapping()
+    {
+        withPlanBuilder((p, context) -> {
+            Symbol first = p.symbol("first", BIGINT);
+            Symbol second = p.symbol("second", BIGINT);
+            TableScanNode scan = p.tableScan(ImmutableList.of(first, second), false);
+            assertThat(new UnaliasSymbolReferences().optimize(scan, context)).isSameAs(scan);
+
+            NodeAndMappings copy = copyPlan(scan, ImmutableList.of(second, first), new SymbolAllocator(scan.getOutputSymbols()), context.idAllocator());
+            TableScanNode copiedScan = (TableScanNode) copy.getNode();
+            List<Symbol> outputs = copiedScan.getOutputSymbols();
+            assertThat(outputs).doesNotContain(first, second);
+            assertThat(copy.getFields()).containsExactly(outputs.get(1), outputs.get(0));
+            assertThat(copiedScan.getAssignments()).containsExactlyInAnyOrderEntriesOf(ImmutableMap.of(
+                    outputs.get(0), scan.getAssignments().get(first),
+                    outputs.get(1), scan.getAssignments().get(second)));
+        });
+    }
+
     private void assertOptimizedPlan(PlanOptimizer optimizer, PlanCreator planCreator, PlanMatchPattern pattern)
+    {
+        withPlanBuilder((p, context) -> {
+            PlanTester planTester = getPlanTester();
+            Metadata metadata = planTester.getPlannerContext().getMetadata();
+            PlanNode plan = planCreator.create(p, context.session(), metadata);
+            Plan actual = new Plan(optimizer.optimize(plan, context), StatsAndCosts.empty());
+            PlanAssert.assertPlan(context.session(), metadata, planTester.getPlannerContext().getFunctionManager(), planTester.getStatsCalculator(), actual, pattern);
+        });
+    }
+
+    private void withPlanBuilder(BiConsumer<PlanBuilder, PlanOptimizer.Context> test)
     {
         PlanTester planTester = getPlanTester();
         planTester.inTransaction(session -> {
@@ -150,22 +187,16 @@ public class TestUnaliasSymbolReferences
             session.getCatalog().ifPresent(catalog -> metadata.getCatalogHandle(session, catalog));
             PlanNodeIdAllocator idAllocator = new PlanNodeIdAllocator();
             PlanBuilder planBuilder = new PlanBuilder(idAllocator, planTester.getPlannerContext(), session);
-
-            SymbolAllocator symbolAllocator = emptySymbolAllocator();
-            PlanNode plan = planCreator.create(planBuilder, session, metadata);
-            PlanNode optimized = optimizer.optimize(
-                    plan,
+            test.accept(
+                    planBuilder,
                     new PlanOptimizer.Context(
                             session,
-                            symbolAllocator,
+                            emptySymbolAllocator(),
                             idAllocator,
                             WarningCollector.NOOP,
                             createPlanOptimizersStatsCollector(),
                             new CachingTableStatsProvider(metadata, session, () -> false),
                             RuntimeInfoProvider.noImplementation()));
-
-            Plan actual = new Plan(optimized, StatsAndCosts.empty());
-            PlanAssert.assertPlan(session, planTester.getPlannerContext().getMetadata(), planTester.getPlannerContext().getFunctionManager(), planTester.getStatsCalculator(), actual, pattern);
             return null;
         });
     }
