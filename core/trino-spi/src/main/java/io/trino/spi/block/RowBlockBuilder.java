@@ -180,29 +180,12 @@ public class RowBlockBuilder
             return;
         }
 
-        Block[] rawFieldBlocks = rowBlock.getRawFieldBlocks();
-        int startOffset = rowBlock.getOffsetBase();
-
+        int rawPosition = rowBlock.getOffsetBase() + position;
         for (int fieldId = 0; fieldId < fieldBlockBuilders.length; fieldId++) {
-            appendToField(rawFieldBlocks[fieldId], startOffset + position, fieldBlockBuilders[fieldId]);
+            Block fieldBlock = rowBlock.getRawFieldBlock(fieldId);
+            fieldBlockBuilders[fieldId].append(fieldBlock.getUnderlyingValueBlock(), fieldBlock.getUnderlyingValuePosition(rawPosition));
         }
         entryAdded(false);
-    }
-
-    private static void appendToField(Block fieldBlock, int position, BlockBuilder fieldBlockBuilder)
-    {
-        if (fieldBlock instanceof RunLengthEncodedBlock rleBlock) {
-            fieldBlockBuilder.append(rleBlock.getValue(), 0);
-        }
-        else if (fieldBlock instanceof DictionaryBlock dictionaryBlock) {
-            fieldBlockBuilder.append(dictionaryBlock.getDictionary(), dictionaryBlock.getId(position));
-        }
-        else if (fieldBlock instanceof ValueBlock valueBlock) {
-            fieldBlockBuilder.append(valueBlock, position);
-        }
-        else {
-            throw new IllegalArgumentException("Unsupported block type " + fieldBlock.getClass().getSimpleName());
-        }
     }
 
     @Override
@@ -258,11 +241,10 @@ public class RowBlockBuilder
         RowBlock rowBlock = (RowBlock) block;
         ensureCapacity(positionCount + count);
 
-        Block[] rawFieldBlocks = rowBlock.getRawFieldBlocks();
-        int startOffset = rowBlock.getOffsetBase();
-
+        int rawPosition = rowBlock.getOffsetBase() + position;
         for (int fieldId = 0; fieldId < fieldBlockBuilders.length; fieldId++) {
-            appendRepeatedToField(rawFieldBlocks[fieldId], startOffset + position, count, fieldBlockBuilders[fieldId]);
+            Block fieldBlock = rowBlock.getRawFieldBlock(fieldId);
+            fieldBlockBuilders[fieldId].appendRepeated(fieldBlock.getUnderlyingValueBlock(), fieldBlock.getUnderlyingValuePosition(rawPosition), count);
         }
 
         if (rowBlock.isNull(position)) {
@@ -281,22 +263,6 @@ public class RowBlockBuilder
 
         if (blockBuilderStatus != null) {
             blockBuilderStatus.addBytes(multiplyExact(count, SIZE_IN_BYTES_PER_POSITION));
-        }
-    }
-
-    private static void appendRepeatedToField(Block fieldBlock, int position, int count, BlockBuilder fieldBlockBuilder)
-    {
-        if (fieldBlock instanceof RunLengthEncodedBlock rleBlock) {
-            fieldBlockBuilder.appendRepeated(rleBlock.getValue(), 0, count);
-        }
-        else if (fieldBlock instanceof DictionaryBlock dictionaryBlock) {
-            fieldBlockBuilder.appendRepeated(dictionaryBlock.getDictionary(), dictionaryBlock.getId(position), count);
-        }
-        else if (fieldBlock instanceof ValueBlock valueBlock) {
-            fieldBlockBuilder.appendRepeated(valueBlock, position, count);
-        }
-        else {
-            throw new IllegalArgumentException("Unsupported block type " + fieldBlock.getClass().getSimpleName());
         }
     }
 

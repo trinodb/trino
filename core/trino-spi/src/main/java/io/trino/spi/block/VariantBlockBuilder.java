@@ -138,20 +138,11 @@ public class VariantBlockBuilder
 
         Block rawMetadataBlock = variantBlock.getRawMetadata();
         Block rawValuesBlock = variantBlock.getRawValues();
-        int startOffset = variantBlock.getOffsetBase();
+        int rawPosition = variantBlock.getOffsetBase() + position;
 
-        appendToField(rawMetadataBlock, startOffset + position, metadataBlockBuilder);
-        appendToField(rawValuesBlock, startOffset + position, valuesBlockBuilder);
+        metadataBlockBuilder.append(rawMetadataBlock.getUnderlyingValueBlock(), rawMetadataBlock.getUnderlyingValuePosition(rawPosition));
+        valuesBlockBuilder.append(rawValuesBlock.getUnderlyingValueBlock(), rawValuesBlock.getUnderlyingValuePosition(rawPosition));
         entryAdded(false);
-    }
-
-    private static void appendToField(Block fieldBlock, int position, BlockBuilder fieldBlockBuilder)
-    {
-        switch (fieldBlock) {
-            case RunLengthEncodedBlock rleBlock -> fieldBlockBuilder.append(rleBlock.getValue(), 0);
-            case DictionaryBlock dictionaryBlock -> fieldBlockBuilder.append(dictionaryBlock.getDictionary(), dictionaryBlock.getId(position));
-            case ValueBlock valueBlock -> fieldBlockBuilder.append(valueBlock, position);
-        }
     }
 
     @Override
@@ -222,10 +213,10 @@ public class VariantBlockBuilder
 
         Block rawMetadataBlock = variantBlock.getRawMetadata();
         Block rawValuesBlock = variantBlock.getRawValues();
-        int startOffset = variantBlock.getOffsetBase();
+        int rawPosition = variantBlock.getOffsetBase() + position;
 
-        appendRepeatedToField(rawMetadataBlock, startOffset + position, count, metadataBlockBuilder);
-        appendRepeatedToField(rawValuesBlock, startOffset + position, count, valuesBlockBuilder);
+        metadataBlockBuilder.appendRepeated(rawMetadataBlock.getUnderlyingValueBlock(), rawMetadataBlock.getUnderlyingValuePosition(rawPosition), count);
+        valuesBlockBuilder.appendRepeated(rawValuesBlock.getUnderlyingValueBlock(), rawValuesBlock.getUnderlyingValuePosition(rawPosition), count);
 
         if (variantBlock.isNull(position)) {
             initializeValidityForFirstNull();
@@ -243,15 +234,6 @@ public class VariantBlockBuilder
 
         if (blockBuilderStatus != null) {
             blockBuilderStatus.addBytes(VARIANT_ENTRY_SIZE * count);
-        }
-    }
-
-    private static void appendRepeatedToField(Block fieldBlock, int position, int count, BlockBuilder fieldBlockBuilder)
-    {
-        switch (fieldBlock) {
-            case RunLengthEncodedBlock rleBlock -> fieldBlockBuilder.appendRepeated(rleBlock.getValue(), 0, count);
-            case DictionaryBlock dictionaryBlock -> fieldBlockBuilder.appendRepeated(dictionaryBlock.getDictionary(), dictionaryBlock.getId(position), count);
-            case ValueBlock valueBlock -> fieldBlockBuilder.appendRepeated(valueBlock, position, count);
         }
     }
 
