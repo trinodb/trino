@@ -119,6 +119,23 @@ public class TestMinMaxWindowFunction
     }
 
     @Test
+    public void testAlternatingEmptyAndFullFrames()
+    {
+        int rows = 1_000;
+        WindowIndex index = createBigintWindowIndex(LongStream.range(0, rows).boxed().toList());
+        FrameSequence sequence = new FrameSequence("alternating empty and full", frames(rows, row -> (row % 2 == 0) ? Frame.EMPTY : new Frame(0, rows - 1)));
+        AtomicLong comparisons = new AtomicLong();
+        WindowFunction function = new MinMaxWindowFunction(countingComparison(comparison("min", BIGINT), comparisons), true);
+        List<Object> result = evaluate(function, BIGINT, index, sequence, FrameExclusion.NO_OTHERS, 1);
+
+        // Only the first full frame needs a scan.
+        assertThat(comparisons.get()).isEqualTo(rows - 1);
+        assertThat(result.getFirst()).isNull();
+        assertThat(result.get(1)).isEqualTo(0L);
+        assertThat(result.getLast()).isEqualTo(0L);
+    }
+
+    @Test
     public void testLinearComparisonsWithExclusion()
     {
         int rows = 50_000;

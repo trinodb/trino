@@ -78,7 +78,6 @@ public class MinMaxWindowFunction
     {
         if (frameStart < 0) {
             // empty frame
-            frameBest.clear();
             output.appendNull();
             return;
         }
@@ -180,7 +179,7 @@ public class MinMaxWindowFunction
             candidates = null;
         }
 
-        public void clear()
+        private void clear()
         {
             currentStart = -1;
             currentEnd = -1;
