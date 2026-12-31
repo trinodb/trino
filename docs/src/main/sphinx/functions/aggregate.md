@@ -459,8 +459,9 @@ The error of the function depends on the permutation of the values and its
 cardinality. We can set the capacity same as the cardinality of the
 underlying data to achieve the least error.
 
-`buckets` and `capacity` must be `bigint`. `value` can be numeric
-or string type.
+`buckets` and `capacity` must be `bigint`. `buckets` must be between 2 and
+2147483647, and `capacity` must be between 1 and 2147483647. `value` can be
+numeric or string type.
 
 The function uses the stream summary data structure proposed in the paper
 [Efficient Computation of Frequent and Top-k Elements in Data Streams](https://www.cse.ust.hk/~raywong/comp5331/References/EfficientComputationOfFrequentAndTop-kElementsInDataStreams.pdf)
