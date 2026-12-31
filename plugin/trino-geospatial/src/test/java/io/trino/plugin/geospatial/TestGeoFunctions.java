@@ -43,6 +43,7 @@ import static io.trino.plugin.geospatial.GeoFunctions.stCentroid;
 import static io.trino.plugin.geospatial.GeoTestUtils.assertSpatialArrayEquals;
 import static io.trino.plugin.geospatial.GeoTestUtils.assertSpatialEquals;
 import static io.trino.plugin.geospatial.GeometryType.GEOMETRY;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
@@ -882,6 +883,9 @@ public class TestGeoFunctions
         assertTrinoExceptionThrownBy(assertions.function("line_interpolate_point", "ST_GeometryFromText('LINESTRING (0 0, 1 0, 1 9)')", "2.0")::evaluate)
                 .hasMessage("fraction must be between 0 and 1");
 
+        assertTrinoExceptionThrownBy(assertions.function("line_interpolate_point", "ST_GeometryFromText('LINESTRING (0 0, 1 0, 1 9)')", "nan()")::evaluate)
+                .hasMessage("fraction must be between 0 and 1");
+
         assertTrinoExceptionThrownBy(assertions.function("line_interpolate_point", "ST_GeometryFromText('POLYGON ((0 0, 1 1, 0 1, 1 0, 0 0))')", "0.2")::evaluate)
                 .hasMessage("line_interpolate_point only applies to LINE_STRING. Input type is: POLYGON");
     }
@@ -904,8 +908,25 @@ public class TestGeoFunctions
         assertTrinoExceptionThrownBy(assertions.function("line_interpolate_points", "ST_GeometryFromText('LINESTRING (0 0, 1 0, 1 9)')", "2.0")::evaluate)
                 .hasMessage("fraction must be between 0 and 1");
 
+        assertTrinoExceptionThrownBy(assertions.function("line_interpolate_points", "ST_GeometryFromText('LINESTRING (0 0, 1 0, 1 9)')", "nan()")::evaluate)
+                .hasMessage("fraction must be between 0 and 1");
+
         assertTrinoExceptionThrownBy(assertions.function("line_interpolate_points", "ST_GeometryFromText('POLYGON ((0 0, 1 1, 0 1, 1 0, 0 0))')", "0.2")::evaluate)
                 .hasMessage("line_interpolate_point only applies to LINE_STRING. Input type is: POLYGON");
+    }
+
+    @Test
+    public void testLineInterpolatePointsTooManyPoints()
+    {
+        for (String fraction : List.of("1e-8", "1e-9", "1e-300", "4.9e-324")) {
+            assertTrinoExceptionThrownBy(assertions.function("line_interpolate_points", "ST_GeometryFromText('LINESTRING (0 0, 1 1)')", fraction)::evaluate)
+                    .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                    .hasMessage("fraction is too small: the number of points must not exceed 65000000");
+        }
+
+        assertTrinoExceptionThrownBy(assertions.function("line_interpolate_points", "ST_GeometryFromText('LINESTRING Z (0 0 0, 1 1 1)')", "1.4e-8")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("fraction is too small: the number of points must not exceed 65000000");
     }
 
     @Test
