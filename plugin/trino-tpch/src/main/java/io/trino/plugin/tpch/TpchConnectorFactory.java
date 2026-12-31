@@ -30,25 +30,6 @@ import static io.trino.plugin.base.Versions.checkStrictSpiVersionMatch;
 public class TpchConnectorFactory
         implements ConnectorFactory
 {
-    private final int defaultSplitsPerNode;
-    private final boolean predicatePushdownEnabled;
-
-    public TpchConnectorFactory()
-    {
-        this(Runtime.getRuntime().availableProcessors());
-    }
-
-    public TpchConnectorFactory(int defaultSplitsPerNode)
-    {
-        this(defaultSplitsPerNode, true);
-    }
-
-    public TpchConnectorFactory(int defaultSplitsPerNode, boolean predicatePushdownEnabled)
-    {
-        this.defaultSplitsPerNode = defaultSplitsPerNode;
-        this.predicatePushdownEnabled = predicatePushdownEnabled;
-    }
-
     @Override
     public String getName()
     {
@@ -65,7 +46,7 @@ public class TpchConnectorFactory
                 new ConnectorContextModule(catalogName, context),
                 new MBeanModule(),
                 new JsonModule(),
-                new TpchModule(defaultSplitsPerNode, predicatePushdownEnabled),
+                new TpchModule(),
                 new MBeanServerModule());
 
         Injector injector = app

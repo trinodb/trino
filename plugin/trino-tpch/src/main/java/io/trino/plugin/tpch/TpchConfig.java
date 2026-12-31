@@ -15,6 +15,8 @@ package io.trino.plugin.tpch;
 
 import io.airlift.configuration.Config;
 import io.airlift.configuration.DefunctConfig;
+import io.trino.plugin.base.configuration.ThreadCountParser;
+import jakarta.validation.constraints.Min;
 
 @DefunctConfig("tpch.produce-pages")
 public class TpchConfig
@@ -24,7 +26,7 @@ public class TpchConfig
     private int maxRowsPerPage = 1_000_000;
     private String tableScanRedirectionCatalog;
     private String tableScanRedirectionSchema;
-    private int splitsPerNode;
+    private int splitsPerNode = ThreadCountParser.DEFAULT.parse("1C");
     private boolean partitioningEnabled = true;
     private boolean predicatePushdownEnabled = true;
 
@@ -88,15 +90,16 @@ public class TpchConfig
         return this;
     }
 
+    @Min(1)
     public int getSplitsPerNode()
     {
         return splitsPerNode;
     }
 
     @Config("tpch.splits-per-node")
-    public TpchConfig setSplitsPerNode(int splitsPerNode)
+    public TpchConfig setSplitsPerNode(String splitsPerNode)
     {
-        this.splitsPerNode = splitsPerNode;
+        this.splitsPerNode = ThreadCountParser.DEFAULT.parse(splitsPerNode);
         return this;
     }
 

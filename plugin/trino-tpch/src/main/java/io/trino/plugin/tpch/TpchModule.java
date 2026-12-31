@@ -14,8 +14,8 @@
 package io.trino.plugin.tpch;
 
 import com.google.inject.Binder;
+import com.google.inject.Module;
 import com.google.inject.Scopes;
-import io.airlift.configuration.AbstractConfigurationAwareModule;
 import io.trino.spi.connector.Connector;
 import io.trino.spi.connector.ConnectorMetadata;
 import io.trino.spi.connector.ConnectorNodePartitioningProvider;
@@ -25,19 +25,10 @@ import io.trino.spi.connector.ConnectorSplitManager;
 import static io.airlift.configuration.ConfigBinder.configBinder;
 
 public class TpchModule
-        extends AbstractConfigurationAwareModule
+        implements Module
 {
-    private final int defaultSplitsPerNode;
-    private final boolean predicatePushdownEnabled;
-
-    public TpchModule(int defaultSplitsPerNode, boolean predicatePushdownEnabled)
-    {
-        this.defaultSplitsPerNode = defaultSplitsPerNode;
-        this.predicatePushdownEnabled = predicatePushdownEnabled;
-    }
-
     @Override
-    protected void setup(Binder binder)
+    public void configure(Binder binder)
     {
         binder.bind(TpchTransactionManager.class).in(Scopes.SINGLETON);
         binder.bind(Connector.class).to(TpchConnector.class).in(Scopes.SINGLETON);
@@ -47,9 +38,5 @@ public class TpchModule
         binder.bind(ConnectorNodePartitioningProvider.class).to(TpchNodePartitioningProvider.class).in(Scopes.SINGLETON);
 
         configBinder(binder).bindConfig(TpchConfig.class);
-        configBinder(binder).bindConfigDefaults(TpchConfig.class, config -> {
-            config.setSplitsPerNode(defaultSplitsPerNode);
-            config.setPredicatePushdownEnabled(predicatePushdownEnabled);
-        });
     }
 }

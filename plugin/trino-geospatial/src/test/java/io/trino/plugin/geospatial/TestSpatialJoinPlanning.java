@@ -115,7 +115,7 @@ public class TestSpatialJoinPlanning
                 .setSchema("default")
                 .build());
         planTester.installPlugin(new GeoPlugin());
-        planTester.createCatalog("tpch", new TpchConnectorFactory(1), ImmutableMap.of());
+        planTester.createCatalog("tpch", new TpchConnectorFactory(), ImmutableMap.of("tpch.splits-per-node", "1"));
         planTester.createCatalog("memory", new MemoryConnectorFactory(), ImmutableMap.of());
         planTester.executeStatement(format("CREATE TABLE kdb_tree AS SELECT '%s' AS v", KDB_TREE_JSON.toStringUtf8()));
         planTester.executeStatement("CREATE TABLE points (lng, lat, name) AS (VALUES (2.1e0, 2.1e0, 'x'))");

@@ -131,7 +131,7 @@ public class RuleTester
         private final List<Plugin> plugins = new ArrayList<>();
         private final Map<String, String> sessionProperties = new HashMap<>();
         private Optional<Integer> nodeCountForStats = Optional.empty();
-        private ConnectorFactory defaultCatalogConnectorFactory = new TpchConnectorFactory(1);
+        private Optional<ConnectorFactory> defaultCatalogConnectorFactory = Optional.empty();
 
         private Builder() {}
 
@@ -161,7 +161,7 @@ public class RuleTester
 
         public Builder withDefaultCatalogConnectorFactory(ConnectorFactory defaultCatalogConnectorFactory)
         {
-            this.defaultCatalogConnectorFactory = defaultCatalogConnectorFactory;
+            this.defaultCatalogConnectorFactory = Optional.of(requireNonNull(defaultCatalogConnectorFactory, "defaultCatalogConnectorFactory is null"));
             return this;
         }
 
@@ -182,10 +182,18 @@ public class RuleTester
                     .map(nodeCount -> PlanTester.create(session, nodeCount))
                     .orElseGet(() -> PlanTester.create(session));
 
-            planTester.createCatalog(
-                    session.getCatalog().orElseThrow(),
-                    defaultCatalogConnectorFactory,
-                    ImmutableMap.of());
+            if (defaultCatalogConnectorFactory.isPresent()) {
+                planTester.createCatalog(
+                        session.getCatalog().orElseThrow(),
+                        defaultCatalogConnectorFactory.get(),
+                        ImmutableMap.of());
+            }
+            else {
+                planTester.createCatalog(
+                        session.getCatalog().orElseThrow(),
+                        new TpchConnectorFactory(),
+                        ImmutableMap.of("tpch.splits-per-node", "1"));
+            }
             plugins.forEach(planTester::installPlugin);
 
             return new RuleTester(planTester);
