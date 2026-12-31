@@ -23,6 +23,7 @@ import java.lang.invoke.VarHandle;
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
+import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static java.util.Objects.requireNonNull;
@@ -97,6 +98,16 @@ public final class FlatStateRows
         if (!zeroInitialRow) {
             fillInitialRows(firstRow, groupCount);
         }
+    }
+
+    /**
+     * Returns the bytes {@link #ensureCapacity} allocates for {@code groupCount} groups: the new arrays, without subtracting
+     * those they replace, which stay alive until they are copied. Changes nothing.
+     */
+    public long bytesRequiredToEnsureCapacity(int groupCount)
+    {
+        checkArgument(groupCount >= 0, "groupCount is negative: %s", groupCount);
+        return records.bytesRequiredToAppend(max(0, groupCount - rowCount));
     }
 
     public long retainedSizeInBytes()

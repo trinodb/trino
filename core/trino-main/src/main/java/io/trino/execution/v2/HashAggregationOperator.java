@@ -185,6 +185,8 @@ public final class HashAggregationOperator
                                 limit,
                                 Optional.empty(),
                                 hashStrategyCompiler,
+                                // TODO(#33039): pass the fused aggregation compiler
+                                null,
                                 updateMemory,
                                 metrics)));
     }
@@ -1598,6 +1600,8 @@ public final class HashAggregationOperator
                 Optional.empty(),
                 Optional.of(keyTypes.size()),
                 hashStrategyCompiler,
+                // Per-field state: re-aggregation merges intermediate states, which updates are never fused for.
+                null,
                 reAggUpdateMemory,
                 metrics);
     }
