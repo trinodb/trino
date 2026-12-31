@@ -471,6 +471,27 @@ final class TestBatchExpressions
     }
 
     @Test
+    void testDivisionBySafeConstantAfterDownstreamSelection()
+    {
+        var divide = call(FUNCTIONS.resolveOperator(DIVIDE, ImmutableList.of(BIGINT, BIGINT)), KEY.toSymbolReference(), new Constant(BIGINT, 10L));
+        var loads = new AtomicInteger();
+        var keys = createLongsBlock(20L, 30L, Long.MIN_VALUE);
+        Batch input = batchOf(3, positions -> {
+            loads.addAndGet(positions.size());
+            return positions.select(keys);
+        });
+        try (var project = bind(project(divide))) {
+            assertThat(project.process(input, result -> withAcquired(result, acquired -> {
+                assertThat(loads).hasValue(0);
+                assertBlockEquals(BIGINT, acquired.select(positionsRange(1, 1)).block(0), createLongsBlock(3));
+                assertThat(loads).hasValue(1);
+                return true;
+            }))).isTrue();
+            assertThat(driver.getMemoryUsage()).isZero();
+        }
+    }
+
+    @Test
     void testCastBeforeDownstreamSelection()
     {
         Batch input = fromPage(new Page(createLongsBlock(10L, null, Long.MAX_VALUE)));
