@@ -318,7 +318,7 @@ public final class TimestampOperators
 
     public static SqlScalarFunction timestampMinusTimestamp()
     {
-        return dateTimeDifference(TimestampOperators.class, TIMESTAMP, "subtractTimestampsShort", "subtractTimestampsLong");
+        return dateTimeDifference(TimestampOperators.class, TIMESTAMP, false, "subtractTimestampsShort", "subtractTimestampsLong");
     }
 
     @UsedByGeneratedCode
