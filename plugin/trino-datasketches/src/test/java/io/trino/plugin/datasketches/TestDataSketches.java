@@ -30,12 +30,16 @@ import org.apache.datasketches.theta.ThetaSetOperation;
 import org.apache.datasketches.theta.ThetaSketch;
 import org.apache.datasketches.theta.ThetaUnion;
 import org.apache.datasketches.theta.UpdatableThetaSketch;
+import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 
 import java.lang.foreign.MemorySegment;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
+import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.io.BaseEncoding.base16;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -43,6 +47,7 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.SqlPath.buildPath;
 import static io.trino.testing.MaterializedResult.resultBuilder;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static java.util.stream.Collectors.joining;
 import static org.apache.datasketches.common.Util.DEFAULT_UPDATE_SEED;
 import static org.apache.datasketches.thetacommon.ThetaUtil.DEFAULT_NOMINAL_ENTRIES;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -53,6 +58,7 @@ public class TestDataSketches
     private static final long TEST_SEED = 95869L;
     private static final int TEST_ENTRIES = 2048;
     private static final int DEFAULT_ENTRIES = DEFAULT_NOMINAL_ENTRIES;
+    private static final int GROUPS = 20;
 
     @Override
     protected QueryRunner createQueryRunner()
@@ -271,6 +277,64 @@ public class TestDataSketches
                 GROUP BY category
                 """.formatted(DEFAULT_ENTRIES, first, second)))
                 .matches("VALUES ('a', 4e0), ('b', 2e0)");
+    }
+
+    @Test
+    public void testGroupedUnionKeepsGroupsSeparate()
+    {
+        List<String> rows = IntStream.range(0, GROUPS)
+                .mapToObj(group -> unionRow(group, 10 * group, 10 * group + 5, DEFAULT_ENTRIES, DEFAULT_UPDATE_SEED))
+                .collect(toImmutableList());
+
+        assertGroupedUnion(rows, IntStream.range(0, GROUPS)
+                .mapToObj(group -> "(%s, 5e0)".formatted(group))
+                .collect(joining(", ")));
+    }
+
+    @Test
+    public void testGroupedUnionWithDifferentSeeds()
+    {
+        List<String> rows = IntStream.range(0, GROUPS)
+                .mapToObj(group -> unionRow(group, 1, group + 2, DEFAULT_ENTRIES, group + 1))
+                .collect(toImmutableList());
+
+        assertGroupedUnion(rows, IntStream.range(0, GROUPS)
+                .mapToObj(group -> "(%s, %se0)".formatted(group, group + 1))
+                .collect(joining(", ")));
+    }
+
+    @Test
+    public void testGroupedUnionWithDifferentNominalEntries()
+    {
+        List<String> rows = IntStream.range(0, GROUPS)
+                .mapToObj(group -> unionRow(group, 0, 1000, group % 2 == 0 ? DEFAULT_ENTRIES : 16, DEFAULT_UPDATE_SEED))
+                .collect(toImmutableList());
+
+        double estimateWithFewEntries = (double) computeScalar(
+                "SELECT theta_sketch_cardinality(theta_sketch_union(sketch, nominal_entries, seed)) FROM (VALUES %s) t(id, sketch, nominal_entries, seed)".formatted(rows.getLast()));
+        assertThat(estimateWithFewEntries).isNotEqualTo(1000d);
+
+        assertGroupedUnion(rows, IntStream.range(0, GROUPS)
+                .mapToObj(group -> "(%s, DOUBLE '%s')".formatted(group, group % 2 == 0 ? 1000d : estimateWithFewEntries))
+                .collect(joining(", ")));
+    }
+
+    private void assertGroupedUnion(List<String> rows, String expected)
+    {
+        @Language("SQL") String sql =
+                """
+                SELECT id, theta_sketch_cardinality(theta_sketch_union(sketch, nominal_entries, seed), seed)
+                FROM (VALUES %1$s UNION ALL VALUES %1$s) t(id, sketch, nominal_entries, seed)
+                GROUP BY id, seed
+                """.formatted(String.join(", ", rows));
+        assertThat((String) computeScalar("EXPLAIN " + sql)).contains("Aggregate[type = PARTIAL", "Aggregate[type = FINAL");
+        assertThat(query(sql)).matches("VALUES " + expected);
+    }
+
+    private static String unionRow(int id, int from, int to, int nominalEntries, long seed)
+    {
+        Slice sketch = toSketchSlice(IntStream.range(from, to).toArray(), seed, DEFAULT_ENTRIES);
+        return "(%s, X'%s', %s, BIGINT '%s')".formatted(id, base16().encode(sketch.getBytes()), nominalEntries, seed);
     }
 
     @Test
