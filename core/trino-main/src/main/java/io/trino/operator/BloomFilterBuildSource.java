@@ -107,17 +107,12 @@ public final class BloomFilterBuildSource
                 OptionalLong.of(maxSizeInBytes + PartitionedBloomPayload.overheadBytes(partitionCount)));
     }
 
-    /// Once the task is wired, registers the filter's source, with the filter's budget and the bytes of the objects
-    /// holding its partitions, so full slabs fit. Only a request that leaves the task can filter rows, so when the join's
-    /// request stops inside the task, the source stays unregistered and the build collects no keys.
-    public void completeWiring(RuntimeConstraintWiringContext context)
+    /// Registers the filter's source once every pipeline of the task routed its requests, with the filter's budget and the
+    /// bytes of the objects holding its partitions, so full slabs fit. Only a request that leaves the task can filter rows,
+    /// so when the join's request stops inside the task, the source stays unregistered and the build collects no keys.
+    public synchronized void completeWiring(RuntimeConstraintWiringContext context)
     {
         requireNonNull(context, "context is null");
-        context.whenWired(() -> wired(context));
-    }
-
-    private synchronized void wired(RuntimeConstraintWiringContext context)
-    {
         if (wiringContext != null || done) {
             return;
         }

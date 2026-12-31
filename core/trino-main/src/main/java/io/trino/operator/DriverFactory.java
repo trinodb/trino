@@ -99,9 +99,10 @@ public class DriverFactory
 
     /// Wires the pipeline's runtime constraints while the task is planned, before the pipeline creates any driver. Routes the
     /// requests that the pipeline's operators originate from operator to operator toward the first, which stops what
-    /// reaches it, and completes each operator's wiring once it received them. The pipeline's last operator may hand the
-    /// pipeline requests that reach it while the task's other pipelines are wired. Every pipeline of the task is wired on the
-    /// thread that plans it, so wiring takes no lock.
+    /// reaches it. The pipeline's last operator may hand the pipeline requests that reach it while the task's other
+    /// pipelines are wired; a pipeline that registers after a request reached its local exchange receives it when it
+    /// registers, so every such request is routed by the time every pipeline of the task is wired. Every pipeline of the
+    /// task is wired on the thread that plans it, so wiring takes no lock.
     public void initializeRuntimeConstraints(RuntimeConstraintWiringContext context)
     {
         requireNonNull(context, "context is null");
@@ -114,10 +115,19 @@ public class DriverFactory
                 operatorFactory.propagateRuntimeConstraint(request, inputRequests::add, context);
             }
             inputRequests.addAll(operatorFactory.getInputRuntimeConstraints());
-            operatorFactory.completeRuntimeConstraintWiring(context);
             pending = inputRequests.build();
         }
         stopAtInput(pending, context);
+    }
+
+    /// Completes the wiring of the pipeline's operators once every pipeline of the task is wired, so an operator knows
+    /// where the requests of the task went, such as whether its own leave the task.
+    public void completeRuntimeConstraintWiring(RuntimeConstraintWiringContext context)
+    {
+        requireNonNull(context, "context is null");
+        for (OperatorFactory operatorFactory : plannedOperatorFactories()) {
+            operatorFactory.completeRuntimeConstraintWiring(context);
+        }
     }
 
     /// Routes requests on the pipeline's output from operator to operator toward the first, which stops what reaches it.

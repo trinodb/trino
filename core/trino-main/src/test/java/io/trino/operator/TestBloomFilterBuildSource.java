@@ -186,11 +186,15 @@ class TestBloomFilterBuildSource
         DriverFactory lowerBuild = new DriverFactory(1, true, false, ImmutableList.of(new BuildFactory(lower)), OptionalInt.empty());
         DriverFactory upperBuild = new DriverFactory(2, true, false, ImmutableList.of(new BuildFactory(upper)), OptionalInt.empty());
 
-        // the planner may wire the builds before the probe that decides whether their filters leave the task
-        for (DriverFactory driverFactory : ImmutableList.of(lowerBuild, upperBuild, probe)) {
+        // as the planner does, wire the builds before the probe that decides whether their filters leave the task, and
+        // complete the builds' wiring once every pipeline is wired
+        List<DriverFactory> driverFactories = ImmutableList.of(lowerBuild, upperBuild, probe);
+        for (DriverFactory driverFactory : driverFactories) {
             driverFactory.initializeRuntimeConstraints(context);
         }
-        context.registerOutput(ImmutableList.of(probe));
+        for (DriverFactory driverFactory : driverFactories) {
+            driverFactory.completeRuntimeConstraintWiring(context);
+        }
 
         assertThat(manager.getWiringReport().sources()).extracting(Source::sourceId).containsExactly(JOIN_ID);
         // the upper join's build collects no keys, holds no memory, and contributes nothing
@@ -206,9 +210,8 @@ class TestBloomFilterBuildSource
     {
         BloomFilterBuildSource source = new BloomFilterBuildSource(JOIN_ID, KEY_TYPES, ImmutableList.of(0, 1), PARTITION_COUNT, MAX_SIZE, 2, HASH_COMPILER);
         RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(manager, TEST_SESSION);
-        source.completeWiring(context);
         context.bindRemoteSource(ImmutableList.of(PROBE_FRAGMENT), RuntimeConstraintRequest.bloomFilter(JOIN_ID, ImmutableList.of(0, 1)));
-        context.registerOutput(ImmutableList.of());
+        source.completeWiring(context);
         return source;
     }
 
