@@ -70,7 +70,6 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
-import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
@@ -389,7 +388,7 @@ public class EffectivePredicateExtractor
             List<ImmutableList.Builder<Object>> valuesBuilders = builders.build();
             List<Predicate<Object>> equalToItself = node.getOutputSymbols().stream()
                     .map(Symbol::type)
-                    .<Predicate<Object>>map(type -> isStructural(type) && type.isComparable() ? DomainTranslator.equalToItself(plannerContext.getTypeOperators(), type) : _ -> true)
+                    .<Predicate<Object>>map(type -> DomainTranslator.needsEqualToItselfCheck(type) && type.isComparable() ? DomainTranslator.equalToItself(plannerContext.getTypeOperators(), type) : _ -> true)
                     .collect(toImmutableList());
 
             for (Expression expression : node.getRows().get()) {
@@ -413,7 +412,7 @@ public class EffectivePredicateExtractor
                                     return TRUE;
                                 }
                                 if (!equalToItself.get(i).test(constant.value())) {
-                                    // A structural value containing a null or NaN element is not even equal to itself,
+                                    // A structural value containing a null or NaN, or a variant containing NaN, is not even equal to itself,
                                     // so it cannot be represented as an exact value in a Domain. Skip predicate
                                     // extraction for it rather than producing an unsound predicate.
                                     return TRUE;
@@ -448,7 +447,7 @@ public class EffectivePredicateExtractor
                                 return TRUE;
                             }
                             if (!equalToItself.get(i).test(item)) {
-                                // A structural value containing a null or NaN element is not even equal to itself,
+                                // A structural value containing a null or NaN, or a variant containing NaN, is not even equal to itself,
                                 // so it cannot be represented as an exact value in a Domain. Skip predicate
                                 // extraction for it rather than producing an unsound predicate.
                                 return TRUE;

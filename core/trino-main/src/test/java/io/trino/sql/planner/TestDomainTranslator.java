@@ -33,6 +33,7 @@ import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
+import io.trino.spi.variant.Variant;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.ComparisonOperator;
@@ -91,6 +92,7 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
@@ -1670,6 +1672,34 @@ public class TestDomainTranslator
         assertUnsupportedPredicate(equal(new Symbol(realArrayType, "c_real_array"), new Constant(realArrayType, arrayBlockOf(REAL, Float.NaN))));
         ArrayType numberArrayType = new ArrayType(NUMBER);
         assertUnsupportedPredicate(equal(new Symbol(numberArrayType, "c_number_array"), new Constant(numberArrayType, arrayBlockOf(NUMBER, TrinoNumber.from(new TrinoNumber.NotANumber())))));
+    }
+
+    @Test
+    public void testFromVariantComparisonsWithNaN()
+    {
+        // NaN is identical to NaN at any depth, but a domain of a variant holding NaN selects what equality with it
+        // selects, which is never true for it
+
+        Symbol variant = new Symbol(VARIANT, "c_variant");
+        Variant nan = Variant.ofDouble(Double.NaN);
+        Variant nestedNaN = Variant.ofArray(List.of(Variant.ofDouble(Double.NaN)));
+        Variant one = Variant.ofDouble(1.0);
+
+        assertUnsupportedPredicate(isNotDistinctFrom(variant, new Constant(VARIANT, nan)));
+        assertUnsupportedPredicate(isNotDistinctFrom(variant, new Constant(VARIANT, nestedNaN)));
+        assertUnsupportedPredicate(isDistinctFrom(variant, new Constant(VARIANT, nan)));
+        assertPredicateTranslates(
+                in(variant, ImmutableList.of(nan, one)),
+                tupleDomain(variant, Domain.singleValue(VARIANT, one)));
+        assertPredicateTranslates(
+                isNotDistinctFrom(variant, new Constant(VARIANT, one)),
+                tupleDomain(variant, Domain.singleValue(VARIANT, one)));
+        assertPredicateTranslates(
+                isDistinctFrom(variant, new Constant(VARIANT, one)),
+                tupleDomain(variant, Domain.create(ValueSet.of(VARIANT, one).complement(), true)));
+        assertPredicateTranslates(
+                not(in(variant, ImmutableList.of(nan, one))),
+                tupleDomain(variant, Domain.create(ValueSet.of(VARIANT, one).complement(), false)));
     }
 
     @Test

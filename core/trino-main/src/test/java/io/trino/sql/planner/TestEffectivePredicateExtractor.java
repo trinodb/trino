@@ -41,6 +41,7 @@ import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
+import io.trino.spi.variant.Variant;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
@@ -101,6 +102,7 @@ import static io.trino.spi.function.FunctionKind.SCALAR;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
@@ -632,6 +634,16 @@ public class TestEffectivePredicateExtractor
                         newId(),
                         ImmutableList.of(new Symbol(doubleRowType, "r")),
                         ImmutableList.of(new Constant(rowOfDoubleRowType, sqlRowOf(rowOfDoubleRowType, ImmutableList.of(Double.NaN)))))))
+                .isEqualTo(TRUE);
+
+        // NaN in a variant
+        assertThat(effectivePredicateExtractor.extract(
+                SESSION,
+                emptySymbolAllocator(),
+                new ValuesNode(
+                        newId(),
+                        ImmutableList.of(new Symbol(VARIANT, "v")),
+                        ImmutableList.of(new Row(ImmutableList.of(new Constant(VARIANT, Variant.ofDouble(Double.NaN))))))))
                 .isEqualTo(TRUE);
 
         // many rows
