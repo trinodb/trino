@@ -68,6 +68,7 @@ public class AzureFileSystemFactory
     private final boolean multipart;
     private final ConcurrencyLimitHttpPipelinePolicy concurrencyPolicy;
     private final AzureUserDelegationKeys userDelegationKeys = new AzureUserDelegationKeys();
+    private final AzureHierarchicalNamespaceCache hierarchicalNamespaceCache = new AzureHierarchicalNamespaceCache();
 
     @Inject
     public AzureFileSystemFactory(OpenTelemetry openTelemetry, AzureAuth azureAuth, AzureFileSystemConfig config)
@@ -187,7 +188,7 @@ public class AzureFileSystemFactory
         if (!sasTokens.isEmpty()) {
             effectiveAuth = new AzureAuthSasToken(sasTokens);
         }
-        return new AzureFileSystem(httpClient, concurrencyPolicy, uploadExecutor, tracingOptions, effectiveAuth, endpoint, serviceEndpoint, readBlockSize, writeBlockSize, maxWriteConcurrency, maxSingleUploadSize, multipart, userDelegationKeys);
+        return new AzureFileSystem(httpClient, concurrencyPolicy, uploadExecutor, tracingOptions, effectiveAuth, endpoint, serviceEndpoint, readBlockSize, writeBlockSize, maxWriteConcurrency, maxSingleUploadSize, multipart, userDelegationKeys, hierarchicalNamespaceCache);
     }
 
     @Override
@@ -198,7 +199,7 @@ public class AzureFileSystemFactory
         if (!sasTokens.isEmpty()) {
             effectiveAuth = new AzureAuthRefreshingSasToken(sasTokens, identitySupplier);
         }
-        return new AzureFileSystem(httpClient, concurrencyPolicy, uploadExecutor, tracingOptions, effectiveAuth, endpoint, serviceEndpoint, readBlockSize, writeBlockSize, maxWriteConcurrency, maxSingleUploadSize, multipart, userDelegationKeys);
+        return new AzureFileSystem(httpClient, concurrencyPolicy, uploadExecutor, tracingOptions, effectiveAuth, endpoint, serviceEndpoint, readBlockSize, writeBlockSize, maxWriteConcurrency, maxSingleUploadSize, multipart, userDelegationKeys, hierarchicalNamespaceCache);
     }
 
     public static HttpClient createAzureHttpClient(ConnectionProvider connectionProvider, EventLoopGroup eventLoopGroup, HttpClientOptions clientOptions)

@@ -13,7 +13,11 @@
  */
 package io.trino.filesystem.azure;
 
+import io.trino.filesystem.Location;
+import io.trino.filesystem.TrinoFileSystem;
+import io.trino.spi.security.ConnectorIdentity;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
 
@@ -21,6 +25,7 @@ import java.io.IOException;
 
 import static io.trino.filesystem.azure.AbstractTestAzureFileSystem.AccountKind.HIERARCHICAL;
 import static io.trino.testing.SystemEnvironmentUtils.requireEnv;
+import static org.assertj.core.api.Assertions.assertThat;
 
 @TestInstance(Lifecycle.PER_CLASS)
 class TestAzureFileSystemAccessKeyHierarchicalAzure
@@ -31,5 +36,21 @@ class TestAzureFileSystemAccessKeyHierarchicalAzure
             throws IOException
     {
         initializeWithAccessKeyAndMultipartWrites(requireEnv("ABFS_HIERARCHICAL_ACCOUNT"), requireEnv("ABFS_HIERARCHICAL_ACCESS_KEY"), HIERARCHICAL);
+    }
+
+    @Test
+    void testCreateMissingDirectoryWithColdNamespaceCache()
+            throws IOException
+    {
+        AzureFileSystemFactory factory = createFileSystemFactory(new AzureAuthAccessKey(requireEnv("ABFS_HIERARCHICAL_ACCESS_KEY")), new AzureFileSystemConfig());
+        try {
+            TrinoFileSystem fileSystem = factory.create(ConnectorIdentity.ofUser("test"));
+            Location directory = getRootLocation().appendPath("missing/child");
+            fileSystem.createDirectory(directory);
+            assertThat(fileSystem.directoryExists(directory)).contains(true);
+        }
+        finally {
+            factory.destroy();
+        }
     }
 }

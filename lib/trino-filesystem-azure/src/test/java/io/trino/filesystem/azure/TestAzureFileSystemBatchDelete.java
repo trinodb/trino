@@ -285,7 +285,8 @@ final class TestAzureFileSystemBatchDelete
                 8,
                 DataSize.of(4, MEGABYTE),
                 false,
-                new AzureUserDelegationKeys());
+                new AzureUserDelegationKeys(),
+                new AzureHierarchicalNamespaceCache());
     }
 
     private static List<Location> locations(int count)

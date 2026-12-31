@@ -50,6 +50,11 @@ final class TestingAzureFileSystem
                 .set(HttpHeaderName.fromString("x-ms-acl"), "user::rwx,group::r-x,other::---"));
     }
 
+    static TestHttpResponse hierarchicalNamespaceDisabled(HttpRequest request)
+    {
+        return new TestHttpResponse(request, 400, new HttpHeaders().set(ERROR_CODE_HEADER, "HierarchicalNamespaceNotEnabled"));
+    }
+
     static AzureFileSystem createFileSystem(HttpClient httpClient, ExecutorService executor)
     {
         return new AzureFileSystem(
@@ -65,6 +70,7 @@ final class TestingAzureFileSystem
                 8,
                 DataSize.of(4, MEGABYTE),
                 false,
-                new AzureUserDelegationKeys());
+                new AzureUserDelegationKeys(),
+                new AzureHierarchicalNamespaceCache());
     }
 }

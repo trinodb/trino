@@ -129,6 +129,7 @@ public class AzureFileSystem
     private final long maxSingleUploadSizeBytes;
     private final boolean multipartWriteEnabled;
     private final AzureUserDelegationKeys userDelegationKeys;
+    private final AzureHierarchicalNamespaceCache hierarchicalNamespaceCache;
 
     public AzureFileSystem(
             HttpClient httpClient,
@@ -143,7 +144,8 @@ public class AzureFileSystem
             int maxWriteConcurrency,
             DataSize maxSingleUploadSize,
             boolean multipartWriteEnabled,
-            AzureUserDelegationKeys userDelegationKeys)
+            AzureUserDelegationKeys userDelegationKeys,
+            AzureHierarchicalNamespaceCache hierarchicalNamespaceCache)
     {
         this.httpClient = requireNonNull(httpClient, "httpClient is null");
         this.concurrencyPolicy = requireNonNull(concurrencyPolicy, "concurrencyPolicy is null");
@@ -159,6 +161,7 @@ public class AzureFileSystem
         this.maxSingleUploadSizeBytes = maxSingleUploadSize.toBytes();
         this.multipartWriteEnabled = multipartWriteEnabled;
         this.userDelegationKeys = requireNonNull(userDelegationKeys, "userDelegationKeys is null");
+        this.hierarchicalNamespaceCache = requireNonNull(hierarchicalNamespaceCache, "hierarchicalNamespaceCache is null");
     }
 
     @Override
@@ -308,8 +311,9 @@ public class AzureFileSystem
             throws IOException
     {
         AzureLocation azureLocation = new AzureLocation(location);
+        boolean hierarchicalNamespaceEnabled = isHierarchicalNamespaceEnabled(azureLocation);
         try {
-            if (isHierarchicalNamespaceEnabled(azureLocation)) {
+            if (hierarchicalNamespaceEnabled) {
                 deleteGen2Directory(azureLocation);
             }
             else {
@@ -406,9 +410,10 @@ public class AzureFileSystem
             throws IOException
     {
         AzureLocation azureLocation = new AzureLocation(location);
+        // blob API returns directories as blobs, so it cannot be used when Gen2 is enabled
+        boolean hierarchicalNamespaceEnabled = isHierarchicalNamespaceEnabled(azureLocation);
         try {
-            // blob API returns directories as blobs, so it cannot be used when Gen2 is enabled
-            return isHierarchicalNamespaceEnabled(azureLocation)
+            return hierarchicalNamespaceEnabled
                     ? listGen2Files(azureLocation, Optional.empty())
                     : listBlobFiles(azureLocation, Optional.empty());
         }
@@ -438,9 +443,9 @@ public class AzureFileSystem
         }
 
         AzureLocation azureLocation = new AzureLocation(location);
-
+        boolean hierarchicalNamespaceEnabled = isHierarchicalNamespaceEnabled(azureLocation);
         try {
-            return isHierarchicalNamespaceEnabled(azureLocation)
+            return hierarchicalNamespaceEnabled
                     ? listGen2Files(azureLocation, Optional.of(startingFrom))
                     : listBlobFiles(azureLocation, Optional.of(startingFrom));
         }
@@ -587,9 +592,10 @@ public class AzureFileSystem
             throws IOException
     {
         AzureLocation azureLocation = new AzureLocation(location);
+        // blob API returns directories as blobs, so it cannot be used when Gen2 is enabled
+        boolean hierarchicalNamespaceEnabled = isHierarchicalNamespaceEnabled(azureLocation);
         try {
-            // blob API returns directories as blobs, so it cannot be used when Gen2 is enabled
-            return isHierarchicalNamespaceEnabled(azureLocation)
+            return hierarchicalNamespaceEnabled
                     ? listGen2Directories(azureLocation)
                     : listBlobDirectories(azureLocation);
         }
@@ -763,6 +769,18 @@ public class AzureFileSystem
     private boolean isHierarchicalNamespaceEnabled(AzureLocation location)
             throws IOException
     {
+        validatedEndpoint(location);
+        if (location.container().isEmpty()) {
+            throw new IOException("Location has no container: " + location);
+        }
+        return hierarchicalNamespaceCache.isHierarchicalNamespaceEnabled(
+                location.account(),
+                () -> probeHierarchicalNamespaceEnabled(location));
+    }
+
+    private boolean probeHierarchicalNamespaceEnabled(AzureLocation location)
+            throws IOException
+    {
         try {
             // Normalize consecutive slashes: the Azure DataLake getAccessControl API returns HTTP 400
             // for paths containing "//", while other APIs like listPaths silently canonicalize them
@@ -782,10 +800,10 @@ public class AzureFileSystem
             if (e.getStatusCode() == 404 && "PathNotFound".equals(e.getErrorCode())) {
                 return true;
             }
-            throw new IOException("Checking whether hierarchical namespace is enabled for the location %s failed".formatted(location), e);
+            throw handleAzureException(e, "checking hierarchical namespace for", location);
         }
         catch (RuntimeException e) {
-            throw new IOException("Checking whether hierarchical namespace is enabled for the location %s failed".formatted(location), e);
+            throw handleAzureException(e, "checking hierarchical namespace for", location);
         }
     }
 
