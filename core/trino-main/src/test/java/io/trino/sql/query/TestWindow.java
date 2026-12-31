@@ -395,9 +395,16 @@ public class TestWindow
                 SELECT sum(a) OVER ()
                 FROM (VALUES BIGINT '9223372036854775807', BIGINT '1') t(a)
                 """))
-                .failure().hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE).hasMessage("bigint addition overflow: 9223372036854775807 + 1");
+                .failure().hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE).hasMessage("Bigint sum overflow");
 
-        // the frame total is in range, but the running sum leaves it, just as sum(a) over the same rows does
+        assertThat(assertions.query(
+                """
+                SELECT sum(a) OVER ()
+                FROM (VALUES BIGINT '-9223372036854775808', BIGINT '-1') t(a)
+                """))
+                .failure().hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE).hasMessage("Bigint sum overflow");
+
+        // 128-bit running accumulation checks range only at output, so transient intermediate overflow succeeds when the frame total fits
         assertThat(assertions.query(
                 """
                 SELECT sum(a) OVER ()
@@ -406,7 +413,59 @@ public class TestWindow
                     BIGINT '9223372036854775807',
                     BIGINT '-9223372036854775807') t(a)
                 """))
-                .failure().hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE).hasMessage("bigint addition overflow: 9223372036854775807 + 9223372036854775807");
+                .matches(
+                        """
+                        VALUES
+                            BIGINT '9223372036854775807',
+                            BIGINT '9223372036854775807',
+                            BIGINT '9223372036854775807'
+                        """);
+    }
+
+    @Test
+    public void testTransientBigintSumOverflow()
+    {
+        // Window sum(bigint) uses a 128-bit running total checked at output across all frame types,
+        // whereas grouped sum(bigint) checks 64-bit overflow on every input addition.
+        assertThat(assertions.query(
+                """
+                SELECT
+                    k,
+                    sum(v) OVER (),
+                    sum(v) OVER (ORDER BY k),
+                    sum(v) OVER (ORDER BY r ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING)
+                FROM (VALUES
+                    (1, 1, BIGINT '9223372036854775807'),
+                    (2, 2, BIGINT '1'),
+                    (2, 3, BIGINT '-1')) t(k, r, v)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, BIGINT '9223372036854775807', BIGINT '9223372036854775807', BIGINT '9223372036854775807'),
+                            (2, BIGINT '9223372036854775807', BIGINT '9223372036854775807', BIGINT '9223372036854775807'),
+                            (2, BIGINT '9223372036854775807', BIGINT '9223372036854775807', BIGINT '9223372036854775807')
+                        """);
+
+        assertThat(assertions.query(
+                """
+                SELECT *
+                FROM (VALUES (1, BIGINT '9223372036854775807'), (2, 1), (3, -1)) t(k, v)
+                MATCH_RECOGNIZE (
+                    ORDER BY k
+                    MEASURES FINAL sum(v) AS total
+                    ONE ROW PER MATCH
+                    PATTERN (A+)
+                    DEFINE A AS true)
+                """))
+                .matches("VALUES BIGINT '9223372036854775807'");
+
+        assertThat(assertions.query(
+                """
+                SELECT sum(v)
+                FROM (VALUES BIGINT '9223372036854775807', BIGINT '1', BIGINT '-1') t(v)
+                """))
+                .failure().hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
     }
 
     @Test
@@ -460,38 +519,98 @@ public class TestWindow
                             (6, BIGINT '9223372036854775804', BIGINT '9223372036854775804')
                         """);
 
-        // the running sum of the last frame is out of range in either direction, just as for sum(a) over the same rows
+        // Frames at least three rows wide advance by removing values from the 128-bit running sum without intermediate overflow
         assertThat(assertions.query(
                 """
-                SELECT sum(a) OVER (ORDER BY b ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+                SELECT b, sum(a) OVER w, sum(DISTINCT a) OVER w
                 FROM (VALUES
                     (BIGINT '9223372036854775807', 1),
                     (BIGINT '-9223372036854775807', 2),
                     (BIGINT '-2', 3),
                     (BIGINT '5', 4)) t(a, b)
+                WINDOW w AS (ORDER BY b ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
                 """))
-                .failure().hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE).hasMessage("bigint addition overflow: -9223372036854775807 + -2");
+                .matches(
+                        """
+                        VALUES
+                            (1, BIGINT '9223372036854775807', BIGINT '9223372036854775807'),
+                            (2, BIGINT '0', BIGINT '0'),
+                            (3, BIGINT '-2', BIGINT '-2'),
+                            (4, BIGINT '-9223372036854775804', BIGINT '-9223372036854775804')
+                        """);
+
         assertThat(assertions.query(
                 """
-                SELECT sum(a) OVER (ORDER BY b ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+                SELECT b, sum(a) OVER (ORDER BY b ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
                 FROM (VALUES
                     (BIGINT '-9223372036854775808', 1),
                     (BIGINT '9223372036854775807', 2),
                     (BIGINT '1', 3),
                     (BIGINT '-5', 4)) t(a, b)
                 """))
-                .failure().hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE).hasMessage("bigint addition overflow: 9223372036854775807 + 1");
+                .matches(
+                        """
+                        VALUES
+                            (1, BIGINT '-9223372036854775808'),
+                            (2, BIGINT '-1'),
+                            (3, BIGINT '0'),
+                            (4, BIGINT '9223372036854775803')
+                        """);
 
         // the smallest bigint is removed from the frame
         assertThat(assertions.query(
                 """
-                SELECT sum(a) OVER (ORDER BY b ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+                SELECT b, sum(a) OVER (ORDER BY b ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
                 FROM (VALUES
                     (BIGINT '-9223372036854775808', 1),
                     (BIGINT '1', 2),
                     (BIGINT '2', 3),
                     (BIGINT '3', 4)) t(a, b)
                 """))
-                .matches("VALUES BIGINT '-9223372036854775808', BIGINT '-9223372036854775807', BIGINT '-9223372036854775805', BIGINT '6'");
+                .matches(
+                        """
+                        VALUES
+                            (1, BIGINT '-9223372036854775808'),
+                            (2, BIGINT '-9223372036854775807'),
+                            (3, BIGINT '-9223372036854775805'),
+                            (4, BIGINT '6')
+                        """);
+
+        // EXCLUDE frames whose surviving rows fit in BIGINT succeed even when a subset or full partition exceeds Long.MAX_VALUE
+        assertThat(assertions.query(
+                """
+                SELECT k, sum(v) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+                FROM (VALUES
+                    (1, BIGINT '-5'),
+                    (2, BIGINT '9223372036854775807'),
+                    (3, BIGINT '3'),
+                    (4, BIGINT '-5')) t(k, v)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, BIGINT '9223372036854775805'),
+                            (2, BIGINT '-7'),
+                            (3, BIGINT '9223372036854775797'),
+                            (4, BIGINT '9223372036854775805')
+                        """);
+
+        assertThat(assertions.query(
+                """
+                SELECT k, sum(v) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+                FROM (VALUES
+                    (1, BIGINT '-1'),
+                    (1, BIGINT '-1'),
+                    (2, BIGINT '9223372036854775807'),
+                    (3, BIGINT '1')) t(k, v)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, BIGINT '9223372036854775807'),
+                            (1, BIGINT '9223372036854775807'),
+                            (2, BIGINT '9223372036854775806'),
+                            (3, BIGINT '9223372036854775806')
+                        """);
     }
 }

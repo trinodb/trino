@@ -15,6 +15,7 @@ package io.trino.operator.aggregation;
 
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.operator.aggregation.state.NullableLongState;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.AggregationFunction;
 import io.trino.spi.function.AggregationState;
@@ -28,7 +29,9 @@ import io.trino.spi.function.WindowIndex;
 import io.trino.spi.type.StandardTypes;
 import io.trino.type.BigintOperators;
 
+import static io.airlift.slice.SizeOf.instanceSize;
 import static io.trino.operator.window.InternalWindowIndex.mayHaveNull;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.BigintType.BIGINT;
 
 @AggregationFunction(value = "sum", windowAccumulator = BigintSumAggregation.LongSumWindowAccumulator.class)
@@ -63,28 +66,32 @@ public final class BigintSumAggregation
     public static class LongSumWindowAccumulator
             implements WindowAccumulator
     {
+        private static final int INSTANCE_SIZE = instanceSize(LongSumWindowAccumulator.class);
+
         private long count;
-        private long sum;
+        private long sumHigh;
+        private long sumLow;
 
         @UsedByGeneratedCode
         public LongSumWindowAccumulator() {}
 
-        private LongSumWindowAccumulator(long count, long sum)
+        private LongSumWindowAccumulator(long count, long sumHigh, long sumLow)
         {
             this.count = count;
-            this.sum = sum;
+            this.sumHigh = sumHigh;
+            this.sumLow = sumLow;
         }
 
         @Override
         public long getEstimatedSize()
         {
-            return Long.BYTES + Long.BYTES;
+            return INSTANCE_SIZE;
         }
 
         @Override
         public WindowAccumulator copy()
         {
-            return new LongSumWindowAccumulator(count, sum);
+            return new LongSumWindowAccumulator(count, sumHigh, sumLow);
         }
 
         @Override
@@ -92,30 +99,44 @@ public final class BigintSumAggregation
         {
             boolean checkNulls = mayHaveNull(index, 0);
             for (int i = startPosition; i <= endPosition; i++) {
-                if (!checkNulls || !index.isNull(0, i)) {
-                    sum = BigintOperators.add(sum, index.getLong(0, i));
-                    count++;
+                if (checkNulls && index.isNull(0, i)) {
+                    continue;
                 }
+                addSigned(index.getLong(0, i));
+                count++;
             }
         }
 
         @Override
         public boolean removeInput(WindowIndex index, int startPosition, int endPosition)
         {
+            // Modular 128-bit accumulation reverses addInput without intermediate overflow when excluded
+            // or sliding rows temporarily push the running total past 64 bits.
             boolean checkNulls = mayHaveNull(index, 0);
             for (int i = startPosition; i <= endPosition; i++) {
-                if (!checkNulls || !index.isNull(0, i)) {
-                    long value = index.getLong(0, i);
-                    long newSum = sum - value;
-                    if (((sum ^ value) & (sum ^ newSum)) < 0) {
-                        // Removing one value at a time can overflow, even if the sum of the remaining values is in range
-                        return false;
-                    }
-                    sum = newSum;
-                    count--;
+                if (checkNulls && index.isNull(0, i)) {
+                    continue;
                 }
+                subtractSigned(index.getLong(0, i));
+                count--;
             }
             return true;
+        }
+
+        private void addSigned(long value)
+        {
+            long low = sumLow + value;
+            long carry = ((sumLow & value) | ((sumLow | value) & ~low)) >>> 63;
+            sumHigh += (value >> 63) + carry;
+            sumLow = low;
+        }
+
+        private void subtractSigned(long value)
+        {
+            long low = sumLow - value;
+            long borrow = ((~sumLow & value) | (~(sumLow ^ value) & low)) >>> 63;
+            sumHigh -= (value >> 63) + borrow;
+            sumLow = low;
         }
 
         @Override
@@ -123,10 +144,12 @@ public final class BigintSumAggregation
         {
             if (count == 0) {
                 blockBuilder.appendNull();
+                return;
             }
-            else {
-                BIGINT.writeLong(blockBuilder, sum);
+            if (sumHigh != (sumLow >> 63)) {
+                throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Bigint sum overflow");
             }
+            BIGINT.writeLong(blockBuilder, sumLow);
         }
     }
 }
