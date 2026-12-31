@@ -27,6 +27,7 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.time.ZonedDateTime;
 
 import static io.trino.plugin.mongodb.ObjectIdType.OBJECT_ID;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
@@ -69,6 +70,33 @@ public class TestObjectIdFunctions
         assertThat(assertions.function("ObjectId", "'12 34 56 78 90 ab cd ef   12 34 56 78'"))
                 .hasType(OBJECT_ID)
                 .isEqualTo(new SqlVarbinary(new ObjectId("1234567890abcdef12345678").toByteArray()));
+    }
+
+    @Test
+    public void testObjectidInvalid()
+    {
+        assertInvalidObjectid("");
+        assertInvalidObjectid("   ");
+        assertInvalidObjectid("xyz");
+        assertInvalidObjectid("1234567890abcdef1234567");
+        assertInvalidObjectid("1234567890abcdef123456789");
+        assertInvalidObjectid("12 34 56 78 90 ab cd ef 12 34 56 7");
+        assertInvalidObjectid("1234567890abcdef1234567g");
+        assertInvalidObjectid("1234567890abcdef1234567\t");
+        assertInvalidObjectid("1234567890abcdef1234567\u0661");
+        assertInvalidObjectid("1234567890abcdef1234567\uFF11");
+        assertInvalidObjectid("1234567890abcdef123456\uD83D\uDE00");
+    }
+
+    private void assertInvalidObjectid(String value)
+    {
+        assertTrinoExceptionThrownBy(assertions.function("ObjectId", "'%s'".formatted(value))::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid ObjectId: '%s'".formatted(value));
+
+        assertThat(assertions.expression("TRY(ObjectId(a))")
+                .binding("a", "'%s'".formatted(value)))
+                .isNull(OBJECT_ID);
     }
 
     @Test

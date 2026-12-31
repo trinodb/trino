@@ -30,6 +30,7 @@ import org.bson.types.ObjectId;
 import java.util.Date;
 
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.OperatorType.CAST;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
@@ -58,7 +59,13 @@ public final class ObjectIdFunctions
     @SqlType("ObjectId")
     public static Slice objectid(@SqlType(StandardTypes.VARCHAR) Slice value)
     {
-        return Slices.wrappedBuffer(new ObjectId(CharMatcher.is(' ').removeFrom(value.toStringUtf8())).toByteArray());
+        String hexString = CharMatcher.is(' ').removeFrom(value.toStringUtf8());
+        try {
+            return Slices.wrappedBuffer(new ObjectId(hexString).toByteArray());
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid ObjectId: '%s'".formatted(value.toStringUtf8()), e);
+        }
     }
 
     @Description("Timestamp from the given Mongodb ObjectId")
