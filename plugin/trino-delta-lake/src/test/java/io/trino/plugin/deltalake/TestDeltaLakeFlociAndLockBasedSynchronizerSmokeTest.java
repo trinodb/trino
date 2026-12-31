@@ -23,6 +23,7 @@ import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.containers.Floci;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Execution;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Instant;
@@ -40,10 +41,12 @@ import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
 /**
  * Delta Lake connector smoke test exercising Hive metastore and S3 storage with exclusive create support disabled.
  */
+@Execution(CONCURRENT)
 public class TestDeltaLakeFlociAndLockBasedSynchronizerSmokeTest
         extends AbstractTestQueryFramework
 {

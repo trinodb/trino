@@ -44,6 +44,7 @@
 - { modules: plugin/trino-cassandra }
 - { modules: plugin/trino-clickhouse }
 - { modules: plugin/trino-delta-lake, profile: test-core }
+- { modules: plugin/trino-delta-lake, profile: test-connector }
 - { modules: plugin/trino-delta-lake, profile: test-smoke-and-metastore }
 - { modules: plugin/trino-delta-lake, profile: cloud-tests }
 - { modules: plugin/trino-delta-lake, profile: fte-tests }
