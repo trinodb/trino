@@ -14,12 +14,15 @@
 package io.trino.cost;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.primitives.Primitives;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.Symbol;
+import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDate;
+import java.util.LinkedList;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.spi.statistics.StatsUtil.toStatsRepresentation;
@@ -37,6 +40,12 @@ import static java.lang.Double.NaN;
 public class TestStatsNormalizer
 {
     private final StatsNormalizer normalizer = new StatsNormalizer();
+
+    @Test
+    public void testUnknownEstimatePreservesIdentity()
+    {
+        Assertions.assertThat(normalizer.normalize(PlanNodeStatsEstimate.unknown())).isSameAs(PlanNodeStatsEstimate.unknown());
+    }
 
     @Test
     public void testNoCapping()
@@ -67,6 +76,32 @@ public class TestStatsNormalizer
         PlanNodeStatsAssertion.assertThat(normalizer.normalize(estimate, ImmutableList.of(b, c)))
                 .symbolsWithKnownStats(b)
                 .symbolStats(b, symbolAssert -> symbolAssert.distinctValuesCount(30));
+
+        // Output symbols in reverse order preserve all known symbols
+        PlanNodeStatsAssertion.assertThat(normalizer.normalize(estimate, ImmutableList.of(b, a)))
+                .symbolsWithKnownStats(a, b);
+
+        // Ordered subsequence with already-normalized stats returns the same instance
+        PlanNodeStatsEstimate alreadyNormalized = PlanNodeStatsEstimate.builder()
+                .setOutputRowCount(40)
+                .addSymbolStatistics(a, SymbolStatsEstimate.builder().setDistinctValuesCount(20).build())
+                .addSymbolStatistics(b, SymbolStatsEstimate.builder().setDistinctValuesCount(30).build())
+                .build();
+        Assertions.assertThat(normalizer.normalize(alreadyNormalized, ImmutableList.of(a, c, b)))
+                .isSameAs(alreadyNormalized);
+
+        PlanNodeStatsAssertion.assertThat(normalizer.normalize(alreadyNormalized, ImmutableList.of(a, c)))
+                .symbolsWithKnownStats(a);
+
+        // Non-RandomAccess list and Set output collections preserve exact filtering behavior
+        Assertions.assertThat(normalizer.normalize(alreadyNormalized, new LinkedList<>(ImmutableList.of(a, c, b))))
+                .isSameAs(alreadyNormalized);
+        PlanNodeStatsAssertion.assertThat(normalizer.normalize(estimate, new LinkedList<>(ImmutableList.of(b, c))))
+                .symbolsWithKnownStats(b);
+        Assertions.assertThat(normalizer.normalize(alreadyNormalized, ImmutableSet.of(a, b, c)))
+                .isSameAs(alreadyNormalized);
+        PlanNodeStatsAssertion.assertThat(normalizer.normalize(estimate, ImmutableSet.of(b, c)))
+                .symbolsWithKnownStats(b);
     }
 
     @Test
