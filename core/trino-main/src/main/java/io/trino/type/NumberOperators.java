@@ -194,7 +194,7 @@ public final class NumberOperators
         };
     }
 
-    @ScalarOperator(NEGATION)
+    @ScalarOperator(value = NEGATION, neverFails = true)
     @SqlType(StandardTypes.NUMBER)
     public static TrinoNumber negate(@SqlType(StandardTypes.NUMBER) TrinoNumber value)
     {

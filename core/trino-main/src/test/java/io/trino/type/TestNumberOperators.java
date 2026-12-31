@@ -1640,6 +1640,36 @@ public class TestNumberOperators
     }
 
     @Test
+    void testNegationNeverFails()
+    {
+        String maxMagnitude = "9".repeat(200) + "e16384";
+        assertThat(assertions.expression("-a")
+                .binding("a", "NUMBER '%s'".formatted(maxMagnitude)))
+                .neverFails()
+                .isEqualTo(number("-" + maxMagnitude));
+
+        assertThat(assertions.expression("-a")
+                .binding("a", "NUMBER '-%s'".formatted(maxMagnitude)))
+                .neverFails()
+                .isEqualTo(number(maxMagnitude));
+
+        assertThat(assertions.expression("-a")
+                .binding("a", "NUMBER '1e-16383'"))
+                .neverFails()
+                .isEqualTo(number("-1e-16383"));
+
+        assertThat(assertions.expression("-a")
+                .binding("a", "NUMBER '-Infinity'"))
+                .neverFails()
+                .isEqualTo(number(POSITIVE_INFINITY));
+
+        assertThat(assertions.expression("-a")
+                .binding("a", "NUMBER 'NaN'"))
+                .neverFails()
+                .isEqualTo(number(NaN));
+    }
+
+    @Test
     void testEqual()
     {
         assertThat(assertions.operator(EQUAL, "NUMBER '37'", "NUMBER '37'"))
