@@ -40,6 +40,7 @@ import static io.trino.type.DateTimes.longTimestamp;
 import static io.trino.type.DateTimes.parsePlainDateTime;
 import static io.trino.type.DateTimes.rescale;
 import static io.trino.type.DateTimes.toEpochMicros;
+import static io.trino.type.DateTimes.truncateFraction;
 import static java.time.ZoneOffset.UTC;
 
 // fallible
@@ -181,6 +182,7 @@ public final class VarcharToTimestampCast
         int actualPrecision = 0;
         long fractionValue = 0;
         if (fraction != null) {
+            fraction = truncateFraction(fraction);
             actualPrecision = fraction.length();
             fractionValue = Long.parseLong(fraction);
         }
@@ -241,6 +243,7 @@ public final class VarcharToTimestampCast
         int actualPrecision = 0;
         long fractionValue = 0;
         if (fraction != null) {
+            fraction = truncateFraction(fraction);
             actualPrecision = fraction.length();
             fractionValue = Long.parseLong(fraction);
         }

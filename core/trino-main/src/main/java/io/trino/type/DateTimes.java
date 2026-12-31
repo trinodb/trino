@@ -184,8 +184,8 @@ public final class DateTimes
                         return null;
                     }
                     fractionPrecision = fractionEnd - index;
-                    // the pattern based path parses the fraction with Long.parseLong, which overflows past this
-                    if (fractionPrecision > 18) {
+                    // the pattern based path cuts a longer fraction
+                    if (fractionPrecision > MAX_FRACTION_DIGITS) {
                         return null;
                     }
                     fractionValue = parseLongDigits(value, index, fractionEnd);
@@ -232,6 +232,9 @@ public final class DateTimes
             "(?<hour>\\d{1,2}):(?<minute>\\d{1,2})(?::(?<second>\\d{1,2})(?:\\.(?<fraction>\\d+))?)?" +
                     "\\s*((?<sign>[+-])(?<offsetHour>\\d\\d):(?<offsetMinute>\\d\\d))?");
 
+    // half up rounding to at most 12 digits depends only on the next digit, so digits past these cannot change a rounded fraction
+    private static final int MAX_FRACTION_DIGITS = 18;
+
     private static final long[] POWERS_OF_TEN = {
             1L,
             10L,
@@ -246,6 +249,12 @@ public final class DateTimes
             10_000_000_000L,
             100_000_000_000L,
             1000_000_000_000L,
+            10_000_000_000_000L,
+            100_000_000_000_000L,
+            1_000_000_000_000_000L,
+            10_000_000_000_000_000L,
+            100_000_000_000_000_000L,
+            1_000_000_000_000_000_000L,
     };
 
     public static final long NANOSECONDS_PER_HOUR = NANOSECONDS_PER_MINUTE * 60;
@@ -296,6 +305,16 @@ public final class DateTimes
     public static long roundToNearest(long value, long bound)
     {
         return roundDiv(value, bound) * bound;
+    }
+
+    /// Returns at most the first 18 digits of a fraction, which always fit in a `long`,
+    /// and which give the same result as the whole fraction when it is rounded to a timestamp precision.
+    public static String truncateFraction(String fraction)
+    {
+        if (fraction.length() <= MAX_FRACTION_DIGITS) {
+            return fraction;
+        }
+        return fraction.substring(0, MAX_FRACTION_DIGITS);
     }
 
     public static long scaleFactor(int fromPrecision, int toPrecision)

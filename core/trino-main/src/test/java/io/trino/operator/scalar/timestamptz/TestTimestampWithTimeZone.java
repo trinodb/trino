@@ -1920,6 +1920,16 @@ public class TestTimestampWithTimeZone
         assertThat(assertions.expression("CAST('-12001-05-01 12:34:56.111111111111 Asia/Kathmandu' AS TIMESTAMP(10) WITH TIME ZONE)")).matches("TIMESTAMP '-12001-05-01 12:34:56.1111111111 Asia/Kathmandu'");
         assertThat(assertions.expression("CAST('-12001-05-01 12:34:56.111111111111 Asia/Kathmandu' AS TIMESTAMP(11) WITH TIME ZONE)")).matches("TIMESTAMP '-12001-05-01 12:34:56.11111111111 Asia/Kathmandu'");
         assertThat(assertions.expression("CAST('-12001-05-01 12:34:56.111111111111 Asia/Kathmandu' AS TIMESTAMP(12) WITH TIME ZONE)")).matches("TIMESTAMP '-12001-05-01 12:34:56.111111111111 Asia/Kathmandu'");
+
+        // fraction longer than the maximum precision; the time zone sends every value to the pattern based path
+        assertThat(assertions.expression("CAST('2020-05-01 12:34:56.9999999999999999 Asia/Kathmandu' AS TIMESTAMP(0) WITH TIME ZONE)")).matches("TIMESTAMP '2020-05-01 12:34:57 Asia/Kathmandu'");
+        assertThat(assertions.expression("CAST('2020-05-01 12:34:56.500000000000000000 Asia/Kathmandu' AS TIMESTAMP(0) WITH TIME ZONE)")).matches("TIMESTAMP '2020-05-01 12:34:57 Asia/Kathmandu'");
+        assertThat(assertions.expression("CAST('2020-05-01 12:34:56.123456789012500000 Asia/Kathmandu' AS TIMESTAMP(12) WITH TIME ZONE)")).matches("TIMESTAMP '2020-05-01 12:34:56.123456789013 Asia/Kathmandu'");
+        // a fraction past 18 digits is cut before rounding
+        assertThat(assertions.expression("CAST('2020-05-01 12:34:56.5000000000000000000 Asia/Kathmandu' AS TIMESTAMP(0) WITH TIME ZONE)")).matches("TIMESTAMP '2020-05-01 12:34:57 Asia/Kathmandu'");
+        assertThat(assertions.expression("CAST('2020-05-01 12:34:56.9300000000000000000 Asia/Kathmandu' AS TIMESTAMP(3) WITH TIME ZONE)")).matches("TIMESTAMP '2020-05-01 12:34:56.930 Asia/Kathmandu'");
+        assertThat(assertions.expression("CAST('2020-05-01 12:34:56.000000000000500000000001 Asia/Kathmandu' AS TIMESTAMP(12) WITH TIME ZONE)")).matches("TIMESTAMP '2020-05-01 12:34:56.000000000001 Asia/Kathmandu'");
+        assertThat(assertions.expression("CAST('2020-05-01 12:34:56.1234567890125000000 Asia/Kathmandu' AS TIMESTAMP(12) WITH TIME ZONE)")).matches("TIMESTAMP '2020-05-01 12:34:56.123456789013 Asia/Kathmandu'");
     }
 
     @Test
