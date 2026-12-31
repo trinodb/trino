@@ -98,6 +98,11 @@ implementation is used:
     * `ORC`
     * `AVRO`
   - `PARQUET`
+* - `iceberg.format-version`
+  - Default Iceberg format version for new tables. Possible values are `1`, `2`,
+    and `3`. The `format_version` [table property](iceberg-table-properties)
+    overrides it for a specific table.
+  - `2`
 * - `iceberg.compression-codec`
   - The compression codec used when writing files. Possible values are:
 
@@ -298,6 +303,11 @@ implementation is used:
   - Number of threads used for retrieving metadata when loading tables, views,
     materialized views, and relation comments.
   - `8`
+* - `iceberg.metadata.virtual-threads-enabled`
+  - Run the blocking I/O for retrieving metadata on virtual threads. The number
+    of concurrent operations is still limited by
+    `iceberg.metadata.parallelism`.
+  - `true`
 * - `iceberg.file-delete-threads`
   - Number of threads to use for deleting files when running the `expire_snapshots`
     or `remove_orphan_files` procedure, or when executing `DROP TABLE` queries.
