@@ -528,7 +528,9 @@ public class TestParquetReader
     {
         PrefetchTestFile file = createPrefetchTestFile(5_000, 5_000);
         ColumnChunkMetadata key = file.columnChunk(0, 0);
-        ParquetReaderOptions options = file.prefetchOptions(DataSize.of(4, KILOBYTE));
+        // The first page must fit before the prefetch threshold at a quarter of the buffer.
+        int bufferSize = 8 * 1024;
+        ParquetReaderOptions options = file.prefetchOptions(DataSize.ofBytes(bufferSize));
         try (BlockingParquetDataSource dataSource = new BlockingParquetDataSource(file.data(), options);
                 ParquetReader reader = file.createReader(dataSource, options, newSimpleAggregatedMemoryContext(), 1, TupleDomain.all())) {
             // a few rows do not tell whether more than the first buffer is needed
@@ -538,8 +540,8 @@ public class TestParquetReader
             while (dataSource.getPrefetchCount() == 0) {
                 values.addAll(blockValues(reader.nextPage().getBlock(0)));
             }
-            DiskRange firstBuffer = new DiskRange(key.getStartingPos(), 4096);
-            DiskRange secondBuffer = new DiskRange(key.getStartingPos() + 4096, 4096);
+            DiskRange firstBuffer = new DiskRange(key.getStartingPos(), bufferSize);
+            DiskRange secondBuffer = new DiskRange(key.getStartingPos() + bufferSize, bufferSize);
             assertThat(dataSource.getDirectReads()).containsExactly(firstBuffer);
             assertThat(dataSource.awaitStartedPrefetches(1)).containsExactly(secondBuffer);
             assertThat(dataSource.getRunningPrefetches()).isEqualTo(1);
