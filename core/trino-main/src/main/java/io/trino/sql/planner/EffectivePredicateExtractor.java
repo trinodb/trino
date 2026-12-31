@@ -32,6 +32,7 @@ import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
+import io.trino.sql.planner.iterative.GroupReference;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AssignUniqueId;
 import io.trino.sql.planner.plan.DistinctLimitNode;
@@ -56,7 +57,6 @@ import io.trino.sql.planner.plan.WindowNode;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -64,7 +64,9 @@ import java.util.Map.Entry;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.stream.Stream;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
@@ -72,8 +74,11 @@ import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
 import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
+import static io.trino.sql.DynamicFilters.extractDynamicFilters;
+import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.expressionOrNullSymbols;
@@ -81,11 +86,8 @@ import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.ir.IrUtils.filterDeterministicConjuncts;
 import static java.util.Objects.requireNonNull;
 
-/**
- * Computes the effective predicate at the top of the specified PlanNode
- * <p>
- * Note: non-deterministic predicates cannot be pulled up (so they will be ignored)
- */
+/// Computes the effective predicate of a resolved plan node from its children's
+/// effective predicates. Non-deterministic predicates cannot be pulled up and are ignored.
 public class EffectivePredicateExtractor
 {
     private static final Predicate<Entry<Symbol, ? extends Expression>> SYMBOL_MATCHES_EXPRESSION =
@@ -93,27 +95,45 @@ public class EffectivePredicateExtractor
 
     private final PlannerContext plannerContext;
     private final boolean useTableProperties;
+    private final boolean substitutions;
 
     public EffectivePredicateExtractor(PlannerContext plannerContext, boolean useTableProperties)
     {
+        this(plannerContext, useTableProperties, false);
+    }
+
+    private EffectivePredicateExtractor(PlannerContext plannerContext, boolean useTableProperties, boolean substitutions)
+    {
         this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
         this.useTableProperties = useTableProperties;
+        this.substitutions = substitutions;
     }
 
-    public Expression extract(Session session, SymbolAllocator symbolAllocator, PlanNode node)
+    /// An extractor whose facts state the value of a projection or column mapping `x := f(y)` as
+    /// `x IS NOT DISTINCT FROM f(y)`, which holds on every row. The `x = f(y)` that the other
+    /// extractor states is null rather than true where `f(y)` is null, so it is not a fact about
+    /// those rows, and a filter it appears to imply could not be dropped. These facts carry the
+    /// substitution through [EqualityInference#withFacts], and state `=` only where a filter does.
+    public static EffectivePredicateExtractor withSubstitutions(PlannerContext plannerContext, boolean useTableProperties)
     {
-        return new Visitor(plannerContext, session, symbolAllocator, useTableProperties).extract(node);
+        return new EffectivePredicateExtractor(plannerContext, useTableProperties, true);
     }
 
-    /**
-     * Returns an extractor that remembers the predicate of every node it has visited, so a
-     * repeated request for a node, or for a node below one already visited, does not walk its
-     * subtree again. Nodes are matched by identity, so the plan nodes passed in must not change
-     * while the returned function is in use.
-     */
-    public Function<PlanNode, Expression> memoizing(Session session, SymbolAllocator symbolAllocator)
+    /// Binds the extractor to a provider's session, symbol allocator and children's facts. The
+    /// returned extraction computes facts for one resolved node at a time and serves every node.
+    public Extraction bind(Session session, SymbolAllocator symbolAllocator, EffectivePredicateProvider effectivePredicateProvider)
     {
-        return new Visitor(plannerContext, session, symbolAllocator, useTableProperties)::extract;
+        Visitor visitor = new Visitor(plannerContext, session, symbolAllocator, useTableProperties, substitutions, effectivePredicateProvider);
+        return node -> {
+            checkArgument(!(node instanceof GroupReference), "node is an unresolved group reference");
+            return node.accept(visitor, null);
+        };
+    }
+
+    public interface Extraction
+    {
+        /// Computes facts for one resolved node using the provider's facts for its children.
+        Expression extract(PlanNode node);
     }
 
     private static class Visitor
@@ -124,27 +144,20 @@ public class EffectivePredicateExtractor
         private final Session session;
         private final SymbolAllocator symbolAllocator;
         private final boolean useTableProperties;
+        private final boolean substitutions;
         private final DomainTranslator domainTranslator;
-        private final Map<PlanNode, Expression> predicates = new IdentityHashMap<>();
+        private final EffectivePredicateProvider effectivePredicateProvider;
 
-        public Visitor(PlannerContext plannerContext, Session session, SymbolAllocator symbolAllocator, boolean useTableProperties)
+        public Visitor(PlannerContext plannerContext, Session session, SymbolAllocator symbolAllocator, boolean useTableProperties, boolean substitutions, EffectivePredicateProvider effectivePredicateProvider)
         {
             this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
             this.metadata = plannerContext.getMetadata();
             this.session = requireNonNull(session, "session is null");
             this.symbolAllocator = requireNonNull(symbolAllocator, "symbolAllocator is null");
             this.useTableProperties = useTableProperties;
+            this.substitutions = substitutions;
             this.domainTranslator = new DomainTranslator(metadata);
-        }
-
-        public Expression extract(PlanNode node)
-        {
-            Expression predicate = predicates.get(node);
-            if (predicate == null) {
-                predicate = node.accept(this, null);
-                predicates.put(node, predicate);
-            }
-            return predicate;
+            this.effectivePredicateProvider = requireNonNull(effectivePredicateProvider, "effectivePredicateProvider is null");
         }
 
         @Override
@@ -160,6 +173,11 @@ public class EffectivePredicateExtractor
 
             if (expression instanceof Constant constant && constant.value() == null) {
                 return new IsNull(reference);
+            }
+
+            // A non-null constant makes the comparison true on every row. Otherwise, the expression can be null
+            if (substitutions && !(expression instanceof Constant)) {
+                return comparison(metadata, getCharVarcharCoercion(session), IDENTICAL, reference, expression);
             }
 
             // TODO: this is not correct with respect to NULLs ('reference IS NULL' would be correct, rather than 'reference = NULL')
@@ -179,7 +197,7 @@ public class EffectivePredicateExtractor
                 return TRUE;
             }
 
-            Expression underlyingPredicate = extract(node.getSource());
+            Expression underlyingPredicate = effectivePredicateProvider.getEffectivePredicate(node.getSource());
 
             return pullExpressionThroughSymbols(underlyingPredicate, node.getGroupingKeys());
         }
@@ -187,7 +205,10 @@ public class EffectivePredicateExtractor
         @Override
         public Expression visitFilter(FilterNode node, Void context)
         {
-            Expression underlyingPredicate = extract(node.getSource());
+            Expression underlyingPredicate = effectivePredicateProvider.getEffectivePredicate(node.getSource());
+            // Runtime filters are not static facts. Pulling them through an outer join can
+            // embed them in disjunctions that neither pushdown nor connector translation supports.
+            Expression predicate = combineConjuncts(extractDynamicFilters(node.getPredicate()).staticConjuncts());
 
             DomainTranslator.ExtractionResult underlying = DomainTranslator.getExtractionResult(plannerContext, session, filterDeterministicConjuncts(underlyingPredicate));
 
@@ -196,10 +217,10 @@ public class EffectivePredicateExtractor
                 // In that case, ignore it and combine it into the filter directly
                 // See EffectivePredicateExtractor.Visitor#entryToEquality
                 // TODO: this should be removed once EffectivePredicate extraction is fixed for null handling
-                return combineConjuncts(underlyingPredicate, node.getPredicate());
+                return combineConjuncts(underlyingPredicate, predicate);
             }
 
-            DomainTranslator.ExtractionResult current = DomainTranslator.getExtractionResult(plannerContext, session, filterDeterministicConjuncts(node.getPredicate()));
+            DomainTranslator.ExtractionResult current = DomainTranslator.getExtractionResult(plannerContext, session, filterDeterministicConjuncts(predicate));
             return combineConjuncts(
                     domainTranslator.toPredicate(getCharVarcharCoercion(session), underlying.tupleDomain().intersect(current.tupleDomain())),
                     underlying.remainingExpression(),
@@ -230,7 +251,7 @@ public class EffectivePredicateExtractor
             // If symbol `s` was present is the source plan and was included in underlying predicate, the predicate is no more valid.
             // Also, if symbol `s` is present in a project assignment's value, e.g. `s1 -> s + 1`, this assignment should't be used to derive equality.
 
-            Expression underlyingPredicate = extract(node.getSource());
+            Expression underlyingPredicate = effectivePredicateProvider.getEffectivePredicate(node.getSource());
 
             List<Entry<Symbol, Expression>> nonIdentityAssignments = node.getAssignments().entrySet().stream()
                     .filter(SYMBOL_MATCHES_EXPRESSION.negate())
@@ -261,25 +282,25 @@ public class EffectivePredicateExtractor
         @Override
         public Expression visitTopN(TopNNode node, Void context)
         {
-            return extract(node.getSource());
+            return effectivePredicateProvider.getEffectivePredicate(node.getSource());
         }
 
         @Override
         public Expression visitLimit(LimitNode node, Void context)
         {
-            return extract(node.getSource());
+            return effectivePredicateProvider.getEffectivePredicate(node.getSource());
         }
 
         @Override
         public Expression visitAssignUniqueId(AssignUniqueId node, Void context)
         {
-            return extract(node.getSource());
+            return effectivePredicateProvider.getEffectivePredicate(node.getSource());
         }
 
         @Override
         public Expression visitDistinctLimit(DistinctLimitNode node, Void context)
         {
-            return extract(node.getSource());
+            return effectivePredicateProvider.getEffectivePredicate(node.getSource());
         }
 
         @Override
@@ -289,10 +310,10 @@ public class EffectivePredicateExtractor
 
             TupleDomain<ColumnHandle> predicate = node.getEnforcedConstraint();
             if (useTableProperties) {
-                predicate = metadata.getTableProperties(session, node.getTable()).getPredicate();
+                // Connector table properties may omit constraints already enforced by the scan.
+                predicate = predicate.intersect(metadata.getTableProperties(session, node.getTable()).getPredicate());
             }
 
-            // TODO: replace with metadata.getTableProperties() when table layouts are fully removed
             return domainTranslator.toPredicate(getCharVarcharCoercion(session), predicate.simplify()
                     .filter((columnHandle, _) -> assignments.containsKey(columnHandle))
                     .transformKeys(assignments::get));
@@ -301,19 +322,19 @@ public class EffectivePredicateExtractor
         @Override
         public Expression visitSort(SortNode node, Void context)
         {
-            return extract(node.getSource());
+            return effectivePredicateProvider.getEffectivePredicate(node.getSource());
         }
 
         @Override
         public Expression visitWindow(WindowNode node, Void context)
         {
-            return extract(node.getSource());
+            return effectivePredicateProvider.getEffectivePredicate(node.getSource());
         }
 
         @Override
         public Expression visitPatternRecognition(PatternRecognitionNode node, Void context)
         {
-            Expression sourcePredicate = extract(node.getSource());
+            Expression sourcePredicate = effectivePredicateProvider.getEffectivePredicate(node.getSource());
             return pullExpressionThroughSymbols(sourcePredicate, node.getOutputSymbols());
         }
 
@@ -327,7 +348,7 @@ public class EffectivePredicateExtractor
         public Expression visitUnnest(UnnestNode node, Void context)
         {
             return switch (node.getJoinType()) {
-                case INNER, LEFT -> pullExpressionThroughSymbols(extract(node.getSource()), node.getOutputSymbols());
+                case INNER, LEFT -> pullExpressionThroughSymbols(effectivePredicateProvider.getEffectivePredicate(node.getSource()), node.getOutputSymbols());
                 case RIGHT, FULL -> TRUE;
             };
         }
@@ -335,8 +356,8 @@ public class EffectivePredicateExtractor
         @Override
         public Expression visitJoin(JoinNode node, Void context)
         {
-            Expression leftPredicate = extract(node.getLeft());
-            Expression rightPredicate = extract(node.getRight());
+            Expression leftPredicate = effectivePredicateProvider.getEffectivePredicate(node.getLeft());
+            Expression rightPredicate = effectivePredicateProvider.getEffectivePredicate(node.getRight());
 
             List<Expression> joinConjuncts = node.getCriteria().stream()
                     .map(clause -> clause.toExpression(metadata, getCharVarcharCoercion(session)))
@@ -370,6 +391,9 @@ public class EffectivePredicateExtractor
         @Override
         public Expression visitValues(ValuesNode node, Void context)
         {
+            if (node.getRowCount() == 0) {
+                return FALSE;
+            }
             if (node.getOutputSymbols().isEmpty()) {
                 return TRUE;
             }
@@ -512,14 +536,14 @@ public class EffectivePredicateExtractor
         public Expression visitSemiJoin(SemiJoinNode node, Void context)
         {
             // Filtering source does not change the effective predicate over the output symbols
-            return extract(node.getSource());
+            return effectivePredicateProvider.getEffectivePredicate(node.getSource());
         }
 
         @Override
         public Expression visitSpatialJoin(SpatialJoinNode node, Void context)
         {
-            Expression leftPredicate = extract(node.getLeft());
-            Expression rightPredicate = extract(node.getRight());
+            Expression leftPredicate = effectivePredicateProvider.getEffectivePredicate(node.getLeft());
+            Expression rightPredicate = effectivePredicateProvider.getEffectivePredicate(node.getRight());
 
             return switch (node.getType()) {
                 case INNER -> combineConjuncts(ImmutableList.<Expression>builder()
@@ -538,7 +562,7 @@ public class EffectivePredicateExtractor
             // Find the predicates that can be pulled up from each source
             List<Set<Expression>> sourceOutputConjuncts = new ArrayList<>();
             for (int i = 0; i < node.getSources().size(); i++) {
-                Expression underlyingPredicate = extract(node.getSources().get(i));
+                Expression underlyingPredicate = effectivePredicateProvider.getEffectivePredicate(node.getSources().get(i));
 
                 List<Expression> equalities = mapping.apply(i).stream()
                         .filter(SYMBOL_MATCHES_EXPRESSION.negate())
@@ -567,11 +591,16 @@ public class EffectivePredicateExtractor
 
         private Expression pullExpressionThroughSymbols(Expression expression, Collection<Symbol> symbols)
         {
-            EqualityInference equalityInference = new EqualityInference(plannerContext, getCharVarcharCoercion(session), expression);
+            EqualityInference equalityInference = substitutions
+                    ? EqualityInference.ofFacts(plannerContext, getCharVarcharCoercion(session), expression)
+                    : new EqualityInference(plannerContext, getCharVarcharCoercion(session), expression);
+            Stream<Expression> otherConjuncts = substitutions
+                    ? EqualityInference.nonSubstitutableConjuncts(plannerContext, getCharVarcharCoercion(session), expression)
+                    : EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), expression);
 
             ImmutableList.Builder<Expression> effectiveConjuncts = ImmutableList.builder();
             Set<Symbol> scope = ImmutableSet.copyOf(symbols);
-            EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), expression).forEach(conjunct -> {
+            otherConjuncts.forEach(conjunct -> {
                 if (DeterminismEvaluator.isDeterministic(conjunct)) {
                     Expression rewritten = equalityInference.rewrite(conjunct, scope);
                     if (rewritten != null) {

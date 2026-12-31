@@ -148,6 +148,7 @@ public final class SystemSessionProperties
     public static final String ALLOW_PUSHDOWN_INTO_CONNECTORS = "allow_pushdown_into_connectors";
     public static final String COMPLEX_EXPRESSION_PUSHDOWN = "complex_expression_pushdown";
     public static final String PREDICATE_PUSHDOWN_USE_TABLE_PROPERTIES = "predicate_pushdown_use_table_properties";
+    public static final String ITERATIVE_PREDICATE_PUSHDOWN_ENABLED = "iterative_predicate_pushdown_enabled";
     public static final String ENABLE_DYNAMIC_FILTERING = "enable_dynamic_filtering";
     public static final String ENABLE_BLOOM_DYNAMIC_FILTERING = "enable_bloom_dynamic_filtering";
     public static final String BLOOM_DYNAMIC_FILTERING_WAIT_TIMEOUT = "bloom_dynamic_filtering_wait_timeout";
@@ -717,6 +718,11 @@ public final class SystemSessionProperties
                         PREDICATE_PUSHDOWN_USE_TABLE_PROPERTIES,
                         "Use table properties in predicate pushdown",
                         optimizerConfig.isPredicatePushdownUseTableProperties(),
+                        false),
+                booleanProperty(
+                        ITERATIVE_PREDICATE_PUSHDOWN_ENABLED,
+                        "Use iterative rules for relational predicate pushdown",
+                        optimizerConfig.isIterativePredicatePushdownEnabled(),
                         false),
                 booleanProperty(
                         ENABLE_DYNAMIC_FILTERING,
@@ -1746,6 +1752,11 @@ public final class SystemSessionProperties
     public static boolean isComplexExpressionPushdown(Session session)
     {
         return session.getSystemProperty(COMPLEX_EXPRESSION_PUSHDOWN, Boolean.class);
+    }
+
+    public static boolean isIterativePredicatePushdownEnabled(Session session)
+    {
+        return session.getSystemProperty(ITERATIVE_PREDICATE_PUSHDOWN_ENABLED, Boolean.class);
     }
 
     public static boolean isPredicatePushdownUseTableProperties(Session session)

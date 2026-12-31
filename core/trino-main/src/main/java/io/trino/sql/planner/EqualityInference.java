@@ -23,6 +23,7 @@ import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.ComparisonOperator;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.ExpressionRewriter;
 import io.trino.sql.ir.ExpressionTreeRewriter;
@@ -39,6 +40,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -69,6 +71,8 @@ public class EqualityInference
 
     private final CharVarcharCoercion charVarcharCoercion;
     private final Metadata metadata;
+    // Whether classes linked only by IS NOT DISTINCT FROM generate equalities
+    private final boolean generateSubstitutions;
     // Comparator used to determine Expression preference when determining canonicals
     private final Comparator<Expression> canonicalComparator;
     // Every equality class, and the class each known expression belongs to
@@ -86,14 +90,18 @@ public class EqualityInference
      * {@code references} holds all {@link Reference} members sorted in canonical preference order,
      * {@code symbolFreeCanonical} holds the best zero-symbol member if any exists, and
      * {@code nonReferenceMembers} holds non-reference members with precomputed scope/cost metadata
-     * when {@code symbolFreeCanonical} is absent.
+     * when {@code symbolFreeCanonical} is absent. {@code constrained} tells whether an {@code =}
+     * links the class: its members are then equal and not null on every row. A class linked only by
+     * {@code IS NOT DISTINCT FROM} can be null on a row, so it supports substitution but states no
+     * equality.
      */
     private record EqualityClass(
             List<Expression> members,
             List<Expression> primary,
             Expression symbolFreeCanonical,
             List<ReferenceMember> references,
-            List<ExpressionMember> nonReferenceMembers) {}
+            List<ExpressionMember> nonReferenceMembers,
+            boolean constrained) {}
 
     private record ReferenceMember(Reference reference, Symbol symbol) {}
 
@@ -120,21 +128,53 @@ public class EqualityInference
 
     public EqualityInference(PlannerContext plannerContext, CharVarcharCoercion charVarcharCoercion, Collection<Expression> expressions)
     {
+        this(plannerContext, charVarcharCoercion, expressions, ImmutableList.of(), false);
+    }
+
+    /// An inference over predicates and the facts of the inputs they apply to. Besides their
+    /// {@code =} conjuncts, it substitutes the expressions of each {@code IS NOT DISTINCT FROM} fact
+    /// (see {@link #isSubstitution}) for each other. It generates equalities only for classes an
+    /// {@code =} links, as a class linked only by facts holds no condition the inputs do not already
+    /// enforce.
+    public static EqualityInference withFacts(PlannerContext plannerContext, CharVarcharCoercion charVarcharCoercion, Collection<Expression> predicates, Collection<Expression> facts)
+    {
+        return new EqualityInference(plannerContext, charVarcharCoercion, predicates, facts, false);
+    }
+
+    /// An inference over facts, as {@link #withFacts}, that also generates the equalities of classes
+    /// linked only by {@code IS NOT DISTINCT FROM}, using {@code IS NOT DISTINCT FROM}.
+    public static EqualityInference ofFacts(PlannerContext plannerContext, CharVarcharCoercion charVarcharCoercion, Expression facts)
+    {
+        return new EqualityInference(plannerContext, charVarcharCoercion, ImmutableList.of(), ImmutableList.of(facts), true);
+    }
+
+    private EqualityInference(PlannerContext plannerContext, CharVarcharCoercion charVarcharCoercion, Collection<Expression> predicates, Collection<Expression> facts, boolean generateSubstitutions)
+    {
         requireNonNull(plannerContext, "plannerContext is null");
 
         this.charVarcharCoercion = requireNonNull(charVarcharCoercion, "charVarcharCoercion is null");
         this.metadata = plannerContext.getMetadata();
+        this.generateSubstitutions = generateSubstitutions;
 
         DisjointSet<Expression> equalities = new DisjointSet<>();
-        expressions.stream()
-                .flatMap(expression -> extractConjuncts(expression).stream())
-                .filter(expression -> isInferenceCandidate(plannerContext, charVarcharCoercion, expression))
+        // An expression of each = conjunct; its class is constrained
+        List<Expression> constrainedExpressions = new ArrayList<>();
+        Stream.concat(
+                        predicates.stream()
+                                .flatMap(expression -> extractConjuncts(expression).stream())
+                                .filter(expression -> isInferenceCandidate(plannerContext, charVarcharCoercion, expression)),
+                        facts.stream()
+                                .flatMap(expression -> extractConjuncts(expression).stream())
+                                .filter(expression -> isInferenceCandidate(plannerContext, charVarcharCoercion, expression) || isSubstitution(expression)))
                 .forEach(expression -> {
                     Comparison comparison = requireNonNull(matchComparison(expression), "expression is not a comparison");
                     Expression expression1 = comparison.left();
                     Expression expression2 = comparison.right();
 
                     equalities.findAndUnion(expression1, expression2);
+                    if (comparison.operator() == ComparisonOperator.EQUAL) {
+                        constrainedExpressions.add(expression1);
+                    }
                 });
 
         Collection<Set<Expression>> equivalentClasses = equalities.getEquivalentClasses();
@@ -188,6 +228,11 @@ public class EqualityInference
                     rightInfo.subExpressions().size());
         };
 
+        Set<Expression> constrainedRoots = new HashSet<>();
+        for (Expression expression : constrainedExpressions) {
+            constrainedRoots.add(equalities.find(expression));
+        }
+
         ImmutableList.Builder<EqualityClass> equalityClasses = ImmutableList.builder();
         ImmutableMap.Builder<Expression, EqualityClass> classByExpression = ImmutableMap.builder();
         for (Set<Expression> equalityGroup : equalities.getEquivalentClasses()) {
@@ -228,7 +273,8 @@ public class EqualityInference
                     primary.build(),
                     symbolFreeCanonical == null ? null : symbolFreeCanonical.expression(),
                     ImmutableList.copyOf(references),
-                    symbolFreeCanonical == null ? nonReferenceMembers.build() : ImmutableList.of());
+                    symbolFreeCanonical == null ? nonReferenceMembers.build() : ImmutableList.of(),
+                    constrainedRoots.contains(equalities.find(members.getFirst())));
             equalityClasses.add(equalityClass);
             for (Expression member : members) {
                 classByExpression.put(member, equalityClass);
@@ -300,6 +346,9 @@ public class EqualityInference
         ImmutableSet.Builder<Expression> scopeStraddlingEqualities = ImmutableSet.builder();
 
         for (EqualityClass equalityClass : equalityClasses) {
+            if (!generatesEqualities(equalityClass)) {
+                continue;
+            }
             Set<Expression> scopeExpressions = new LinkedHashSet<>();
             Set<Expression> scopeComplementExpressions = new LinkedHashSet<>();
             Set<Expression> scopeStraddlingExpressions = new LinkedHashSet<>();
@@ -323,14 +372,14 @@ public class EqualityInference
             if (scopeExpressions.size() >= 2) {
                 scopeExpressions.stream()
                         .filter(expression -> !expression.equals(matchingCanonical))
-                        .map(expression -> comparison(metadata, charVarcharCoercion, ComparisonOperator.EQUAL, matchingCanonical, expression))
+                        .map(expression -> equality(equalityClass, matchingCanonical, expression))
                         .forEach(scopeEqualities::add);
             }
             Expression complementCanonical = getCanonical(scopeComplementExpressions);
             if (scopeComplementExpressions.size() >= 2) {
                 scopeComplementExpressions.stream()
                         .filter(expression -> !expression.equals(complementCanonical))
-                        .map(expression -> comparison(metadata, charVarcharCoercion, ComparisonOperator.EQUAL, complementCanonical, expression))
+                        .map(expression -> equality(equalityClass, complementCanonical, expression))
                         .forEach(scopeComplementEqualities::add);
             }
 
@@ -340,7 +389,7 @@ public class EqualityInference
             Expression matchingConnecting = getConnecting(scopeExpressions, complementScope, complementCache);
             Expression complementConnecting = getConnecting(scopeComplementExpressions, symbolScope, scopeCache);
             if (matchingConnecting != null && complementConnecting != null && !matchingConnecting.equals(complementConnecting)) {
-                scopeStraddlingEqualities.add(comparison(metadata, charVarcharCoercion, ComparisonOperator.EQUAL, matchingConnecting, complementConnecting));
+                scopeStraddlingEqualities.add(equality(equalityClass, matchingConnecting, complementConnecting));
             }
 
             // Compile the scope straddling equality expressions.
@@ -359,7 +408,7 @@ public class EqualityInference
             if (connectingCanonical != null) {
                 straddlingExpressions.stream()
                         .filter(expression -> !expression.equals(connectingCanonical))
-                        .map(expression -> comparison(metadata, charVarcharCoercion, ComparisonOperator.EQUAL, connectingCanonical, expression))
+                        .map(expression -> equality(equalityClass, connectingCanonical, expression))
                         .forEach(scopeStraddlingEqualities::add);
             }
         }
@@ -376,6 +425,9 @@ public class EqualityInference
         Map<EqualityClass, ScopedCanonical> scopeCache = scopedCanonicalCache(scope, true);
         ImmutableSet.Builder<Expression> equalities = ImmutableSet.builder();
         for (EqualityClass equalityClass : equalityClasses) {
+            if (!generatesEqualities(equalityClass)) {
+                continue;
+            }
             Set<Expression> scopeExpressions = new LinkedHashSet<>();
             for (Expression candidate : equalityClass.primary()) {
                 Expression rewritten = rewrite(candidate, symbolScope, false, scopeCache);
@@ -389,11 +441,24 @@ public class EqualityInference
             Expression canonical = getCanonical(scopeExpressions);
             for (Expression expression : scopeExpressions) {
                 if (!expression.equals(canonical)) {
-                    equalities.add(comparison(metadata, charVarcharCoercion, ComparisonOperator.EQUAL, canonical, expression));
+                    equalities.add(equality(equalityClass, canonical, expression));
                 }
             }
         }
         return equalities.build().asList();
+    }
+
+    /// An equality of two members of the class: {@code =} when the class is constrained, and
+    /// {@code IS NOT DISTINCT FROM} otherwise, as the members can be null on a row.
+    private Expression equality(EqualityClass equalityClass, Expression left, Expression right)
+    {
+        ComparisonOperator operator = equalityClass.constrained() ? ComparisonOperator.EQUAL : ComparisonOperator.IDENTICAL;
+        return comparison(metadata, charVarcharCoercion, operator, left, right);
+    }
+
+    private boolean generatesEqualities(EqualityClass equalityClass)
+    {
+        return equalityClass.constrained() || generateSubstitutions;
     }
 
     /**
@@ -409,6 +474,19 @@ public class EqualityInference
                 && !comparison.left().equals(comparison.right());
     }
 
+    /// Whether the expression is an {@code IS NOT DISTINCT FROM} of two different non-constant
+    /// expressions. Such a conjunct makes them interchangeable on every row it holds for, including
+    /// rows where they are null, so one can be substituted for the other. It does not make them
+    /// equal: {@code =} of the two is null on those rows.
+    public static boolean isSubstitution(Expression expression)
+    {
+        return matchComparison(expression) instanceof Comparison.Identical(Expression left, Expression right)
+                && isDeterministic(expression)
+                && !left.equals(right)
+                && !(left instanceof Constant)
+                && !(right instanceof Constant);
+    }
+
     /**
      * Provides a convenience Stream of Expression conjuncts which have not been added to the inference
      */
@@ -416,6 +494,13 @@ public class EqualityInference
     {
         return extractConjuncts(expression).stream()
                 .filter(e -> !isInferenceCandidate(plannerContext, charVarcharCoercion, e));
+    }
+
+    /// The facts that an inference {@linkplain #withFacts with facts} does not use.
+    public static Stream<Expression> nonSubstitutableConjuncts(PlannerContext plannerContext, CharVarcharCoercion charVarcharCoercion, Expression expression)
+    {
+        return extractConjuncts(expression).stream()
+                .filter(e -> !isInferenceCandidate(plannerContext, charVarcharCoercion, e) && !isSubstitution(e));
     }
 
     private Expression rewrite(Expression expression, Predicate<Symbol> symbolScope, boolean allowFullReplacement, Map<EqualityClass, ScopedCanonical> cache)
