@@ -152,10 +152,9 @@ class AzureLocation
 
     public Location baseLocation()
     {
-        return Location.of("%s://%s%s.dfs.%s/".formatted(
+        return Location.of("%s://%s%s/".formatted(
                 scheme,
                 container().map(container -> container + "@").orElse(""),
-                account(),
-                endpoint));
+                location.host().orElseThrow()));
     }
 }
