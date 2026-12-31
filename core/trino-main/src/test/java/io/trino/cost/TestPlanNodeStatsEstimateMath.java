@@ -13,13 +13,19 @@
  */
 package io.trino.cost;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.sql.planner.Symbol;
 import org.assertj.core.api.AbstractDoubleAssert;
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
+
+import static io.trino.cost.FilterStatsCalculator.UNKNOWN_FILTER_COEFFICIENT;
 import static io.trino.cost.PlanNodeStatsEstimateMath.addStatsAndMaxDistinctValues;
 import static io.trino.cost.PlanNodeStatsEstimateMath.addStatsAndSumDistinctValues;
 import static io.trino.cost.PlanNodeStatsEstimateMath.capStats;
+import static io.trino.cost.PlanNodeStatsEstimateMath.estimateCorrelatedConjunctionRowCount;
+import static io.trino.cost.PlanNodeStatsEstimateMath.intersectCorrelatedStats;
 import static io.trino.cost.PlanNodeStatsEstimateMath.subtractSubsetStats;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static java.lang.Double.NEGATIVE_INFINITY;
@@ -335,6 +341,56 @@ public class TestPlanNodeStatsEstimateMath
         assertThatCapNullsFraction(unknownNullsFraction, second).isNaN();
         assertThatCapNullsFraction(first, second).isEqualTo(0.5);
         assertThatCapNullsFraction(first, third).isEqualTo(1);
+    }
+
+    @Test
+    public void testIntersectCorrelatedStats()
+    {
+        Symbol secondSymbol = new Symbol(UNKNOWN, "second");
+        PlanNodeStatsEstimate first = PlanNodeStatsEstimate.builder()
+                .setOutputRowCount(100)
+                .addSymbolStatistics(SYMBOL, new SymbolStatsEstimate(0, 100, 0.2, 10, 50))
+                .build();
+        PlanNodeStatsEstimate second = PlanNodeStatsEstimate.builder()
+                .setOutputRowCount(80)
+                .addSymbolStatistics(SYMBOL, new SymbolStatsEstimate(20, 80, 0.1, 20, 30))
+                .addSymbolStatistics(secondSymbol, new SymbolStatsEstimate(1, 10, 0.0, 4, 10))
+                .build();
+        PlanNodeStatsEstimate third = PlanNodeStatsEstimate.builder()
+                .setOutputRowCount(60)
+                .addSymbolStatistics(SYMBOL, new SymbolStatsEstimate(30, 90, NaN, NaN, 20))
+                .build();
+
+        assertThat(intersectCorrelatedStats(ImmutableList.of(first))).isEqualTo(first.getSymbolStatistics());
+        assertThat(intersectCorrelatedStats(ImmutableList.of(PlanNodeStatsEstimate.unknown(), PlanNodeStatsEstimate.unknown()))).isEmpty();
+
+        Map<Symbol, SymbolStatsEstimate> intersected = intersectCorrelatedStats(ImmutableList.of(first, second, third));
+        assertThat(intersected.keySet()).containsExactly(SYMBOL, secondSymbol);
+        assertThat(intersected.get(SYMBOL).getLowValue()).isEqualTo(30.0);
+        assertThat(intersected.get(SYMBOL).getHighValue()).isEqualTo(80.0);
+        assertThat(intersected.get(SYMBOL).getNullsFraction()).isEqualTo(0.1);
+        assertThat(intersected.get(SYMBOL).getAverageRowSize()).isEqualTo(15.0);
+        assertThat(intersected.get(secondSymbol).getLowValue()).isEqualTo(1.0);
+        assertThat(intersected.get(secondSymbol).getHighValue()).isEqualTo(10.0);
+        assertThat(intersected.get(secondSymbol).getNullsFraction()).isEqualTo(0.0);
+        assertThat(intersected.get(secondSymbol).getAverageRowSize()).isEqualTo(4.0);
+    }
+
+    @Test
+    public void testEstimateCorrelatedConjunctionRowCount()
+    {
+        PlanNodeStatsEstimate input = statistics(1000, 0.0, 8, NON_EMPTY_RANGE);
+        PlanNodeStatsEstimate est1 = statistics(500, 0.0, 8, NON_EMPTY_RANGE);
+        PlanNodeStatsEstimate est2 = statistics(200, 0.0, 8, NON_EMPTY_RANGE);
+
+        assertThat(estimateCorrelatedConjunctionRowCount(PlanNodeStatsEstimate.unknown(), ImmutableList.of(est1), 0.75)).isNaN();
+        assertThat(estimateCorrelatedConjunctionRowCount(statistics(0, 0.0, 8, NON_EMPTY_RANGE), ImmutableList.of(est1), 0.75)).isEqualTo(0.0);
+        assertThat(estimateCorrelatedConjunctionRowCount(input, ImmutableList.of(PlanNodeStatsEstimate.unknown()), 0.75)).isNaN();
+        assertThat(estimateCorrelatedConjunctionRowCount(input, ImmutableList.of(est1), 0.75)).isEqualTo(500.0);
+        assertThat(estimateCorrelatedConjunctionRowCount(input, ImmutableList.of(est1, est2), 0.5))
+                .isEqualTo(1000.0 * (0.2 * StrictMath.pow(0.5, 0.5)));
+        assertThat(estimateCorrelatedConjunctionRowCount(input, ImmutableList.of(est1, est2, PlanNodeStatsEstimate.unknown()), 0.5))
+                .isEqualTo(1000.0 * (0.2 * StrictMath.pow(0.5, 0.5)) * UNKNOWN_FILTER_COEFFICIENT);
     }
 
     private static AbstractDoubleAssert<?> assertThatCapNullsFraction(PlanNodeStatsEstimate stats, PlanNodeStatsEstimate cap)
