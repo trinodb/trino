@@ -162,12 +162,12 @@ public final class EngineParity
         assertTerminalStates(testCase, v2);
         assertSentRows(testCase, v2);
         assertEvidence(testCase, v2, testCase.expectation());
-        assertThat(boundOnV2(v2.route()))
-                .describedAs("%s: operators a V2 driver bound", testCase)
-                .containsAll(testCase.runsOnV2());
 
         assertThat(stock.errorCode()).describedAs("%s: expected error", testCase).isEqualTo(testCase.expectedError());
         assertSameOutcome(testCase, stock, v2);
+        assertThat(boundOnV2(v2.route()))
+                .describedAs("%s: operators a V2 driver bound\n%s", testCase, describe(v2.route()))
+                .containsAll(requiredOnV2(testCase, v2));
         testCase.drawnFrom().ifPresent(query -> assertDrawnFrom(testCase, queryRunner.execute(session, query), stock, v2));
         return new Comparison(stock, v2);
     }
@@ -183,6 +183,43 @@ public final class EngineParity
                 .flatMap(pipeline -> pipeline.nativeOperators().orElse(ImmutableList.of()).stream())
                 .map(label -> label.substring(label.indexOf(':') + 1))
                 .collect(toImmutableSet());
+    }
+
+    /**
+     * The operators of {@link QualificationCase#runsOnV2()} a V2 driver must have bound. A failed
+     * query can abort before any task of the stage that runs an operator binds, so there the
+     * operator is required only when a task of its stage bound operators on V2. Its stage is that of
+     * the tasks whose statistics list it; a task that ended before any of its drivers started lists
+     * no operators. A failed query with any task on stock or with a fallback still requires them all.
+     */
+    private static Set<String> requiredOnV2(QualificationCase testCase, Outcome v2)
+    {
+        if (v2.errorCode().isEmpty() || v2.route().tasks().stream().anyMatch(EngineParity::offV2)) {
+            return testCase.runsOnV2();
+        }
+        return testCase.runsOnV2().stream()
+                .filter(operatorType -> boundInStage(v2.route(), operatorType))
+                .collect(toImmutableSet());
+    }
+
+    // Whether the task reports another engine than V2 or a fallback
+    private static boolean offV2(TaskRoute task)
+    {
+        return task.fallback().isPresent() || task.engine().filter(engine -> !engine.equals("v2")).isPresent();
+    }
+
+    // Whether a task of a stage whose statistics list the operator bound operators on V2
+    private static boolean boundInStage(ExecutionRoute route, String operatorType)
+    {
+        Set<Integer> stages = route.tasks().stream()
+                .filter(task -> task.pipelines().stream()
+                        .flatMap(pipeline -> pipeline.operators().stream())
+                        .anyMatch(operator -> operator.operatorType().equals(operatorType)))
+                .map(TaskRoute::stage)
+                .collect(toImmutableSet());
+        return route.tasks().stream()
+                .filter(task -> stages.contains(task.stage()))
+                .anyMatch(task -> task.pipelines().stream().anyMatch(pipeline -> pipeline.nativeOperators().isPresent()));
     }
 
     private static void assertDrawnFrom(QualificationCase testCase, MaterializedResult legal, Outcome stock, Outcome v2)
@@ -538,7 +575,7 @@ public final class EngineParity
         }
         ExecutionRoute route = outcome.route();
         assertThat(route.tasks().stream()
-                .filter(task -> task.fallback().isPresent() || task.engine().filter(engine -> !engine.equals("v2")).isPresent())
+                .filter(EngineParity::offV2)
                 .map(task -> "%s: engine %s, fallback %s".formatted(task.taskId(), task.engine().orElse("-"), task.fallback().orElse("-")))
                 .toList())
                 .describedAs("%s: tasks that report another engine or a fallback\n%s", where, describe(route))
