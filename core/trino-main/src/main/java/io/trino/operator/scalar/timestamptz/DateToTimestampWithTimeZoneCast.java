@@ -22,6 +22,7 @@ import io.trino.spi.function.ScalarOperator;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.StandardTypes;
+import io.trino.spi.type.TimeZoneKey;
 import org.joda.time.DateTimeZone;
 
 import java.util.concurrent.TimeUnit;
@@ -42,8 +43,13 @@ public final class DateToTimestampWithTimeZoneCast
     @SqlType("timestamp(p) with time zone")
     public static long castToShort(ConnectorSession session, @SqlType(StandardTypes.DATE) long date)
     {
+        return castToShort(session.getTimeZoneKey(), date);
+    }
+
+    public static long castToShort(TimeZoneKey timeZoneKey, long date)
+    {
         try {
-            return packDateTimeWithZone(toEpochMillis(session, date), session.getTimeZoneKey());
+            return packDateTimeWithZone(toEpochMillis(timeZoneKey, date), timeZoneKey);
         }
         catch (IllegalArgumentException e) {
             throw new TrinoException(INVALID_CAST_ARGUMENT, "Date cannot be represented as timestamp with time zone: " + date, e);
@@ -54,21 +60,26 @@ public final class DateToTimestampWithTimeZoneCast
     @SqlType("timestamp(p) with time zone")
     public static LongTimestampWithTimeZone castToLong(ConnectorSession session, @SqlType(StandardTypes.DATE) long date)
     {
+        return castToLong(session.getTimeZoneKey(), date);
+    }
+
+    public static LongTimestampWithTimeZone castToLong(TimeZoneKey timeZoneKey, long date)
+    {
         try {
-            return LongTimestampWithTimeZone.fromEpochMillisAndFraction(toEpochMillis(session, date), 0, session.getTimeZoneKey());
+            return LongTimestampWithTimeZone.fromEpochMillisAndFraction(toEpochMillis(timeZoneKey, date), 0, timeZoneKey);
         }
         catch (IllegalArgumentException e) {
             throw new TrinoException(INVALID_CAST_ARGUMENT, "Date cannot be represented as timestamp with time zone: " + date, e);
         }
     }
 
-    private static long toEpochMillis(ConnectorSession session, @SqlType(StandardTypes.DATE) long date)
+    private static long toEpochMillis(TimeZoneKey timeZoneKey, long date)
     {
         long epochMillis = TimeUnit.DAYS.toMillis(date);
 
         // date is encoded as milliseconds at midnight in UTC
-        // convert to midnight in the session timezone
-        DateTimeZone zone = getDateTimeZone(session.getTimeZoneKey());
+        // convert to midnight in the given timezone
+        DateTimeZone zone = getDateTimeZone(timeZoneKey);
         return localMillisToUtc(zone, epochMillis);
     }
 }
