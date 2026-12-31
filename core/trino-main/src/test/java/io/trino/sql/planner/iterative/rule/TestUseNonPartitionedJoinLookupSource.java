@@ -20,12 +20,18 @@ import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.ExchangeNode;
+import io.trino.sql.planner.plan.IndexJoinNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.plan.SpatialJoinNode;
 import io.trino.sql.planner.plan.UnnestNode;
+import io.trino.sql.planner.rowpattern.ir.IrLabel;
 import org.junit.jupiter.api.Test;
 
+import java.util.function.BiFunction;
+
 import static io.trino.SystemSessionProperties.JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT;
+import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregation;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.exchange;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
@@ -34,6 +40,8 @@ import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.GATHER;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
 import static io.trino.sql.planner.plan.JoinType.INNER;
+import static io.trino.sql.planner.plan.RowsPerMatch.ALL_SHOW_EMPTY;
+import static io.trino.sql.planner.plan.SkipToPosition.NEXT;
 import static java.lang.Double.NaN;
 
 public class TestUseNonPartitionedJoinLookupSource
@@ -243,6 +251,49 @@ public class TestUseNonPartitionedJoinLookupSource
     }
 
     @Test
+    public void testAggregationOverLocalRepartitioningExchangeNotChangedIfBuildSideContainsSpatialJoin()
+    {
+        assertAggregationOverLocalRepartitioningExchangeNotChanged((p, b) -> p.spatialJoin(
+                SpatialJoinNode.Type.INNER,
+                p.values(b),
+                p.values(p.symbol("c")),
+                ImmutableList.of(b),
+                TRUE));
+    }
+
+    @Test
+    public void testAggregationOverLocalRepartitioningExchangeNotChangedIfBuildSideContainsIndexJoin()
+    {
+        assertAggregationOverLocalRepartitioningExchangeNotChanged((p, b) -> new IndexJoinNode(
+                new PlanNodeId("index_join"),
+                IndexJoinNode.Type.INNER,
+                p.values(b),
+                p.values(p.symbol("c")),
+                ImmutableList.of()));
+    }
+
+    @Test
+    public void testAggregationOverLocalRepartitioningExchangeNotChangedIfBuildSideContainsGroupId()
+    {
+        assertAggregationOverLocalRepartitioningExchangeNotChanged((p, b) -> p.groupId(
+                ImmutableList.of(ImmutableList.of(b), ImmutableList.of()),
+                ImmutableList.of(),
+                p.symbol("group_id"),
+                p.values(b)));
+    }
+
+    @Test
+    public void testAggregationOverLocalRepartitioningExchangeNotChangedIfBuildSideContainsPatternRecognition()
+    {
+        assertAggregationOverLocalRepartitioningExchangeNotChanged((p, b) -> p.patternRecognition(builder -> builder
+                .rowsPerMatch(ALL_SHOW_EMPTY)
+                .skipTo(NEXT)
+                .pattern(new IrLabel("X"))
+                .addVariableDefinition(new IrLabel("X"), TRUE)
+                .source(p.values(b))));
+    }
+
+    @Test
     public void testRepartitioningExchangeNotChangedIfBuildSideRowCountUnknown()
     {
         tester()
@@ -257,6 +308,23 @@ public class TestUseNonPartitionedJoinLookupSource
                             INNER,
                             p.values(a),
                             repartitioningExchange(p, b, p.values(new PlanNodeId("source"), b)));
+                })
+                .doesNotFire();
+    }
+
+    private void assertAggregationOverLocalRepartitioningExchangeNotChanged(BiFunction<PlanBuilder, Symbol, PlanNode> source)
+    {
+        tester()
+                .assertThat(new UseNonPartitionedJoinLookupSource())
+                .on(p -> {
+                    Symbol a = p.symbol("a");
+                    Symbol b = p.symbol("b");
+                    return p.join(
+                            INNER,
+                            p.values(a),
+                            p.aggregation(aggregation -> aggregation
+                                    .singleGroupingSet(b)
+                                    .source(repartitioningExchange(p, b, source.apply(p, b)))));
                 })
                 .doesNotFire();
     }
