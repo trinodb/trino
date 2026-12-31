@@ -23,8 +23,7 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Expression;
-import io.trino.sql.planner.DomainTranslator;
-import io.trino.sql.planner.DomainTranslator.ExtractionResult;
+import io.trino.sql.planner.FilterConjuncts;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.plan.FilterNode;
@@ -35,11 +34,9 @@ import io.trino.sql.planner.plan.ValuesNode;
 import java.util.Optional;
 import java.util.OptionalInt;
 
-import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.matching.Capture.newCapture;
 import static io.trino.spi.predicate.Range.range;
 import static io.trino.sql.ir.Booleans.TRUE;
-import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.planner.plan.Patterns.filter;
 import static io.trino.sql.planner.plan.Patterns.project;
 import static io.trino.sql.planner.plan.Patterns.rowNumber;
@@ -82,12 +79,10 @@ public class PushPredicateThroughProjectIntoRowNumber
                             .capturedAs(ROW_NUMBER)))));
 
     private final PlannerContext plannerContext;
-    private final DomainTranslator domainTranslator;
 
     public PushPredicateThroughProjectIntoRowNumber(PlannerContext plannerContext)
     {
         this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
-        this.domainTranslator = new DomainTranslator(plannerContext.getMetadata());
     }
 
     @Override
@@ -107,11 +102,8 @@ public class PushPredicateThroughProjectIntoRowNumber
             return Result.empty();
         }
 
-        ExtractionResult extractionResult = DomainTranslator.getExtractionResult(
-                plannerContext,
-                context.getSession(),
-                filter.getPredicate());
-        TupleDomain<Symbol> tupleDomain = extractionResult.tupleDomain();
+        FilterConjuncts predicates = new FilterConjuncts(plannerContext, context.getSession(), filter.getPredicate());
+        TupleDomain<Symbol> tupleDomain = predicates.tupleDomain();
         OptionalInt upperBound = extractUpperBound(tupleDomain, rowNumberSymbol);
         if (upperBound.isEmpty()) {
             return Result.empty();
@@ -138,12 +130,12 @@ public class PushPredicateThroughProjectIntoRowNumber
             return Result.empty();
         }
         // Remove the row number domain because it is absorbed into the node
-        TupleDomain<Symbol> newTupleDomain = tupleDomain.filter((symbol, _) -> !symbol.equals(rowNumberSymbol));
-        Expression newPredicate = combineConjuncts(
-                extractionResult.remainingExpression(),
-                domainTranslator.toPredicate(getCharVarcharCoercion(context.getSession()), newTupleDomain));
+        Expression newPredicate = predicates.remainingPredicate(rowNumberSymbol);
         if (newPredicate.equals(TRUE)) {
             return Result.ofPlanNode(project);
+        }
+        if (!updatedMaxRowCountPerPartition && newPredicate.equals(filter.getPredicate())) {
+            return Result.empty();
         }
         return Result.ofPlanNode(new FilterNode(filter.getId(), project, newPredicate));
     }

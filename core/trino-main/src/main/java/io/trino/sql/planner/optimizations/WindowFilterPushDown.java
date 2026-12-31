@@ -23,8 +23,7 @@ import io.trino.spi.predicate.ValueSet;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Booleans;
 import io.trino.sql.ir.Expression;
-import io.trino.sql.planner.DomainTranslator;
-import io.trino.sql.planner.DomainTranslator.ExtractionResult;
+import io.trino.sql.planner.FilterConjuncts;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.FilterNode;
@@ -46,7 +45,6 @@ import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.isOptimizeTopNRanking;
 import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.type.BigintType.BIGINT;
-import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.planner.plan.ChildReplacer.replaceChildren;
 import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.RANK;
 import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.ROW_NUMBER;
@@ -78,7 +76,6 @@ public class WindowFilterPushDown
         private final Session session;
         private final FunctionId rowNumberFunctionId;
         private final FunctionId rankFunctionId;
-        private final DomainTranslator domainTranslator;
 
         private Rewriter(
                 PlanNodeIdAllocator idAllocator,
@@ -90,7 +87,6 @@ public class WindowFilterPushDown
             this.session = requireNonNull(session, "session is null");
             rowNumberFunctionId = plannerContext.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "row_number", ImmutableList.of()).functionId();
             rankFunctionId = plannerContext.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "rank", ImmutableList.of()).functionId();
-            this.domainTranslator = new DomainTranslator(plannerContext.getMetadata());
         }
 
         @Override
@@ -154,7 +150,11 @@ public class WindowFilterPushDown
         {
             PlanNode source = context.rewrite(node.getSource());
 
-            TupleDomain<Symbol> tupleDomain = DomainTranslator.getExtractionResult(plannerContext, session, node.getPredicate()).tupleDomain();
+            if (!(source instanceof RowNumberNode || source instanceof WindowNode)) {
+                return replaceChildren(node, ImmutableList.of(source));
+            }
+            FilterConjuncts predicates = new FilterConjuncts(plannerContext, session, node.getPredicate());
+            TupleDomain<Symbol> tupleDomain = predicates.tupleDomain();
 
             if (source instanceof RowNumberNode) {
                 Symbol rowNumberSymbol = ((RowNumberNode) source).getRowNumberSymbol();
@@ -165,7 +165,7 @@ public class WindowFilterPushDown
                         return new ValuesNode(node.getId(), node.getOutputSymbols());
                     }
                     source = mergeLimit((RowNumberNode) source, upperBound.orElseThrow());
-                    return rewriteFilterSource(node, source, rowNumberSymbol, ((RowNumberNode) source).getMaxRowCountPerPartition().get());
+                    return rewriteFilterSource(node, source, predicates, rowNumberSymbol, ((RowNumberNode) source).getMaxRowCountPerPartition().get());
                 }
             }
             else if (source instanceof WindowNode windowNode && isOptimizeTopNRanking(session)) {
@@ -179,27 +179,20 @@ public class WindowFilterPushDown
                             return new ValuesNode(node.getId(), node.getOutputSymbols());
                         }
                         source = convertToTopNRanking(windowNode, rankingType.get(), upperBound.orElseThrow());
-                        return rewriteFilterSource(node, source, rankingSymbol, upperBound.orElseThrow());
+                        return rewriteFilterSource(node, source, predicates, rankingSymbol, upperBound.orElseThrow());
                     }
                 }
             }
             return replaceChildren(node, ImmutableList.of(source));
         }
 
-        private PlanNode rewriteFilterSource(FilterNode filterNode, PlanNode source, Symbol rankingSymbol, int upperBound)
+        private static PlanNode rewriteFilterSource(FilterNode filterNode, PlanNode source, FilterConjuncts predicates, Symbol rankingSymbol, int upperBound)
         {
-            ExtractionResult extractionResult = DomainTranslator.getExtractionResult(plannerContext, session, filterNode.getPredicate());
-            TupleDomain<Symbol> tupleDomain = extractionResult.tupleDomain();
-
-            if (!allRankingValuesInDomain(tupleDomain, rankingSymbol, upperBound)) {
+            if (!allRankingValuesInDomain(predicates.tupleDomain(), rankingSymbol, upperBound)) {
                 return new FilterNode(filterNode.getId(), source, filterNode.getPredicate());
             }
 
-            // Remove the ranking domain because it is absorbed into the node
-            TupleDomain<Symbol> newTupleDomain = tupleDomain.filter((symbol, _) -> !symbol.equals(rankingSymbol));
-            Expression newPredicate = combineConjuncts(
-                    extractionResult.remainingExpression(),
-                    domainTranslator.toPredicate(getCharVarcharCoercion(session), newTupleDomain));
+            Expression newPredicate = predicates.remainingPredicate(rankingSymbol);
 
             if (newPredicate.equals(Booleans.TRUE)) {
                 return source;
