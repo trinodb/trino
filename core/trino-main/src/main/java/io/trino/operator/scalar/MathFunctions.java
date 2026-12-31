@@ -987,7 +987,7 @@ public final class MathFunctions
                     yield num;
                 }
                 if (value.precision() - value.scale() < -decimals) {
-                    yield TrinoNumber.from(BigDecimal.ZERO);
+                    yield TrinoNumber.ZERO;
                 }
                 yield toTrinoNumber(value.setScale(toIntExact(decimals), RoundingMode.HALF_UP));
             }
