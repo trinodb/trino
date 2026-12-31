@@ -14,6 +14,7 @@
 package io.trino.cost;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.Lookup;
 import io.trino.sql.planner.optimizations.PlanNodeSearcher;
@@ -23,20 +24,22 @@ import io.trino.sql.planner.plan.RemoteSourceNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.ValuesNode;
-import io.trino.util.MoreMath;
 
+import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.cost.FilterStatsCalculator.UNKNOWN_FILTER_COEFFICIENT;
+import static io.trino.util.MoreMath.averageExcludingNaNs;
+import static io.trino.util.MoreMath.minExcludeNaN;
 import static java.lang.Double.NaN;
 import static java.lang.Double.isNaN;
 import static java.lang.Double.max;
 import static java.lang.Double.min;
-import static java.util.Comparator.comparingDouble;
 import static java.util.stream.Stream.concat;
 
 public final class PlanNodeStatsEstimateMath
@@ -163,40 +166,40 @@ public final class PlanNodeStatsEstimateMath
         if (estimates.size() == 1) {
             return estimates.get(0).getSymbolStatistics();
         }
-        PlanNodeStatsEstimate.Builder result = PlanNodeStatsEstimate.builder();
-        // Update statistic range for symbols
-        estimates.stream().flatMap(estimate -> estimate.getSymbolsWithKnownStatistics().stream())
-                .distinct()
-                .forEach(symbol -> {
-                    List<SymbolStatsEstimate> symbolStatsEstimates = estimates.stream()
-                            .map(estimate -> estimate.getSymbolStatistics(symbol))
-                            .collect(toImmutableList());
 
-                    StatisticRange intersect = symbolStatsEstimates.stream()
-                            .map(StatisticRange::from)
-                            .reduce(StatisticRange::intersect)
-                            .orElseThrow();
+        Set<Symbol> symbols = new LinkedHashSet<>();
+        for (PlanNodeStatsEstimate estimate : estimates) {
+            symbols.addAll(estimate.getSymbolsWithKnownStatistics());
+        }
+        if (symbols.isEmpty()) {
+            return ImmutableMap.of();
+        }
 
-                    // intersectCorrelatedStats should try to produce stats as if filters are applied in sequence.
-                    // Using min works for filters like (a > 10 AND b < 10), but won't work for
-                    // (a > 10 AND b IS NULL). However, former case is more common.
-                    double nullsFraction = symbolStatsEstimates.stream()
-                            .map(SymbolStatsEstimate::getNullsFraction)
-                            .reduce(MoreMath::minExcludeNaN)
-                            .orElseThrow();
+        ImmutableMap.Builder<Symbol, SymbolStatsEstimate> result = ImmutableMap.builderWithExpectedSize(symbols.size());
+        int estimateCount = estimates.size();
+        for (Symbol symbol : symbols) {
+            SymbolStatsEstimate first = estimates.get(0).getSymbolStatistics(symbol);
+            StatisticRange intersect = StatisticRange.from(first);
+            double nullsFraction = first.getNullsFraction();
+            double averageRowSize = first.getAverageRowSize();
 
-                    double averageRowSize = symbolStatsEstimates.stream()
-                            .map(SymbolStatsEstimate::getAverageRowSize)
-                            .reduce(MoreMath::averageExcludingNaNs)
-                            .orElseThrow();
+            for (int i = 1; i < estimateCount; i++) {
+                SymbolStatsEstimate next = estimates.get(i).getSymbolStatistics(symbol);
+                intersect = intersect.intersect(StatisticRange.from(next));
+                // intersectCorrelatedStats should try to produce stats as if filters are applied in sequence.
+                // Using min works for filters like (a > 10 AND b < 10), but won't work for
+                // (a > 10 AND b IS NULL). However, former case is more common.
+                nullsFraction = minExcludeNaN(nullsFraction, next.getNullsFraction());
+                averageRowSize = averageExcludingNaNs(averageRowSize, next.getAverageRowSize());
+            }
 
-                    result.addSymbolStatistics(symbol, SymbolStatsEstimate.builder()
-                            .setStatisticsRange(intersect)
-                            .setNullsFraction(nullsFraction)
-                            .setAverageRowSize(averageRowSize)
-                            .build());
-                });
-        return result.build().getSymbolStatistics();
+            result.put(symbol, SymbolStatsEstimate.builder()
+                    .setStatisticsRange(intersect)
+                    .setNullsFraction(nullsFraction)
+                    .setAverageRowSize(averageRowSize)
+                    .build());
+        }
+        return result.buildOrThrow();
     }
 
     public static double estimateCorrelatedConjunctionRowCount(
@@ -205,33 +208,60 @@ public final class PlanNodeStatsEstimateMath
             double independenceFactor)
     {
         checkArgument(!estimates.isEmpty(), "estimates is empty");
-        if (input.isOutputRowCountUnknown() || input.getOutputRowCount() == 0) {
-            return input.getOutputRowCount();
-        }
-        List<PlanNodeStatsEstimate> knownSortedEstimates = estimates.stream()
-                .filter(estimateInfo -> !estimateInfo.isOutputRowCountUnknown())
-                .sorted(comparingDouble(PlanNodeStatsEstimate::getOutputRowCount))
-                .collect(toImmutableList());
-        if (knownSortedEstimates.isEmpty()) {
-            return NaN;
+        double inputRowCount = input.getOutputRowCount();
+        if (isNaN(inputRowCount) || inputRowCount == 0) {
+            return inputRowCount;
         }
 
-        PlanNodeStatsEstimate combinedEstimate = knownSortedEstimates.get(0);
-        double combinedSelectivity = combinedEstimate.getOutputRowCount() / input.getOutputRowCount();
+        int size = estimates.size();
+        if (size == 1) {
+            double rowCount = estimates.get(0).getOutputRowCount();
+            if (isNaN(rowCount)) {
+                return NaN;
+            }
+            return inputRowCount * (rowCount / inputRowCount);
+        }
+
+        double[] knownRowCounts = new double[size];
+        int knownCount = 0;
+        for (int i = 0; i < size; i++) {
+            double rowCount = estimates.get(i).getOutputRowCount();
+            if (!isNaN(rowCount)) {
+                knownRowCounts[knownCount++] = rowCount;
+            }
+        }
+        return combineCorrelatedConjunctionRowCounts(inputRowCount, knownRowCounts, knownCount, independenceFactor);
+    }
+
+    /**
+     * Sorts the first knownCount entries in place. The remaining slots represent unestimated terms.
+     */
+    static double combineCorrelatedConjunctionRowCounts(
+            double inputRowCount,
+            double[] knownRowCounts,
+            int knownCount,
+            double independenceFactor)
+    {
+        if (knownCount == 0) {
+            return NaN;
+        }
+        if (knownCount > 1) {
+            Arrays.sort(knownRowCounts, 0, knownCount);
+        }
+
+        double combinedSelectivity = knownRowCounts[0] / inputRowCount;
         double combinedIndependenceFactor = 1.0;
         // For independenceFactor = 0.75 and terms t1, t2, t3
         // Combined selectivity = (t1 selectivity) * ((t2 selectivity) ^ 0.75) * ((t3 selectivity) ^ (0.75 * 0.75))
         // independenceFactor = 1 implies the terms are assumed to have no correlation and their selectivities are multiplied without scaling.
         // independenceFactor = 0 implies the terms are assumed to be fully correlated and only the most selective term drives the selectivity.
-        for (int i = 1; i < knownSortedEstimates.size(); i++) {
-            PlanNodeStatsEstimate term = knownSortedEstimates.get(i);
+        for (int i = 1; i < knownCount; i++) {
             combinedIndependenceFactor *= independenceFactor;
-            combinedSelectivity *= StrictMath.pow(term.getOutputRowCount() / input.getOutputRowCount(), combinedIndependenceFactor);
+            combinedSelectivity *= StrictMath.pow(knownRowCounts[i] / inputRowCount, combinedIndependenceFactor);
         }
-        double outputRowCount = input.getOutputRowCount() * combinedSelectivity;
+        double outputRowCount = inputRowCount * combinedSelectivity;
         // TODO use UNKNOWN_FILTER_COEFFICIENT only when default-filter-factor is enabled
-        boolean hasUnestimatedTerm = estimates.stream().anyMatch(PlanNodeStatsEstimate::isOutputRowCountUnknown);
-        return hasUnestimatedTerm ? outputRowCount * UNKNOWN_FILTER_COEFFICIENT : outputRowCount;
+        return knownCount < knownRowCounts.length ? outputRowCount * UNKNOWN_FILTER_COEFFICIENT : outputRowCount;
     }
 
     private static PlanNodeStatsEstimate createZeroStats(PlanNodeStatsEstimate stats)
