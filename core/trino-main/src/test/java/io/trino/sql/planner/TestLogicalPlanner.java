@@ -688,6 +688,24 @@ public class TestLogicalPlanner
     }
 
     @Test
+    public void testJoinOnCoercedDate()
+    {
+        List<PlanNode> joins = searchFrom(plan(
+                """
+                SELECT count(*)
+                FROM orders o, lineitem l, part p
+                WHERE o.orderdate = CAST(l.shipdate AS timestamp)
+                  AND l.partkey = p.partkey
+                """,
+                OPTIMIZED).getRoot())
+                .where(JoinNode.class::isInstance)
+                .findAll();
+        assertThat(joins)
+                .hasSize(2)
+                .noneMatch(join -> ((JoinNode) join).getCriteria().isEmpty());
+    }
+
+    @Test
     public void testJoinWithOrderBySameKey()
     {
         assertPlan("SELECT o.orderkey FROM orders o, lineitem l WHERE l.orderkey = o.orderkey ORDER BY l.orderkey ASC, o.orderkey ASC",

@@ -541,6 +541,8 @@ public final class IrExpressions
 
         TypeCoercion coercions = new TypeCoercion(plannerContext.getTypeManager()::getType, charVarcharCoercion);
         if (coercions.canCoerce(cast.expression().type(), cast.type())) {
+            // Some coercions can fail, for example DATE to TIMESTAMP. This is deliberately not reported, because
+            // it would block optimizations such as inferring an equijoin from a comparison of different types.
             return false;
         }
 
