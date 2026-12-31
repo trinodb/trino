@@ -40,8 +40,9 @@ import static io.trino.spi.type.DateTimeEncoding.unpackZoneKey;
 import static io.trino.spi.type.TimeZoneKey.MAX_TIME_ZONE_KEY;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKeys;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
+import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_DAY;
+import static java.lang.Math.floorDiv;
 import static java.nio.charset.StandardCharsets.UTF_8;
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 public final class TeradataDateFunctions
 {
@@ -66,7 +67,7 @@ public final class TeradataDateFunctions
     {
         try {
             long millis = parseMillis(session.getLocale(), dateTime, formatString);
-            return MILLISECONDS.toDays(millis);
+            return floorDiv(millis, MILLISECONDS_PER_DAY);
         }
         catch (Throwable t) {
             throwIfInstanceOf(t, Error.class);

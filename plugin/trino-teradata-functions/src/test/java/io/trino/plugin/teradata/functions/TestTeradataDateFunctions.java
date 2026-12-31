@@ -77,6 +77,22 @@ public class TestTeradataDateFunctions
     }
 
     @Test
+    public void testToDateWithTimeOfDayBeforeEpoch()
+    {
+        assertThat(assertions.function("to_date", "'1969/12/31 12'", "'yyyy/mm/dd hh24'"))
+                .hasType(DateType.DATE)
+                .isEqualTo(new SqlDate(toIntExact(LocalDate.of(1969, 12, 31).toEpochDay())));
+
+        assertThat(assertions.function("to_date", "'1969/12/31 23:59:59'", "'yyyy/mm/dd hh24:mi:ss'"))
+                .hasType(DateType.DATE)
+                .isEqualTo(new SqlDate(toIntExact(LocalDate.of(1969, 12, 31).toEpochDay())));
+
+        assertThat(assertions.function("to_date", "'1960/02/29 00:00:01'", "'yyyy/mm/dd hh24:mi:ss'"))
+                .hasType(DateType.DATE)
+                .isEqualTo(new SqlDate(toIntExact(LocalDate.of(1960, 2, 29).toEpochDay())));
+    }
+
+    @Test
     public void testMinimalToTimestamp()
     {
         assertThat(assertions.function("to_timestamp", "'1988/04/08'", "'yyyy/mm/dd'"))
