@@ -609,6 +609,46 @@ public class TestOperators
     }
 
     @Test
+    public void testSubtractNeverFails()
+    {
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIMESTAMP '73326-09-11 20:14:45.247 UTC'")
+                .binding("b", "TIMESTAMP '-69387-04-22 03:45:14.752 UTC'"))
+                .neverFails()
+                .matches("INTERVAL '52124995 16:29:30.495' DAY(9) TO SECOND(6)");
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIMESTAMP '-69387-04-22 03:45:14.752 UTC'")
+                .binding("b", "TIMESTAMP '73326-09-11 20:14:45.247 UTC'"))
+                .neverFails()
+                .matches("INTERVAL -'52124995 16:29:30.495' DAY(9) TO SECOND(6)");
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIMESTAMP '73326-09-11 20:14:45.247999 UTC'")
+                .binding("b", "TIMESTAMP '-69387-04-22 03:45:14.752000 UTC'"))
+                .neverFails()
+                .matches("INTERVAL '52124995 16:29:30.495999' DAY(9) TO SECOND(6)");
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIMESTAMP '-69387-04-22 03:45:14.752000 UTC'")
+                .binding("b", "TIMESTAMP '73326-09-11 20:14:45.247999 UTC'"))
+                .neverFails()
+                .matches("INTERVAL -'52124995 16:29:30.495999' DAY(9) TO SECOND(6)");
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIMESTAMP '73326-09-11 20:14:45.247999999999 UTC'")
+                .binding("b", "TIMESTAMP '-69387-04-22 03:45:14.752000000000 UTC'"))
+                .neverFails()
+                .matches("INTERVAL '52124995 16:29:30.495999999999' DAY(9) TO SECOND(12)");
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIMESTAMP '-69387-04-22 03:45:14.752000000000 UTC'")
+                .binding("b", "TIMESTAMP '73326-09-11 20:14:45.247999999999 UTC'"))
+                .neverFails()
+                .matches("INTERVAL -'52124995 16:29:30.495999999999' DAY(9) TO SECOND(12)");
+    }
+
+    @Test
     public void testIndeterminate()
     {
         assertThat(assertions.operator(INDETERMINATE, "cast(null as TIMESTAMP WITH TIME ZONE)"))
