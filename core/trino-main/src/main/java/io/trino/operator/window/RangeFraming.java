@@ -20,8 +20,6 @@ import io.trino.operator.PagesIndexComparator;
 import java.util.function.Predicate;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static io.trino.operator.window.FrameInfo.Ordering.ASCENDING;
-import static io.trino.operator.window.FrameInfo.Ordering.DESCENDING;
 import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
 import static io.trino.sql.planner.plan.FrameBoundType.PRECEDING;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
@@ -155,7 +153,6 @@ public class RangeFraming
     private int getFrameStartPreceding(int currentPosition)
     {
         int sortKeyChannel = frameInfo.getSortKeyChannelForStartComparison();
-        FrameInfo.Ordering ordering = frameInfo.getOrdering().get();
 
         int recent = recentRange.getStart();
 
@@ -175,7 +172,7 @@ public class RangeFraming
                 sortKeyChannel,
                 recent,
                 -1,
-                ordering == DESCENDING,
+                false,
                 0,
                 _ -> false);
     }
@@ -183,7 +180,6 @@ public class RangeFraming
     private int getFrameStartFollowing(int currentPosition)
     {
         int sortKeyChannel = frameInfo.getSortKeyChannelForStartComparison();
-        FrameInfo.Ordering ordering = frameInfo.getOrdering().get();
 
         int recent = recentRange.getStart();
         int position = recent;
@@ -208,7 +204,7 @@ public class RangeFraming
                 sortKeyChannel,
                 position,
                 -1,
-                ordering == DESCENDING,
+                false,
                 0,
                 p -> p >= partitionEnd - partitionStart || pagesIndex.isNull(sortKeyChannel, partitionStart + p));
     }
@@ -216,7 +212,6 @@ public class RangeFraming
     private int getFrameEndPreceding(int currentPosition)
     {
         int sortKeyChannel = frameInfo.getSortKeyChannelForEndComparison();
-        FrameInfo.Ordering ordering = frameInfo.getOrdering().get();
 
         int position = recentRange.getEnd();
 
@@ -235,14 +230,13 @@ public class RangeFraming
                 sortKeyChannel,
                 position,
                 1,
-                ordering == ASCENDING,
+                true,
                 partitionEnd - 1 - partitionStart,
                 p -> p < 0 || pagesIndex.isNull(sortKeyChannel, partitionStart + p));
     }
 
     private int getFrameEndFollowing(int currentPosition)
     {
-        FrameInfo.Ordering ordering = frameInfo.getOrdering().get();
         int sortKeyChannel = frameInfo.getSortKeyChannelForEndComparison();
 
         int recent = recentRange.getEnd();
@@ -263,7 +257,7 @@ public class RangeFraming
                 sortKeyChannel,
                 position,
                 1,
-                ordering == ASCENDING,
+                true,
                 partitionEnd - 1 - partitionStart,
                 _ -> false);
     }

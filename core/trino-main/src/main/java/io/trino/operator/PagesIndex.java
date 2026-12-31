@@ -719,10 +719,13 @@ public class PagesIndex
                 blockTypeOperators);
     }
 
-    public PagesIndexComparator createChannelComparator(int leftChannel, int rightChannel)
+    /**
+     * Compares the left channel to the right channel in the given sort order.
+     */
+    public PagesIndexComparator createChannelComparator(int leftChannel, int rightChannel, SortOrder sortOrder)
     {
         checkArgument(types.get(leftChannel).equals(types.get(rightChannel)), "comparing channels of different types: %s and %s", types.get(leftChannel), types.get(rightChannel));
-        return new SimpleChannelComparator(leftChannel, rightChannel, blockTypeOperators.getComparisonUnorderedLastOperator(types.get(leftChannel)));
+        return new SimpleChannelComparator(leftChannel, rightChannel, blockTypeOperators.generateBlockPositionOrdering(types.get(leftChannel), sortOrder));
     }
 
     public LookupSourceSupplier createLookupSourceSupplier(

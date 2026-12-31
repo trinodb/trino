@@ -948,4 +948,82 @@ public class TestWindowFrameRange
                         "(5.0, ARRAY[3, 4, 5], ARRAY[5, 6]), " +
                         "(6.0, ARRAY[4, 5, 6], ARRAY[6])");
     }
+
+    @Test
+    public void testNanSortKey()
+    {
+        // NaN sorts before finite values
+        assertThat(assertions.query(
+                """
+                SELECT a, array_agg(a) OVER (ORDER BY a ASC NULLS FIRST RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+                FROM (VALUES null, nan(), 1e0, 2e0) t(a)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (CAST(null AS double), ARRAY[CAST(null AS double)]),
+                            (nan(), ARRAY[nan()]),
+                            (1e0, ARRAY[1e0, 2e0]),
+                            (2e0, ARRAY[1e0, 2e0])
+                        """);
+
+        // NaN sorts after finite values
+        assertThat(assertions.query(
+                """
+                SELECT a, array_agg(a) OVER (ORDER BY a DESC NULLS FIRST RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+                FROM (VALUES null, nan(), 1e0, 2e0) t(a)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (CAST(null AS double), ARRAY[CAST(null AS double)]),
+                            (2e0, ARRAY[2e0, 1e0]),
+                            (1e0, ARRAY[2e0, 1e0]),
+                            (nan(), ARRAY[nan()])
+                        """);
+
+        // NaN sorts after finite values
+        assertThat(assertions.query(
+                """
+                SELECT a, array_agg(a) OVER (ORDER BY a ASC NULLS LAST RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+                FROM (VALUES null, nan(), 1e0, 2e0) t(a)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1e0, ARRAY[1e0, 2e0]),
+                            (2e0, ARRAY[1e0, 2e0]),
+                            (nan(), ARRAY[nan()]),
+                            (CAST(null AS double), ARRAY[CAST(null AS double)])
+                        """);
+
+        // NaN sorts before finite values
+        assertThat(assertions.query(
+                """
+                SELECT a, array_agg(a) OVER (ORDER BY a DESC NULLS LAST RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+                FROM (VALUES null, nan(), 1e0, 2e0) t(a)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (nan(), ARRAY[nan()]),
+                            (2e0, ARRAY[2e0, 1e0]),
+                            (1e0, ARRAY[2e0, 1e0]),
+                            (CAST(null AS double), ARRAY[CAST(null AS double)])
+                        """);
+
+        assertThat(assertions.query(
+                """
+                SELECT a, array_agg(a) OVER (ORDER BY a ASC NULLS FIRST RANGE BETWEEN REAL '1' PRECEDING AND REAL '1' FOLLOWING)
+                FROM (VALUES CAST(null AS real), CAST(nan() AS real), REAL '1', REAL '2') t(a)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (CAST(null AS real), ARRAY[CAST(null AS real)]),
+                            (CAST(nan() AS real), ARRAY[CAST(nan() AS real)]),
+                            (REAL '1', ARRAY[REAL '1', REAL '2']),
+                            (REAL '2', ARRAY[REAL '1', REAL '2'])
+                        """);
+    }
 }
