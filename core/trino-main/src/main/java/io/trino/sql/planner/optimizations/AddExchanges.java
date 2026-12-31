@@ -1450,10 +1450,22 @@ public class AddExchanges
         {
             // TODO: can we insert LOCAL exchange for one child SOURCE distributed and another HASH distributed?
             if (countSources(partitionedChildren) == 0) {
-                // No source distributed child, we can use insert LOCAL exchange
-                // TODO: if all children have the same partitioning, pass this partitioning to the parent
-                // instead of "arbitraryPartition".
-                return new PlanWithProperties(unionNode.replaceChildren(partitionedChildren));
+                // No source distributed child; under task retries, hash exchanges receive a partitionCount
+                // while arbitrary exchanges do not, so only build a local union when every remote repartition
+                // input shares the same partitioning handle. Outside task retries, all fixed system handles
+                // share one partition count and can execute in the same fragment.
+                boolean taskRetries = getRetryPolicy(session) == RetryPolicy.TASK;
+                long uniquePartitioningCount = partitionedChildren.stream()
+                        .flatMap(AddExchanges::collectRemoteRepartitionHandles)
+                        .map(handle -> taskRetries ? handle : canonicalizeFixedSystemPartitioning(handle))
+                        .distinct()
+                        .count();
+                if (uniquePartitioningCount <= 1) {
+                    // TODO: if all children have the same partitioning, pass this partitioning to the parent
+                    // instead of "arbitraryPartition".
+                    return new PlanWithProperties(unionNode.replaceChildren(partitionedChildren));
+                }
+                return remoteArbitraryUnion(unionNode, partitionedChildren, partitionedOutputLayouts);
             }
 
             int repartitionedRemoteExchangeNodesCount = partitionedChildren.stream().mapToInt(AddExchanges::countRepartitionedRemoteExchangeNodes).sum();
@@ -1469,6 +1481,14 @@ public class AddExchanges
             }
             // If there is at least one not source distributed source or one of sources is connector partitioned
             // we have to insert REMOTE exchange with FIXED_ARBITRARY_DISTRIBUTION instead of local exchange
+            return remoteArbitraryUnion(unionNode, partitionedChildren, partitionedOutputLayouts);
+        }
+
+        private PlanWithProperties remoteArbitraryUnion(
+                UnionNode unionNode,
+                List<PlanNode> partitionedChildren,
+                List<List<Symbol>> partitionedOutputLayouts)
+        {
             return new PlanWithProperties(
                     new ExchangeNode(
                             idAllocator.getNextId(),
@@ -1572,12 +1592,29 @@ public class AddExchanges
 
     private static int countRepartitionedRemoteExchangeNodes(PlanNode root)
     {
+        return (int) collectRemoteRepartitionHandles(root).count();
+    }
+
+    private static Stream<PartitioningHandle> collectRemoteRepartitionHandles(PlanNode root)
+    {
         return PlanNodeSearcher
                 .searchFrom(root)
                 .where(node -> node instanceof ExchangeNode exchangeNode && exchangeNode.getScope() == REMOTE && exchangeNode.getType() == REPARTITION)
                 .recurseOnlyWhen(AddExchanges::isNotRemoteExchange)
                 .findAll()
-                .size();
+                .stream()
+                .map(ExchangeNode.class::cast)
+                .map(node -> node.getPartitioningScheme().getPartitioning().getHandle());
+    }
+
+    private static PartitioningHandle canonicalizeFixedSystemPartitioning(PartitioningHandle handle)
+    {
+        if (!handle.isScaleWriters()
+                && handle.getConnectorHandle() instanceof SystemPartitioningHandle systemHandle
+                && systemHandle.isFixed()) {
+            return FIXED_ARBITRARY_DISTRIBUTION;
+        }
+        return handle;
     }
 
     private static int countPartitionedConnectorSource(PlanNode root)
@@ -1606,23 +1643,32 @@ public class AddExchanges
                 .stream()
                 .mapToInt(node -> PlanNodeSearcher
                         .searchFrom(node)
-                        .where(TableScanNode.class::isInstance)
+                        .where(AddExchanges::isSourceNode)
                         .recurseOnlyWhen(AddExchanges::isNotRemoteExchange)
                         .findAll()
                         .size())
                 .sum();
     }
 
+    private static boolean isSourceNode(PlanNode node)
+    {
+        return node instanceof TableScanNode
+                || (node instanceof TableFunctionProcessorNode tableFunction && tableFunction.getSource().isEmpty());
+    }
+
     private static Stream<CatalogHandle> collectSourceCatalogs(PlanNode root)
     {
         return PlanNodeSearcher
                 .searchFrom(root)
-                .where(node -> node instanceof TableScanNode)
+                .where(AddExchanges::isSourceNode)
                 .recurseOnlyWhen(AddExchanges::isNotRemoteExchange)
                 .findAll()
                 .stream()
-                .map(TableScanNode.class::cast)
-                .map(node -> node.getTable().catalogHandle());
+                .map(node -> switch (node) {
+                    case TableScanNode tableScan -> tableScan.getTable().catalogHandle();
+                    case TableFunctionProcessorNode tableFunction -> tableFunction.getHandle().catalogHandle();
+                    default -> throw new IllegalStateException("Unexpected source node: " + node.getClass().getName());
+                });
     }
 
     private static boolean isNotRemoteExchange(PlanNode node)
