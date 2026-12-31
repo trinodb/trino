@@ -36,6 +36,7 @@ import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.metadata.PrunedBlockMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate.GuardedDomain;
 import io.trino.parquet.reader.RowGroupInfo;
+import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Type;
@@ -305,6 +306,7 @@ public final class PredicateUtils
             Optional<FileDecryptionContext> decryptionContext)
             throws IOException
     {
+        Map<ColumnDescriptor, Domain> domains = parquetPredicate.getEffectivePredicate().getDomains().orElse(ImmutableMap.of());
         for (ColumnDescriptor descriptor : descriptorsByPath.values()) {
             ColumnChunkMetadata columnMetaData = columnsMetadata.getColumnChunkMetaData(descriptor);
             if (!candidateColumns.contains(descriptor)) {
@@ -313,6 +315,11 @@ public final class PredicateUtils
             if (isOnlyDictionaryEncodingPages(columnMetaData)) {
                 Statistics<?> columnStatistics = columnMetaData.getStatistics();
                 boolean nullAllowed = columnStatistics == null || columnStatistics.getNumNulls() != 0;
+                Domain domain = domains.get(descriptor);
+                if (nullAllowed && domain != null && domain.isNullAllowed()) {
+                    // The dictionary does not hold the nulls, which match whatever its values are
+                    continue;
+                }
                 //  Early abort, predicate already filters block so no more dictionaries need be read
                 if (!parquetPredicate.matches(new DictionaryDescriptor(
                         descriptor,

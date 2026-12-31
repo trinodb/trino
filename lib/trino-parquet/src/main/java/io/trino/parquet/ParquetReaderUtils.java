@@ -25,6 +25,7 @@ import java.util.Set;
 import static com.google.common.base.Verify.verify;
 import static java.lang.String.format;
 import static org.apache.parquet.column.Encoding.BIT_PACKED;
+import static org.apache.parquet.column.Encoding.PLAIN;
 import static org.apache.parquet.column.Encoding.PLAIN_DICTIONARY;
 import static org.apache.parquet.column.Encoding.RLE;
 
@@ -256,6 +257,19 @@ public final class ParquetReaderUtils
             throw new ArithmeticException(format("Value %d exceeds byte range", value));
         }
         return (byte) value;
+    }
+
+    @SuppressWarnings("deprecation")
+    public static boolean isOnlyPlainEncodingPages(ColumnChunkMetadata columnMetaData)
+    {
+        EncodingStats stats = columnMetaData.getEncodingStats();
+        if (stats != null) {
+            return stats.getDataEncodings().equals(ImmutableSet.of(PLAIN));
+        }
+
+        Set<Encoding> encodings = columnMetaData.getEncodings();
+        // RLE and BIT_PACKED are used for repetition or definition levels
+        return encodings.contains(PLAIN) && Sets.difference(encodings, ImmutableSet.of(PLAIN, RLE, BIT_PACKED)).isEmpty();
     }
 
     @SuppressWarnings("deprecation")

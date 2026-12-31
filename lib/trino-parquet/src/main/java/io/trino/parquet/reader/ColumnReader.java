@@ -42,6 +42,20 @@ public interface ColumnReader
         throw new UnsupportedOperationException("Page-filtered positions are not supported");
     }
 
+    /// Returns whether the selected values of a page with plain encoding are read without decoding the others
+    default boolean isPlainRandomAccess()
+    {
+        return false;
+    }
+
+    /// Reads which values of the batch are not null, without reading the values themselves. The bitmap uses the
+    /// [io.trino.spi.block.Bitmap] encoding. Only a reader created to read just the nulls of a column supports this,
+    /// and it supports no other read.
+    default long[] readValidity()
+    {
+        throw new UnsupportedOperationException("Reading only the nulls is not supported");
+    }
+
     default int getDataPageReadCount()
     {
         return 0;

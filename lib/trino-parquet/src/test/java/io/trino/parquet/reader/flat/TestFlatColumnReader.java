@@ -52,6 +52,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Random;
+import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
@@ -445,12 +446,7 @@ public class TestFlatColumnReader
     {
         List<DataPage> pages = new ArrayList<>();
         for (int firstRow = 0; firstRow < 50; firstRow += 10) {
-            Integer[] values = new Integer[10];
-            for (int index = 0; index < values.length; index++) {
-                int row = firstRow + index;
-                values[index] = field.isRequired() || row % 7 != 3 ? row : null;
-            }
-            DataPageV1 page = (DataPageV1) (field.isRequired() ? createPlainDataPage(Arrays.stream(values).mapToInt(Integer::intValue).toArray()) : createNullablePage(values));
+            DataPageV1 page = (DataPageV1) createPageOfRows(field, firstRow, firstRow + 10);
             // The reader owns the buffers it decompresses pages into, so it can look ahead past a page it read
             byte[] uncompressed = page.getSlice().getBytes();
             byte[] compressed = new byte[SNAPPY_COMPRESSOR.maxCompressedLength(uncompressed.length)];
@@ -466,6 +462,16 @@ public class TestFlatColumnReader
                     page.getPageIndex()));
         }
         return new PageReader(new ParquetDataSourceId("test"), SNAPPY, pages.iterator(), false, false, Optional.empty(), -1, -1);
+    }
+
+    private DataPage createPageOfRows(PrimitiveField field, int firstRow, int endRow)
+            throws IOException
+    {
+        Integer[] values = expectedValues(field, IntStream.range(firstRow, endRow).boxed().toList()).toArray(Integer[]::new);
+        if (field.isRequired()) {
+            return createPlainDataPage(Arrays.stream(values).mapToInt(Integer::intValue).toArray());
+        }
+        return createNullablePage(values);
     }
 
     private static List<Integer> expectedValues(PrimitiveField field, List<Integer> rows)
@@ -526,35 +532,43 @@ public class TestFlatColumnReader
     public void testReadSelectedPositionsRandomized()
             throws IOException
     {
-        int valueCount = 257;
-        int[] values = new int[valueCount];
-        for (int index = 0; index < valueCount; index++) {
-            values[index] = index * 17;
-        }
+        int rowCount = 257;
+        List<Integer> rowsInRanges = LongStream.range(0, 50).filter(row -> PAGE_FILTERING_ROW_RANGES.isOverlapping(row, row)).mapToObj(Math::toIntExact).toList();
 
         Random random = new Random(918273645L);
-        for (int iteration = 0; iteration < 50; iteration++) {
-            int[] positions = random.ints(valueCount, 0, valueCount)
-                    .distinct()
-                    .sorted()
-                    .limit(random.nextInt(valueCount + 1))
-                    .toArray();
+        for (PrimitiveField field : List.of(FIELD, OPTIONAL_FIELD)) {
+            for (int iteration = 0; iteration < 50; iteration++) {
+                FlatColumnReader<?> reader = (FlatColumnReader<?>) createColumnReader(field);
+                reader.setPageReader(
+                        getPlainPageReaderMock(
+                                createPageOfRows(field, 0, 64),
+                                createPageOfRows(field, 64, 129),
+                                createPageOfRows(field, 129, 200),
+                                createPageOfRows(field, 200, rowCount)),
+                        Optional.empty());
+                assertReadSelectedPositions(field, reader, IntStream.range(0, rowCount).boxed().toList(), randomPositions(random, rowCount));
 
-            FlatColumnReader<?> reader = (FlatColumnReader<?>) createColumnReader(FIELD);
-            reader.setPageReader(getPlainPageReaderMock(
-                            createPlainDataPage(Arrays.copyOfRange(values, 0, 64)),
-                            createPlainDataPage(Arrays.copyOfRange(values, 64, 129)),
-                            createPlainDataPage(Arrays.copyOfRange(values, 129, 200)),
-                            createPlainDataPage(Arrays.copyOfRange(values, 200, valueCount))),
-                    Optional.empty());
-            reader.prepareNextRead(valueCount);
-
-            Block selected = reader.readPrimitive(positions, 0, positions.length).getBlock();
-            assertThat(intValues(selected)).containsExactly(Arrays.stream(positions)
-                    .map(position -> values[position])
-                    .boxed()
-                    .toArray(Integer[]::new));
+                reader = (FlatColumnReader<?>) createColumnReader(field);
+                reader.setPageReader(createPageReaderOfRows(field), Optional.of(new FilteredRowRanges(PAGE_FILTERING_ROW_RANGES)));
+                assertReadSelectedPositions(field, reader, rowsInRanges, randomPositions(random, rowsInRanges.size()));
+            }
         }
+    }
+
+    private static int[] randomPositions(Random random, int rowCount)
+    {
+        return random.ints(rowCount, 0, rowCount)
+                .distinct()
+                .limit(random.nextInt(rowCount + 1))
+                .sorted()
+                .toArray();
+    }
+
+    private static void assertReadSelectedPositions(PrimitiveField field, FlatColumnReader<?> reader, List<Integer> rows, int[] positions)
+    {
+        reader.prepareNextRead(rows.size());
+        Block selected = reader.readPrimitive(positions, 0, positions.length).getBlock();
+        assertThat(nullableIntValues(selected)).isEqualTo(expectedValues(field, Arrays.stream(positions).mapToObj(rows::get).toList()));
     }
 
     private static PageReader getSimplePageReaderMock(ParquetEncoding encoding)

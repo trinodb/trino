@@ -26,6 +26,20 @@ public interface ValueDecoder<T>
 
     void skip(int n);
 
+    /// Returns whether [#gather] is supported, which is when a value can be read without decoding the ones before it
+    default boolean isRandomAccess()
+    {
+        return false;
+    }
+
+    /// Moves past the next `length` values, and reads the ones at the first `positionCount` positions to `values`, starting at `offset`
+    ///
+    /// @param positions indexes into the next `length` values, in ascending order
+    default void gather(T values, int offset, int[] positions, int positionCount, int length)
+    {
+        throw new UnsupportedOperationException("Values are not randomly accessible");
+    }
+
     class EmptyValueDecoder<T>
             implements ValueDecoder<T>
     {

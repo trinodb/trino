@@ -114,6 +114,7 @@ import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.AbstractParquetDataSource.PREFETCHED_BYTES_UNUSED;
+import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
 import static io.trino.parquet.ParquetTestUtils.createArrayBlock;
 import static io.trino.parquet.ParquetTestUtils.createParquetReader;
 import static io.trino.parquet.ParquetTestUtils.generateInputPages;
@@ -125,6 +126,7 @@ import static io.trino.parquet.ParquetTypeUtils.lookupColumnByName;
 import static io.trino.parquet.predicate.PredicateUtils.buildPredicate;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
 import static io.trino.parquet.reader.ParquetReader.COLUMN_INDEX_ROWS_FILTERED;
+import static io.trino.parquet.reader.ParquetReader.DEFINITION_LEVEL_ROWS_FILTERED;
 import static io.trino.parquet.reader.ParquetReader.SELECTED_POSITIONS_PUSHDOWNS;
 import static io.trino.parquet.reader.ParquetReader.isRowSelectionBeneficial;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -1140,6 +1142,79 @@ public class TestParquetReader
         }
     }
 
+    @Test
+    public void testOnlyNullPredicate()
+            throws IOException
+    {
+        // Only the second page of 100 rows has nulls
+        int rowCount = 400;
+        List<Long> nullRows = ImmutableList.of(130L, 131L, 170L);
+        BlockBuilder nullable = BIGINT.createFixedSizeBlockBuilder(rowCount);
+        for (long row = 0; row < rowCount; row++) {
+            if (nullRows.contains(row)) {
+                nullable.appendNull();
+            }
+            else {
+                BIGINT.writeLong(nullable, row % 10);
+            }
+        }
+        List<Type> types = ImmutableList.of(BIGINT, BIGINT);
+        List<String> columnNames = ImmutableList.of("nullable", "row");
+        ParquetReaderOptions options = ParquetReaderOptions.defaultOptions();
+        List<Long> readOffsets = new ArrayList<>();
+        ParquetDataSource dataSource = new TestingParquetDataSource(
+                writeParquetFile(
+                        ParquetWriterOptions.builder().setMaxPageValueCount(100).setBatchSize(50).build(),
+                        types,
+                        columnNames,
+                        ImmutableList.of(new Page(rowCount, nullable.build(), sequentialBigints(rowCount)))),
+                options)
+        {
+            @Override
+            protected void readInternal(long position, byte[] buffer, int bufferOffset, int bufferLength)
+                    throws IOException
+            {
+                readOffsets.add(position);
+                super.readInternal(position, buffer, bufferOffset, bufferLength);
+            }
+        };
+        ParquetMetadata metadata = MetadataReader.readFooter(dataSource, Optional.empty());
+        ColumnChunkMetadata nullableChunk = metadata.getBlocks().getFirst().columns().getFirst();
+        assertThat(isOnlyDictionaryEncodingPages(nullableChunk)).isTrue();
+
+        TupleDomain<String> predicate = TupleDomain.withColumnDomains(ImmutableMap.of("nullable", Domain.onlyNull(BIGINT)));
+        readOffsets.clear();
+        try (ParquetReader reader = createParquetReaderWithRowNumbers(dataSource, metadata, options, types, columnNames, ImmutableList.of(predicate))) {
+            // The dictionary is not read to filter the row groups, as it does not tell whether there are nulls
+            assertThat(readOffsets).doesNotContain(nullableChunk.getStartingPos());
+
+            List<Long> rows = new ArrayList<>();
+            List<Long> rowNumbers = new ArrayList<>();
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    assertThat(page.getBlock(0).isNull(position)).isTrue();
+                }
+                rows.addAll(blockValues(page.getBlock(1)));
+                rowNumbers.addAll(blockValues(page.getBlock(2)));
+            }
+            assertThat(rows).isEqualTo(nullRows);
+            assertThat(rowNumbers).isEqualTo(nullRows);
+            assertThat(reader.getMetrics().getMetrics())
+                    .containsEntry(COLUMN_INDEX_ROWS_FILTERED, new LongCount(300))
+                    .containsEntry(DEFINITION_LEVEL_ROWS_FILTERED, new LongCount(97));
+        }
+
+        // A row that is not null can match another predicate
+        TupleDomain<String> rowPredicate = TupleDomain.withColumnDomains(ImmutableMap.of("row", Domain.singleValue(BIGINT, 350L)));
+        try (ParquetReader reader = createParquetReaderWithRowNumbers(dataSource, metadata, options, types, columnNames, ImmutableList.of(predicate, rowPredicate))) {
+            List<Long> rows = new ArrayList<>();
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                rows.addAll(blockValues(page.getBlock(1)));
+            }
+            assertThat(rows).isEqualTo(LongStream.range(100, 400).filter(row -> row < 200 || row >= 300).boxed().toList());
+        }
+    }
+
     private static ParquetReader createParquetReaderWithRowNumbers(
             ParquetDataSource dataSource,
             ParquetMetadata parquetMetadata,
@@ -1253,13 +1328,13 @@ public class TestParquetReader
     }
 
     @Test
-    public void testUnselectedReadsShareDictionary()
+    public void testReadsShareDictionary()
             throws IOException
     {
         int rowCount = 8_192;
         int dictionarySize = 1_024;
-        List<Type> types = ImmutableList.of(VARCHAR);
-        List<String> columnNames = ImmutableList.of("value");
+        List<Type> types = ImmutableList.of(VARCHAR, BIGINT);
+        List<String> columnNames = ImmutableList.of("value", "row");
         BlockBuilder values = VARCHAR.createBlockBuilder(null, rowCount);
         for (int position = 0; position < rowCount; position++) {
             VARCHAR.writeSlice(values, utf8Slice("%04d".formatted(position % dictionarySize) + "x".repeat(60)));
@@ -1269,7 +1344,7 @@ public class TestParquetReader
                         ParquetWriterOptions.builder().setMaxPageValueCount(rowCount).build(),
                         types,
                         columnNames,
-                        ImmutableList.of(new Page(values.build()))),
+                        ImmutableList.of(new Page(values.build(), sequentialBigints(rowCount)))),
                 ParquetReaderOptions.defaultOptions());
         ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, Optional.empty());
         try (ParquetReader reader = createParquetReader(dataSource, parquetMetadata, newSimpleAggregatedMemoryContext(), types, columnNames)) {
@@ -1285,6 +1360,19 @@ public class TestParquetReader
             assertThat(second.getDictionary()).isSameAs(first.getDictionary());
             assertThat(VARCHAR.getSlice(first, 0).toStringUtf8()).isEqualTo("%04d".formatted(firstPosition % dictionarySize) + "x".repeat(60));
             assertThat(VARCHAR.getSlice(second, 0).toStringUtf8()).isEqualTo("%04d".formatted((firstPosition + first.getPositionCount()) % dictionarySize) + "x".repeat(60));
+
+            // The scattered rows of the plain column are read one by one, and the other column is read in full
+            int[] positions = {10, 100, 200};
+            for (int batch = 0; batch < 2; batch++) {
+                page = reader.nextPage();
+                assertThat(page.trySelectPositions(positions, 0, positions.length)).isTrue();
+                DictionaryBlock selected = (DictionaryBlock) page.getBlock(0);
+                assertThat(selected.getDictionary()).isSameAs(first.getDictionary());
+                for (int position = 0; position < positions.length; position++) {
+                    assertThat(VARCHAR.getSlice(selected, position).toStringUtf8())
+                            .isEqualTo("%04d".formatted(BIGINT.getLong(page.getBlock(1), position) % dictionarySize) + "x".repeat(60));
+                }
+            }
         }
     }
 

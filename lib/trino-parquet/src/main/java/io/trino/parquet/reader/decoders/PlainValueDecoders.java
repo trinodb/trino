@@ -54,6 +54,21 @@ public final class PlainValueDecoders
         }
 
         @Override
+        public boolean isRandomAccess()
+        {
+            return true;
+        }
+
+        @Override
+        public void gather(long[] values, int offset, int[] positions, int positionCount, int length)
+        {
+            Slice slice = input.readSlice(length * Long.BYTES);
+            for (int i = 0; i < positionCount; i++) {
+                values[offset + i] = slice.getLong(positions[i] * Long.BYTES);
+            }
+        }
+
+        @Override
         public void skip(int n)
         {
             input.skip(n * Long.BYTES);
@@ -75,6 +90,21 @@ public final class PlainValueDecoders
         public void read(int[] values, int offset, int length)
         {
             input.readInts(values, offset, length);
+        }
+
+        @Override
+        public boolean isRandomAccess()
+        {
+            return true;
+        }
+
+        @Override
+        public void gather(int[] values, int offset, int[] positions, int positionCount, int length)
+        {
+            Slice slice = input.readSlice(length * Integer.BYTES);
+            for (int i = 0; i < positionCount; i++) {
+                values[offset + i] = slice.getInt(positions[i] * Integer.BYTES);
+            }
         }
 
         @Override

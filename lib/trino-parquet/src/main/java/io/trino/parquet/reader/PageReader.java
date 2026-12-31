@@ -394,7 +394,8 @@ public final class PageReader
         checkState(dataPageReadCount == 0, "Dictionary has to be read first but %s was read already", dataPageReadCount);
     }
 
-    void skipDictionaryPage()
+    /// Skips the dictionary page, if there is one, without decompressing it. The values of dictionary encoded pages cannot be read then.
+    public void skipDictionaryPage()
     {
         checkDictionaryCanBeRead();
         dictionaryAlreadyRead = true;

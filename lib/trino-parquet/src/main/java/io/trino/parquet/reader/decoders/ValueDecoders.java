@@ -1220,6 +1220,22 @@ public final class ValueDecoders
             }
 
             @Override
+            public boolean isRandomAccess()
+            {
+                return delegate.isRandomAccess();
+            }
+
+            @Override
+            public void gather(long[] values, int offset, int[] positions, int positionCount, int length)
+            {
+                int[] buffer = new int[positionCount];
+                delegate.gather(buffer, 0, positions, positionCount, length);
+                for (int i = 0; i < positionCount; i++) {
+                    values[i + offset] = buffer[i];
+                }
+            }
+
+            @Override
             public void skip(int n)
             {
                 delegate.skip(n);
@@ -1453,6 +1469,19 @@ public final class ValueDecoders
         {
             valueDecoder.read(values, offset, length);
             typeTransform.process(values, offset, length);
+        }
+
+        @Override
+        public boolean isRandomAccess()
+        {
+            return valueDecoder.isRandomAccess();
+        }
+
+        @Override
+        public void gather(T values, int offset, int[] positions, int positionCount, int length)
+        {
+            valueDecoder.gather(values, offset, positions, positionCount, length);
+            typeTransform.process(values, offset, positionCount);
         }
 
         @Override

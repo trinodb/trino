@@ -28,6 +28,7 @@ import io.trino.parquet.reader.FilteredRowRanges;
 import io.trino.parquet.reader.PageReader;
 import io.trino.parquet.reader.PageReader.IndexedPage;
 import io.trino.parquet.reader.decoders.ValueDecoder;
+import io.trino.parquet.reader.decoders.ValueDecoder.EmptyValueDecoder;
 import io.trino.parquet.reader.decoders.ValueDecoder.ValueDecodersProvider;
 import io.trino.parquet.reader.flat.DictionaryDecoder.DictionaryDecoderProvider;
 import io.trino.spi.block.Block;
@@ -42,9 +43,12 @@ import java.util.OptionalLong;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.ParquetEncoding.RLE;
 import static io.trino.parquet.reader.flat.FlatDefinitionLevelDecoder.getFlatDefinitionLevelDecoder;
 import static io.trino.parquet.reader.flat.RowRangesIterator.ALL_ROW_RANGES_ITERATOR;
+import static io.trino.parquet.reader.flat.RowRangesIterator.createRowRangesIterator;
+import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.setBits;
 import static io.trino.spi.block.Bitmap.wordsForBits;
 import static java.lang.Math.max;
@@ -61,8 +65,11 @@ public class FlatColumnReader<BufferType>
     private static final int[] EMPTY_DEFINITION_LEVELS = new int[0];
     private static final int[] EMPTY_REPETITION_LEVELS = new int[0];
     private static final int MAX_PAGE_LOOKAHEAD = 8;
+    // Copying a run of at least this many values together is faster than gathering them one by one
+    private static final int MIN_COPIED_RUN_LENGTH = 16;
 
     private final LocalMemoryContext memoryContext;
+    private final boolean nullsOnly;
 
     private int remainingPageValueCount;
     private int deferredPageValueCount;
@@ -82,7 +89,20 @@ public class FlatColumnReader<BufferType>
             ColumnAdapter<BufferType> columnAdapter,
             LocalMemoryContext memoryContext)
     {
+        this(field, decodersProvider, dictionaryDecoderProvider, columnAdapter, false, memoryContext);
+    }
+
+    /// @param nullsOnly whether only the nulls of the column are read, with [#readValidity()]
+    public FlatColumnReader(
+            PrimitiveField field,
+            ValueDecodersProvider<BufferType> decodersProvider,
+            DictionaryDecoderProvider<BufferType> dictionaryDecoderProvider,
+            ColumnAdapter<BufferType> columnAdapter,
+            boolean nullsOnly,
+            LocalMemoryContext memoryContext)
+    {
         super(field, decodersProvider, dictionaryDecoderProvider, columnAdapter);
+        this.nullsOnly = nullsOnly;
         this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
     }
 
@@ -95,7 +115,14 @@ public class FlatColumnReader<BufferType>
     @Override
     public void setPageReader(PageReader pageReader, Optional<FilteredRowRanges> rowRanges)
     {
-        super.setPageReader(pageReader, rowRanges);
+        if (nullsOnly) {
+            this.pageReader = requireNonNull(pageReader, "pageReader is null");
+            this.rowRanges = createRowRangesIterator(rowRanges);
+            pageReader.skipDictionaryPage();
+        }
+        else {
+            super.setPageReader(pageReader, rowRanges);
+        }
         updateMemoryUsage();
     }
 
@@ -108,6 +135,7 @@ public class FlatColumnReader<BufferType>
     @Override
     public ColumnChunk readPrimitive()
     {
+        checkState(!nullsOnly, "Only the nulls can be read");
         seek();
         ColumnChunk columnChunk;
         if (isNonNull()) {
@@ -125,9 +153,49 @@ public class FlatColumnReader<BufferType>
     }
 
     @Override
+    public long[] readValidity()
+    {
+        checkState(nullsOnly, "Not a reader of only nulls");
+        seek();
+        long[] valueIsValid = new long[wordsForBits(nextBatchSize)];
+        int remainingInBatch = nextBatchSize;
+        int offset = 0;
+        while (remainingInBatch > 0) {
+            if (remainingPageValueCount == 0) {
+                if (!readNextPage()) {
+                    throwEndOfBatchException(remainingInBatch);
+                }
+            }
+
+            if (skipToRowRangesStart()) {
+                continue;
+            }
+            int chunkSize = rowRanges.advanceRange(min(remainingPageValueCount, remainingInBatch));
+            if (isNonNull() || definitionLevelDecoder.readNext(valueIsValid, offset, chunkSize) == chunkSize) {
+                setBits(valueIsValid, 0, offset, chunkSize);
+            }
+
+            offset += chunkSize;
+            remainingInBatch -= chunkSize;
+            remainingPageValueCount -= chunkSize;
+        }
+
+        readOffset = 0;
+        nextBatchSize = 0;
+        updateMemoryUsage();
+        return valueIsValid;
+    }
+
+    @Override
     public boolean supportsSelectedPositions()
     {
-        return true;
+        return !nullsOnly;
+    }
+
+    @Override
+    public boolean isPlainRandomAccess()
+    {
+        return !nullsOnly && decodersProvider.create(PLAIN).isRandomAccess();
     }
 
     @Override
@@ -294,6 +362,7 @@ public class FlatColumnReader<BufferType>
     @Override
     public ColumnChunk readPrimitive(int[] positions, int offset, int positionCount)
     {
+        checkState(!nullsOnly, "Only the nulls can be read");
         checkFromIndexSize(offset, positionCount, positions.length);
 
         seek();
@@ -456,7 +525,20 @@ public class FlatColumnReader<BufferType>
         log.debug("readNullable selected field %s, nextBatchSize %d, positionCount %d, remainingPageValueCount %d", field, nextBatchSize, positionCount, remainingPageValueCount);
         NullableValuesBuffer<BufferType> valuesBuffer = createNullableValuesBuffer(positionCount);
         long[] valueIsValid = new long[wordsForBits(positionCount)];
-        readSelectedPositions(positions, offset, positionCount, (outputOffset, runLength) -> readNullableRows(valuesBuffer, valueIsValid, outputOffset, runLength));
+        readSelectedPositions(positions, offset, positionCount, new SelectedPositionsReader()
+        {
+            @Override
+            public void readRun(int outputOffset, int runLength)
+            {
+                readNullableRows(valuesBuffer, valueIsValid, outputOffset, runLength);
+            }
+
+            @Override
+            public void gather(int outputOffset, int[] rows, int count, int rowCount)
+            {
+                gatherNullableRows(valuesBuffer, valueIsValid, outputOffset, rows, count, rowCount);
+            }
+        });
         return valuesBuffer.createNullableBlock(valueIsValid, field.getType());
     }
 
@@ -473,7 +555,20 @@ public class FlatColumnReader<BufferType>
     {
         log.debug("readNonNull selected field %s, nextBatchSize %d, positionCount %d, remainingPageValueCount %d", field, nextBatchSize, positionCount, remainingPageValueCount);
         NonNullValuesBuffer<BufferType> valuesBuffer = createNonNullValuesBuffer(positionCount);
-        readSelectedPositions(positions, offset, positionCount, (outputOffset, runLength) -> readNonNullRows(valuesBuffer, outputOffset, runLength));
+        readSelectedPositions(positions, offset, positionCount, new SelectedPositionsReader()
+        {
+            @Override
+            public void readRun(int outputOffset, int runLength)
+            {
+                readNonNullRows(valuesBuffer, outputOffset, runLength);
+            }
+
+            @Override
+            public void gather(int outputOffset, int[] rows, int count, int rowCount)
+            {
+                valuesBuffer.gatherNonNullValues(valueDecoder, outputOffset, rows, count, rowCount);
+            }
+        });
         return valuesBuffer.createNonNullBlock(field.getType());
     }
 
@@ -528,11 +623,44 @@ public class FlatColumnReader<BufferType>
         }
     }
 
+    /// Reads the next `rowCount` rows of the current page and keeps `count` of them. The rows are replaced by the indexes of their non-null values.
+    private void gatherNullableRows(NullableValuesBuffer<BufferType> valuesBuffer, long[] valueIsValid, int outputOffset, int[] rows, int count, int rowCount)
+    {
+        long[] rowIsValid = new long[wordsForBits(rowCount)];
+        int nonNullCount = definitionLevelDecoder.readNext(rowIsValid, 0, rowCount);
+        int selectedNonNullCount = 0;
+        if (nonNullCount == rowCount) {
+            setBits(valueIsValid, 0, outputOffset, count);
+            selectedNonNullCount = count;
+        }
+        else if (nonNullCount > 0) {
+            int word = 0;
+            int nonNullsBeforeWord = 0;
+            for (int i = 0; i < count; i++) {
+                int row = rows[i];
+                int wordOfRow = row >>> 6;
+                while (word < wordOfRow) {
+                    nonNullsBeforeWord += Long.bitCount(rowIsValid[word]);
+                    word++;
+                }
+                long validBits = rowIsValid[word];
+                long rowBit = 1L << row;
+                if ((validBits & rowBit) != 0) {
+                    set(valueIsValid, 0, outputOffset + i);
+                    rows[selectedNonNullCount] = nonNullsBeforeWord + Long.bitCount(validBits & (rowBit - 1));
+                    selectedNonNullCount++;
+                }
+            }
+        }
+        valuesBuffer.gatherNullableValues(valueDecoder, valueIsValid, outputOffset, rows, selectedNonNullCount, count, nonNullCount);
+    }
+
     private void readSelectedPositions(int[] positions, int offset, int positionCount, SelectedPositionsReader selectedPositionsReader)
     {
         int batchPosition = 0;
         int outputOffset = 0;
         int endOffset = offset + positionCount;
+        int[] gatheredRows = null;
         for (int positionOffset = offset; positionOffset < endOffset; positionOffset++) {
             int position = positions[positionOffset];
             checkArgument(position >= batchPosition, "positions must be strictly ascending");
@@ -544,12 +672,51 @@ public class FlatColumnReader<BufferType>
                 runLength++;
             }
             checkArgument(position + runLength <= nextBatchSize, "position %s is outside of batch size %s", position + runLength - 1, nextBatchSize);
-            selectedPositionsReader.read(outputOffset, runLength);
+            if (runLength < MIN_COPIED_RUN_LENGTH && isNextValueRandomlyAccessible()) {
+                // The rows up to the last selected one of the page are decoded together, rather than skipping to each run
+                int readableRowCount = min(min(remainingPageValueCount, rowRanges.getRowsLeftInCurrentRange()), nextBatchSize - position);
+                if (gatheredRows == null) {
+                    gatheredRows = new int[endOffset - positionOffset];
+                }
+                int count = 0;
+                int previousRow = -1;
+                while (positionOffset + count < endOffset && positions[positionOffset + count] - position < readableRowCount) {
+                    int row = positions[positionOffset + count] - position;
+                    checkArgument(row > previousRow, "positions must be strictly ascending");
+                    gatheredRows[count] = row;
+                    previousRow = row;
+                    count++;
+                }
+                int rowCount = rowRanges.advanceRange(gatheredRows[count - 1] + 1);
+                selectedPositionsReader.gather(outputOffset, gatheredRows, count, rowCount);
+                remainingPageValueCount -= rowCount;
+                positionOffset += count - 1;
+                batchPosition = position + rowCount;
+                outputOffset += count;
+                continue;
+            }
+            selectedPositionsReader.readRun(outputOffset, runLength);
             positionOffset += runLength - 1;
             batchPosition = position + runLength;
             outputOffset += runLength;
         }
         skipRows(nextBatchSize - batchPosition);
+    }
+
+    /// Moves to the next row to read, and returns whether its page allows to read any of its values without decoding the others
+    private boolean isNextValueRandomlyAccessible()
+    {
+        do {
+            if (remainingPageValueCount == 0 && !readNextPage()) {
+                throwEndOfBatchException(1);
+            }
+            if (rowRanges.getRowsLeftInCurrentRange() == 0) {
+                // The skipped rows ended with the range
+                rowRanges.advanceRange(0);
+            }
+        }
+        while (skipToRowRangesStart());
+        return valueDecoder.isRandomAccess();
     }
 
     /**
@@ -681,7 +848,11 @@ public class FlatColumnReader<BufferType>
 
     private interface SelectedPositionsReader
     {
-        void read(int outputOffset, int runLength);
+        /// Reads the next `runLength` rows, which are all selected
+        void readRun(int outputOffset, int runLength);
+
+        /// Reads the next `rowCount` rows, which are in the current page, and keeps `count` of them. May change the rows.
+        void gather(int outputOffset, int[] rows, int count, int rowCount);
     }
 
     private void readFlatPageV1(DataPageV1 page)
@@ -704,14 +875,22 @@ public class FlatColumnReader<BufferType>
             }
         }
 
-        valueDecoder = createValueDecoder(decodersProvider, page.getValueEncoding(), buffer.slice(alreadyRead, buffer.length() - alreadyRead));
+        valueDecoder = createFlatValueDecoder(page.getValueEncoding(), buffer.slice(alreadyRead, buffer.length() - alreadyRead));
     }
 
     private void readFlatPageV2(DataPageV2 page)
     {
         definitionLevelDecoder = getFlatDefinitionLevelDecoder(field.getDescriptor().getMaxDefinitionLevel());
         definitionLevelDecoder.init(page.getDefinitionLevels());
-        valueDecoder = createValueDecoder(decodersProvider, page.getDataEncoding(), page.getSlice());
+        valueDecoder = createFlatValueDecoder(page.getDataEncoding(), page.getSlice());
+    }
+
+    private ValueDecoder<BufferType> createFlatValueDecoder(ParquetEncoding encoding, Slice data)
+    {
+        if (nullsOnly) {
+            return new EmptyValueDecoder<>();
+        }
+        return createValueDecoder(decodersProvider, encoding, data);
     }
 
     private NonNullValuesBuffer<BufferType> createNonNullValuesBuffer(int batchSize)
@@ -734,12 +913,18 @@ public class FlatColumnReader<BufferType>
     {
         void readNonNullValues(ValueDecoder<T> valueDecoder, int offset, int valuesCount);
 
+        /// Reads the next `decodedCount` values and keeps the ones at the `count` given positions
+        void gatherNonNullValues(ValueDecoder<T> valueDecoder, int offset, int[] positions, int count, int decodedCount);
+
         ColumnChunk createNonNullBlock(Type type);
     }
 
     private interface NullableValuesBuffer<T>
     {
         void readNullableValues(ValueDecoder<T> valueDecoder, long[] valueIsValid, int offset, int nonNullCount, int valuesCount);
+
+        /// Reads the next `decodedCount` non-null values and keeps the ones at the `nonNullCount` given positions
+        void gatherNullableValues(ValueDecoder<T> valueDecoder, long[] valueIsValid, int offset, int[] positions, int nonNullCount, int valuesCount, int decodedCount);
 
         ColumnChunk createNullableBlock(long[] valueIsValid, Type type);
     }
@@ -765,6 +950,26 @@ public class FlatColumnReader<BufferType>
         public void readNonNullValues(ValueDecoder<T> valueDecoder, int offset, int valuesCount)
         {
             valueDecoder.read(values, offset, valuesCount);
+        }
+
+        @Override
+        public void gatherNonNullValues(ValueDecoder<T> valueDecoder, int offset, int[] positions, int count, int decodedCount)
+        {
+            valueDecoder.gather(values, offset, positions, count, decodedCount);
+        }
+
+        @Override
+        public void gatherNullableValues(ValueDecoder<T> valueDecoder, long[] valueIsValid, int offset, int[] positions, int nonNullCount, int valuesCount, int decodedCount)
+        {
+            if (nonNullCount == valuesCount) {
+                valueDecoder.gather(values, offset, positions, nonNullCount, decodedCount);
+            }
+            else {
+                T tmpBuffer = columnAdapter.createTemporaryBuffer(offset, nonNullCount, values);
+                valueDecoder.gather(tmpBuffer, 0, positions, nonNullCount, decodedCount);
+                columnAdapter.unpackNullValues(tmpBuffer, values, valueIsValid, offset, nonNullCount, valuesCount);
+            }
+            totalNullsCount += valuesCount - nonNullCount;
         }
 
         @Override
@@ -839,6 +1044,18 @@ public class FlatColumnReader<BufferType>
         public void readNonNullValues(ValueDecoder<T> valueDecoder, int offset, int chunkSize)
         {
             decoder.readDictionaryIds(ids, offset, chunkSize);
+        }
+
+        @Override
+        public void gatherNonNullValues(ValueDecoder<T> valueDecoder, int offset, int[] positions, int count, int decodedCount)
+        {
+            throw new UnsupportedOperationException("Dictionary ids are not randomly accessible");
+        }
+
+        @Override
+        public void gatherNullableValues(ValueDecoder<T> valueDecoder, long[] valueIsValid, int offset, int[] positions, int nonNullCount, int valuesCount, int decodedCount)
+        {
+            throw new UnsupportedOperationException("Dictionary ids are not randomly accessible");
         }
 
         @Override
