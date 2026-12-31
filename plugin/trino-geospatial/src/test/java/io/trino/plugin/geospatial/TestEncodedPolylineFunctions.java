@@ -71,6 +71,68 @@ public class TestEncodedPolylineFunctions
     }
 
     @Test
+    public void testLargeCoordinatesRoundTrip()
+    {
+        assertLargeCoordinatesRoundTrip("LINESTRING (0 0, 20000 -20000)");
+        assertLargeCoordinatesRoundTrip("LINESTRING (0 0, 10737.41824 -10737.41825)");
+        assertLargeCoordinatesRoundTrip("LINESTRING (10000 -10000, 20000 -20000, 40000 -40000)");
+        assertLargeCoordinatesRoundTrip("LINESTRING (0 0, 40000000000000 -40000000000000)");
+    }
+
+    private void assertLargeCoordinatesRoundTrip(String wkt)
+    {
+        assertThat(assertions.expression("ST_AsText(from_encoded_polyline(to_encoded_polyline(ST_GeometryFromText(wkt))))")
+                .binding("wkt", "'%s'".formatted(wkt)))
+                .hasType(VARCHAR)
+                .isEqualTo(wkt);
+    }
+
+    @Test
+    public void testFromEncodedPolylineValueRange()
+    {
+        assertThat(assertions.expression("ST_AsText(from_encoded_polyline(polyline))")
+                .binding("polyline", "'??}~~~~~~~~~~~F~~~~~~~~~~~~F'"))
+                .hasType(VARCHAR)
+                .isEqualTo("LINESTRING (0 0, -46116860184273.88 46116860184273.88)");
+
+        assertInvalidPolyline("??~~~~~~~~~~~~G?", "Invalid encoded polyline: value out of range");
+        assertInvalidPolyline("??~~~~~~~~~~~~_?", "Invalid encoded polyline: value out of range");
+        assertInvalidPolyline("_".repeat(13) + "??", "Invalid encoded polyline: value out of range");
+        assertInvalidPolyline("~~~~~~~~~~~~F?".repeat(3), "Invalid encoded polyline: value out of range");
+        assertInvalidPolyline("?~~~~~~~~~~~~F".repeat(3), "Invalid encoded polyline: value out of range");
+    }
+
+    @Test
+    public void testFromTruncatedEncodedPolyline()
+    {
+        assertInvalidPolyline("A", "Invalid encoded polyline: unexpected end of input");
+        assertInvalidPolyline("_", "Invalid encoded polyline: unexpected end of input");
+        assertInvalidPolyline("A_", "Invalid encoded polyline: unexpected end of input");
+        assertInvalidPolyline("_p~iF~ps|U_ulL", "Invalid encoded polyline: unexpected end of input");
+        assertInvalidPolyline("_p~iF~ps|U_ulLnnqC_mqNvxq`", "Invalid encoded polyline: unexpected end of input");
+    }
+
+    @Test
+    public void testFromEncodedPolylineInvalidCharacter()
+    {
+        assertInvalidPolyline("_p~iF~ps|U_ulLnnq _mqNvxq`@", "Invalid encoded polyline: invalid character at position 18");
+        assertInvalidPolyline("??>?", "Invalid encoded polyline: invalid character at position 3");
+        assertInvalidPolyline("??\u007F??", "Invalid encoded polyline: invalid character at position 3");
+        assertInvalidPolyline("??\u0105??", "Invalid encoded polyline: invalid character at position 3");
+    }
+
+    private void assertInvalidPolyline(String polyline, String message)
+    {
+        assertTrinoExceptionThrownBy(assertions.function("from_encoded_polyline", "'%s'".formatted(polyline))::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage(message);
+
+        assertThat(assertions.expression("TRY(from_encoded_polyline(polyline))")
+                .binding("polyline", "'%s'".formatted(polyline)))
+                .isNull(GEOMETRY);
+    }
+
+    @Test
     public void testToEncodedPolyline()
     {
         assertThat(assertions.function("to_encoded_polyline", "ST_GeometryFromText('LINESTRING EMPTY')"))
