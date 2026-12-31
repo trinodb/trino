@@ -62,16 +62,14 @@ public class RowBlockBuilder
     {
         this(blockBuilderStatus,
                 createFieldBlockBuilders(fieldTypes, blockBuilderStatus, expectedEntries),
-                expectedEntries,
-                null);
+                expectedEntries);
     }
 
-    private RowBlockBuilder(@Nullable BlockBuilderStatus blockBuilderStatus, BlockBuilder[] fieldBlockBuilders, int positionCapacity, @Nullable long[] valueIsValid)
+    private RowBlockBuilder(@Nullable BlockBuilderStatus blockBuilderStatus, BlockBuilder[] fieldBlockBuilders, int positionCapacity)
     {
         this.blockBuilderStatus = blockBuilderStatus;
         this.positionCount = 0;
         this.positionCapacity = positionCapacity;
-        this.valueIsValid = valueIsValid;
         this.fieldBlockBuilders = requireNonNull(fieldBlockBuilders, "fieldBlockBuilders is null");
     }
 
@@ -521,7 +519,7 @@ public class RowBlockBuilder
         for (int i = 0; i < fieldBlockBuilders.length; i++) {
             newBlockBuilders[i] = fieldBlockBuilders[i].newBlockBuilderLike(blockBuilderStatus);
         }
-        return new RowBlockBuilder(blockBuilderStatus, newBlockBuilders, BlockUtil.calculateBlockResetSize(positionCount), null);
+        return new RowBlockBuilder(blockBuilderStatus, newBlockBuilders, BlockUtil.calculateBlockResetSize(positionCount));
     }
 
     @Override
@@ -531,7 +529,7 @@ public class RowBlockBuilder
         for (int i = 0; i < fieldBlockBuilders.length; i++) {
             newBlockBuilders[i] = fieldBlockBuilders[i].newBlockBuilderLike(expectedEntries, blockBuilderStatus);
         }
-        return new RowBlockBuilder(blockBuilderStatus, newBlockBuilders, expectedEntries, null);
+        return new RowBlockBuilder(blockBuilderStatus, newBlockBuilders, expectedEntries);
     }
 
     private Block nullRle(int length)

@@ -66,21 +66,18 @@ public class VariantBlockBuilder
         this(blockBuilderStatus,
                 new VariableWidthBlockBuilder(blockBuilderStatus, expectedEntries, 64),
                 new VariableWidthBlockBuilder(blockBuilderStatus, expectedEntries, expectedBytes),
-                expectedEntries,
-                null);
+                expectedEntries);
     }
 
     private VariantBlockBuilder(
             @Nullable BlockBuilderStatus blockBuilderStatus,
             VariableWidthBlockBuilder metadataBlockBuilder,
             VariableWidthBlockBuilder valuesBlockBuilder,
-            int positionCapacity,
-            @Nullable long[] valueIsValid)
+            int positionCapacity)
     {
         this.blockBuilderStatus = blockBuilderStatus;
         this.positionCount = 0;
         this.positionCapacity = positionCapacity;
-        this.valueIsValid = valueIsValid;
         this.metadataBlockBuilder = requireNonNull(metadataBlockBuilder, "metadataBlockBuilder is null");
         this.valuesBlockBuilder = requireNonNull(valuesBlockBuilder, "valuesBlockBuilder is null");
     }
@@ -445,8 +442,7 @@ public class VariantBlockBuilder
                 blockBuilderStatus,
                 (VariableWidthBlockBuilder) metadataBlockBuilder.newBlockBuilderLike(blockBuilderStatus),
                 (VariableWidthBlockBuilder) valuesBlockBuilder.newBlockBuilderLike(blockBuilderStatus),
-                BlockUtil.calculateBlockResetSize(positionCount),
-                null);
+                BlockUtil.calculateBlockResetSize(positionCount));
     }
 
     @Override
@@ -456,7 +452,6 @@ public class VariantBlockBuilder
                 blockBuilderStatus,
                 (VariableWidthBlockBuilder) metadataBlockBuilder.newBlockBuilderLike(expectedEntries, blockBuilderStatus),
                 (VariableWidthBlockBuilder) valuesBlockBuilder.newBlockBuilderLike(expectedEntries, blockBuilderStatus),
-                expectedEntries,
-                null);
+                expectedEntries);
     }
 }
