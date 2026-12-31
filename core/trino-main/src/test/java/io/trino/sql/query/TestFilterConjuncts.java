@@ -160,6 +160,15 @@ public class TestFilterConjuncts
     }
 
     @Test
+    public void testOuterJoinDoesNotEvaluateCastOnUnmatchedRows()
+    {
+        for (String predicate : List.of("CAST(a.ds AS date) NOT IN (" + DATES + ")", "CAST(a.ds AS date) <> DATE '2025-01-01'")) {
+            assertThat(runner.execute(SESSION, "SELECT count(b.ds) FROM (SELECT ds FROM dates a WHERE " + predicate + ") a LEFT JOIN invalid b ON a.ds = b.ds").getOnlyValue()).isEqualTo(2L);
+            assertThat(runner.execute(SESSION, "SELECT count(b.ds) FROM dates a LEFT JOIN invalid b ON a.ds = b.ds WHERE " + predicate).getOnlyValue()).isEqualTo(2L);
+        }
+    }
+
+    @Test
     public void testSingleComparison()
     {
         MaterializedResultWithPlan result = runner.executeWithPlan(SESSION, "SELECT count(*) FROM dates WHERE CAST(ds AS date) <> DATE '2025-01-01'");
