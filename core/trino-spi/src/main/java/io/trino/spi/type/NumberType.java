@@ -123,6 +123,12 @@ public class NumberType
         return MAX_DECIMAL_PRECISION;
     }
 
+    @Unstable
+    public static int currentMinScale()
+    {
+        return TrinoNumber.MIN_SCALE;
+    }
+
     @Override
     public boolean isComparable()
     {
