@@ -22,6 +22,7 @@ import com.azure.core.http.HttpRequest;
 import com.azure.core.http.HttpResponse;
 import com.azure.core.http.policy.HttpPipelinePolicy;
 import com.azure.core.http.rest.PagedIterable;
+import com.azure.core.http.rest.Response;
 import com.azure.core.util.ClientOptions;
 import com.azure.core.util.TracingOptions;
 import com.azure.core.util.UrlBuilder;
@@ -39,12 +40,15 @@ import com.azure.storage.common.sas.SasProtocol;
 import com.azure.storage.file.datalake.DataLakeDirectoryClient;
 import com.azure.storage.file.datalake.DataLakeFileClient;
 import com.azure.storage.file.datalake.DataLakeFileSystemClient;
+import com.azure.storage.file.datalake.DataLakePathClient;
 import com.azure.storage.file.datalake.DataLakeServiceClient;
 import com.azure.storage.file.datalake.DataLakeServiceClientBuilder;
 import com.azure.storage.file.datalake.models.DataLakeRequestConditions;
 import com.azure.storage.file.datalake.models.DataLakeStorageException;
 import com.azure.storage.file.datalake.models.ListPathsOptions;
+import com.azure.storage.file.datalake.models.PathInfo;
 import com.azure.storage.file.datalake.models.PathItem;
+import com.azure.storage.file.datalake.models.PathProperties;
 import com.azure.storage.file.datalake.options.DataLakePathDeleteOptions;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.CharMatcher;
@@ -95,6 +99,7 @@ import static io.trino.filesystem.TrinoFileSystem.checkStartingFrom;
 import static io.trino.filesystem.azure.AzureUtils.blobCustomerProvidedKey;
 import static io.trino.filesystem.azure.AzureUtils.encodedKey;
 import static io.trino.filesystem.azure.AzureUtils.handleAzureException;
+import static io.trino.filesystem.azure.AzureUtils.isPathNotFoundForProperties;
 import static io.trino.filesystem.azure.AzureUtils.keySha256Checksum;
 import static io.trino.filesystem.azure.AzureUtils.lakeCustomerProvidedKey;
 import static java.lang.Math.toIntExact;
@@ -333,8 +338,9 @@ public class AzureFileSystem
         }
         else {
             DataLakeDirectoryClient directoryClient = createDirectoryClient(fileSystemClient, location.path());
-            if (directoryClient.exists()) {
-                if (!directoryClient.getProperties().isDirectory()) {
+            Optional<PathProperties> properties = pathPropertiesIfExists(directoryClient);
+            if (properties.isPresent()) {
+                if (!properties.orElseThrow().isDirectory()) {
                     throw new TrinoFileSystemException("Location is not a directory: " + location);
                 }
                 directoryClient.deleteIfExistsWithResponse(deleteRecursiveOptions, null, null);
@@ -461,10 +467,11 @@ public class AzureFileSystem
         }
         else {
             DataLakeDirectoryClient directoryClient = createDirectoryClient(fileSystemClient, location.path());
-            if (!directoryClient.exists()) {
+            Optional<PathProperties> properties = pathPropertiesIfExists(directoryClient);
+            if (properties.isEmpty()) {
                 return FileIterator.empty();
             }
-            if (!directoryClient.getProperties().isDirectory()) {
+            if (!properties.orElseThrow().isDirectory()) {
                 throw new TrinoFileSystemException("Location is not a directory: " + location);
             }
 
@@ -509,13 +516,9 @@ public class AzureFileSystem
         try {
             DataLakeFileSystemClient fileSystemClient = createFileSystemClient(azureLocation, Optional.empty());
             DataLakeFileClient fileClient = createFileClient(fileSystemClient, azureLocation.path());
-            return Optional.of(fileClient.getProperties().isDirectory());
-        }
-        catch (DataLakeStorageException e) {
-            if (e.getStatusCode() == 404) {
-                return Optional.of(false);
-            }
-            throw handleAzureException(e, "checking directory existence", azureLocation);
+            return Optional.of(pathPropertiesIfExists(fileClient)
+                    .map(PathProperties::isDirectory)
+                    .orElse(false));
         }
         catch (RuntimeException e) {
             throw handleAzureException(e, "checking directory existence", azureLocation);
@@ -532,8 +535,9 @@ public class AzureFileSystem
         }
         try {
             DataLakeFileSystemClient fileSystemClient = createFileSystemClient(azureLocation, Optional.empty());
-            DataLakeDirectoryClient directoryClient = createDirectoryIfNotExists(fileSystemClient, azureLocation.path());
-            if (!directoryClient.getProperties().isDirectory()) {
+            DataLakeDirectoryClient directoryClient = createDirectoryClient(fileSystemClient, azureLocation.path());
+            Response<PathInfo> response = directoryClient.createIfNotExistsWithResponse(null, null, null);
+            if (response.getStatusCode() == 409 && !directoryClient.getProperties().isDirectory()) {
                 throw new TrinoFileSystemException("Location is not a directory: " + azureLocation);
             }
         }
@@ -564,10 +568,11 @@ public class AzureFileSystem
         try {
             DataLakeFileSystemClient fileSystemClient = createFileSystemClient(sourceLocation, Optional.empty());
             DataLakeDirectoryClient directoryClient = createDirectoryClient(fileSystemClient, sourceLocation.path());
-            if (!directoryClient.exists()) {
+            Optional<PathProperties> properties = pathPropertiesIfExists(directoryClient);
+            if (properties.isEmpty()) {
                 throw new TrinoFileSystemException("Source directory does not exist: " + source);
             }
-            if (!directoryClient.getProperties().isDirectory()) {
+            if (!properties.orElseThrow().isDirectory()) {
                 throw new TrinoFileSystemException("Source is not a directory: " + source);
             }
             directoryClient.rename(null, targetLocation.path());
@@ -730,10 +735,11 @@ public class AzureFileSystem
         }
         else {
             DataLakeDirectoryClient directoryClient = createDirectoryClient(fileSystemClient, location.path());
-            if (!directoryClient.exists()) {
+            Optional<PathProperties> properties = pathPropertiesIfExists(directoryClient);
+            if (properties.isEmpty()) {
                 return ImmutableSet.of();
             }
-            if (!directoryClient.getProperties().isDirectory()) {
+            if (!properties.orElseThrow().isDirectory()) {
                 throw new TrinoFileSystemException("Location is not a directory: " + location);
             }
             pathItems = directoryClient.listPaths(false, false, null, null);
@@ -771,8 +777,9 @@ public class AzureFileSystem
             if ("HierarchicalNamespaceNotEnabled".equals(e.getErrorCode())) {
                 return false;
             }
-            // Path does not exist yet (e.g. creating a new nested directory), but the account supports HNS
-            if (e.getStatusCode() == 404) {
+            // Path does not exist yet (e.g. creating a new nested directory), but the account supports HNS.
+            // Missing containers/filesystems or ambiguous 404 responses must fail instead of assuming HNS.
+            if (e.getStatusCode() == 404 && "PathNotFound".equals(e.getErrorCode())) {
                 return true;
             }
             throw new IOException("Checking whether hierarchical namespace is enabled for the location %s failed".formatted(location), e);
@@ -841,14 +848,7 @@ public class AzureFileSystem
         key.ifPresent(encryption -> builder.customerProvidedKey(lakeCustomerProvidedKey(encryption)));
         azureAuth.setAuth(location.account(), builder);
         DataLakeServiceClient client = builder.buildClient();
-        DataLakeFileSystemClient fileSystemClient = client.getFileSystemClient(location.container().orElseThrow());
-        // SAS tokens are scoped to an existing container; directory-scoped tokens cannot perform container-level operations
-        if (!(azureAuth instanceof AzureAuthSasToken || azureAuth instanceof AzureAuthRefreshingSasToken)) {
-            if (!fileSystemClient.exists()) {
-                throw new IllegalArgumentException();
-            }
-        }
-        return fileSystemClient;
+        return client.getFileSystemClient(location.container().orElseThrow());
     }
 
     private static HttpPipelinePolicy createServiceEndpointPolicy(URI serviceEndpoint, String host)
@@ -898,6 +898,19 @@ public class AzureFileSystem
     private static DataLakeFileClient createFileClient(DataLakeFileSystemClient fileSystemClient, String fileName)
     {
         return fileSystemClient.getFileClient(fileName);
+    }
+
+    private static Optional<PathProperties> pathPropertiesIfExists(DataLakePathClient pathClient)
+    {
+        try {
+            return Optional.of(pathClient.getProperties());
+        }
+        catch (DataLakeStorageException e) {
+            if (isPathNotFoundForProperties(e)) {
+                return Optional.empty();
+            }
+            throw e;
+        }
     }
 
     private static DataLakeDirectoryClient createDirectoryIfNotExists(DataLakeFileSystemClient fileSystemClient, String name)

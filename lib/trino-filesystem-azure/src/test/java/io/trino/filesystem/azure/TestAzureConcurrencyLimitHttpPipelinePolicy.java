@@ -22,13 +22,10 @@ import com.azure.core.http.HttpResponse;
 import com.azure.core.util.Context;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
-import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Scheduler;
 
-import java.nio.ByteBuffer;
-import java.nio.charset.Charset;
 import java.time.Duration;
 import java.util.List;
 import java.util.Queue;
@@ -102,7 +99,7 @@ class TestAzureConcurrencyLimitHttpPipelinePolicy
 
             // The event loop delivers the first response, and the flatMap sends the second request from that same
             // thread while the first request still holds the only permit
-            eventLoop.schedule(() -> firstResponse.tryEmitValue(new EmptyHttpResponse(newRequest())));
+            eventLoop.schedule(() -> firstResponse.tryEmitValue(new TestHttpResponse(newRequest(), 200, new HttpHeaders())));
             completed.get(5, SECONDS);
             assertThat(sent.get()).isEqualTo(2);
             assertThat(lastRequestThread.get()).doesNotStartWith(EVENT_LOOP_THREAD);
@@ -337,57 +334,5 @@ class TestAzureConcurrencyLimitHttpPipelinePolicy
     private static HttpRequest newRequest()
     {
         return new HttpRequest(GET, "https://example.invalid/");
-    }
-
-    private static final class EmptyHttpResponse
-            extends HttpResponse
-    {
-        private EmptyHttpResponse(HttpRequest request)
-        {
-            super(request);
-        }
-
-        @Override
-        public int getStatusCode()
-        {
-            return 200;
-        }
-
-        @Deprecated
-        @Override
-        public String getHeaderValue(String name)
-        {
-            return null;
-        }
-
-        @Override
-        public HttpHeaders getHeaders()
-        {
-            return new HttpHeaders();
-        }
-
-        @Override
-        public Flux<ByteBuffer> getBody()
-        {
-            return Flux.empty();
-        }
-
-        @Override
-        public Mono<byte[]> getBodyAsByteArray()
-        {
-            return Mono.just(new byte[0]);
-        }
-
-        @Override
-        public Mono<String> getBodyAsString()
-        {
-            return Mono.just("");
-        }
-
-        @Override
-        public Mono<String> getBodyAsString(Charset charset)
-        {
-            return getBodyAsString();
-        }
     }
 }

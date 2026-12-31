@@ -138,7 +138,7 @@ final class TestAzureFileSystemLazyIdentityResolution
         List<String> requestPaths = new CopyOnWriteArrayList<>();
         HttpClient httpClient = request -> {
             requestPaths.add(request.getUrl().getPath());
-            return Mono.just(new EmptyHttpResponse(request, 404, new HttpHeaders().set(HttpHeaderName.fromString("x-ms-error-code"), "PathNotFound")));
+            return Mono.just(new TestHttpResponse(request, 404, new HttpHeaders().set(HttpHeaderName.fromString("x-ms-error-code"), "PathNotFound")));
         };
         CountingIdentitySupplier identitySupplier = new CountingIdentitySupplier(Integer.MAX_VALUE);
         TrinoFileSystem fileSystem = createFileSystem(httpClient, identitySupplier);
@@ -222,9 +222,9 @@ final class TestAzureFileSystemLazyIdentityResolution
         {
             requestSignatures.add(signature(request));
             if (request.getHttpMethod() == HttpMethod.HEAD) {
-                return Mono.just(new EmptyHttpResponse(request, 404, new HttpHeaders().set(HttpHeaderName.fromString("x-ms-error-code"), "BlobNotFound")));
+                return Mono.just(new TestHttpResponse(request, 404, new HttpHeaders().set(HttpHeaderName.fromString("x-ms-error-code"), "BlobNotFound")));
             }
-            return Mono.just(new EmptyHttpResponse(request, 201, new HttpHeaders()
+            return Mono.just(new TestHttpResponse(request, 201, new HttpHeaders()
                     .set(HttpHeaderName.ETAG, "\"etag\"")
                     .set(HttpHeaderName.LAST_MODIFIED, "Wed, 01 Oct 2026 00:00:00 GMT")));
         }
