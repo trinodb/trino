@@ -15,13 +15,16 @@ package io.trino.metadata;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.Key;
 import io.trino.Session;
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.cache.CacheStatsMBean;
 import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.MockConnectorPlugin;
+import io.trino.security.AllowAllAccessControl;
 import io.trino.spi.Plugin;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.function.FunctionId;
@@ -34,25 +37,41 @@ import io.trino.spi.function.SchemaFunctionName;
 import io.trino.spi.session.PropertyMetadata;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.PageFunctionCompiler;
+import io.trino.sql.parser.SqlParser;
+import io.trino.sql.query.QueryAssertions;
+import io.trino.sql.tree.FunctionSpecification;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.StandaloneQueryRunner;
 import io.trino.testing.TestingMetadata;
 import jakarta.annotation.Nullable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Throwables.throwIfUnchecked;
+import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.metadata.LanguageFunctionManager.createEngineFunctionId;
 import static io.trino.metadata.LanguageFunctionManager.isTrinoSqlLanguageFunction;
+import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_PROPERTY;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
@@ -63,12 +82,16 @@ import static io.trino.spi.type.RowType.field;
 import static io.trino.spi.type.RowType.rowType;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.testing.MaterializedResult.resultBuilder;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
+import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static io.trino.util.Reflection.methodHandle;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public final class TestLanguageFunctionManager
 {
@@ -194,7 +217,7 @@ public final class TestLanguageFunctionManager
         InMemoryFunctionMetadata functionMetadata = new InMemoryFunctionMetadata();
 
         try (StandaloneQueryRunner runner = createRunner(engine, functionMetadata)) {
-            MaterializedResult firstResult = runner.execute(
+            String firstQuery =
                     """
                     WITH FUNCTION opaque_scale(x bigint)
                     RETURNS bigint
@@ -204,8 +227,10 @@ public final class TestLanguageFunctionManager
                     body
                     $$
                     SELECT opaque_scale(k) FROM data.test.nums
-                    """);
-            assertThat(firstResult.getOnlyColumn()).containsExactlyInAnyOrder(2L, 4L, 6L);
+                    """;
+            assertThat(runner.execute(firstQuery).getOnlyColumn()).containsExactlyInAnyOrder(2L, 4L, 6L);
+            // Repeating the identical unhashable function skips both validation and compilation caching
+            assertThat(runner.execute(firstQuery).getOnlyColumn()).containsExactlyInAnyOrder(2L, 4L, 6L);
 
             MaterializedResult secondResult = runner.execute(
                     """
@@ -219,12 +244,13 @@ public final class TestLanguageFunctionManager
                     SELECT opaque_scale(k) FROM data.test.nums
                     """);
             assertThat(secondResult.getOnlyColumn()).containsExactlyInAnyOrder(5L, 10L, 15L);
-            assertThat(engine.specializeCalls()).isEqualTo(2);
+            assertThat(engine.validateCalls()).isEqualTo(3);
+            assertThat(engine.specializeCalls()).isEqualTo(3);
         }
     }
 
     @Test
-    void testCrossQuerySpecializationAndCompilationCacheHits()
+    void testCrossQueryValidationAndCompilationCacheHits()
     {
         CountingEngine engine = new CountingEngine();
         InMemoryFunctionMetadata functionMetadata = new InMemoryFunctionMetadata();
@@ -255,7 +281,7 @@ public final class TestLanguageFunctionManager
                     $$
                     """;
 
-            // Cold inline query compiles projection and specializes function
+            // Cold inline query validates, specializes, and compiles projection
             long loadsBeforeInline = projectionCache.getLoadCount();
             assertThat(runner.execute(inlineFunction1 + "SELECT scale(k) FROM data.test.nums").getOnlyColumn())
                     .containsExactlyInAnyOrder(2L, 4L, 6L);
@@ -275,9 +301,10 @@ public final class TestLanguageFunctionManager
             assertThat(runner.execute(inlineFunction1 + "SELECT scale(k) + k FROM data.test.nums").getOnlyColumn())
                     .containsExactlyInAnyOrder(3L, 6L, 9L);
             assertThat(projectionCache.getLoadCount()).isGreaterThan(loadsAfterFirstInline);
+            assertThat(engine.validateCalls()).isEqualTo(1);
             assertThat(engine.specializeCalls()).isEqualTo(1);
 
-            // Stored function: warm query hits projection cache, new projection hits FunctionManager cache
+            // Stored function: CREATE FUNCTION validates once; warm query hits projection cache, new projection hits FunctionManager cache
             engine.resetCounts();
             runner.execute(
                     """
@@ -289,6 +316,7 @@ public final class TestLanguageFunctionManager
                     stored_body
                     $$
                     """);
+            assertThat(engine.validateCalls()).isEqualTo(1);
 
             long loadsBeforeStored = projectionCache.getLoadCount();
             assertThat(runner.execute("SELECT store.test.stored_scale(k) FROM data.test.nums").getOnlyColumn())
@@ -305,6 +333,7 @@ public final class TestLanguageFunctionManager
             assertThat(runner.execute("SELECT store.test.stored_scale(k) + k FROM data.test.nums").getOnlyColumn())
                     .containsExactlyInAnyOrder(4L, 8L, 12L);
             assertThat(projectionCache.getLoadCount()).isGreaterThan(loadsAfterFirstStored);
+            assertThat(engine.validateCalls()).isEqualTo(1);
             assertThat(engine.specializeCalls()).isEqualTo(1);
 
             // CREATE OR REPLACE changing only a property produces a new content hash (no stale cache hit)
@@ -318,6 +347,7 @@ public final class TestLanguageFunctionManager
                     stored_body
                     $$
                     """);
+            assertThat(engine.validateCalls()).isEqualTo(2);
 
             assertThat(runner.execute("SELECT store.test.stored_scale(k) FROM data.test.nums").getOnlyColumn())
                     .containsExactlyInAnyOrder(5L, 10L, 15L);
@@ -326,7 +356,7 @@ public final class TestLanguageFunctionManager
     }
 
     @Test
-    void testSameQueryEngineFunctionsPreserveNullHandling()
+    void testSameQueryEngineFunctionsShareValidationAndPreserveNullHandling()
     {
         CountingEngine engine = new CountingEngine();
         InMemoryFunctionMetadata functionMetadata = new InMemoryFunctionMetadata();
@@ -363,6 +393,7 @@ public final class TestLanguageFunctionManager
                             .row(6L, 6L)
                             .row(null, -1L)
                             .build());
+            assertThat(engine.validateCalls()).isEqualTo(1);
         }
     }
 
@@ -457,6 +488,221 @@ public final class TestLanguageFunctionManager
         }
     }
 
+    @Test
+    void testInvalidEngineFunctionNeverCachedAndPreservesLocation()
+    {
+        CountingEngine engine = new CountingEngine();
+        InMemoryFunctionMetadata functionMetadata = new InMemoryFunctionMetadata();
+
+        try (QueryAssertions assertions = new QueryAssertions(createRunner(engine, functionMetadata))) {
+            assertThat(assertions.query(
+                    """
+                    WITH FUNCTION bad_one(x bigint)
+                    RETURNS bigint
+                    LANGUAGE COUNTING
+                    WITH (handler = 'bad')
+                    AS $$
+                    body
+                    $$
+                    SELECT bad_one(k) FROM data.test.nums
+                    """))
+                    .failure()
+                    .hasErrorCode(INVALID_FUNCTION_PROPERTY)
+                    .hasMessage("line 1:6: Invalid function 'bad_one': Invalid handler: bad");
+
+            // Same invalid definition on a different line and name must re-validate and report the new location & name
+            assertThat(assertions.query(
+                    """
+                    -- leading comment
+                    -- second line
+                    WITH FUNCTION bad_two(x bigint)
+                    RETURNS bigint
+                    LANGUAGE COUNTING
+                    WITH (handler = 'bad')
+                    AS $$
+                    body
+                    $$
+                    SELECT bad_two(k) FROM data.test.nums
+                    """))
+                    .failure()
+                    .hasErrorCode(INVALID_FUNCTION_PROPERTY)
+                    .hasMessage("line 3:6: Invalid function 'bad_two': Invalid handler: bad");
+
+            assertThat(engine.validateCalls()).isEqualTo(2);
+
+            // Invalid CREATE FUNCTION fails with location and is not cached
+            assertThat(assertions.query(
+                    """
+                    CREATE FUNCTION store.test.bad_create(x bigint)
+                    RETURNS bigint
+                    LANGUAGE COUNTING
+                    WITH (handler = 'bad')
+                    AS $$
+                    body
+                    $$
+                    """))
+                    .failure()
+                    .hasErrorCode(INVALID_FUNCTION_PROPERTY)
+                    .hasMessage("line 1:8: Invalid function 'bad_create': Invalid handler: bad");
+            assertThat(engine.validateCalls()).isEqualTo(3);
+
+            // Invalid stored function fails every time with FUNCTION_IMPLEMENTATION_ERROR
+            functionMetadata.createLanguageFunction(
+                    null,
+                    new SchemaFunctionName("test", "corrupt"),
+                    new LanguageFunction(
+                            "(bigint)",
+                            """
+                            FUNCTION store.test.corrupt(x bigint)
+                            RETURNS bigint
+                            LANGUAGE COUNTING
+                            WITH (handler = 'bad')
+                            AS $$
+                            body
+                            $$
+                            """,
+                            List.of(),
+                            Optional.of("user")),
+                    false);
+
+            for (int i = 0; i < 2; i++) {
+                assertThat(assertions.query("SELECT store.test.corrupt(k) FROM data.test.nums"))
+                        .failure()
+                        .hasErrorCode(FUNCTION_IMPLEMENTATION_ERROR)
+                        .hasMessageContaining("Error validating stored function: corrupt");
+            }
+            assertThat(engine.validateCalls()).isEqualTo(5);
+        }
+    }
+
+    @Test
+    void testValidationFailurePropagatesAndDoesNotCache()
+    {
+        CountingEngine engine = new CountingEngine();
+        SqlParser parser = new SqlParser();
+        LanguageFunctionEngineManager engineManager = new LanguageFunctionEngineManager();
+        engineManager.addLanguageFunctionEngine(engine);
+        LanguageFunctionManager manager = new LanguageFunctionManager(
+                parser,
+                TESTING_TYPE_MANAGER,
+                _ -> ImmutableSet.of(),
+                TESTING_BLOCK_ENCODING_SERDE,
+                engineManager);
+        manager.setPlannerContext(PLANNER_CONTEXT);
+
+        FunctionSpecification function = parser.createFunctionSpecification(
+                """
+                FUNCTION unwrap_test(x bigint)
+                RETURNS bigint
+                LANGUAGE COUNTING
+                WITH (handler = 'mul', factor = '2')
+                AS $$
+                body
+                $$
+                """);
+
+        // Each failure surfaces unchanged (not wrapped by a loading cache) and is not cached
+        assertValidationFailureNotCached(manager, engine, function, new IllegalStateException("validation state failure"));
+        assertValidationFailureNotCached(manager, engine, function, new AssertionError("validation fatal error"));
+
+        // First successful validation populates the cache; the next query reuses it
+        addInlineFunction(manager, function);
+        assertThat(engine.validateCalls()).isEqualTo(3);
+
+        addInlineFunction(manager, function);
+        assertThat(engine.validateCalls()).isEqualTo(3);
+    }
+
+    @Test
+    @Timeout(30)
+    void testConcurrentValidationFailureDoesNotFailOtherQuery()
+            throws Exception
+    {
+        CountDownLatch bothValidating = new CountDownLatch(2);
+        CountDownLatch releaseValidation = new CountDownLatch(1);
+        CountingEngine engine = new CountingEngine(bothValidating, releaseValidation);
+        // Only the first concurrent validator throws; the second must still succeed
+        engine.enqueueValidationFailure(new TrinoException(FUNCTION_IMPLEMENTATION_ERROR, "Simulated validation interrupt"));
+        InMemoryFunctionMetadata functionMetadata = new InMemoryFunctionMetadata();
+
+        String query =
+                """
+                WITH FUNCTION concurrent_fn(x bigint)
+                RETURNS bigint
+                LANGUAGE COUNTING
+                WITH (handler = 'mul', factor = '4')
+                AS $$
+                concurrent_body
+                $$
+                SELECT concurrent_fn(k) FROM data.test.nums
+                """;
+
+        try (StandaloneQueryRunner runner = createRunner(engine, functionMetadata)) {
+            try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+                List<Future<MaterializedResult>> futures = new ArrayList<>();
+                try {
+                    for (int i = 0; i < 2; i++) {
+                        futures.add(executor.submit(() -> runner.execute(query)));
+                    }
+
+                    // Both queries validate independently on a cold cache without blocking each other
+                    assertThat(bothValidating.await(10, SECONDS)).isTrue();
+                }
+                finally {
+                    releaseValidation.countDown();
+                }
+
+                int succeeded = 0;
+                int failed = 0;
+                for (Future<MaterializedResult> future : futures) {
+                    try {
+                        assertThat(future.get().getOnlyColumn()).containsExactlyInAnyOrder(4L, 8L, 12L);
+                        succeeded++;
+                    }
+                    catch (Exception e) {
+                        assertThat(e).hasRootCauseMessage("Simulated validation interrupt");
+                        failed++;
+                    }
+                }
+                assertThat(failed).isEqualTo(1);
+                assertThat(succeeded).isEqualTo(1);
+            }
+
+            assertThat(engine.validateCalls()).isEqualTo(2);
+
+            // Subsequent query hits the validation cache populated by the succeeding query
+            assertThat(runner.execute(query).getOnlyColumn())
+                    .containsExactlyInAnyOrder(4L, 8L, 12L);
+            assertThat(engine.validateCalls()).isEqualTo(2);
+            assertThat(engine.specializeCalls()).isEqualTo(1);
+        }
+    }
+
+    private static void assertValidationFailureNotCached(
+            LanguageFunctionManager manager,
+            CountingEngine engine,
+            FunctionSpecification function,
+            Throwable failure)
+    {
+        int callsBefore = engine.validateCalls();
+        engine.enqueueValidationFailure(failure);
+        assertThatThrownBy(() -> addInlineFunction(manager, function))
+                .isSameAs(failure);
+        assertThat(engine.validateCalls()).isEqualTo(callsBefore + 1);
+    }
+
+    private static void addInlineFunction(LanguageFunctionManager manager, FunctionSpecification function)
+    {
+        Session session = testSessionBuilder().build();
+        manager.registerQuery(session);
+        try {
+            manager.addInlineFunction(session, function, new AllowAllAccessControl());
+        }
+        finally {
+            manager.unregisterQuery(session);
+        }
+    }
+
     private static StandaloneQueryRunner createRunner(CountingEngine engine, InMemoryFunctionMetadata functionMetadata)
     {
         Session session = testSessionBuilder().setCatalog("data").setSchema("test").build();
@@ -501,7 +747,32 @@ public final class TestLanguageFunctionManager
     {
         private static final MethodHandle MULTIPLY = methodHandle(CountingEngine.class, "multiply", long.class, Long.class);
 
+        private final AtomicInteger validateCalls = new AtomicInteger();
         private final AtomicInteger specializeCalls = new AtomicInteger();
+        private final Queue<Throwable> validationFailures = new ConcurrentLinkedQueue<>();
+        private final CountDownLatch enteredValidation;
+        private final CountDownLatch releaseValidation;
+
+        public CountingEngine()
+        {
+            this(null, null);
+        }
+
+        public CountingEngine(CountDownLatch enteredValidation, CountDownLatch releaseValidation)
+        {
+            this.enteredValidation = enteredValidation;
+            this.releaseValidation = releaseValidation;
+        }
+
+        public void enqueueValidationFailure(Throwable failure)
+        {
+            validationFailures.add(requireNonNull(failure, "failure is null"));
+        }
+
+        public int validateCalls()
+        {
+            return validateCalls.get();
+        }
 
         public int specializeCalls()
         {
@@ -510,6 +781,7 @@ public final class TestLanguageFunctionManager
 
         public void resetCounts()
         {
+            validateCalls.set(0);
             specializeCalls.set(0);
         }
 
@@ -537,7 +809,31 @@ public final class TestLanguageFunctionManager
         }
 
         @Override
-        public void validateScalarFunction(Type returnType, List<Type> argumentTypes, String definition, Map<String, Object> properties) {}
+        public void validateScalarFunction(Type returnType, List<Type> argumentTypes, String definition, Map<String, Object> properties)
+        {
+            validateCalls.incrementAndGet();
+            if (enteredValidation != null) {
+                enteredValidation.countDown();
+            }
+            if (releaseValidation != null) {
+                try {
+                    checkState(releaseValidation.await(30, SECONDS), "Timed out waiting for validation release");
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
+            }
+            Throwable failure = validationFailures.poll();
+            if (failure != null) {
+                throwIfUnchecked(failure);
+                throw new RuntimeException(failure);
+            }
+            String handler = (String) properties.get("handler");
+            if (!"mul".equals(handler)) {
+                throw new TrinoException(INVALID_FUNCTION_PROPERTY, "Invalid handler: " + handler);
+            }
+        }
 
         @Override
         public ScalarFunctionImplementation getScalarFunctionImplementation(
