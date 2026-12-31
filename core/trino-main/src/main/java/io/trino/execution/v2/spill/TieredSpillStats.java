@@ -64,7 +64,7 @@ public final class TieredSpillStats
         return skippedUploads;
     }
 
-    @Managed(description = "Readers that use chunks under the configured minimum because the read buffer pool ran out")
+    @Managed(description = "Readers that use chunks under the configured minimum because the read buffer pool had no memory left for them")
     @Nested
     public CounterStat getSmallChunkReaders()
     {

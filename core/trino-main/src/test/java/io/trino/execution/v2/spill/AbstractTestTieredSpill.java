@@ -180,6 +180,11 @@ abstract class AbstractTestTieredSpill
 
     TieredSpillStorage storage(NodeDiskManager diskManager, CompressionCodec codec, ExecutorService localIo)
     {
+        return storage(disks, diskManager, codec, localIo);
+    }
+
+    TieredSpillStorage storage(SpillDisks disks, NodeDiskManager diskManager, CompressionCodec codec, ExecutorService localIo)
+    {
         TieredSpillStorage storage = new TieredSpillStorage(
                 store,
                 "test-cluster",

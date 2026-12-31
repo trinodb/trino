@@ -166,6 +166,12 @@ public final class TieredSpillStorage
 
     // Remote reads use all that the caller funds, up to a size past which a read gains nothing.
     private static final long MAX_REMOTE_CHUNK_BYTES = 64 * 1024 * 1024;
+    // Read-ahead leaves an eighth of the read buffer pool to blocks on their way into the cache. Otherwise a few large
+    // merges take all of it, and every consumer of a shared segment reads it from remote storage. With the default pool
+    // and block size, about 28 readers from S3 get full read-ahead at the same time. Without a reserve it would be 32.
+    private static final int CACHE_FILL_RESERVE_POOL_DIVISOR = 8;
+    // More is not needed, unless loading a single block takes more. The default pool reaches this.
+    private static final long CACHE_FILL_RESERVE_LIMIT_BYTES = 32 * 1024 * 1024;
     // Publishing starts over when an upload fails, because it may have joined one that was started long before.
     private static final int MAX_PUBLISH_ATTEMPTS = 3;
     private static final long SHUTDOWN_TIMEOUT_MILLIS = 5_000;
@@ -190,6 +196,9 @@ public final class TieredSpillStorage
     private final int maxRemoteMergeFanIn;
     private final long minReadChunkBytes;
     private final SpillBufferPool readBuffers;
+    private final long readBufferPoolBytes;
+    // Whether the cache can hold anything.
+    private final boolean cacheHasSpace;
     private final SpillBufferPool writeBuffers;
     private final LocalSpillUsage localSpillUsage;
     private final RemoteSpillTracker remoteSpillSpace;
@@ -269,7 +278,8 @@ public final class TieredSpillStorage
         this.minRemoteObjectBytes = config.getMinRemoteObjectSize().toBytes();
         this.maxRemoteMergeFanIn = config.getMaxRemoteMergeFanIn();
         this.minReadChunkBytes = config.getMinReadChunkSize().toBytes();
-        this.readBuffers = new SpillBufferPool(config.getReadBufferPoolSize().toBytes());
+        this.readBufferPoolBytes = config.getReadBufferPoolSize().toBytes();
+        this.readBuffers = new SpillBufferPool(readBufferPoolBytes);
         this.writeBuffers = new SpillBufferPool(config.getWriteBufferPoolSize().toBytes());
         this.localSpillUsage = new LocalSpillUsage(localSpillSpace);
         this.remoteSpillSpace = new RemoteSpillTracker(config.getMaxRemoteSpillPerNode(), config.getQueryMaxRemoteSpillPerNode());
@@ -279,12 +289,22 @@ public final class TieredSpillStorage
         if (readCacheEnabled) {
             maxCacheBytes = localSpillSpace.getMaxBytes();
         }
+        this.cacheHasSpace = maxCacheBytes > 0 && !disks.isEmpty();
         this.blockCache = new RemoteBlockCache(toIntExact(minReadChunkBytes), maxCacheBytes, disks, readBuffers, store::inputBufferFactor, remoteExecutor, ticker, stats);
         this.objects = new RemoteObjectWriter.Factory(store, cluster, remoteSpillSpace, deleter, blockCache, stats);
         this.uploader = new RunUploader(objects, remoteSpillSpace, config.getMaxConcurrentUploads(), minRemoteObjectBytes, remoteExecutor, ticker, stats);
         for (DiskTier tier : DiskTier.values()) {
             diskManager.register(new LocalRunReclaimer(tier, runs.values(), localSpillUsage, uploader, minRemoteObjectBytes, config.getMinResidency().roundTo(NANOSECONDS), ticker));
         }
+    }
+
+    /// @param loadBytes the memory to load one block into the cache
+    @VisibleForTesting
+    static long cacheFillReserveBytes(long poolBytes, long loadBytes)
+    {
+        long reserveBytes = min(poolBytes / CACHE_FILL_RESERVE_POOL_DIVISOR, max(CACHE_FILL_RESERVE_LIMIT_BYTES, loadBytes));
+        // With a smaller reserve no block can be loaded, and it would only take memory from read-ahead.
+        return reserveBytes >= loadBytes ? reserveBytes : 0;
     }
 
     @Managed
@@ -431,8 +451,9 @@ public final class TieredSpillStorage
         long chunk = min(length, max(min(bufferBytes / 2, MAX_REMOTE_CHUNK_BYTES), minReadChunkBytes));
         // The reader has two buffers, and the store's client uses memory of its own for the one read under way.
         long buffers = 2L + store.inputBufferFactor();
+        long reservedBytes = cacheHasSpace ? cacheFillReserveBytes(readBufferPoolBytes, blockCache.loadBytes(minReadChunkBytes)) : 0;
         // Waiting for the rest could deadlock readers that each hold part of the pool, so take what is there.
-        Lease lease = readBuffers.takeAvailable(max(0, buffers * chunk - bufferBytes));
+        Lease lease = readBuffers.takeAvailable(max(0, buffers * chunk - bufferBytes), reservedBytes);
         int buffer = toIntExact(min(chunk, (bufferBytes + lease.bytes()) / buffers));
         if (buffer < min(length, minReadChunkBytes)) {
             stats.recordSmallChunkReader();
@@ -782,7 +803,7 @@ public final class TieredSpillStorage
     private RemoteRunInput openSegmentObject(TieredRun run, RemoteLocation remote, boolean cached)
     {
         // The bytes go straight to memory of the caller, so there is no buffer to lease.
-        return new RemoteRunInput(store, blockCache, stats, remote, run.identity().queryId(), readBuffers.takeAvailable(0), cached);
+        return new RemoteRunInput(store, blockCache, stats, remote, run.identity().queryId(), readBuffers.takeAvailable(0, 0), cached);
     }
 
     @Override

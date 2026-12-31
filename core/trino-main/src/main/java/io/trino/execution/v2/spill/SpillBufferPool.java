@@ -89,11 +89,13 @@ final class SpillBufferPool
         return lease;
     }
 
-    /// Take up to `maxBytes`, or nothing when the pool is empty, without waiting.
-    synchronized Lease takeAvailable(long maxBytes)
+    /// Take up to `maxBytes`, but leave `reservedBytes` of the pool to others,
+    /// without waiting. Nothing when no more than that is free.
+    synchronized Lease takeAvailable(long maxBytes, long reservedBytes)
     {
         checkArgument(maxBytes >= 0, "maxBytes is negative: %s", maxBytes);
-        long bytes = clamp(freeBytes, 0, maxBytes);
+        checkArgument(reservedBytes >= 0, "reservedBytes is negative: %s", reservedBytes);
+        long bytes = clamp(freeBytes - reservedBytes, 0, maxBytes);
         freeBytes -= bytes;
         return new Lease(bytes, LeaseState.GRANTED);
     }
