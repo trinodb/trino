@@ -186,7 +186,7 @@ public class TestHudiSmokeTest
         assertQueryFails(
                 session,
                 "SELECT * FROM " + HUDI_COW_PT_TBL,
-                "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one of the partition columns: dt, hh");
+                "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one partition column: dt, hh");
     }
 
     @Test
@@ -197,7 +197,7 @@ public class TestHudiSmokeTest
         assertQueryFails(
                 session,
                 "SELECT * FROM " + HUDI_COW_PT_TBL + " WHERE id = 1",
-                "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one of the partition columns: dt, hh");
+                "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one partition column: dt, hh");
     }
 
     @Test
@@ -232,14 +232,14 @@ public class TestHudiSmokeTest
         assertQueryFails(
                 session,
                 "SELECT id FROM " + HUDI_COW_PT_TBL + " WHERE dt IS NOT null OR true",
-                "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one of the partition columns: dt, hh");
+                "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one partition column: dt, hh");
     }
 
     @Test
     public void testPartitionFilterRequiredOnJoin()
     {
         Session session = withPartitionFilterRequired(getSession());
-        @Language("RegExp") String errorMessage = "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one of the partition columns: dt, hh";
+        @Language("RegExp") String errorMessage = "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one partition column: dt, hh";
 
         // ON with partition column
         assertQueryFails(
@@ -298,7 +298,7 @@ public class TestHudiSmokeTest
         assertQueryFails(
                 session,
                 "SELECT t1.name, t2.name FROM " + HUDI_COW_PT_TBL + " t1 JOIN " + HUDI_COW_PT_TBL + " t2 ON (t1.dt = t2.dt)",
-                "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one of the partition columns: dt, hh");
+                "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one partition column: dt, hh");
         // ON with partition column and WHERE with same left table's partition column
         assertQuery(
                 session,
@@ -310,7 +310,7 @@ public class TestHudiSmokeTest
                 "SELECT t1.name, t2.name FROM " + HUDI_COW_PT_TBL + " t1 JOIN " + HUDI_COW_PT_TBL + " t2 ON (t1.dt = t2.dt) WHERE t2.dt = '2021-12-09'",
                 "VALUES ('a1', 'a1'), ('a2', 'a2'), ('a1', 'a2'), ('a2', 'a1')");
 
-        @Language("RegExp") String errorMessage = "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one of the partition columns: dt, hh";
+        @Language("RegExp") String errorMessage = "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one partition column: dt, hh";
         // ON with partition column and WHERE with different left table's partition column
         assertQueryFails(session, "SELECT t1.name, t2.name FROM " + HUDI_COW_PT_TBL + " t1 JOIN " + HUDI_COW_PT_TBL + " t2 ON (t1.dt = t2.dt) WHERE t1.hh = '10'", errorMessage);
         // ON with partition column and WHERE with different right table's partition column
@@ -333,7 +333,7 @@ public class TestHudiSmokeTest
         assertQueryFails(
                 session,
                 "SELECT name FROM " + HUDI_COW_PT_TBL + " WHERE name LIKE '%1'",
-                "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one of the partition columns: dt, hh");
+                "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one partition column: dt, hh");
     }
 
     @Test
@@ -354,7 +354,7 @@ public class TestHudiSmokeTest
         assertQuery(session, "SELECT count(*) FROM " + HUDI_COW_PT_TBL + " WHERE hh = '12' AND dt = '2021-12-19'", "VALUES 0");
 
         // Predicate which could not be translated into tuple domain
-        @Language("RegExp") String errorMessage = "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one of the partition columns: dt, hh";
+        @Language("RegExp") String errorMessage = "Filter required on tests." + HUDI_COW_PT_TBL.getTableName() + " for at least one partition column: dt, hh";
         assertQueryFails(session, "SELECT count(*) FROM " + HUDI_COW_PT_TBL + " WHERE CAST(hh AS INTEGER) % 2 = 0", errorMessage);
         assertQueryFails(session, "SELECT count(*) FROM " + HUDI_COW_PT_TBL + " WHERE CAST(hh AS INTEGER) - 11 = 0", errorMessage);
         assertQueryFails(session, "SELECT count(*) FROM " + HUDI_COW_PT_TBL + " WHERE CAST(hh AS INTEGER) * 2 = 20", errorMessage);

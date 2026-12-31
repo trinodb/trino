@@ -37,7 +37,6 @@ public class LakehouseSessionProperties
             .add("ignore_absent_partitions")
             .add("minimum_assigned_split_weight")
             .add("projection_pushdown_enabled")
-            .add("query_partition_filter_required")
             .add("size_based_split_weights_enabled")
             .add("sorted_writing_enabled")
             .add("timestamp_precision")

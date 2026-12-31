@@ -26,6 +26,7 @@ import io.airlift.units.MaxRatio;
 import io.airlift.units.MinDataSize;
 import io.airlift.units.MinRatio;
 import io.airlift.units.Ratio;
+import io.trino.plugin.base.partitionfilter.QueryPartitionFilterRequiredProperties;
 import io.trino.plugin.hive.HiveSessionProperties.InsertExistingPartitionsBehavior;
 import jakarta.annotation.Nullable;
 import jakarta.validation.constraints.AssertTrue;
@@ -41,13 +42,11 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 
-import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.plugin.hive.HiveSessionProperties.InsertExistingPartitionsBehavior.APPEND;
 import static io.trino.plugin.hive.HiveSessionProperties.InsertExistingPartitionsBehavior.ERROR;
-import static java.util.Locale.ENGLISH;
 import static java.util.concurrent.TimeUnit.MINUTES;
 
 @DefunctConfig({
@@ -1114,9 +1113,7 @@ public class HiveConfig
     @ConfigDescription("List of schemas for which filter on partition column is enforced")
     public HiveConfig setQueryPartitionFilterRequiredSchemas(List<String> queryPartitionFilterRequiredSchemas)
     {
-        this.queryPartitionFilterRequiredSchemas = queryPartitionFilterRequiredSchemas.stream()
-                .map(value -> value.toLowerCase(ENGLISH))
-                .collect(toImmutableSet());
+        this.queryPartitionFilterRequiredSchemas = QueryPartitionFilterRequiredProperties.normalizeSchemas(queryPartitionFilterRequiredSchemas);
         return this;
     }
 

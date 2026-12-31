@@ -22,6 +22,7 @@ import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.Table;
 import io.trino.metastore.TableInfo;
 import io.trino.plugin.base.classloader.ClassLoaderSafeSystemTable;
+import io.trino.plugin.base.partitionfilter.PartitionFilterValidator;
 import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
@@ -42,7 +43,6 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.TypeManager;
 
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -65,12 +65,10 @@ import static io.trino.plugin.hive.util.HiveUtil.isHiveSystemSchema;
 import static io.trino.plugin.hive.util.HiveUtil.isHudiTable;
 import static io.trino.plugin.hudi.HudiErrorCode.HUDI_BAD_DATA;
 import static io.trino.plugin.hudi.HudiSessionProperties.getColumnsToHide;
-import static io.trino.plugin.hudi.HudiSessionProperties.isQueryPartitionFilterRequired;
 import static io.trino.plugin.hudi.HudiTableProperties.LOCATION_PROPERTY;
 import static io.trino.plugin.hudi.HudiTableProperties.PARTITIONED_BY_PROPERTY;
 import static io.trino.plugin.hudi.HudiUtil.hudiMetadataExists;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
-import static io.trino.spi.StandardErrorCode.QUERY_REJECTED;
 import static io.trino.spi.StandardErrorCode.UNSUPPORTED_TABLE_TYPE;
 import static io.trino.spi.connector.SchemaTableName.schemaTableName;
 import static java.lang.String.format;
@@ -272,21 +270,12 @@ public class HudiMetadata
     public void validateScan(ConnectorSession session, ConnectorTableHandle handle)
     {
         HudiTableHandle hudiTableHandle = (HudiTableHandle) handle;
-        if (isQueryPartitionFilterRequired(session)) {
-            if (!hudiTableHandle.getPartitionColumns().isEmpty()) {
-                Set<String> partitionColumns = hudiTableHandle.getPartitionColumns().stream()
-                        .map(HiveColumnHandle::getName)
-                        .collect(toImmutableSet());
-                Set<String> constraintColumns = hudiTableHandle.getConstraintColumns().stream()
-                        .map(HiveColumnHandle::getBaseColumnName)
-                        .collect(toImmutableSet());
-                if (Collections.disjoint(constraintColumns, partitionColumns)) {
-                    throw new TrinoException(
-                            QUERY_REJECTED,
-                            format("Filter required on %s for at least one of the partition columns: %s", hudiTableHandle.getSchemaTableName(), String.join(", ", partitionColumns)));
-                }
-            }
-        }
+        PartitionFilterValidator.validatePartitionFilterRequired(
+                session,
+                hudiTableHandle.getSchemaName(),
+                hudiTableHandle.getSchemaTableName(),
+                hudiTableHandle.getPartitionColumns().stream().map(HiveColumnHandle::getName).toList(),
+                hudiTableHandle.getConstraintColumns().stream().map(HiveColumnHandle::getBaseColumnName).collect(toImmutableSet()));
     }
 
     @Override

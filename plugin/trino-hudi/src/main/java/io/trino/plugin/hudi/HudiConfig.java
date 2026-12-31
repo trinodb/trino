@@ -14,6 +14,7 @@
 package io.trino.plugin.hudi;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.DefunctConfig;
@@ -21,10 +22,12 @@ import io.airlift.units.DataSize;
 import io.airlift.units.MaxRatio;
 import io.airlift.units.MinRatio;
 import io.airlift.units.Ratio;
+import io.trino.plugin.base.partitionfilter.QueryPartitionFilterRequiredProperties;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 
 import java.util.List;
+import java.util.Set;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
@@ -48,6 +51,7 @@ public class HudiConfig
     private int splitGeneratorParallelism = 4;
     private long perTransactionMetastoreCacheMaximumSize = 2000;
     private boolean queryPartitionFilterRequired;
+    private Set<String> queryPartitionFilterRequiredSchemas = ImmutableSet.of();
     private boolean ignoreAbsentPartitions;
     private DataSize maxSplitSize = DataSize.of(120, MEGABYTE);
 
@@ -206,6 +210,19 @@ public class HudiConfig
     public boolean isQueryPartitionFilterRequired()
     {
         return queryPartitionFilterRequired;
+    }
+
+    public Set<String> getQueryPartitionFilterRequiredSchemas()
+    {
+        return queryPartitionFilterRequiredSchemas;
+    }
+
+    @Config("hudi.query-partition-filter-required-schemas")
+    @ConfigDescription("List of schemas for which filter on partition column is enforced")
+    public HudiConfig setQueryPartitionFilterRequiredSchemas(List<String> queryPartitionFilterRequiredSchemas)
+    {
+        this.queryPartitionFilterRequiredSchemas = QueryPartitionFilterRequiredProperties.normalizeSchemas(queryPartitionFilterRequiredSchemas);
+        return this;
     }
 
     @Config("hudi.ignore-absent-partitions")

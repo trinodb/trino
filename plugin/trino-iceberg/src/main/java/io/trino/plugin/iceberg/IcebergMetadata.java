@@ -45,6 +45,8 @@ import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.base.classloader.ClassLoaderSafeSystemTable;
 import io.trino.plugin.base.filter.UtcConstraintExtractor;
 import io.trino.plugin.base.metrics.ApiCallStats;
+import io.trino.plugin.base.partitionfilter.PartitionFilterValidator;
+import io.trino.plugin.base.partitionfilter.QueryPartitionFilterRequiredProperties;
 import io.trino.plugin.base.projection.ApplyProjectionUtil;
 import io.trino.plugin.base.projection.ApplyProjectionUtil.ProjectedColumnRepresentation;
 import io.trino.plugin.hive.HiveCompressionCodec;
@@ -237,7 +239,6 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -339,7 +340,6 @@ import static io.trino.plugin.iceberg.IcebergMetadataColumn.ROW_ID;
 import static io.trino.plugin.iceberg.IcebergPartitionFunction.Transform.BUCKET;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getExpireSnapshotMinRetention;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getHiveCatalogName;
-import static io.trino.plugin.iceberg.IcebergSessionProperties.getQueryPartitionFilterRequiredSchemas;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getRemoveOrphanFilesMinRetention;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isAggregationPushdownEnabled;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isBucketExecutionEnabled;
@@ -347,7 +347,6 @@ import static io.trino.plugin.iceberg.IcebergSessionProperties.isCollectExtended
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isIncrementalRefreshEnabled;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isMergeManifestsOnWrite;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isProjectionPushdownEnabled;
-import static io.trino.plugin.iceberg.IcebergSessionProperties.isQueryPartitionFilterRequired;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isStatisticsEnabled;
 import static io.trino.plugin.iceberg.IcebergTableName.isDataTable;
 import static io.trino.plugin.iceberg.IcebergTableName.isIcebergTableName;
@@ -443,7 +442,6 @@ import static io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS;
 import static io.trino.spi.StandardErrorCode.INVALID_TABLE_PROPERTY;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.PERMISSION_DENIED;
-import static io.trino.spi.StandardErrorCode.QUERY_REJECTED;
 import static io.trino.spi.StandardErrorCode.TABLE_ALREADY_EXISTS;
 import static io.trino.spi.StandardErrorCode.TABLE_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.TRANSACTION_CONFLICT;
@@ -481,7 +479,6 @@ import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
 import static java.util.function.Function.identity;
-import static java.util.stream.Collectors.joining;
 import static org.apache.iceberg.MetadataTableType.ALL_ENTRIES;
 import static org.apache.iceberg.MetadataTableType.ENTRIES;
 import static org.apache.iceberg.SnapshotSummary.DELETED_RECORDS_PROP;
@@ -1310,46 +1307,33 @@ public class IcebergMetadata
     {
         // An aggregation answered from metadata must satisfy the same partition filter requirement as the scan it replaced
         IcebergTableHandle table = scannedTable(handle);
-        if (isQueryPartitionFilterRequiredForTable(session, table) && table.getEnforcedPredicate().isAll() && !table.getForAnalyze().orElseThrow()) {
-            Schema schema = SchemaParser.fromJson(table.getPartitionSpecSchemaJson().orElse(table.getTableSchemaJson()));
-            Optional<PartitionSpec> partitionSpec = table.getSpecId().isPresent() ?
-                    Optional.of(PartitionSpecParser.fromJson(schema, table.getPartitionSpecJsons().get(table.getSpecId().orElseThrow()))) :
-                    Optional.empty();
-            if (partitionSpec.isEmpty() || partitionSpec.get().isUnpartitioned()) {
-                return;
-            }
-            Set<Integer> columnsWithPredicates = new HashSet<>();
-            table.getConstraintColumns().stream()
-                    // Metadata column ids may collide with the ids of partition source columns
-                    .filter(column -> !column.isMetadataColumn())
-                    .map(IcebergColumnHandle::getId)
-                    .forEach(columnsWithPredicates::add);
-            table.getUnenforcedPredicate().getDomains().ifPresent(domain -> domain.keySet().stream()
-                    .map(IcebergColumnHandle::getId)
-                    .forEach(columnsWithPredicates::add));
-            Set<Integer> partitionColumns = partitionSpec.get().fields().stream()
-                    .filter(field -> !field.transform().isVoid())
-                    .map(PartitionField::sourceId)
-                    .collect(toImmutableSet());
-            if (Collections.disjoint(columnsWithPredicates, partitionColumns)) {
-                String partitionColumnNames = partitionSpec.get().fields().stream()
-                        .filter(field -> !field.transform().isVoid())
-                        .map(PartitionField::sourceId)
-                        .map(id -> schema.idToName().get(id))
-                        .collect(joining(", "));
-                throw new TrinoException(
-                        QUERY_REJECTED,
-                        format("Filter required for %s on at least one of the partition columns: %s", table.getSchemaTableName(), partitionColumnNames));
-            }
+        if (!QueryPartitionFilterRequiredProperties.isRequiredForSchema(session, table.getSchemaName())
+                || !table.getEnforcedPredicate().isAll()
+                || table.getForAnalyze().orElseThrow()) {
+            return;
         }
-    }
-
-    private static boolean isQueryPartitionFilterRequiredForTable(ConnectorSession session, IcebergTableHandle table)
-    {
-        Set<String> requiredSchemas = getQueryPartitionFilterRequiredSchemas(session);
-        // If query_partition_filter_required_schemas is empty then we would apply partition filter for all tables.
-        return isQueryPartitionFilterRequired(session) &&
-                (requiredSchemas.isEmpty() || requiredSchemas.contains(table.getSchemaName()));
+        Schema schema = SchemaParser.fromJson(table.getPartitionSpecSchemaJson().orElse(table.getTableSchemaJson()));
+        Optional<PartitionSpec> partitionSpec = table.getSpecId().isPresent() ?
+                Optional.of(PartitionSpecParser.fromJson(schema, table.getPartitionSpecJsons().get(table.getSpecId().orElseThrow()))) :
+                Optional.empty();
+        if (partitionSpec.isEmpty() || partitionSpec.get().isUnpartitioned()) {
+            return;
+        }
+        Set<String> filteredColumns = new HashSet<>();
+        table.getConstraintColumns().stream()
+                // Metadata columns are never partition source columns and must not count as filtered
+                .filter(column -> !column.isMetadataColumn())
+                .map(IcebergColumnHandle::getName)
+                .forEach(filteredColumns::add);
+        table.getUnenforcedPredicate().getDomains().ifPresent(domains -> domains.keySet().stream()
+                .map(IcebergColumnHandle::getName)
+                .forEach(filteredColumns::add));
+        List<String> partitionColumnNames = partitionSpec.get().fields().stream()
+                .filter(field -> !field.transform().isVoid())
+                .map(PartitionField::sourceId)
+                .map(id -> schema.idToName().get(id))
+                .toList();
+        PartitionFilterValidator.validatePartitionFilterRequired(table.getSchemaTableName(), partitionColumnNames, filteredColumns);
     }
 
     @Override

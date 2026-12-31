@@ -96,6 +96,15 @@ Additionally, following configuration properties can be set depending on the use
     or `CAST(part_key AS INTEGER) % 2 = 0` are not recognized as partition filters,
     and queries using such expressions fail if the property is set to `true`.
   - `false`
+* - `hudi.query-partition-filter-required-schemas`
+  - Allow specifying the list of schemas for which Trino will enforce that
+    queries use a filter on partition keys for source tables. The list can be
+    specified using the `hudi.query-partition-filter-required-schemas`,
+    or the `query_partition_filter_required_schemas` session property. The list
+    is taken into consideration only if the `hudi.query-partition-filter-required`
+    configuration property or the `query_partition_filter_required` session
+    property is set to `true`.
+  - `[]`
 * - `hudi.ignore-absent-partitions`
   - Ignore partitions when the file system location does not exist rather than
     failing the query. This skips data that may be expected to be part of the

@@ -52,6 +52,7 @@ import io.trino.metastore.StorageFormat;
 import io.trino.metastore.Table;
 import io.trino.metastore.TableAlreadyExistsException;
 import io.trino.metastore.TableInfo;
+import io.trino.plugin.base.partitionfilter.PartitionFilterValidator;
 import io.trino.plugin.base.projection.ApplyProjectionUtil;
 import io.trino.plugin.base.projection.ApplyProjectionUtil.ProjectedColumnRepresentation;
 import io.trino.plugin.hive.HiveSessionProperties.InsertExistingPartitionsBehavior;
@@ -70,7 +71,6 @@ import io.trino.plugin.hive.util.HiveUtil;
 import io.trino.plugin.hive.util.SerdeConstants;
 import io.trino.spi.ErrorType;
 import io.trino.spi.Page;
-import io.trino.spi.StandardErrorCode;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.catalog.CatalogName;
@@ -148,7 +148,6 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -213,7 +212,6 @@ import static io.trino.plugin.hive.HiveSessionProperties.getHiveStorageFormat;
 import static io.trino.plugin.hive.HiveSessionProperties.getHudiCatalogName;
 import static io.trino.plugin.hive.HiveSessionProperties.getIcebergCatalogName;
 import static io.trino.plugin.hive.HiveSessionProperties.getInsertExistingPartitionsBehavior;
-import static io.trino.plugin.hive.HiveSessionProperties.getQueryPartitionFilterRequiredSchemas;
 import static io.trino.plugin.hive.HiveSessionProperties.getTimestampPrecision;
 import static io.trino.plugin.hive.HiveSessionProperties.isBucketExecutionEnabled;
 import static io.trino.plugin.hive.HiveSessionProperties.isCollectColumnStatisticsOnWrite;
@@ -224,7 +222,6 @@ import static io.trino.plugin.hive.HiveSessionProperties.isOptimizedMismatchedBu
 import static io.trino.plugin.hive.HiveSessionProperties.isParallelPartitionedBucketedWrites;
 import static io.trino.plugin.hive.HiveSessionProperties.isProjectionPushdownEnabled;
 import static io.trino.plugin.hive.HiveSessionProperties.isPropagateTableScanSortingProperties;
-import static io.trino.plugin.hive.HiveSessionProperties.isQueryPartitionFilterRequired;
 import static io.trino.plugin.hive.HiveSessionProperties.isRespectTableFormat;
 import static io.trino.plugin.hive.HiveSessionProperties.isSortedWritingEnabled;
 import static io.trino.plugin.hive.HiveSessionProperties.isStatisticsEnabled;
@@ -3164,20 +3161,15 @@ public class HiveMetadata
     public void validateScan(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
         HiveTableHandle handle = (HiveTableHandle) tableHandle;
-        if (isQueryPartitionFilterRequiredForTable(session, handle.getSchemaTableName()) && handle.getAnalyzePartitionValues().isEmpty() && handle.getEnforcedConstraint().isAll()) {
-            List<HiveColumnHandle> partitionColumns = handle.getPartitionColumns();
-            if (!partitionColumns.isEmpty()) {
-                Set<HiveColumnHandle> referencedColumns = handle.getConstraintColumns();
-                if (Collections.disjoint(referencedColumns, partitionColumns)) {
-                    String partitionColumnNames = partitionColumns.stream()
-                            .map(HiveColumnHandle::getName)
-                            .collect(joining(", "));
-                    throw new TrinoException(
-                            StandardErrorCode.QUERY_REJECTED,
-                            format("Filter required on %s.%s for at least one partition column: %s", handle.getSchemaName(), handle.getTableName(), partitionColumnNames));
-                }
-            }
+        if (handle.getAnalyzePartitionValues().isPresent() || !handle.getEnforcedConstraint().isAll()) {
+            return;
         }
+        PartitionFilterValidator.validatePartitionFilterRequired(
+                session,
+                handle.getSchemaName(),
+                handle.getSchemaTableName(),
+                handle.getPartitionColumns().stream().map(HiveColumnHandle::getName).toList(),
+                handle.getConstraintColumns().stream().map(HiveColumnHandle::getName).collect(toImmutableSet()));
     }
 
     @Override
@@ -4106,13 +4098,5 @@ public class HiveMetadata
             }
         }
         return Optional.empty();
-    }
-
-    private static boolean isQueryPartitionFilterRequiredForTable(ConnectorSession session, SchemaTableName schemaTableName)
-    {
-        Set<String> requiredSchemas = getQueryPartitionFilterRequiredSchemas(session);
-        // If query_partition_filter_required_schemas is empty, then we would apply partition filter for all tables.
-        return isQueryPartitionFilterRequired(session) &&
-                (requiredSchemas.isEmpty() || requiredSchemas.contains(schemaTableName.getSchemaName()));
     }
 }
