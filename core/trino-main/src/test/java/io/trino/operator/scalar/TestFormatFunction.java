@@ -185,6 +185,30 @@ public class TestFormatFunction
                 .hasMessage("line 1:17: Type of first argument to format() must be VARCHAR (actual: integer)");
     }
 
+    @Test
+    public void testTimeRoundingAroundMidnight()
+    {
+        assertTimeFormat("TIME '23:59:59.999999999'", "23:59:59.999999999 23:59:59 23 999999999 11:59:59 PM");
+
+        assertTimeFormat("TIME '23:59:59.9999999994'", "23:59:59.999999999 23:59:59 23 999999999 11:59:59 PM");
+        assertTimeFormat("TIME '23:59:59.9999999995'", "00:00 00:00:00 00 000000000 12:00:00 AM");
+        assertTimeFormat("TIME '23:59:59.9999999999'", "00:00 00:00:00 00 000000000 12:00:00 AM");
+
+        assertTimeFormat("TIME '23:59:59.99999999949'", "23:59:59.999999999 23:59:59 23 999999999 11:59:59 PM");
+        assertTimeFormat("TIME '23:59:59.99999999950'", "00:00 00:00:00 00 000000000 12:00:00 AM");
+        assertTimeFormat("TIME '23:59:59.99999999999'", "00:00 00:00:00 00 000000000 12:00:00 AM");
+
+        assertTimeFormat("TIME '23:59:59.999999999499'", "23:59:59.999999999 23:59:59 23 999999999 11:59:59 PM");
+        assertTimeFormat("TIME '23:59:59.999999999500'", "00:00 00:00:00 00 000000000 12:00:00 AM");
+        assertTimeFormat("TIME '23:59:59.999999999999'", "00:00 00:00:00 00 000000000 12:00:00 AM");
+    }
+
+    private void assertTimeFormat(@Language("SQL") String time, String expected)
+    {
+        assertThat(format("%1$s %1$tT %1$tH %1$tN %1$tr", time))
+                .isEqualTo(expected);
+    }
+
     private QueryAssertions.ExpressionAssertProvider format(String format, @Language("SQL") String... arguments)
     {
         return assertions.function(
