@@ -78,12 +78,14 @@ import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.BigintType;
+import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.SpillSpaceTracker;
 import io.trino.spiller.SpillerStats;
+import io.trino.sql.gen.lambda.BinaryFunctionInterface;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.sql.planner.plan.PlanNodeId;
 import org.junit.jupiter.api.AfterEach;
@@ -98,6 +100,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -2397,6 +2400,61 @@ final class TestV2HashAggregationSpill
         assertThat(((LongCount) metrics.get("Spill reclaims")).getTotal()).isGreaterThanOrEqualTo(1L);
         assertThat(((LongCount) metrics.get("Spill evacuations")).getTotal()).isZero();
         assertNoLeaks(spillSpace, headroom, pool);
+    }
+
+    @Test
+    void testPeerWaitsForFirstBatchOfNewTable()
+            throws Exception
+    {
+        SpillSpaceTracker spillSpace = new SpillSpaceTracker(DataSize.of(1, GIGABYTE));
+        MaintenanceHeadroom headroom = new MaintenanceHeadroom(DataSize.of(16, MEGABYTE).toBytes());
+        DataSize limit = DataSize.of(32, MEGABYTE);
+        TaskContext task = createV2Task("peer_waits_for_first_batch", limit, headroom, spillSpace);
+        LocalMemoryContext peerMemory = task.aggregateUserMemoryContext().newLocalMemoryContext("peer");
+
+        // Called once per batch, for its only row. The peer requests the whole query limit, which fits only once the table has spilled
+        AtomicReference<ListenableFuture<Void>> peerRequest = new AtomicReference<>();
+        BinaryFunctionInterface requestPeerMemory = (state, _) -> {
+            peerRequest.set(peerMemory.setBytes(limit.toBytes()));
+            assertThat(peerRequest.get()).isNotDone();
+            return state;
+        };
+        BinaryFunctionInterface combine = (state, _) -> state;
+        FunctionType reduceType = new FunctionType(ImmutableList.of(BIGINT, BIGINT), BIGINT);
+        TestingAggregationFunction reduceAgg = FUNCTIONS.getAggregateFunction("reduce_agg", fromTypes(BIGINT, BIGINT, reduceType, reduceType));
+        OperatorFactory factory = hashAggregation(
+                1,
+                PLAN_NODE_ID,
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(0),
+                SINGLE,
+                ImmutableList.of(new AggregatorFactory(
+                        reduceAgg.getFactory(),
+                        SINGLE,
+                        reduceAgg.getIntermediateType(),
+                        reduceAgg.getFinalType(),
+                        ImmutableList.of(0, 0),
+                        OptionalInt.empty(),
+                        true,
+                        ImmutableList.of(() -> () -> requestPeerMemory, () -> () -> combine))),
+                100,
+                DataSize.of(16, MEGABYTE),
+                HASH_STRATEGY_COMPILER,
+                createStorage(LZ4, false));
+
+        // The second page starts a new table after the first one spilled
+        EndpointFactory<Source> source = source(_ -> output -> {
+            for (Block key : ImmutableList.of(createLongsBlock(1), createLongsBlock(2))) {
+                assertThat(output.emit(Batch.stable(new Page(key)))).isTrue();
+                assertThat(peerRequest.getAndSet(null)).succeedsWithin(Duration.ZERO);
+                peerMemory.setBytes(0);
+            }
+        });
+        DriverContext driver = task.addPipelineContext(0, true, true, false).addDriverContext();
+        try (FairScheduler scheduler = FairScheduler.newInstance(1)) {
+            TestingExchangeDriver.submit(scheduler, driver, source, ImmutableList.of(factory), sink(2, _ -> _ -> true), () -> {}).awaitSuccess();
+        }
+        assertNoLeaks(spillSpace, headroom, task.getQueryContext().getMemoryPool());
     }
 
     @ParameterizedTest

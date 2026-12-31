@@ -474,6 +474,10 @@ public final class HashAggregationOperator
             builder = builderFactory.create(this, metrics, initialGroupCount(), canSpill);
             state.reserve(saturatedAdd(builder.getSizeInMemory(), detachedBytes));
             updatePartialFactoryBytes(state.bytes());
+            if (canSpill) {
+                // Reclaimable before the first batch adds groups, so a peer hitting the cap during that batch waits
+                reclaimableBytes = state.bytes();
+            }
         }
 
         accumulating = true;
