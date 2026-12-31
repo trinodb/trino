@@ -25,6 +25,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.time.ZonedDateTime;
+import java.util.List;
 import java.util.function.BiFunction;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -2003,6 +2004,79 @@ public class TestTimestampWithTimeZone
                 .binding("a", "CHAR 'invalid'")::evaluate)
                 .hasErrorCode(INVALID_CAST_ARGUMENT)
                 .hasMessage("Value cannot be cast to timestamp: invalid");
+    }
+
+    @Test
+    public void testCastFromVarcharOutOfRange()
+    {
+        testCastFromTextOutOfRange("VARCHAR");
+    }
+
+    @Test
+    public void testCastFromCharOutOfRange()
+    {
+        testCastFromTextOutOfRange("CHAR");
+    }
+
+    private void testCastFromTextOutOfRange(String type)
+    {
+        Session session = assertions.sessionBuilder()
+                .setTimeZoneKey(TimeZoneKey.UTC_KEY)
+                .build();
+
+        for (String zone : List.of(" UTC", "")) {
+            for (String value : List.of("73326-09-11 20:14:45.247", "-69387-04-22 03:45:14.752")) {
+                assertThat(assertions.expression("CAST(%s '%s' AS TIMESTAMP(3) WITH TIME ZONE)".formatted(type, value + zone), session))
+                        .matches("TIMESTAMP '%s UTC'".formatted(value));
+                assertThat(assertions.expression("CAST(a AS TIMESTAMP(3) WITH TIME ZONE)", session)
+                        .binding("a", "%s '%s'".formatted(type, value + zone)))
+                        .matches("TIMESTAMP '%s UTC'".formatted(value));
+            }
+
+            for (String value : List.of(
+                    "73326-09-11 20:14:45.248",
+                    "-69387-04-22 03:45:14.751",
+                    "300000000-01-01 00:00:00",
+                    "-300000000-01-01 00:00:00",
+                    "584556019-01-01 00:00:00",
+                    "-584552079-01-01 00:00:00",
+                    "999999999-12-31 23:59:59.999",
+                    "-999999999-01-01 00:00:00")) {
+                assertTrinoExceptionThrownBy(assertions.expression("CAST(%s '%s' AS TIMESTAMP(3) WITH TIME ZONE)".formatted(type, value + zone), session)::evaluate)
+                        .hasErrorCode(INVALID_CAST_ARGUMENT)
+                        .hasMessage("Value cannot be cast to timestamp: " + value + zone);
+                assertTrinoExceptionThrownBy(assertions.expression("CAST(a AS TIMESTAMP(3) WITH TIME ZONE)", session)
+                        .binding("a", "%s '%s'".formatted(type, value + zone))::evaluate)
+                        .hasErrorCode(INVALID_CAST_ARGUMENT)
+                        .hasMessage("Value cannot be cast to timestamp: " + value + zone);
+                assertThat(assertions.expression("TRY_CAST(a AS TIMESTAMP(3) WITH TIME ZONE)", session)
+                        .binding("a", "%s '%s'".formatted(type, value + zone)))
+                        .isNull(createTimestampWithTimeZoneType(3));
+            }
+        }
+    }
+
+    @Test
+    public void testLiteralOutOfRange()
+    {
+        assertThat(assertions.expression("to_unixtime(TIMESTAMP '73326-09-11 20:14:45.247 UTC')"))
+                .isEqualTo(2251799813685.247);
+        assertThat(assertions.expression("to_unixtime(TIMESTAMP '-69387-04-22 03:45:14.752 UTC')"))
+                .isEqualTo(-2251799813685.248);
+
+        for (String value : List.of(
+                "73326-09-11 20:14:45.248 UTC",
+                "-69387-04-22 03:45:14.751 UTC",
+                "584556019-01-01 UTC",
+                "584556019-01-01 00:00:00 UTC",
+                "584556019-01-01 00:00:00.123 UTC",
+                "-584552079-01-01 00:00:00 UTC",
+                "999999999-12-31 23:59:59.999 UTC",
+                "-999999999-01-01 00:00:00 UTC")) {
+            assertTrinoExceptionThrownBy(assertions.expression("TIMESTAMP '%s'".formatted(value))::evaluate)
+                    .hasErrorCode(INVALID_LITERAL)
+                    .hasMessage("line 1:12: '%s' is not a valid TIMESTAMP literal".formatted(value));
+        }
     }
 
     @Test

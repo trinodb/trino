@@ -19,6 +19,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 
 import static com.google.common.io.BaseEncoding.base16;
 import static io.trino.spi.StandardErrorCode.DIVISION_BY_ZERO;
@@ -317,6 +318,17 @@ public class TestJsonValueFunction
         assertThat(assertions.query(
                 "SELECT json_value('\"not a datetime\"', 'lax $.datetime()' RETURNING date DEFAULT DATE '1970-01-01' ON ERROR)"))
                 .matches("VALUES DATE '1970-01-01'");
+
+        for (String value : List.of("584556019-01-01 00:00:00 UTC", "-584552079-01-01 00:00:00 UTC")) {
+            assertThat(assertions.query(
+                    "SELECT json_value('\"%s\"', 'lax $.datetime()' RETURNING timestamp(3) with time zone ERROR ON ERROR)".formatted(value)))
+                    .failure()
+                    .hasErrorCode(PATH_EVALUATION_ERROR);
+
+            assertThat(assertions.query(
+                    "SELECT json_value(a, 'lax $.datetime()' RETURNING timestamp(3) with time zone DEFAULT TIMESTAMP '2020-01-01 00:00:00.000 UTC' ON ERROR) FROM (VALUES '\"%s\"') t(a)".formatted(value)))
+                    .matches("VALUES TIMESTAMP '2020-01-01 00:00:00.000 UTC'");
+        }
 
         // with a format template, the value must match the template
         assertThat(assertions.query(

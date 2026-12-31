@@ -38,11 +38,11 @@ import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.TimestampWithTimeZoneType.MAX_PRECISION;
 import static io.trino.spi.type.TimestampWithTimeZoneType.MAX_SHORT_PRECISION;
-import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.round;
 import static io.trino.type.DateTimes.longTimestampWithTimeZone;
 import static io.trino.type.DateTimes.parsePlainDateTime;
 import static io.trino.type.DateTimes.rescale;
+import static io.trino.type.DateTimes.toEpochMillis;
 
 // fallible
 @ScalarOperator(CAST)
@@ -112,7 +112,7 @@ public final class VarcharToTimestampWithTimeZoneCast
         }
 
         return packDateTimeWithZone(
-                epochSecond * MILLISECONDS_PER_SECOND + rescale(fractionValue, actualPrecision, MAX_SHORT_PRECISION),
+                toEpochMillis(epochSecond, rescale(fractionValue, actualPrecision, MAX_SHORT_PRECISION)),
                 getTimeZoneKey(zone.getId()));
     }
 
@@ -166,7 +166,7 @@ public final class VarcharToTimestampWithTimeZoneCast
         }
 
         long millisOfSecond = rescale(fractionValue, actualPrecision, MAX_SHORT_PRECISION);
-        return packDateTimeWithZone(epochSecond * MILLISECONDS_PER_SECOND + millisOfSecond, getTimeZoneKey(zone.getId()));
+        return packDateTimeWithZone(toEpochMillis(epochSecond, millisOfSecond), getTimeZoneKey(zone.getId()));
     }
 
     public static LongTimestampWithTimeZone toLong(int precision, Slice value, Function<String, ZoneId> zoneId)
