@@ -16,10 +16,7 @@ package io.trino.sql.planner.iterative.rule;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
 import io.trino.sql.planner.iterative.Rule;
-import io.trino.sql.planner.plan.SetOperationNode;
 import io.trino.sql.planner.plan.UnionNode;
-
-import java.util.Optional;
 
 import static io.trino.sql.planner.plan.Patterns.union;
 
@@ -57,8 +54,8 @@ public class MergeUnion
     @Override
     public Result apply(UnionNode node, Captures captures, Context context)
     {
-        SetOperationMerge mergeOperation = new SetOperationMerge(node, context);
-        Optional<SetOperationNode> result = mergeOperation.merge();
-        return result.map(Result::ofPlanNode).orElseGet(Result::empty);
+        return SetOperationMerge.merge(node, context.getLookup())
+                .map(Result::ofPlanNode)
+                .orElseGet(Result::empty);
     }
 }

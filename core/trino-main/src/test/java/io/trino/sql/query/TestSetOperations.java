@@ -495,4 +495,70 @@ public class TestSetOperations
         assertThat(assertions.query("SELECT 1 AS x INTERSECT CORRESPONDING SELECT 2"))
                 .failure().hasMessage("line 1:15: Anonymous columns are not allowed in set operations with CORRESPONDING");
     }
+
+    @Test
+    void testDeeplyNestedSetOperationQuantifiersAndProjections()
+    {
+        // ((A EXCEPT ALL B) EXCEPT DISTINCT C) EXCEPT ALL D must NOT merge inner EXCEPT ALL into EXCEPT DISTINCT
+        assertThat(assertions.query(
+                """
+                ((VALUES 1, 1, 2, 2 EXCEPT ALL VALUES 1) EXCEPT DISTINCT VALUES 3) EXCEPT ALL VALUES 4
+                """))
+                .matches("VALUES 1, 2");
+
+        // Nested INTERSECT ALL with inner INTERSECT DISTINCT must deduplicate
+        assertThat(assertions.query(
+                """
+                ((VALUES 1, 1, 2 INTERSECT DISTINCT VALUES 1, 1, 2) INTERSECT ALL VALUES 1, 1, 2) INTERSECT ALL VALUES 1, 1
+                """))
+                .matches("VALUES 1");
+
+        // Pruning projection between INTERSECT nodes must NOT be flattened across
+        assertThat(assertions.query(
+                """
+                SELECT a FROM (
+                    SELECT a, b FROM (VALUES (1, 10)) t1(a, b)
+                    INTERSECT
+                    SELECT a, b FROM (VALUES (1, 20)) t2(a, b)
+                )
+                INTERSECT
+                SELECT 1
+                """))
+                .returnsEmptyResult();
+
+        // Pruning projection between EXCEPT nodes must NOT be flattened across
+        assertThat(assertions.query(
+                """
+                SELECT a FROM (
+                    SELECT a, b FROM (VALUES (1, 10)) t1(a, b)
+                    EXCEPT
+                    SELECT a, b FROM (VALUES (1, 20)) t2(a, b)
+                )
+                EXCEPT
+                SELECT 2
+                """))
+                .matches("VALUES 1");
+
+        // Reordered columns through EXCEPT
+        assertThat(assertions.query(
+                """
+                SELECT b, a FROM (
+                    SELECT a, b FROM (VALUES (1, 2), (3, 4)) t1(a, b)
+                    EXCEPT
+                    SELECT a, b FROM (VALUES (1, 2)) t2(a, b)
+                )
+                EXCEPT
+                SELECT 5, 6
+                """))
+                .matches("VALUES (4, 3)");
+
+        // Duplicate column projection in UNION ALL branch
+        assertThat(assertions.query(
+                """
+                SELECT a, a FROM (VALUES 1 UNION ALL VALUES 2) t(a)
+                UNION ALL
+                VALUES (3, 4)
+                """))
+                .matches("VALUES (1, 1), (2, 2), (3, 4)");
+    }
 }

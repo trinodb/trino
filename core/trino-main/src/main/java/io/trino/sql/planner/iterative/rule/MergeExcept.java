@@ -17,9 +17,6 @@ import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.plan.ExceptNode;
-import io.trino.sql.planner.plan.SetOperationNode;
-
-import java.util.Optional;
 
 import static io.trino.sql.planner.plan.Patterns.except;
 
@@ -37,8 +34,8 @@ public class MergeExcept
     @Override
     public Rule.Result apply(ExceptNode node, Captures captures, Rule.Context context)
     {
-        SetOperationMerge mergeOperation = new SetOperationMerge(node, context);
-        Optional<SetOperationNode> result = mergeOperation.mergeFirstSource();
-        return result.map(Result::ofPlanNode).orElseGet(Result::empty);
+        return SetOperationMerge.merge(node, context.getLookup())
+                .map(Result::ofPlanNode)
+                .orElseGet(Result::empty);
     }
 }
