@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
@@ -112,5 +113,37 @@ public class TestHumanReadableSeconds
         // check for infinity
         assertTrinoExceptionThrownBy(assertions.function("human_readable_seconds", "1.0E0 / 0.0E0")::evaluate)
                 .hasMessage("Invalid argument found: Infinity");
+    }
+
+    @Test
+    public void testLargestSupportedValue()
+    {
+        assertThat(assertions.function("human_readable_seconds", "DOUBLE '9223372036854774784'"))
+                .hasType(VARCHAR)
+                .isEqualTo("15250284452471 weeks, 3 days, 15 hours, 13 minutes, 4 seconds");
+
+        assertThat(assertions.function("human_readable_seconds", "DOUBLE '-9223372036854774784'"))
+                .hasType(VARCHAR)
+                .isEqualTo("15250284452471 weeks, 3 days, 15 hours, 13 minutes, 4 seconds");
+    }
+
+    @Test
+    public void testOutOfRange()
+    {
+        assertTrinoExceptionThrownBy(assertions.function("human_readable_seconds", "DOUBLE '9223372036854775808'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid argument found: 9.223372036854776E18");
+
+        assertTrinoExceptionThrownBy(assertions.function("human_readable_seconds", "DOUBLE '-9223372036854775808'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid argument found: -9.223372036854776E18");
+
+        assertTrinoExceptionThrownBy(assertions.function("human_readable_seconds", "1e19")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid argument found: 1.0E19");
+
+        assertTrinoExceptionThrownBy(assertions.function("human_readable_seconds", "-1e300")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid argument found: -1.0E300");
     }
 }
