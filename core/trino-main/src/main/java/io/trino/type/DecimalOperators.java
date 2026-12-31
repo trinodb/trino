@@ -743,7 +743,7 @@ public final class DecimalOperators
         }
     }
 
-    @ScalarOperator(NEGATION)
+    @ScalarOperator(value = NEGATION, neverFails = true)
     public static final class Negation
     {
         private Negation() {}
