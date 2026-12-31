@@ -50,12 +50,9 @@ import java.util.concurrent.CancellationException;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.concurrent.MoreFutures.getDone;
-import static io.airlift.slice.SizeOf.sizeOfBooleanArray;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
-import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
-import static io.trino.array.BigArrays.SEGMENT_SIZE;
 import static io.trino.execution.SplitRunner.BlockedReason.MEMORY;
 import static io.trino.execution.v2.TestingHashAggregation.hashAggregation;
 import static io.trino.execution.v2.V2DriverHarness.sink;
@@ -76,16 +73,19 @@ final class TestV2GroupedSumGrowth
 {
     private static final TypeOperators TYPES = new TypeOperators();
     private static final TestingAggregationFunction SUM = new TestingFunctionResolution().getAggregateFunction("sum", fromTypes(BIGINT));
-    private static final int ROWS = 3072;
+    // The flat state rows of 32 sums, 288 bytes each, fill slabs of 1,024 rows. The warm page's 2,500 groups take three
+    // slabs, and only the 3,073 groups after the second page need a fourth.
+    private static final int ROWS = 3073;
     private static final int CANCEL_IDS_ROWS = ROWS + 16_384;
     private static final int WARM_GROUPS = 2500;
     // Too far apart for a dense table
     private static final long KEY_STRIDE = 40_000;
     private static final int CALLS = 32;
     private static final int COLUMNS = 1 + CALLS;
-    private static final long SEGMENTS = sizeOfLongArray(SEGMENT_SIZE) + sizeOfBooleanArray(SEGMENT_SIZE);
     private static final long IDS_STEP = sizeOfIntArray(CANCEL_IDS_ROWS) - sizeOfIntArray(ROWS);
-    private static final DataSize LIMIT = DataSize.of(1408, KILOBYTE);
+    // Between the builder after the second page without growth (warm + NET_HASH_STEP) and with it (warm + GROWTH_NET_STEP).
+    // The flat builder warms at 960 KiB, below the per-field builder's more than 1 MiB, so the limit is warm + 256 KiB.
+    private static final DataSize LIMIT = DataSize.of(1216, KILOBYTE);
     // Between NET_HASH_STEP (128 KiB) and REHASH_STEP (192 KiB).
     private static final long HEADROOM = 163_840;
     private static final long GRANT = DataSize.of(2, MEGABYTE).toBytes();
@@ -95,6 +95,9 @@ final class TestV2GroupedSumGrowth
     // quantized to 64 KiB steps above the warmed builder.
     private static final long REHASH_STEP = 196_608;
     private static final long NET_HASH_STEP = 131_072;
+    // Once the rehash frees the old table, the builder with the group ids of the page is one step above the warm builder.
+    private static final long REHASHED_STEP = 65_536;
+    // In GROWTH the fourth slab of flat state rows, 1,024 rows of 288 bytes, adds 294,928 B to the net hash growth.
     private static final long GROWTH_NET_STEP = 393_216;
 
     private enum Mode
@@ -307,7 +310,8 @@ final class TestV2GroupedSumGrowth
                     recorder = pressure.record(aggregation(), HashAggregationOperator.class, warm)
                             .onCharge((charge, current) -> {
                                 if (charge.method().equals("update")) {
-                                    assertThat(current.getFreeBytes()).isEqualTo(HEADROOM - REHASH_STEP).isNegative();
+                                    // the rehash, and in GROWTH the rows of the fourth slab, are charged before they are allocated
+                                    assertThat(current.getFreeBytes()).isEqualTo(HEADROOM - charge.after()).isNegative();
                                 }
                             });
                     pressure.onReserve(current -> {
@@ -371,12 +375,12 @@ final class TestV2GroupedSumGrowth
 
         private long expectedNetStep()
         {
-            return inputs.groups == ROWS ? GROWTH_NET_STEP : NET_HASH_STEP;
+            return rowsGrow() ? GROWTH_NET_STEP : NET_HASH_STEP;
         }
 
-        private long growth()
+        private boolean rowsGrow()
         {
-            return inputs.groups == ROWS ? CALLS * SEGMENTS : 0;
+            return inputs.groups == ROWS;
         }
 
         private long scanBytes()
@@ -429,8 +433,8 @@ final class TestV2GroupedSumGrowth
                 assertThat(key).isBetween(0, inputs.groups - 1);
                 assertThat(seen.get(key)).isFalse();
                 seen.set(key);
-                // The first 424 keys occur twice on the warm page. Only
-                // the 1,023-group control repeats key 0 on the next page.
+                // The first 573 keys (ROWS - WARM_GROUPS) occur twice on the warm page.
+                // Only the 3,072-group control repeats key 0 on the next page.
                 int first = key < WARM_GROUPS ? 1 : 0;
                 if (key < ROWS - WARM_GROUPS) {
                     first++;
@@ -476,9 +480,14 @@ final class TestV2GroupedSumGrowth
             else {
                 // Same-size batches reuse the held group-id scratch with zero accumulate reserve.
                 expected.add(new Charge("update", 0, REHASH_STEP));
-                if (growth() > 0) {
-                    // The old hash arrays have gone. The process update charges the new SUM segments.
-                    expected.add(new Charge("process", NET_HASH_STEP, GROWTH_NET_STEP));
+                if (rowsGrow()) {
+                    // The old hash arrays have gone. The rows report their fourth slab before they allocate it.
+                    expected.add(new Charge("update", REHASHED_STEP, GROWTH_NET_STEP));
+                }
+                else {
+                    // The fused update allocates a selection for the page, on which the sum over nulls selects no
+                    // position, and the selection is measured after the page.
+                    expected.add(new Charge("process", REHASHED_STEP, NET_HASH_STEP));
                 }
             }
             switch (mode) {
@@ -494,7 +503,12 @@ final class TestV2GroupedSumGrowth
                 assertThat(outputBytes).isZero();
                 assertThat(flushBytes).isEmpty();
             }
-            // Replacing the larger builder with its page only frees memory.
+            if (mode == Mode.OUTPUT) {
+                // Without the fourth slab, the flat rows and the hash, once it released its slots, are charged one
+                // step below the output page, so replacing the builder with its page charges that step.
+                expected.add(new Charge("flush", 0, 65_536));
+            }
+            // In GROWTH, replacing the larger builder with its page only frees memory.
             assertThat(recorder.charges()).containsExactlyElementsOf(expected);
             assertThat(driver.getMemoryUsage()).isZero();
             pressure.assertOnlyPressureReserved();

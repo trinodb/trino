@@ -18,6 +18,7 @@ import io.airlift.units.DataSize;
 import io.trino.execution.v2.spill.SpillStorage;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.aggregation.AggregatorFactory;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -30,6 +31,8 @@ import java.util.OptionalInt;
 /// Hash aggregations without global grouping sets, partial aggregation bypass or detached input.
 final class TestingHashAggregation
 {
+    private static final FusedAggregationCompiler FUSED_AGGREGATION_COMPILER = new FusedAggregationCompiler();
+
     private TestingHashAggregation() {}
 
     static OperatorFactory hashAggregation(
@@ -70,6 +73,7 @@ final class TestingHashAggregation
                 expectedGroups,
                 maxPartialMemory,
                 hashStrategyCompiler,
+                FUSED_AGGREGATION_COMPILER,
                 spillStorage,
                 Optional.empty(),
                 false);

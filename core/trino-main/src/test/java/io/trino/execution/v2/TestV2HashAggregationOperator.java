@@ -531,7 +531,9 @@ final class TestV2HashAggregationOperator
     @EnumSource(value = Step.class, names = {"PARTIAL", "INTERMEDIATE"})
     void testPartialRehashReleasesItsOwnReservation(Step step)
     {
-        int positions = 3_000;
+        // Flat state rows leave the builder of 3,500 groups close enough below its 64 KiB step that both indexes of the
+        // rehash cross it, while the larger index alone fits.
+        int positions = 3_500;
         Page page = new Page(createRepeatedValuesBlock(7L, positions), createStringSequenceBlock(1000, 1000 + positions), createLongSequenceBlock(0, positions));
         if (step == INTERMEDIATE) {
             page = page.getColumns(1, 0, 2, 0);
@@ -1133,8 +1135,9 @@ final class TestV2HashAggregationOperator
 
     @ParameterizedTest
     @CsvSource({
-            "PARTIAL, 1023, ZERO",
-            "PARTIAL, 1023, ONE_BYTE_DEFICIT",
+            // 1,131 groups keep the builder, with their flat state rows, one 64 KiB step above its single page
+            "PARTIAL, 1131, ZERO",
+            "PARTIAL, 1131, ONE_BYTE_DEFICIT",
             "PARTIAL, 2047, PREVIOUS_ZERO",
             "PARTIAL, 2047, ZERO",
             "INTERMEDIATE, 2047, ONE_BYTE_DEFICIT",
@@ -1150,12 +1153,14 @@ final class TestV2HashAggregationOperator
 
         // Size independent long arrays on this VM. The first builder grows from
         // eight slots. An ordinary reset would reserve ceil(1793 * 1.25) slots.
-        List<Long> sizes = groups == 1023
-                ? ImmutableList.of(bigintPageBytes(1023, 1132))
+        // The single page holds 1,131 groups in 1,132 slots, few enough that the builder, with
+        // their flat state rows of 576 bytes each, is charged one 64 KiB step above the page.
+        List<Long> sizes = groups == 1131
+                ? ImmutableList.of(bigintPageBytes(1131, 1132))
                 : ImmutableList.of(bigintPageBytes(1793, 2550), bigintPageBytes(254, 254));
         long lastPageBytes = sizes.getLast();
         long lastPageCharged = roundUp64KiB(lastPageBytes);
-        long previousBytes = groups == 1023 ? lastPageBytes : bigintPageBytes(254, 2242);
+        long previousBytes = groups == 1131 ? lastPageBytes : bigintPageBytes(254, 2242);
         long previousCharged = roundUp64KiB(previousBytes);
 
         var pool = harness.memoryPool();
@@ -1172,7 +1177,7 @@ final class TestV2HashAggregationOperator
                 throw new AssertionError("Unexpected early flush");
             })).isTrue();
             long builder = driver.getMemoryUsage();
-            long beforeTransfer = groups == 1023 ? builder : roundUp64KiB(operator.builderBytes() + sizes.getFirst());
+            long beforeTransfer = groups == 1131 ? builder : roundUp64KiB(operator.builderBytes() + sizes.getFirst());
             assertThat(beforeTransfer).isGreaterThan(lastPageCharged + 1);
             long deficit = switch (pressure) {
                 case PREVIOUS_ZERO -> beforeTransfer - previousCharged;
@@ -1217,7 +1222,7 @@ final class TestV2HashAggregationOperator
                 Page page = requireNonNull(batch.stablePage());
                 assertThat(page.getRetainedSizeInBytes()).isEqualTo(sizes.get(output.size()));
                 assertLongArrayCapacity(page, switch (page.getPositionCount()) {
-                    case 1023 -> 1132;
+                    case 1131 -> 1132;
                     case 1793 -> 2550;
                     case 254 -> 254;
                     default -> throw new AssertionError("Unexpected page length");
@@ -1244,8 +1249,8 @@ final class TestV2HashAggregationOperator
             getDone(pending.get());
             assertThat(wakeups).containsExactly(positiveFree ? available : lastPageCharged);
             List<Integer> rows = output.stream().map(Page::getPositionCount).collect(toImmutableList());
-            if (groups == 1023) {
-                assertThat(rows).containsExactly(1023);
+            if (groups == 1131) {
+                assertThat(rows).containsExactly(1131);
                 assertThat(awaits).containsExactly(builder, lastPageCharged);
             }
             else {
@@ -1464,6 +1469,7 @@ final class TestV2HashAggregationOperator
                 1,
                 partialLimit,
                 HASH_STRATEGY_COMPILER,
+                FUSED_AGGREGATION_COMPILER,
                 null,
                 Optional.of(controller),
                 detachBorrowedInput);
@@ -1599,7 +1605,9 @@ final class TestV2HashAggregationOperator
             assertThat(warmed % 65_536).isZero();
             assertThat(drivers.getLast().getMemoryUsage()).isEqualTo(warmed);
 
-            // Adding 1,500 small new keys across 50 batches crosses one 64 KiB step.
+            // Adding 1,500 small new keys across 50 batches grows the flat state rows of count and two sums, 26 bytes each,
+            // from 1,024 rows in slab 0 to 1,536, 2,304 and 3,456: each growth to half as many rows again, while the old
+            // slab is still alive.
             for (int batch = 0; batch < 50; batch++) {
                 Page smallNewKeys = new Page(
                         createRepeatedValuesBlock(1L, 30),
@@ -1607,8 +1615,12 @@ final class TestV2HashAggregationOperator
                         createLongSequenceBlock(0, 30));
                 assertThat(operator.process(smallNewKeys, NO_OUTPUT)).isTrue();
             }
-            assertThat(reservations).containsExactly(warmed + 65_536L);
-            assertThat(drivers.getLast().getMemoryUsage()).isEqualTo(warmed + 65_536L);
+            // Batch 17 grows the rows past 1,536 and batch 42 past 2,304. The rows report each larger slab 0 with the
+            // group ids of the batch before they allocate it, and the report reserves the next 64 KiB step. After batch
+            // 42 the slab 0 it replaced is released again, and the growth of the hash in batch 47, measured after the batch
+            // as before, keeps the builder in the second step.
+            assertThat(reservations).containsExactly(warmed + 65_536L, warmed + 131_072L, warmed + 131_072L);
+            assertThat(drivers.getLast().getMemoryUsage()).isEqualTo(warmed + 131_072L);
 
             // A batch whose group-id array exceeds 64 KiB reserves its full scratch during the
             // batch and releases the excess back to at most one held 64 KiB step when idle.

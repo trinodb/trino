@@ -33,6 +33,8 @@ import io.trino.execution.TaskState;
 import io.trino.execution.TaskStateMachine;
 import io.trino.execution.buffer.CompressionCodec;
 import io.trino.execution.executor.scheduler.FairScheduler;
+import io.trino.execution.v2.MemoryPressureFixture.Charge;
+import io.trino.execution.v2.MemoryPressureFixture.ChargeRecorder;
 import io.trino.execution.v2.memory.DriverMemoryLease;
 import io.trino.execution.v2.memory.DynamicQueryBudget;
 import io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode;
@@ -57,6 +59,7 @@ import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.TaskContext;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.TestingAggregationFunction;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.aggregation.partial.PartialAggregationController;
 import io.trino.plugin.base.metrics.DurationTiming;
 import io.trino.plugin.base.metrics.LongCount;
@@ -121,6 +124,8 @@ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.slice.SizeOf.sizeOfByteArray;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
@@ -168,6 +173,7 @@ final class TestV2HashAggregationSpill
     private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
     private static final NullSafeHashCompiler HASH_COMPILER = new NullSafeHashCompiler(TYPE_OPERATORS);
     private static final FlatHashStrategyCompiler HASH_STRATEGY_COMPILER = new FlatHashStrategyCompiler(TYPE_OPERATORS, HASH_COMPILER);
+    private static final FusedAggregationCompiler FUSED_AGGREGATION_COMPILER = new FusedAggregationCompiler();
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final TestingAggregationFunction COUNT = FUNCTIONS.getAggregateFunction("count", ImmutableList.of());
     private static final TestingAggregationFunction SUM_BIGINT = FUNCTIONS.getAggregateFunction("sum", fromTypes(BIGINT));
@@ -315,13 +321,16 @@ final class TestV2HashAggregationSpill
 
     @ParameterizedTest
     @MethodSource("hashGrowth")
-    void testReservedHeadroomCoversHashGrowth(Type keyType, Block keys, Block newKeys)
+    void testReservedHeadroomCoversOnlyHashGrowth(Type keyType, Block keys, Block newKeys, int expectedGroups, boolean countAndSum)
             throws Exception
     {
         TaskContext task = createV2Task("hash_growth", DataSize.of(256, MEGABYTE), new MaintenanceHeadroom(0), new SpillSpaceTracker(DataSize.of(1, GIGABYTE)));
         DriverContext driver = task.addPipelineContext(0, true, true, false).addDriverContext();
         ExecutionContext context = executionContext(driver, 0, PLAN_NODE_ID, HashAggregationOperator.class.getSimpleName(), syncControl());
-        try (Operator operator = distinctKeys(keyType, 100).createOperator(context)) {
+        List<AggregatorFactory> aggregations = countAndSum
+                ? ImmutableList.of(COUNT.createAggregatorFactory(PARTIAL, ImmutableList.of(), OptionalInt.empty()), SUM_BIGINT.createAggregatorFactory(PARTIAL, ImmutableList.of(0), OptionalInt.empty()))
+                : ImmutableList.of();
+        try (Operator operator = groupedKeys(keyType, expectedGroups, aggregations).createOperator(context)) {
             assertThat(operator.process(fromPage(new Page(keys)), _ -> true)).isTrue();
 
             // The operator reserves the headroom before it loads the keys, and the hash grows after that
@@ -332,6 +341,18 @@ final class TestV2HashAggregationSpill
             });
             assertThat(operator.process(batch, _ -> true)).isTrue();
             assertThat(context.stats().operatorMemory().peakBytesOpaque()).isEqualTo(reserved.get());
+
+            // With no new groups, a batch of this partial step stays within the driver's lease cushion, so the query pool
+            // sees no reservation
+            MemoryPool pool = task.getQueryContext().getMemoryPool();
+            long poolReserved = pool.getReservedBytes();
+            AtomicInteger poolReservations = new AtomicInteger();
+            pool.addListener(_ -> poolReservations.incrementAndGet());
+            for (int i = 0; i < 3; i++) {
+                assertThat(operator.process(fromPage(new Page(newKeys)), _ -> true)).isTrue();
+            }
+            assertThat(poolReservations.get()).isZero();
+            assertThat(pool.getReservedBytes()).isEqualTo(poolReserved);
         }
         finally {
             V2DriverHarness.closeLeaseAfterRelease(context);
@@ -341,16 +362,125 @@ final class TestV2HashAggregationSpill
     private static List<Arguments> hashGrowth()
     {
         // The first keys fill a table of 65,536 slots nearly up to its limit, which is 7/8 for doubles and 3/4 for integers. The
-        // integers are too far apart for a dense table, except when there is only a null at first.
+        // integers are too far apart for a dense table, except when there is only a null at first. In the last case the table
+        // has room for every key and the second batch repeats them, 100,000 positions whose flat state rows, were they all new
+        // groups, would outgrow the driver's 1 MiB lease cushion.
         return ImmutableList.of(
-                arguments(DOUBLE, createDoubleSequenceBlock(0, 56_000), createDoubleSequenceBlock(56_000, 60_000)),
-                arguments(INTEGER, createDistantIntegers(0, 48_000), createDistantIntegers(48_000, 52_000)),
-                arguments(INTEGER, new IntArrayBlock(1, Optional.of(new long[1]), new int[1]), createDistantIntegers(0, 4_000)));
+                arguments(DOUBLE, createDoubleSequenceBlock(0, 56_000), createDoubleSequenceBlock(56_000, 60_000), 100, false),
+                arguments(INTEGER, createDistantIntegers(0, 48_000), createDistantIntegers(48_000, 52_000), 100, false),
+                arguments(INTEGER, new IntArrayBlock(1, Optional.of(new long[1]), new int[1]), createDistantIntegers(0, 4_000), 100, false),
+                arguments(BIGINT, createDistantLongs(0, 1_000), new LongArrayBlock(100_000, Optional.empty(), range(0, 100_000).mapToLong(i -> i % 1_000 * 40_000L).toArray()), 100_000, true));
     }
 
     private static Block createDistantIntegers(int start, int end)
     {
         return new IntArrayBlock(end - start, Optional.empty(), range(start, end).map(i -> i * 40_000).toArray());
+    }
+
+    private static Block createDistantLongs(int start, int end)
+    {
+        return new LongArrayBlock(end - start, Optional.empty(), range(start, end).mapToLong(i -> i * 40_000L).toArray());
+    }
+
+    @Test
+    void testStateRowsChargedBeforeTheyGrowAndRefusalSpillsAfterPage()
+            throws Exception
+    {
+        SpillSpaceTracker spillSpace = new SpillSpaceTracker(DataSize.of(1, GIGABYTE));
+        MaintenanceHeadroom headroom = new MaintenanceHeadroom(DataSize.of(16, MEGABYTE).toBytes());
+        TaskContext task = createV2Task("rows_growth_spill", DataSize.of(32, MEGABYTE), headroom, spillSpace);
+        DynamicQueryBudget budget = task.getQueryContext().getDynamicQueryBudget().orElseThrow();
+        // Flat state rows of count and sum, 17 bytes each, and a table sized for every key, so the hash never grows
+        OperatorFactory factory = hashAggregation(
+                0,
+                PLAN_NODE_ID,
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(0),
+                SINGLE,
+                ImmutableList.of(
+                        COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty()),
+                        SUM_BIGINT.createAggregatorFactory(SINGLE, ImmutableList.of(0), OptionalInt.empty())),
+                20_000,
+                DataSize.of(16, MEGABYTE),
+                HASH_STRATEGY_COMPILER,
+                createStorage(LZ4, false));
+        var pipeline = task.addPipelineContext(0, true, true, false);
+        DriverMemoryLease peerLease = task.getV2TaskMemory().newDriverLease(() -> false);
+        Slot peerSlot = peerLease.newOperatorMemory().allocateSlot("Peer");
+        DriverContext driver = pipeline.addDriverContext();
+        ExecutionContext context = executionContext(driver, 0, PLAN_NODE_ID, HashAggregationOperator.class.getSimpleName(), syncControl());
+        List<Page> output = new ArrayList<>();
+        try (MemoryPressureFixture pressure = MemoryPressureFixture.on(task);
+                Operator operator = factory.createOperator(context)) {
+            HashAggregationOperator aggregation = (HashAggregationOperator) operator;
+            // The first page creates slab 0 for 1,000 rows, and the second, of the same keys, reserves the flush headroom.
+            assertThat(operator.process(fromPage(new Page(createDistantLongs(0, 1_000))), _ -> true)).isTrue();
+            assertThat(operator.process(fromPage(new Page(createDistantLongs(0, 1_000))), _ -> true)).isTrue();
+
+            // Leave the query 200 KiB, too little for a lease cushion, so every charge above the reservation reaches the pool
+            context.memoryLease().trimToExact();
+            peerLease.updateSlot(peerSlot, budget.budgetBytes() - budget.usedBytes() - DataSize.of(200, KILOBYTE).toBytes());
+            peerLease.trimToExact();
+
+            List<Long> chargedBuilderBytes = new ArrayList<>();
+            ChargeRecorder recorder = pressure.record(context.stats(), HashAggregationOperator.class, 0)
+                    .onCharge((_, _) -> chargedBuilderBytes.add(aggregation.builderBytes()));
+            long flushHeadroom = DataSize.of(1, MEGABYTE).toBytes();
+
+            // 5,000 new groups grow slab 0 to 6,000 rows, charged with the page's group ids between the hash and the allocation
+            long before = aggregation.builderBytes();
+            assertThat(operator.process(fromPage(new Page(createDistantLongs(1_000, 6_000))), _ -> true)).isTrue();
+            long charged = before + sizeOfByteArray(6_000 * 17) + sizeOfIntArray(5_000);
+            assertThat(recorder.charges()).containsExactly(new Charge(
+                    "tryReserveOrShrink",
+                    roundUp64KiB(before + sizeOfIntArray(5_000) + flushHeadroom),
+                    roundUp64KiB(charged + flushHeadroom)));
+            assertThat(chargedBuilderBytes).containsExactly(charged);
+            assertThat(aggregation.builderBytes()).isEqualTo(before + sizeOfByteArray(6_000 * 17) - sizeOfByteArray(1_000 * 17));
+
+            // 5,000 more need slab 0 to grow to 11,000 rows, a charge the query refuses, so the builder spills right after the page
+            long beforeRefusal = aggregation.builderBytes();
+            assertThat(context.stats().operatorMemory().usedBytesOpaque()).isEqualTo(roundUp64KiB(beforeRefusal + sizeOfIntArray(5_000) + flushHeadroom));
+            assertThat(spillRunsWritten(context)).isZero();
+            assertThat(operator.process(fromPage(new Page(createDistantLongs(6_000, 11_000))), _ -> true)).isTrue();
+            assertThat(recorder.charges()).hasSize(1);
+            assertThat(spillRunsWritten(context)).isEqualTo(1);
+
+            peerLease.updateSlot(peerSlot, 0);
+            operator.finish(batch -> TestingBatches.withAcquired(batch, acquired -> {
+                output.add(TestingBatches.copy(acquired));
+                return true;
+            }));
+        }
+        finally {
+            V2DriverHarness.closeLeaseAfterRelease(context);
+            peerLease.close();
+        }
+        // every key counted once per page that held it
+        Map<Long, Long> counts = new HashMap<>();
+        for (Page page : output) {
+            for (int position = 0; position < page.getPositionCount(); position++) {
+                long key = BIGINT.getLong(page.getBlock(0), position);
+                assertThat(BIGINT.getLong(page.getBlock(2), position)).isEqualTo(key * BIGINT.getLong(page.getBlock(1), position));
+                assertThat(counts.put(key / 40_000, BIGINT.getLong(page.getBlock(1), position))).isNull();
+            }
+        }
+        assertThat(counts).hasSize(11_000);
+        for (long group = 0; group < 11_000; group++) {
+            assertThat(counts.get(group)).isEqualTo(group < 1_000 ? 2 : 1);
+        }
+        assertNoLeaks(spillSpace, headroom, task.getQueryContext().getMemoryPool());
+    }
+
+    private static long spillRunsWritten(ExecutionContext context)
+    {
+        Metric<?> runs = context.stats().toOperatorStats().getMetrics().getMetrics().get("Spill runs written");
+        return runs == null ? 0 : ((LongCount) runs).getTotal();
+    }
+
+    private static long roundUp64KiB(long bytes)
+    {
+        return bytes == 0 ? 0 : ((bytes + 65_535L) & ~65_535L);
     }
 
     @ParameterizedTest
@@ -361,7 +491,7 @@ final class TestV2HashAggregationSpill
         TaskContext task = createV2Task("copied_keys", DataSize.of(256, MEGABYTE), new MaintenanceHeadroom(0), new SpillSpaceTracker(DataSize.of(1, GIGABYTE)), budgetMode);
         DriverContext driver = task.addPipelineContext(0, true, true, false).addDriverContext();
         ExecutionContext context = executionContext(driver, 0, PLAN_NODE_ID, HashAggregationOperator.class.getSimpleName(), syncControl());
-        try (Operator operator = distinctKeys(BIGINT, 90_000).createOperator(context)) {
+        try (Operator operator = groupedKeys(BIGINT, 90_000, ImmutableList.of()).createOperator(context)) {
             // The hash has room for all the rows, so it does not grow after the first keys
             assertThat(operator.process(fromPage(new Page(new LongArrayBlock(50_000, Optional.empty(), range(0, 50_000).mapToLong(i -> i * 40_000L).toArray()))), _ -> true)).isTrue();
             long retained = context.stats().operatorMemory().usedBytesOpaque();
@@ -376,7 +506,7 @@ final class TestV2HashAggregationSpill
         }
     }
 
-    private static OperatorFactory distinctKeys(Type keyType, int expectedGroups)
+    private static OperatorFactory groupedKeys(Type keyType, int expectedGroups, List<AggregatorFactory> aggregations)
     {
         return hashAggregation(
                 0,
@@ -384,7 +514,7 @@ final class TestV2HashAggregationSpill
                 ImmutableList.of(keyType),
                 ImmutableList.of(0),
                 PARTIAL,
-                ImmutableList.of(),
+                aggregations,
                 expectedGroups,
                 DataSize.of(256, MEGABYTE),
                 HASH_STRATEGY_COMPILER);
@@ -673,6 +803,7 @@ final class TestV2HashAggregationSpill
                 100,
                 partialLimit,
                 HASH_STRATEGY_COMPILER,
+                FUSED_AGGREGATION_COMPILER,
                 createStorage(LZ4, false),
                 Optional.of(controller),
                 false);
@@ -727,6 +858,7 @@ final class TestV2HashAggregationSpill
                 100,
                 DataSize.of(16, MEGABYTE),
                 HASH_STRATEGY_COMPILER,
+                FUSED_AGGREGATION_COMPILER,
                 createStorage(LZ4, false),
                 Optional.of(controller),
                 false);
@@ -805,6 +937,7 @@ final class TestV2HashAggregationSpill
                 100,
                 DataSize.of(16, MEGABYTE),
                 HASH_STRATEGY_COMPILER,
+                FUSED_AGGREGATION_COMPILER,
                 createStorage(LZ4, false),
                 Optional.of(controller),
                 false);
@@ -869,6 +1002,7 @@ final class TestV2HashAggregationSpill
                 100,
                 DataSize.of(16, MEGABYTE),
                 HASH_STRATEGY_COMPILER,
+                FUSED_AGGREGATION_COMPILER,
                 createStorage(LZ4, false),
                 Optional.empty(),
                 false);
@@ -3107,6 +3241,7 @@ final class TestV2HashAggregationSpill
                 16,
                 DataSize.of(64, MEGABYTE),
                 HASH_STRATEGY_COMPILER,
+                FUSED_AGGREGATION_COMPILER,
                 storage,
                 Optional.empty(),
                 true);
@@ -3196,6 +3331,7 @@ final class TestV2HashAggregationSpill
                 16,
                 DataSize.of(64, MEGABYTE),
                 HASH_STRATEGY_COMPILER,
+                FUSED_AGGREGATION_COMPILER,
                 storage,
                 Optional.empty(),
                 true);

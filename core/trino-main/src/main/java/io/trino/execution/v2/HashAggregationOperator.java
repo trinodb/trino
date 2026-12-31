@@ -34,6 +34,7 @@ import io.trino.operator.Work;
 import io.trino.operator.WorkProcessor;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.GroupedAggregator;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder;
 import io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.BucketedSpillResult;
 import io.trino.operator.aggregation.partial.PartialAggregationController;
@@ -112,6 +113,7 @@ public final class HashAggregationOperator
             int expectedGroups,
             DataSize maxPartialMemory,
             FlatHashStrategyCompiler hashStrategyCompiler,
+            FusedAggregationCompiler fusedAggregationCompiler,
             @Nullable SpillStorage spillStorage,
             Optional<PartialAggregationController> partialAggregationController,
             boolean detachBorrowedInput)
@@ -121,6 +123,7 @@ public final class HashAggregationOperator
         checkArgument(groupByTypes.size() == groupByChannels.size(), "Grouping types and channels do not match");
         checkArgument(expectedGroups > 0, "expectedGroups must be positive");
         requireNonNull(hashStrategyCompiler, "hashStrategyCompiler is null");
+        requireNonNull(fusedAggregationCompiler, "fusedAggregationCompiler is null");
         requireNonNull(partialAggregationController, "partialAggregationController is null");
 
         List<Type> keyTypes = ImmutableList.copyOf(groupByTypes);
@@ -185,8 +188,7 @@ public final class HashAggregationOperator
                                 limit,
                                 Optional.empty(),
                                 hashStrategyCompiler,
-                                // TODO(#33039): pass the fused aggregation compiler
-                                null,
+                                fusedAggregationCompiler,
                                 updateMemory,
                                 metrics)));
     }
@@ -281,7 +283,8 @@ public final class HashAggregationOperator
     // do not reserve and release DEFAULT_MAX_PAGE_SIZE_IN_BYTES on every call.
     private long flushHeadroomBytes;
     // Group-id bytes currently included inside builder.getSizeInMemory() while
-    // builder.processPage runs, so update() does not double-charge them during rehash.
+    // builder.processPage runs, so update() does not double-charge them while the
+    // page waits for a rehash or for state row growth.
     private long inFlightGroupIdsBytes;
     // Detached input copy bytes held for the duration of one general-path processPage call.
     private long inFlightDetachedPageBytes;
@@ -409,7 +412,8 @@ public final class HashAggregationOperator
         }
 
         accumulate(input);
-        // Accumulator and variable-width key growth are measured after the batch.
+        // Accumulator and variable-width key growth are measured after the batch;
+        // flat state rows are charged during the batch.
         // Keep the group-id scratch high-water mark charged across batches until
         // flush, spill, or finish releases it so per-batch reserve/set pairs do not bounce.
         state.set(saturatedAdd(builder.getSizeInMemory(), groupIdsScratchBytes));
@@ -488,8 +492,8 @@ public final class HashAggregationOperator
                 }
             }
 
-            // Only the hash algorithm yields. Its rehash estimate includes the
-            // in-flight group ids. Resume the same work before returning the input.
+            // Only the builder's page work yields, for a rehash or for state row growth; both
+            // charges include the in-flight group ids. Resume the same work before returning the input.
             inFlightGroupIdsBytes = batchGroupIdsBytes;
             Work<?> work = startPage(page);
             while (!work.process()) {
@@ -605,6 +609,10 @@ public final class HashAggregationOperator
     {
         long current = builder.getSizeInMemory();
         long groupIdsBytes = needsGroupIds ? Math.max(groupIdsScratchBytes, sizeOfIntArray(positions)) : 0;
+        // Only the hash's growth is projected. The flat state rows are charged after the hash adds the page's groups and before
+        // they are allocated; a refused charge overshoots by at most this page's row growth, and the operator spills or flushes
+        // right after the page.
+        // Detaching borrowed input drops the projected hash growth too, so the hash is charged only as it grows.
         long rehashHeadroom = builder.getMaxHashGrowthSizeInBytes(positions);
         return saturatedAdd(saturatedAdd(current, groupIdsBytes), saturatedAdd(rehashHeadroom, flushHeadroom()));
     }
@@ -664,8 +672,10 @@ public final class HashAggregationOperator
             state.reserve(saturatedAdd(saturatedAdd(builder.getSizeInMemory(), Math.max(groupIdsScratchBytes, batchGroupIdsBytes)), detachedBytes));
         }
 
-        // Only the hash algorithm yields. Its rehash estimate includes the
-        // in-flight group ids. Resume the same work before returning the input.
+        // Only the builder's page work yields, for a rehash or for state row growth; both
+        // charges include the in-flight group ids. Resume the same work before returning the
+        // input. This path cannot spill and has no reclaim hook, so nothing spills, flushes or
+        // builds output while the work waits.
         inFlightGroupIdsBytes = batchGroupIdsBytes;
         inFlightDetachedPageBytes = detachedBytes;
         try {
