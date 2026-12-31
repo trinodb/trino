@@ -282,7 +282,12 @@ this table:
   - `CHAR(n)`
   -
 * - `VARCHAR(n)`
-  - `VARCHAR(n)`
+  - `TINYTEXT`, `TEXT`, `MEDIUMTEXT`, or `LONGTEXT`
+  - The smallest type that holds `n` characters of four bytes each: `TINYTEXT`
+    for `n ≤ 63`, `TEXT` for `n ≤ 16383`, `MEDIUMTEXT` for `n ≤ 4194303`, and
+    `LONGTEXT` otherwise.
+* - `VARCHAR`
+  - `LONGTEXT`
   -
 * - `JSON`
   - `JSON`

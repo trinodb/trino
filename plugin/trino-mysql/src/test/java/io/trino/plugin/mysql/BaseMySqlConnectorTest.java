@@ -174,7 +174,7 @@ public abstract class BaseMySqlConnectorTest
                 .row("orderpriority", "varchar(255)", "", "")
                 .row("clerk", "varchar(255)", "", "")
                 .row("shippriority", "integer", "", "")
-                .row("comment", "varchar(255)", "", "")
+                .row("comment", "varchar(65535)", "", "")
                 .build();
     }
 
@@ -194,7 +194,7 @@ public abstract class BaseMySqlConnectorTest
                            orderpriority varchar(255),
                            clerk varchar(255),
                            shippriority integer,
-                           comment varchar(255)
+                           comment varchar(65535)
                         )\
                         """);
     }
