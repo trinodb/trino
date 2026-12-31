@@ -168,6 +168,24 @@ final class TestBucketFunctions
                 .hasErrorCode(FUNCTION_NOT_FOUND);
     }
 
+    @Test
+    void testInvalidNumberOfBuckets()
+    {
+        assertInvalidNumberOfBuckets("TINYINT '1'");
+        assertInvalidNumberOfBuckets("SMALLINT '1'");
+        assertInvalidNumberOfBuckets("1");
+        assertInvalidNumberOfBuckets("BIGINT '1'");
+        assertInvalidNumberOfBuckets("DECIMAL '36.654'");
+        assertInvalidNumberOfBuckets("DECIMAL '1110000000000000000000000.0'");
+        assertInvalidNumberOfBuckets("'trino'");
+        assertInvalidNumberOfBuckets("x'65683F'");
+        assertInvalidNumberOfBuckets("DATE '2024-11-19'");
+        assertInvalidNumberOfBuckets("TIMESTAMP '1970-01-30 16:00:00'");
+        assertInvalidNumberOfBuckets("TIMESTAMP '1970-01-30 16:00:00.123456789012'");
+        assertInvalidNumberOfBuckets("TIMESTAMP '2025-01-01 00:00:00.123 +01:00'");
+        assertInvalidNumberOfBuckets("TIMESTAMP '2025-01-01 00:00:00.123456 +01:00'");
+    }
+
     private void assertBucket(@Language("SQL") String input, int bucketCount, Integer expectedBucket)
     {
         assertThat(assertions.function("bucket", input, Integer.toString(bucketCount)))
@@ -180,5 +198,19 @@ final class TestBucketFunctions
         assertTrinoExceptionThrownBy(() -> assertions.function("bucket", input, "1").evaluate())
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
                 .hasMessage("Unsupported type: " + type);
+    }
+
+    private void assertInvalidNumberOfBuckets(@Language("SQL") String input)
+    {
+        for (int bucketCount : new int[] {0, -1, Integer.MIN_VALUE}) {
+            assertTrinoExceptionThrownBy(() -> assertions.function("bucket", input, Integer.toString(bucketCount)).evaluate())
+                    .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                    .hasMessage("Invalid number of buckets: %s (must be > 0)".formatted(bucketCount));
+
+            assertThat(assertions.expression("TRY(bucket(a, b))")
+                    .binding("a", input)
+                    .binding("b", Integer.toString(bucketCount)))
+                    .isNull(INTEGER);
+        }
     }
 }

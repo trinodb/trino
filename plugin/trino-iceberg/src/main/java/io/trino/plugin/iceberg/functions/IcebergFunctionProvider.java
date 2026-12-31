@@ -45,6 +45,7 @@ import io.trino.spi.type.TinyintType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarbinaryType;
 import io.trino.spi.type.VarcharType;
+import org.apache.iceberg.transforms.Transform;
 import org.apache.iceberg.transforms.Transforms;
 import org.apache.iceberg.types.Types;
 
@@ -170,7 +171,7 @@ public class IcebergFunctionProvider
     @SuppressWarnings("MethodMayBeStatic")
     public long bucketInteger(long value, long numberOfBuckets)
     {
-        return Transforms.bucket((int) numberOfBuckets)
+        return bucketTransform(numberOfBuckets)
                 .bind(Types.LongType.get())
                 .apply(value);
     }
@@ -178,7 +179,7 @@ public class IcebergFunctionProvider
     @SuppressWarnings("MethodMayBeStatic")
     public long bucketShortDecimal(DecimalType decimalType, long value, long numberOfBuckets)
     {
-        return Transforms.bucket((int) numberOfBuckets)
+        return bucketTransform(numberOfBuckets)
                 .bind(Types.DecimalType.of(decimalType.getPrecision(), decimalType.getScale()))
                 .apply(BigDecimal.valueOf(value));
     }
@@ -186,7 +187,7 @@ public class IcebergFunctionProvider
     @SuppressWarnings("MethodMayBeStatic")
     public long bucketLongDecimal(DecimalType decimalType, Int128 value, long numberOfBuckets)
     {
-        return Transforms.bucket((int) numberOfBuckets)
+        return bucketTransform(numberOfBuckets)
                 .bind(Types.DecimalType.of(decimalType.getPrecision(), decimalType.getScale()))
                 .apply(new BigDecimal(value.toBigInteger()));
     }
@@ -194,7 +195,7 @@ public class IcebergFunctionProvider
     @SuppressWarnings("MethodMayBeStatic")
     public long bucketVarchar(Slice value, long numberOfBuckets)
     {
-        return (long) Transforms.bucket((int) numberOfBuckets)
+        return (long) bucketTransform(numberOfBuckets)
                 .bind(Types.StringType.get())
                 .apply(value.toStringUtf8());
     }
@@ -202,7 +203,7 @@ public class IcebergFunctionProvider
     @SuppressWarnings("MethodMayBeStatic")
     public long bucketVarbinary(Slice value, long numberOfBuckets)
     {
-        return (long) Transforms.bucket((int) numberOfBuckets)
+        return (long) bucketTransform(numberOfBuckets)
                 .bind(Types.BinaryType.get())
                 .apply(value.toByteBuffer());
     }
@@ -210,7 +211,7 @@ public class IcebergFunctionProvider
     @SuppressWarnings("MethodMayBeStatic")
     public long bucketDate(long value, long numberOfBuckets)
     {
-        return Transforms.bucket((int) numberOfBuckets)
+        return bucketTransform(numberOfBuckets)
                 .bind(Types.DateType.get())
                 .apply((int) value);
     }
@@ -218,7 +219,7 @@ public class IcebergFunctionProvider
     @SuppressWarnings("MethodMayBeStatic")
     public long bucketShortTimestamp(long value, long numberOfBuckets)
     {
-        return Transforms.bucket((int) numberOfBuckets)
+        return bucketTransform(numberOfBuckets)
                 .bind(Types.TimestampType.withoutZone())
                 .apply(value);
     }
@@ -226,7 +227,7 @@ public class IcebergFunctionProvider
     @SuppressWarnings("MethodMayBeStatic")
     public long bucketLongTimestamp(LongTimestamp value, long numberOfBuckets)
     {
-        return Transforms.bucket((int) numberOfBuckets)
+        return bucketTransform(numberOfBuckets)
                 .bind(Types.TimestampType.withoutZone())
                 .apply(value.getEpochMicros());
     }
@@ -234,7 +235,7 @@ public class IcebergFunctionProvider
     @SuppressWarnings("MethodMayBeStatic")
     public long bucketShortTimestampWithTimeZone(long value, long numberOfBuckets)
     {
-        return Transforms.bucket((int) numberOfBuckets)
+        return bucketTransform(numberOfBuckets)
                 .bind(Types.TimestampType.withZone())
                 .apply(unpackMillisUtc(value) * MICROSECONDS_PER_MILLISECOND);
     }
@@ -242,9 +243,17 @@ public class IcebergFunctionProvider
     @SuppressWarnings("MethodMayBeStatic")
     public long bucketLongTimestampWithTimeZone(LongTimestampWithTimeZone value, long numberOfBuckets)
     {
-        return Transforms.bucket((int) numberOfBuckets)
+        return bucketTransform(numberOfBuckets)
                 .bind(Types.TimestampType.withZone())
                 .apply(timestampTzToMicros(value));
+    }
+
+    private static Transform<Object, Integer> bucketTransform(long numberOfBuckets)
+    {
+        if (numberOfBuckets <= 0) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid number of buckets: %s (must be > 0)".formatted(numberOfBuckets));
+        }
+        return Transforms.bucket((int) numberOfBuckets);
     }
 
     @Override
