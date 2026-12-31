@@ -222,6 +222,11 @@ public class TestingDruidServer
         return getJdbcUrl(broker.getMappedPort(DRUID_BROKER_PORT));
     }
 
+    public String getDruidJdbcDriverUrl()
+    {
+        return format("jdbc:druid:http://localhost:%s/druid/v2/sql/", broker.getMappedPort(DRUID_BROKER_PORT));
+    }
+
     public void execute(String sql)
     {
         try (Connection connection = getConnection();

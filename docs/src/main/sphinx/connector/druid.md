@@ -45,6 +45,18 @@ connection-user=root
 connection-password=secret
 ```
 
+With Druid 39.0.0 or higher, you can use the
+[Druid JDBC driver](https://druid.apache.org/docs/latest/querying/sql-jdbc)
+instead of Avatica by setting a `connection-url` that starts with `jdbc:druid:`:
+
+```properties
+connection-url=jdbc:druid:http://BROKER:8082/druid/v2/sql/
+```
+
+The Druid JDBC driver uses the Druid SQL API and keeps no connection state on
+the broker, so the URL can point to a load balancer in front of multiple
+brokers. With Avatica, all requests of a connection must reach the same broker.
+
 Now you can access your Druid database in Trino with the `example` catalog
 name from the properties file.
 

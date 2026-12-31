@@ -27,12 +27,14 @@ import io.trino.plugin.jdbc.JdbcClient;
 import io.trino.plugin.jdbc.credential.CredentialProvider;
 import io.trino.plugin.jdbc.ptf.Query;
 import io.trino.spi.function.table.ConnectorTableFunction;
-import org.apache.calcite.avatica.remote.Driver;
+import org.apache.druid.jdbc.DruidJdbcDriver;
 
+import java.sql.Driver;
 import java.util.Properties;
 
 import static com.google.inject.multibindings.Multibinder.newSetBinder;
 import static io.airlift.configuration.ConfigBinder.configBinder;
+import static org.apache.druid.jdbc.DruidJdbcDriver.CONNECT_STRING_PREFIX;
 
 public class DruidJdbcClientModule
         implements Module
@@ -63,9 +65,18 @@ public class DruidJdbcClientModule
             // https://druid.apache.org/docs/latest/querying/query-context-reference/
             connectionProperties.setProperty("timeout", String.valueOf(druidConfig.getExecutionTimeout().get().toMillis()));
         }
-        return DriverConnectionFactory.builder(new Driver(), config.getConnectionUrl(), credentialProvider)
+        return DriverConnectionFactory.builder(createDriver(config.getConnectionUrl()), config.getConnectionUrl(), credentialProvider)
                 .setOpenTelemetry(openTelemetry)
                 .setConnectionProperties(connectionProperties)
                 .build();
+    }
+
+    private static Driver createDriver(String connectionUrl)
+    {
+        // The Druid JDBC driver uses the stateless SQL API, while the Avatica driver keeps connection state on a Broker
+        if (connectionUrl.startsWith(CONNECT_STRING_PREFIX)) {
+            return new DruidJdbcDriver();
+        }
+        return new org.apache.calcite.avatica.remote.Driver();
     }
 }
