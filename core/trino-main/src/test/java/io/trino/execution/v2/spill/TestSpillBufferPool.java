@@ -40,11 +40,11 @@ final class TestSpillBufferPool
         first.close();
         assertThat(large.granted()).isDone();
         assertThat(small.granted()).isNotDone();
-        assertThat(pool.takeAvailable(5).bytes()).isZero();
+        assertThat(pool.takeAvailable(5, 0).bytes()).isZero();
 
         large.close();
         assertThat(small.granted()).isDone();
-        Lease rest = pool.takeAvailable(1000);
+        Lease rest = pool.takeAvailable(1000, 0);
         assertThat(rest.bytes()).isEqualTo(90);
         rest.close();
         small.close();

@@ -82,6 +82,7 @@ import java.util.stream.LongStream;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.io.MoreFiles.listFiles;
+import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
@@ -1339,6 +1340,65 @@ final class TestTieredSpillStorage
         storage.deleteRun(exclusive);
         assertThat(listFiles(spillPath)).isEmpty();
         storage.deleteQueryRuns(QUERY_ID, store.objects().keySet());
+    }
+
+    /// An eighth of the pool is left for blocks. Nothing is when there is no cache or no disk for it, or when
+    /// loading a block takes more than that.
+    @ParameterizedTest
+    // cache enabled, has a disk, buffer factor of the store, blocks that fit in the pool, and in the reserve
+    @CsvSource({
+            "true, true, 0, 16, 2",
+            "false, true, 0, 16, 0",
+            "true, false, 0, 16, 0",
+            "true, true, 3, 32, 4",
+            "true, true, 3, 16, 0",
+    })
+    void testReadAheadLeavesRoomForCachedBlocks(boolean cacheEnabled, boolean hasDisk, int inputBufferFactor, long poolBlocks, long reservedBlocks)
+            throws Exception
+    {
+        store.setInputBufferFactor(inputBufferFactor);
+        config.setReadCacheEnabled(cacheEnabled)
+                .setReadBufferPoolSize(DataSize.ofBytes(poolBlocks * SIZE_FLOOR));
+        SpillDisks withoutPaths = new SpillDisks(diskSpaceManager, _ -> disk, ImmutableList.of(), 1.0, DataSize.ofBytes(DISK_BUDGET));
+        TieredSpillStorage storage = hasDisk ? storage() : storage(withoutPaths, noDisk, NONE, newDirectExecutorService());
+        ExecutionContext context = context(task());
+        SpillRunHandle run = writeRun(storage, context, 1, 300 * KB);
+        List<Slice> pages = segmentPages(2, 300 * KB);
+        SpilledSegment segment = writeSegment(storage, task(), pages);
+        fillDisk();
+
+        // more readers than the pool has full read-ahead for
+        List<SpillRunReader> readers = IntStream.range(0, 20)
+                .mapToObj(_ -> storage.openRun(run, LONGS, SMALL_BUFFERS, context))
+                .collect(toImmutableList());
+        for (int page = 0; page < pages.size(); page++) {
+            assertThat(readSegment(storage, segment, page, page + 1)).isEqualTo(pages.subList(page, page + 1));
+            // The block gives its memory back once it is in a file.
+            remoteIo.awaitIdle();
+        }
+        long cachedBytes = storage.getStats().getCachedReadBytes().getTotalCount();
+        assertThat(readSegment(storage, segment, 0, pages.size())).isEqualTo(pages);
+        assertThat(storage.getStats().getCachedReadBytes().getTotalCount() - cachedBytes).isEqualTo(reservedBlocks > 0 ? segment.handle().diskBytes() : 0);
+        assertThat(storage.getReadBufferBytes()).isEqualTo((poolBlocks - reservedBlocks) * SIZE_FLOOR);
+        readers.forEach(SpillRunReader::close);
+        storage.deleteRun(run);
+        storage.deleteSegment(segment.handle());
+    }
+
+    @ParameterizedTest
+    // megabytes of the read buffer pool, to load a block, and of the reserve
+    @CsvSource({
+            "256, 4, 32",
+            "1024, 4, 32",
+            "32, 4, 4",
+            "31, 4, 0",
+            "1024, 64, 64",
+            "511, 64, 0",
+    })
+    void testCacheFillReserve(long poolMegabytes, long loadMegabytes, long reserveMegabytes)
+    {
+        long megabyte = MEGABYTE.inBytes();
+        assertThat(TieredSpillStorage.cacheFillReserveBytes(poolMegabytes * megabyte, loadMegabytes * megabyte)).isEqualTo(reserveMegabytes * megabyte);
     }
 
     @Test

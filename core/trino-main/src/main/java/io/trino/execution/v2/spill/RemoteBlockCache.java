@@ -123,8 +123,8 @@ final class RemoteBlockCache
     /// @param maxBytes the most that all blocks on disk may take. Without any, the
     ///         cache stays empty, and takes no part in the budgets of the disks.
     /// @param inputBufferFactor returns [io.trino.spi.spill.SpillObjectStore#inputBufferFactor].
-    ///         Only reads of a block ask for it, because the server creates the cache before
-    ///         the store.
+    ///         Nothing asks for it before the first read, because the server creates the cache
+    ///         before the store.
     RemoteBlockCache(int blockBytes, long maxBytes, SpillDisks disks, SpillBufferPool buffers, IntSupplier inputBufferFactor, Executor executor, Ticker ticker, TieredSpillStats stats)
     {
         checkArgument(blockBytes > 0, "blockBytes must be positive: %s", blockBytes);
@@ -223,6 +223,12 @@ final class RemoteBlockCache
         parts.forEach(part -> part.account.close());
     }
 
+    /// The memory to load a block: the block itself, and what the store's client uses until it is read.
+    long loadBytes(long blockLength)
+    {
+        return (1L + inputBufferFactor.getAsInt()) * blockLength;
+    }
+
     /// Read some bytes at `position` of an object into the remaining space of
     /// `destination`, which has an array, and return how many. `reader` is only
     /// used during the call.
@@ -270,8 +276,7 @@ final class RemoteBlockCache
         if (partWithRoom(allowedBytes, blockLength).isEmpty()) {
             return false;
         }
-        // The store's client uses memory of its own until the block is read.
-        Optional<Lease> lease = buffers.tryTake((1L + inputBufferFactor.getAsInt()) * blockLength);
+        Optional<Lease> lease = buffers.tryTake(loadBytes(blockLength));
         if (lease.isEmpty()) {
             return false;
         }

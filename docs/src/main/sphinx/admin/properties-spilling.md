@@ -208,8 +208,12 @@ Memory on each node to read from object storage in chunks of
 `spill.remote.min-read-chunk-size` when a query has less memory for its reads, and
 to hold data until it is in the local cache. It also covers what the client for the
 object storage needs during each read: up to three more chunks for Azure, one more
-for Google Cloud Storage, and none for S3. This memory is not part of the query
-memory. Include it in {ref}`prop-resource-memory-heap-headroom-per-node`.
+for Google Cloud Storage, and none for S3. An eighth of the pool, usually at most
+32MB, is kept for filling the local cache. When that is too little to read one
+chunk, nothing is kept: with S3 in a pool smaller than eight times
+`spill.remote.min-read-chunk-size`, with Google Cloud Storage in one smaller than 16
+times, and with Azure in one smaller than 32 times. This memory is not part of the
+query memory. Include it in {ref}`prop-resource-memory-heap-headroom-per-node`.
 
 ### `spill.remote.write-buffer-pool-size`
 

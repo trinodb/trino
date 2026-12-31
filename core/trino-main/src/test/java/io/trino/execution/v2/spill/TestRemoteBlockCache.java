@@ -154,7 +154,7 @@ final class TestRemoteBlockCache
             throws Exception
     {
         // Without memory for a block, a read asks for exactly what it needs.
-        SpillBufferPool.Lease lease = buffers.takeAvailable(2 * BLOCK + 1);
+        SpillBufferPool.Lease lease = buffers.takeAvailable(2 * BLOCK + 1, 0);
         assertRead(100, 2 * BLOCK);
         assertThat(gets).containsExactly(new Get(100, 2 * BLOCK));
         lease.close();
@@ -180,7 +180,7 @@ final class TestRemoteBlockCache
         assertRead(0, 1);
         assertRead(3 * BLOCK, 3 * BLOCK);
         assertThat(gets).isEmpty();
-        lease = buffers.takeAvailable(3 * BLOCK);
+        lease = buffers.takeAvailable(3 * BLOCK, 0);
         assertRead(2 * BLOCK + 300, BLOCK);
         assertThat(gets).containsExactly(new Get(2 * BLOCK + 300, 700));
         lease.close();
