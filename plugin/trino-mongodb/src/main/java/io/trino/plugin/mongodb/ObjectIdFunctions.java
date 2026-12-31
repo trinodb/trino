@@ -16,25 +16,33 @@ package io.trino.plugin.mongodb;
 import com.google.common.base.CharMatcher;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.spi.TrinoException;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.ScalarOperator;
 import io.trino.spi.function.SqlType;
+import io.trino.spi.type.SqlTimestampWithTimeZone;
 import io.trino.spi.type.StandardTypes;
 import org.bson.types.ObjectId;
 
 import java.util.Date;
 
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.OperatorType.CAST;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
+import static io.trino.spi.type.DateTimeEncoding.unpackZoneKey;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
 
 public final class ObjectIdFunctions
 {
+    // ObjectId stores seconds since the epoch as an unsigned 32-bit integer
+    private static final long MAX_EPOCH_SECONDS = 0xFFFF_FFFFL;
+
     private ObjectIdFunctions() {}
 
     @Description("Mongodb ObjectId")
@@ -67,7 +75,13 @@ public final class ObjectIdFunctions
     @SqlType("ObjectId")
     public static Slice timestampObjectid(@SqlType("timestamp(0) with time zone") long timestamp)
     {
-        ObjectId objectId = ObjectId.getSmallestWithDate(new Date(unpackMillisUtc(timestamp)));
+        long epochMillis = unpackMillisUtc(timestamp);
+        if (epochMillis < 0 || epochMillis / MILLISECONDS_PER_SECOND > MAX_EPOCH_SECONDS) {
+            throw new TrinoException(
+                    NUMERIC_VALUE_OUT_OF_RANGE,
+                    "Timestamp cannot be represented as ObjectId: " + SqlTimestampWithTimeZone.newInstance(0, epochMillis, 0, unpackZoneKey(timestamp)));
+        }
+        ObjectId objectId = ObjectId.getSmallestWithDate(new Date(epochMillis));
         return Slices.wrappedBuffer(objectId.toByteArray());
     }
 
