@@ -18,6 +18,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.StandardErrorCode.TYPE_MISMATCH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -720,6 +722,168 @@ public class TestWindowFrameRange
                         "(INTERVAL '1' month, ARRAY[INTERVAL '1' month, INTERVAL '2' month]), " +
                         "(INTERVAL '2' month, ARRAY[INTERVAL '1' month, INTERVAL '2' month]), " +
                         "(INTERVAL '5' year, ARRAY[INTERVAL '5' year])");
+    }
+
+    @Test
+    public void testFrameBoundOutOfTypeRange()
+    {
+        assertFrameBoundOutOfTypeRange("TINYINT '-128'", "TINYINT '-127'", "TINYINT '0'", "TINYINT '126'", "TINYINT '127'", "TINYINT '2'");
+        assertFrameBoundOutOfTypeRange("SMALLINT '-32768'", "SMALLINT '-32767'", "SMALLINT '0'", "SMALLINT '32766'", "SMALLINT '32767'", "SMALLINT '2'");
+        assertFrameBoundOutOfTypeRange("INTEGER '-2147483648'", "INTEGER '-2147483647'", "INTEGER '0'", "INTEGER '2147483646'", "INTEGER '2147483647'", "INTEGER '2'");
+        assertFrameBoundOutOfTypeRange("BIGINT '-9223372036854775808'", "BIGINT '-9223372036854775807'", "BIGINT '0'", "BIGINT '9223372036854775806'", "BIGINT '9223372036854775807'", "BIGINT '2'");
+        assertFrameBoundOutOfTypeRange(
+                "DECIMAL '-99999999999999999999999999999999999999'",
+                "DECIMAL '-99999999999999999999999999999999999998'",
+                "DECIMAL '0'",
+                "DECIMAL '99999999999999999999999999999999999998'",
+                "DECIMAL '99999999999999999999999999999999999999'",
+                "2");
+        assertFrameBoundOutOfTypeRange(
+                "DECIMAL '-999999999999999999999999999999999999.99'",
+                "DECIMAL '-999999999999999999999999999999999998.99'",
+                "DECIMAL '0'",
+                "DECIMAL '999999999999999999999999999999999998.99'",
+                "DECIMAL '999999999999999999999999999999999999.99'",
+                "2");
+        assertFrameBoundOutOfTypeRange("DATE '-5877641-06-23'", "DATE '-5877641-06-24'", "DATE '2000-01-01'", "DATE '5881580-07-10'", "DATE '5881580-07-11'", "INTERVAL '2' DAY");
+        assertFrameBoundOutOfTypeRange("DATE '-5877641-06-23'", "DATE '-5877641-07-23'", "DATE '2000-01-01'", "DATE '5881580-06-11'", "DATE '5881580-07-11'", "INTERVAL '2' MONTH");
+        assertFrameBoundOutOfTypeRange(
+                "TIMESTAMP '-290308-12-21 19:59:05.224192'",
+                "TIMESTAMP '-290308-12-22 19:59:05.224192'",
+                "TIMESTAMP '2000-01-01 00:00:00.000000'",
+                "TIMESTAMP '294247-01-09 04:00:54.775807'",
+                "TIMESTAMP '294247-01-10 04:00:54.775807'",
+                "INTERVAL '2' DAY");
+        assertFrameBoundOutOfTypeRange(
+                "TIMESTAMP '-290308-12-21 19:59:05.224192000000'",
+                "TIMESTAMP '-290307-01-21 19:59:05.224192000000'",
+                "TIMESTAMP '2000-01-01 00:00:00.000000000000'",
+                "TIMESTAMP '294246-12-10 04:00:54.775807999999'",
+                "TIMESTAMP '294247-01-10 04:00:54.775807999999'",
+                "INTERVAL '2' MONTH");
+        assertFrameBoundOutOfTypeRange(
+                "TIMESTAMP '-69387-04-22 03:45:14.752 UTC'",
+                "TIMESTAMP '-69387-04-23 03:45:14.752 UTC'",
+                "TIMESTAMP '2000-01-01 00:00:00.000 UTC'",
+                "TIMESTAMP '73326-09-10 20:14:45.247 UTC'",
+                "TIMESTAMP '73326-09-11 20:14:45.247 UTC'",
+                "INTERVAL '2' DAY");
+        assertFrameBoundOutOfTypeRange(
+                "TIMESTAMP '-69387-04-22 03:45:14.752000000000 UTC'",
+                "TIMESTAMP '-69387-05-22 03:45:14.752000000000 UTC'",
+                "TIMESTAMP '2000-01-01 00:00:00.000000000000 UTC'",
+                "TIMESTAMP '73326-08-11 20:14:45.247000000000 UTC'",
+                "TIMESTAMP '73326-09-11 20:14:45.247000000000 UTC'",
+                "INTERVAL '2' MONTH");
+        assertFrameBoundOutOfTypeRange(
+                "INTERVAL '-106751991' DAY(9)",
+                "INTERVAL '-106751990' DAY(9)",
+                "INTERVAL '0' DAY(9)",
+                "INTERVAL '106751990' DAY(9)",
+                "INTERVAL '106751991' DAY(9)",
+                "INTERVAL '2' DAY");
+    }
+
+    /// The offset must be greater than the distance between the two lowest and between the two highest values.
+    private void assertFrameBoundOutOfTypeRange(String lowest, String secondLowest, String middle, String secondHighest, String highest, String offset)
+    {
+        String query =
+                """
+                SELECT
+                    id,
+                    array_agg(id) OVER (ORDER BY x %1$s RANGE BETWEEN %2$s PRECEDING AND CURRENT ROW),
+                    array_agg(id) OVER (ORDER BY x %1$s RANGE BETWEEN CURRENT ROW AND %2$s FOLLOWING),
+                    array_agg(id) OVER (ORDER BY x %1$s RANGE BETWEEN UNBOUNDED PRECEDING AND %2$s PRECEDING),
+                    array_agg(id) OVER (ORDER BY x %1$s RANGE BETWEEN %2$s FOLLOWING AND UNBOUNDED FOLLOWING),
+                    array_agg(id) OVER (ORDER BY x %1$s RANGE BETWEEN %2$s FOLLOWING AND %2$s FOLLOWING)
+                FROM (VALUES (1, %3$s), (2, %4$s), (3, %5$s), (4, %6$s), (5, %7$s), (6, NULL)) t(id, x)
+                """;
+
+        assertThat(assertions.query(query.formatted("ASC NULLS LAST", offset, lowest, secondLowest, middle, secondHighest, highest)))
+                .matches(
+                        """
+                        VALUES
+                            (1, ARRAY[1], ARRAY[1, 2], NULL, ARRAY[3, 4, 5, 6], NULL),
+                            (2, ARRAY[1, 2], ARRAY[2], NULL, ARRAY[3, 4, 5, 6], NULL),
+                            (3, ARRAY[3], ARRAY[3], ARRAY[1, 2], ARRAY[4, 5, 6], NULL),
+                            (4, ARRAY[4], ARRAY[4, 5], ARRAY[1, 2, 3], ARRAY[6], NULL),
+                            (5, ARRAY[4, 5], ARRAY[5], ARRAY[1, 2, 3], ARRAY[6], NULL),
+                            (6, ARRAY[6], ARRAY[6], ARRAY[1, 2, 3, 4, 5, 6], ARRAY[6], ARRAY[6])
+                        """);
+
+        assertThat(assertions.query(query.formatted("DESC NULLS FIRST", offset, lowest, secondLowest, middle, secondHighest, highest)))
+                .matches(
+                        """
+                        VALUES
+                            (6, ARRAY[6], ARRAY[6], ARRAY[6], ARRAY[6, 5, 4, 3, 2, 1], ARRAY[6]),
+                            (5, ARRAY[5], ARRAY[5, 4], ARRAY[6], ARRAY[3, 2, 1], NULL),
+                            (4, ARRAY[5, 4], ARRAY[4], ARRAY[6], ARRAY[3, 2, 1], NULL),
+                            (3, ARRAY[3], ARRAY[3], ARRAY[6, 5, 4], ARRAY[2, 1], NULL),
+                            (2, ARRAY[2], ARRAY[2, 1], ARRAY[6, 5, 4, 3], NULL, NULL),
+                            (1, ARRAY[2, 1], ARRAY[1], ARRAY[6, 5, 4, 3], NULL, NULL)
+                        """);
+    }
+
+    @Test
+    public void testNonConstantOffsetFrameBoundOutOfTypeRange()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT x, array_agg(x) OVER (ORDER BY x RANGE BETWEEN y PRECEDING AND z FOLLOWING)
+                FROM (VALUES
+                    (BIGINT '1', BIGINT '1', BIGINT '9223372036854775807'),
+                    (2, 0, 0),
+                    (9223372036854775806, 9223372036854775804, 1),
+                    (9223372036854775807, 0, 1)) t(x, y, z)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (BIGINT '1', ARRAY[BIGINT '1', 2, 9223372036854775806, 9223372036854775807]),
+                            (2, ARRAY[2]),
+                            (9223372036854775806, ARRAY[2, 9223372036854775806, 9223372036854775807]),
+                            (9223372036854775807, ARRAY[9223372036854775807])
+                        """);
+    }
+
+    @Test
+    public void testPrecedingFrameBoundOutOfTypeRangeAfterRowsWithNarrowerFrames()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT x, array_agg(x) OVER (ORDER BY x ASC NULLS FIRST RANGE BETWEEN y PRECEDING AND CURRENT ROW)
+                FROM (VALUES
+                    (NULL, BIGINT '0'),
+                    (BIGINT '-10', 0),
+                    (-5, 0),
+                    (-4, 9223372036854775807)) t(x, y)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (NULL, ARRAY[CAST(NULL AS bigint)]),
+                            (BIGINT '-10', ARRAY[BIGINT '-10']),
+                            (-5, ARRAY[-5]),
+                            (-4, ARRAY[-10, -5, -4])
+                        """);
+    }
+
+    @Test
+    public void testDateFrameBoundWithOffsetNotInWholeDays()
+    {
+        assertThat(assertions.query("SELECT count(*) OVER (ORDER BY x RANGE BETWEEN CURRENT ROW AND INTERVAL '1' HOUR FOLLOWING) FROM (VALUES DATE '2000-01-01') t(x)"))
+                .failure()
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Cannot add hour, minutes or seconds to a date");
+    }
+
+    @Test
+    public void testDecimalFrameBoundInRangeWhenRescalingOperandsOverflows()
+    {
+        assertThat(assertions.query("SELECT count(*) OVER (ORDER BY x RANGE BETWEEN CURRENT ROW AND CAST(0.5 AS decimal(38, 38)) FOLLOWING) FROM (VALUES CAST(2 AS decimal(38, 0)), 100) t(x)"))
+                .failure()
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Decimal overflow");
     }
 
     /**

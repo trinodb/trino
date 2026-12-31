@@ -116,6 +116,7 @@ public class RangeFraming
         }
 
         // 2. non-null value in current row. Find frame boundaries starting from recentRange
+        // Null frame bound means that the bound is out of range of its type, so it lies beyond all non-null values.
         int frameStart;
         if (frameInfo.getStartType() == UNBOUNDED_PRECEDING) {
             frameStart = 0;
@@ -164,6 +165,10 @@ public class RangeFraming
             return currentPosition - partitionStart;
         }
 
+        if (pagesIndex.isNull(frameInfo.getStartChannel(), currentPosition)) {
+            return firstNonNull(recent);
+        }
+
         return seek(
                 currentPosition,
                 startComparator,
@@ -193,6 +198,10 @@ public class RangeFraming
             position--;
         }
 
+        if (pagesIndex.isNull(frameInfo.getStartChannel(), currentPosition)) {
+            return lastNonNull(position) + 1;
+        }
+
         return seek(
                 currentPosition,
                 startComparator,
@@ -214,6 +223,10 @@ public class RangeFraming
         // leave section of leading nulls
         while (pagesIndex.isNull(frameInfo.getSortKeyChannel(), partitionStart + position)) {
             position++;
+        }
+
+        if (pagesIndex.isNull(frameInfo.getEndChannel(), currentPosition)) {
+            return firstNonNull(position) - 1;
         }
 
         return seek(
@@ -240,6 +253,10 @@ public class RangeFraming
             position = currentPosition - partitionStart;
         }
 
+        if (pagesIndex.isNull(frameInfo.getEndChannel(), currentPosition)) {
+            return lastNonNull(position);
+        }
+
         return seek(
                 currentPosition,
                 endComparator,
@@ -249,6 +266,24 @@ public class RangeFraming
                 ordering == ASCENDING,
                 partitionEnd - 1 - partitionStart,
                 _ -> false);
+    }
+
+    // This method assumes that the sort key is not null at `position`
+    private int firstNonNull(int position)
+    {
+        while (position > 0 && !pagesIndex.isNull(frameInfo.getSortKeyChannel(), partitionStart + position - 1)) {
+            position--;
+        }
+        return position;
+    }
+
+    // This method assumes that the sort key is not null at `position`
+    private int lastNonNull(int position)
+    {
+        while (position < partitionEnd - partitionStart - 1 && !pagesIndex.isNull(frameInfo.getSortKeyChannel(), partitionStart + position + 1)) {
+            position++;
+        }
+        return position;
     }
 
     // This method assumes that `sortKeyChannel` is not null at `position`

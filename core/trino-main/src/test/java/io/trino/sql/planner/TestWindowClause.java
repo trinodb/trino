@@ -34,6 +34,7 @@ import java.util.Optional;
 
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.sql.ir.TestingIr.tryExpression;
 import static io.trino.sql.planner.LogicalPlanner.Stage.CREATED;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.any;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
@@ -113,7 +114,7 @@ public class TestWindowClause
                                                                 Optional.empty(),
                                                                 NO_OTHERS))),
                                 project(
-                                        ImmutableMap.of("frame_start", expression(new Call(SUBTRACT_INTEGER, ImmutableList.of(new Reference(INTEGER, "expr_b"), new Reference(INTEGER, "expr_c"))))),
+                                        ImmutableMap.of("frame_start", expression(tryExpression(new Call(SUBTRACT_INTEGER, ImmutableList.of(new Reference(INTEGER, "expr_b"), new Reference(INTEGER, "expr_c")))))),
                                         anyTree(project(
                                                 ImmutableMap.of(
                                                         "expr_a", expression(new Call(ADD_INTEGER, ImmutableList.of(new Reference(INTEGER, "a"), new Constant(INTEGER, 1L)))),

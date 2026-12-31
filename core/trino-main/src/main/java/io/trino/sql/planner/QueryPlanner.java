@@ -30,6 +30,7 @@ import io.trino.spi.connector.ColumnSchema;
 import io.trino.spi.connector.RowChangeParadigm;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
@@ -53,6 +54,7 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.IsNull;
+import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Row;
 import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.RelationPlanner.PatternRecognitionComponents;
@@ -147,6 +149,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.getMaxRecursionDepth;
 import static io.trino.SystemSessionProperties.isSkipRedundantSort;
+import static io.trino.operator.scalar.TryFunction.TRY_FUNCTION_NAME;
 import static io.trino.spi.StandardErrorCode.CONSTRAINT_VIOLATION;
 import static io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS;
 import static io.trino.spi.StandardErrorCode.INVALID_WINDOW_FRAME;
@@ -157,6 +160,7 @@ import static io.trino.spi.connector.ConnectorMergeSink.INSERT_OPERATION_NUMBER;
 import static io.trino.spi.connector.ConnectorMergeSink.UPDATE_OPERATION_NUMBER;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
@@ -173,6 +177,7 @@ import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.ifExpression;
 import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.IrUtils.and;
+import static io.trino.sql.ir.IrUtils.or;
 import static io.trino.sql.planner.GroupingOperationRewriter.rewriteGroupingOperation;
 import static io.trino.sql.planner.LogicalPlanner.failFunction;
 import static io.trino.sql.planner.LogicalPlanner.noTruncationCast;
@@ -1839,18 +1844,14 @@ class QueryPlanner
         // Next, pre-project the function which combines sortKey with the offset.
         // Note: if frameOffset needs a coercion, it was added before by a call to coerce() method.
         ResolvedFunction function = frameBoundCalculationFunction.get();
-        Expression functionCall = new Call(
-                function,
-                ImmutableList.of(
-                        sortKeyCoercedForFrameBoundCalculation.toSymbolReference(),
-                        offsetSymbol.toSymbolReference()));
-        Symbol frameBoundSymbol = symbolAllocator.newSymbol(functionCall);
+        Expression frameBound = frameBoundOrNullIfOutOfRange(function, sortKeyCoercedForFrameBoundCalculation.toSymbolReference(), offsetSymbol.toSymbolReference());
+        Symbol frameBoundSymbol = symbolAllocator.newSymbol(frameBound);
         subPlan = subPlan.withNewRoot(new ProjectNode(
                 idAllocator.getNextId(),
                 subPlan.getRoot(),
                 Assignments.builder()
                         .putIdentities(subPlan.getRoot().getOutputSymbols())
-                        .put(frameBoundSymbol, functionCall)
+                        .put(frameBoundSymbol, frameBound)
                         .build()));
 
         // Finally, coerce the sortKey to the type of frameBound so that the operator can perform comparisons on them
@@ -1878,6 +1879,45 @@ class QueryPlanner
         }
 
         return new FrameBoundPlanAndSymbols(subPlan, Optional.of(frameBoundSymbol), sortKeyCoercedForFrameBoundComparison);
+    }
+
+    /// Combines the sort key with the frame offset. When the result is out of range of its type, no value of the sort key
+    /// can reach the frame bound. In such case, the result is null, which the operator recognizes for a non-null sort key.
+    private Expression frameBoundOrNullIfOutOfRange(ResolvedFunction function, Expression sortKey, Expression offset)
+    {
+        Expression frameBound = new Call(function, ImmutableList.of(sortKey, offset));
+        if (function.neverFails()) {
+            return frameBound;
+        }
+
+        Type type = frameBound.type();
+        if (type instanceof DecimalType decimalType &&
+                !(fitsInDecimal((DecimalType) sortKey.type(), decimalType) && fitsInDecimal((DecimalType) offset.type(), decimalType))) {
+            // Rescaling of the operands can overflow even though the result is in range
+            return frameBound;
+        }
+
+        Expression frameBoundOrNull = BuiltinFunctionCallBuilder.resolve(plannerContext.getMetadata(), getCharVarcharCoercion(session))
+                .setName(TRY_FUNCTION_NAME)
+                .addArgument(new FunctionType(ImmutableList.of(), type), new Lambda(ImmutableList.of(), frameBound))
+                .build();
+
+        if (type.equals(DATE) && offset.type() instanceof IntervalDayTimeType) {
+            // Fail when the offset is not a whole number of days. A day-time interval added to the epoch is always in range.
+            Expression offsetFromEpoch = new Call(function, ImmutableList.of(new Constant(DATE, 0L), offset));
+            return ifExpression(
+                    or(new IsNull(sortKey), new IsNull(offsetFromEpoch)),
+                    new Constant(DATE, null),
+                    frameBoundOrNull);
+        }
+
+        return frameBoundOrNull;
+    }
+
+    private static boolean fitsInDecimal(DecimalType source, DecimalType target)
+    {
+        return source.getScale() <= target.getScale() &&
+                source.getPrecision() - source.getScale() <= target.getPrecision() - target.getScale();
     }
 
     private FrameOffsetPlanAndSymbol planFrameOffset(PlanBuilder subPlan, Optional<Symbol> frameOffset)

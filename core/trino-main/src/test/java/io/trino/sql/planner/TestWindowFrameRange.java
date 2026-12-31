@@ -46,6 +46,7 @@ import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
 import static io.trino.sql.ir.IrExpressions.ifExpression;
 import static io.trino.sql.ir.TestingIr.comparison;
+import static io.trino.sql.ir.TestingIr.tryExpression;
 import static io.trino.sql.planner.LogicalPlanner.Stage.CREATED;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.expression;
@@ -209,7 +210,7 @@ public class TestWindowFrameRange
                                                                 NO_OTHERS))),
                                 project(
                                         // calculate frame end value (sort key + frame end offset)
-                                        ImmutableMap.of("frame_end_value", expression(new Call(ADD_INTEGER, ImmutableList.of(new Reference(INTEGER, "key"), new Reference(INTEGER, "y"))))),
+                                        ImmutableMap.of("frame_end_value", expression(tryExpression(new Call(ADD_INTEGER, ImmutableList.of(new Reference(INTEGER, "key"), new Reference(INTEGER, "y")))))),
                                         filter(
                                                 // validate frame end offset values
                                                 ifExpression(
@@ -218,7 +219,7 @@ public class TestWindowFrameRange
                                                         new Cast(new Call(FAIL, ImmutableList.of(new Constant(INTEGER, (long) INVALID_WINDOW_FRAME.toErrorCode().getCode()), new Constant(VARCHAR, Slices.utf8Slice("Window frame offset value must not be negative or null")))), BOOLEAN)),
                                                 project(
                                                         // calculate frame start value (sort key - frame start offset)
-                                                        ImmutableMap.of("frame_start_value", expression(new Call(SUBTRACT_INTEGER, ImmutableList.of(new Reference(INTEGER, "key"), new Reference(INTEGER, "x"))))),
+                                                        ImmutableMap.of("frame_start_value", expression(tryExpression(new Call(SUBTRACT_INTEGER, ImmutableList.of(new Reference(INTEGER, "key"), new Reference(INTEGER, "x")))))),
                                                         filter(
                                                                 // validate frame start offset values
                                                                 ifExpression(
