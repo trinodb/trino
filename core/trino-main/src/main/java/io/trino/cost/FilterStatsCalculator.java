@@ -54,6 +54,8 @@ import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.getFilterConjunctionIndependenceFactor;
 import static io.trino.cost.ComparisonStatsCalculator.estimateExpressionToExpressionComparison;
 import static io.trino.cost.ComparisonStatsCalculator.estimateExpressionToLiteralComparison;
+import static io.trino.cost.ComparisonStatsCalculator.singleValue;
+import static io.trino.cost.ComparisonStatsCalculator.symbolEquality;
 import static io.trino.cost.PlanNodeStatsEstimateMath.addStatsAndSumDistinctValues;
 import static io.trino.cost.PlanNodeStatsEstimateMath.capStats;
 import static io.trino.cost.PlanNodeStatsEstimateMath.estimateCorrelatedConjunctionRowCount;
@@ -419,6 +421,22 @@ public class FilterStatsCalculator
                 return estimateComparison(operator.flip(), right, left);
             }
 
+            if (operator == EQUAL && left instanceof Reference && right instanceof Reference) {
+                Symbol leftSymbol = Symbol.from(left);
+                Symbol rightSymbol = Symbol.from(right);
+                SymbolStatsEstimate leftStats = input.getSymbolStatistics(leftSymbol);
+                SymbolStatsEstimate rightStats = input.getSymbolStatistics(rightSymbol);
+                var equality = symbolEquality(leftSymbol, rightSymbol, rightStats);
+                return switch (equality) {
+                    case SAME_SYMBOL -> PlanNodeStatsEstimate.buildFrom(input)
+                            .setOutputRowCount(ComparisonStatsCalculator.estimateSymbolEqualityRowCount(input.getOutputRowCount(), equality, leftStats, rightStats))
+                            .addSymbolStatistics(leftSymbol, leftStats.mapNullsFraction(_ -> 0.0))
+                            .build();
+                    case SINGLE_VALUE -> estimateExpressionToLiteralComparison(input, leftStats, Optional.of(leftSymbol), singleValue(rightStats), EQUAL);
+                    case EXPRESSION -> estimateExpressionToExpressionComparison(input, leftStats, Optional.of(leftSymbol), rightStats, Optional.of(rightSymbol), EQUAL);
+                };
+            }
+
             if (left instanceof Reference && left.equals(right)) {
                 return process(not(plannerContext.getMetadata(), getCharVarcharCoercion(session), new IsNull(left)));
             }
@@ -438,7 +456,7 @@ public class FilterStatsCalculator
 
             SymbolStatsEstimate rightStats = getExpressionStats(right);
             if (rightStats.isSingleValue()) {
-                OptionalDouble value = isNaN(rightStats.getLowValue()) ? OptionalDouble.empty() : OptionalDouble.of(rightStats.getLowValue());
+                OptionalDouble value = singleValue(rightStats);
                 return estimateExpressionToLiteralComparison(input, leftStats, leftSymbol, value, operator);
             }
 
