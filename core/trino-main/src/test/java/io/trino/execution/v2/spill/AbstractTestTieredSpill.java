@@ -82,6 +82,7 @@ import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode.FAIL_AT_BUDGET;
 import static io.trino.execution.v2.spill.SpillRunHints.DurabilityMode.LOCAL_FIRST;
+import static io.trino.execution.v2.spill.SpillRunHints.ReadPattern.READ_ONCE;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static java.util.concurrent.Executors.newCachedThreadPool;
@@ -149,6 +150,7 @@ abstract class AbstractTestTieredSpill
                 assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isZero();
                 assertThat(storage.getReadBufferBytes()).isZero();
                 assertThat(storage.getWriteBufferBytes()).isZero();
+                assertThat(storage.cachedObjects()).isZero();
             }
         }
         finally {
@@ -284,7 +286,7 @@ abstract class AbstractTestTieredSpill
     /// Write at least this many bytes that depend on the seed.
     static SpillRunHandle writeRun(SpillStorage storage, ExecutionContext context, int seed, long bytes, DurabilityMode durability)
     {
-        return writeRun(storage, context, seed, bytes, new SpillRunHints(durability));
+        return writeRun(storage, context, seed, bytes, new SpillRunHints(READ_ONCE, durability));
     }
 
     static SpillRunHandle writeRun(SpillStorage storage, ExecutionContext context, int seed, long bytes, SpillRunHints hints)

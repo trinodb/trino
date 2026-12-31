@@ -28,7 +28,8 @@ import static java.util.Objects.requireNonNull;
 /// deletes it.
 ///
 /// Every sealed or attached run that has the object holds one reference, and
-/// releases it once.
+/// releases it once. Until the last one does, the [RemoteBlockCache] may keep
+/// blocks of the object.
 @ThreadSafe
 final class RemoteObject
 {
@@ -36,6 +37,7 @@ final class RemoteObject
     private final long length;
     private final boolean bundled;
     private final SpillObjectDeleter deleter;
+    private final RemoteBlockCache blockCache;
 
     @GuardedBy("this")
     private int references;
@@ -45,31 +47,33 @@ final class RemoteObject
     @Nullable
     private RemoteSpillTracker.Charge charge;
 
-    private RemoteObject(String key, long length, boolean bundled, SpillObjectDeleter deleter, int references, boolean owned, @Nullable RemoteSpillTracker.Charge charge)
+    private RemoteObject(String key, long length, boolean bundled, SpillObjectDeleter deleter, RemoteBlockCache blockCache, int references, boolean owned, @Nullable RemoteSpillTracker.Charge charge)
     {
         this.key = requireNonNull(key, "key is null");
         this.length = length;
         this.bundled = bundled;
         this.deleter = requireNonNull(deleter, "deleter is null");
+        this.blockCache = requireNonNull(blockCache, "blockCache is null");
         checkArgument(references > 0, "references must be positive: %s", references);
         this.references = references;
         this.owned = owned;
         this.charge = charge;
+        blockCache.retainObject(key);
     }
 
     /// An object this worker wrote for a number of runs, which each hold a reference.
-    static RemoteObject written(String key, long length, int runs, RemoteSpillTracker.Charge charge, SpillObjectDeleter deleter)
+    static RemoteObject written(String key, long length, int runs, RemoteSpillTracker.Charge charge, SpillObjectDeleter deleter, RemoteBlockCache blockCache)
     {
         requireNonNull(charge, "charge is null");
-        return new RemoteObject(key, length, runs > 1, deleter, runs, true, charge);
+        return new RemoteObject(key, length, runs > 1, deleter, blockCache, runs, true, charge);
     }
 
     /// An object that came with the descriptor of one run. An object with
     /// several runs is never the worker's to delete, because it cannot see who
     /// has the others.
-    static RemoteObject attached(String key, long length, boolean bundled, boolean exclusive, SpillObjectDeleter deleter)
+    static RemoteObject attached(String key, long length, boolean bundled, boolean exclusive, SpillObjectDeleter deleter, RemoteBlockCache blockCache)
     {
-        return new RemoteObject(key, length, bundled, deleter, 1, exclusive && !bundled, null);
+        return new RemoteObject(key, length, bundled, deleter, blockCache, 1, exclusive && !bundled, null);
     }
 
     String key()
@@ -123,6 +127,7 @@ final class RemoteObject
             released = charge;
             charge = null;
         }
+        blockCache.releaseObject(key);
         if (delete) {
             deleter.delete(key, released);
         }

@@ -17,13 +17,22 @@ import static java.util.Objects.requireNonNull;
 
 /// What the writer of a run knows about its use. Hints only guide placement:
 /// storage may ignore them, and a run reads back the same either way.
-public record SpillRunHints(DurabilityMode durabilityMode)
+public record SpillRunHints(ReadPattern readPattern, DurabilityMode durabilityMode)
 {
-    public static final SpillRunHints DEFAULT = new SpillRunHints(DurabilityMode.LOCAL_FIRST);
+    public static final SpillRunHints DEFAULT = new SpillRunHints(ReadPattern.READ_ONCE, DurabilityMode.LOCAL_FIRST);
 
     public SpillRunHints
     {
+        requireNonNull(readPattern, "readPattern is null");
         requireNonNull(durabilityMode, "durabilityMode is null");
+    }
+
+    public enum ReadPattern
+    {
+        /// Read once and deleted, as in a merge, so caching what was read is a waste.
+        READ_ONCE,
+        /// Read by several consumers, or several times.
+        MULTI_READ,
     }
 
     public enum DurabilityMode
