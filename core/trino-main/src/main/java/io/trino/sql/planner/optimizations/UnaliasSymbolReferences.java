@@ -93,6 +93,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -100,6 +101,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
@@ -860,18 +862,17 @@ public class UnaliasSymbolReferences
 
             SymbolMapper mapper = symbolMapper(mapping);
 
-            // canonicalize ProjectNode assignments
-            ImmutableList.Builder<Entry<Symbol, Expression>> rewrittenAssignments = ImmutableList.builder();
-            for (Entry<Symbol, Expression> assignment : node.getAssignments().entrySet()) {
-                rewrittenAssignments.add(new SimpleEntry<>(
-                        ambiguousSymbolsPresent ? assignment.getKey() : mapper.map(assignment.getKey()),
-                        mapper.map(assignment.getValue())));
+            // Canonicalize assignments before deriving any new mappings from this projection.
+            Map<Symbol, Expression> deduplicateAssignments = LinkedHashMap.newLinkedHashMap(assignments.size());
+            for (Entry<Symbol, Expression> assignment : assignments.entrySet()) {
+                Symbol output = ambiguousSymbolsPresent ? assignment.getKey() : mapper.map(assignment.getKey());
+                Expression expression = mapper.map(assignment.getValue());
+                checkArgument(output.type().equals(expression.type()), "Types don't match: %s vs %s, for %s and %s", output.type(), expression.type(), output, expression);
+                Expression previous = deduplicateAssignments.putIfAbsent(output, expression);
+                if (previous != null && !previous.equals(expression)) {
+                    throw new IllegalArgumentException("Multiple entries with same key: " + output + "=" + previous + " and " + output + "=" + expression);
+                }
             }
-
-            // deduplicate assignments
-            Map<Symbol, Expression> deduplicateAssignments = rewrittenAssignments.build().stream()
-                    .distinct()
-                    .collect(toImmutableMap(Entry::getKey, Entry::getValue));
 
             // derive new mappings for ProjectNode output symbols
             SymbolMapping outputMapping = ambiguousSymbolsPresent ? context.copyCorrelationMapping() : mapping;
@@ -912,13 +913,9 @@ public class UnaliasSymbolReferences
                     }
                 }
                 // 2. map same deterministic expressions within a projection into the same symbol
-                // omit NullLiterals since those have ambiguous types
                 else if (DeterminismEvaluator.isDeterministic(expression)) {
-                    Symbol previous = inputsToOutputs.get(expression);
-                    if (previous == null) {
-                        inputsToOutputs.put(expression, assignment.getKey());
-                    }
-                    else {
+                    Symbol previous = inputsToOutputs.putIfAbsent(expression, assignment.getKey());
+                    if (previous != null) {
                         outputMapping.put(assignment.getKey(), previous);
                     }
                 }

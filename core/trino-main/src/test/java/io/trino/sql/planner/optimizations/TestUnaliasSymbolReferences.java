@@ -454,6 +454,25 @@ public class TestUnaliasSymbolReferences
         });
     }
 
+    @Test
+    public void testDeduplicateRewrittenAssignments()
+    {
+        withPlanBuilder((p, context) -> {
+            Symbol input = p.symbol("input", BIGINT);
+            Symbol alias = p.symbol("alias", BIGINT);
+            Symbol first = p.symbol("first", BOOLEAN);
+            Symbol second = p.symbol("second", BOOLEAN);
+            ProjectNode project = p.project(
+                    Assignments.of(first, new IsNull(input.toSymbolReference()), second, new IsNull(alias.toSymbolReference())),
+                    p.project(Assignments.of(input, input.toSymbolReference(), alias, input.toSymbolReference()), p.values(input)));
+            OutputNode output = p.output(ImmutableList.of("first", "second"), ImmutableList.of(first, second), project);
+
+            OutputNode optimized = (OutputNode) new UnaliasSymbolReferences().optimize(output, context);
+            assertThat(optimized.getOutputSymbols()).containsExactly(first, first);
+            assertThat(((ProjectNode) optimized.getSource()).getAssignments()).isEqualTo(Assignments.of(first, new IsNull(input.toSymbolReference())));
+        });
+    }
+
     private void assertOptimizedPlan(PlanOptimizer optimizer, PlanCreator planCreator, PlanMatchPattern pattern)
     {
         withPlanBuilder((p, context) -> {
