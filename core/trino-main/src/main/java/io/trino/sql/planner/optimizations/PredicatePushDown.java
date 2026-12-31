@@ -45,7 +45,6 @@ import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.GroupIdNode;
 import io.trino.sql.planner.plan.JoinNode;
-import io.trino.sql.planner.plan.JoinType;
 import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.ProjectNode;
@@ -63,10 +62,10 @@ import io.trino.sql.planner.rewrite.JoinPredicateSplitter;
 import io.trino.sql.planner.rewrite.JoinPredicateSplitter.JoinPredicates;
 import io.trino.sql.planner.rewrite.PredicateSplitter;
 import io.trino.sql.planner.rewrite.PredicateSplitter.SplitPredicate;
+import io.trino.sql.planner.rewrite.UnusedOuterJoinRows;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -76,7 +75,6 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
-import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -107,7 +105,6 @@ import static io.trino.sql.planner.iterative.rule.UnwrapCastInComparison.unwrapC
 import static io.trino.sql.planner.iterative.rule.UnwrapFunctionInComparison.unwrap;
 import static io.trino.sql.planner.plan.JoinType.FULL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
-import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static io.trino.sql.planner.plan.JoinType.RIGHT;
 import static io.trino.sql.planner.rewrite.JoinPredicateSplitter.comparesJoinSides;
 import static java.util.Objects.requireNonNull;
@@ -181,6 +178,7 @@ public class PredicatePushDown
         private final Function<PlanNode, Expression> effectivePredicate;
         private final PredicateSplitter splitter;
         private final JoinPredicateSplitter joinSplitter;
+        private final UnusedOuterJoinRows unusedOuterJoinRows;
 
         private Rewriter(
                 SymbolAllocator symbolAllocator,
@@ -208,6 +206,7 @@ public class PredicatePushDown
             optimizer = plannerContext.getExpressionOptimizer();
             this.splitter = new PredicateSplitter(plannerContext, session);
             this.joinSplitter = new JoinPredicateSplitter(plannerContext, session);
+            this.unusedOuterJoinRows = new UnusedOuterJoinRows(plannerContext, session, symbolAllocator);
         }
 
         @Override
@@ -434,7 +433,7 @@ public class PredicatePushDown
             Expression inheritedPredicate = context.get();
 
             // See if we can rewrite outer joins in terms of a plain inner join
-            node = tryNormalizeToOuterToInnerJoin(node, inheritedPredicate);
+            node = unusedOuterJoinRows.remove(node, inheritedPredicate);
 
             Expression leftEffectivePredicate = effectivePredicate.apply(node.getLeft());
             Expression rightEffectivePredicate = effectivePredicate.apply(node.getRight());
@@ -655,7 +654,7 @@ public class PredicatePushDown
             Expression inheritedPredicate = context.get();
 
             // See if we can rewrite left join in terms of a plain inner join
-            if (node.getType() == SpatialJoinNode.Type.LEFT && canConvertOuterToInner(node.getRight().getOutputSymbols(), inheritedPredicate)) {
+            if (node.getType() == SpatialJoinNode.Type.LEFT && unusedOuterJoinRows.rejectsNulls(inheritedPredicate, node.getRight().getOutputSymbols())) {
                 node = new SpatialJoinNode(node.getId(), SpatialJoinNode.Type.INNER, node.getLeft(), node.getRight(), node.getOutputSymbols(), node.getFilter(), node.getLeftPartitionSymbol(), node.getRightPartitionSymbol(), node.getKdbTree());
             }
 
@@ -722,107 +721,10 @@ public class PredicatePushDown
             return symbolAllocator.newSymbol(expression);
         }
 
-        private JoinNode tryNormalizeToOuterToInnerJoin(JoinNode node, Expression inheritedPredicate)
-        {
-            checkArgument(EnumSet.of(INNER, RIGHT, LEFT, FULL).contains(node.getType()), "Unsupported join type: %s", node.getType());
-
-            if (node.getType() == JoinType.INNER) {
-                return node;
-            }
-
-            if (node.getType() == JoinType.FULL) {
-                boolean canConvertToLeftJoin = canConvertOuterToInner(node.getLeft().getOutputSymbols(), inheritedPredicate);
-                boolean canConvertToRightJoin = canConvertOuterToInner(node.getRight().getOutputSymbols(), inheritedPredicate);
-                if (!canConvertToLeftJoin && !canConvertToRightJoin) {
-                    return node;
-                }
-                if (canConvertToLeftJoin && canConvertToRightJoin) {
-                    return new JoinNode(
-                            node.getId(),
-                            INNER,
-                            node.getLeft(),
-                            node.getRight(),
-                            node.getCriteria(),
-                            node.getLeftOutputSymbols(),
-                            node.getRightOutputSymbols(),
-                            node.isMaySkipOutputDuplicates(),
-                            node.getFilter(),
-                            node.getDistributionType(),
-                            node.isSpillable(),
-                            node.getDynamicFilters(),
-                            node.getReorderJoinStatsAndCost());
-                }
-                return new JoinNode(
-                        node.getId(),
-                        canConvertToLeftJoin ? LEFT : RIGHT,
-                        node.getLeft(),
-                        node.getRight(),
-                        node.getCriteria(),
-                        node.getLeftOutputSymbols(),
-                        node.getRightOutputSymbols(),
-                        node.isMaySkipOutputDuplicates(),
-                        node.getFilter(),
-                        node.getDistributionType(),
-                        node.isSpillable(),
-                        node.getDynamicFilters(),
-                        node.getReorderJoinStatsAndCost());
-            }
-
-            if ((node.getType() == JoinType.LEFT && !canConvertOuterToInner(node.getRight().getOutputSymbols(), inheritedPredicate)) ||
-                    (node.getType() == JoinType.RIGHT && !canConvertOuterToInner(node.getLeft().getOutputSymbols(), inheritedPredicate))) {
-                return node;
-            }
-            return new JoinNode(
-                    node.getId(),
-                    JoinType.INNER,
-                    node.getLeft(),
-                    node.getRight(),
-                    node.getCriteria(),
-                    node.getLeftOutputSymbols(),
-                    node.getRightOutputSymbols(),
-                    node.isMaySkipOutputDuplicates(),
-                    node.getFilter(),
-                    node.getDistributionType(),
-                    node.isSpillable(),
-                    node.getDynamicFilters(),
-                    node.getReorderJoinStatsAndCost());
-        }
-
-        private boolean canConvertOuterToInner(List<Symbol> innerSymbolsForOuterJoin, Expression inheritedPredicate)
-        {
-            Set<Symbol> innerSymbols = ImmutableSet.copyOf(innerSymbolsForOuterJoin);
-            for (Expression conjunct : extractConjuncts(inheritedPredicate)) {
-                if (isDeterministic(conjunct)) {
-                    // Ignore a conjunct for this test if we cannot deterministically get responses from it
-                    Expression response = nullInputEvaluator(innerSymbols, conjunct);
-                    if (response instanceof Constant constant && (constant.value() == null || Boolean.FALSE.equals(constant.value()))) {
-                        // If there is a single conjunct that returns FALSE or NULL given all NULL inputs for the inner side symbols of an outer join
-                        // then this conjunct removes all effects of the outer join, and effectively turns this into an equivalent of an inner join.
-                        // So, let's just rewrite this join as an INNER join
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-
         // Temporary implementation for joins because the SimplifyExpressions optimizers cannot run properly on join clauses
         private Expression simplifyExpression(Expression expression)
         {
             return optimizer.process(expression, session, symbolAllocator, ImmutableMap.of()).orElse(expression);
-        }
-
-        /**
-         * Evaluates an expression's response to binding the specified input symbols to NULL
-         */
-        private Expression nullInputEvaluator(Collection<Symbol> nullSymbols, Expression expression)
-        {
-            Map<Symbol, Expression> inputs = nullSymbols.stream()
-                    .collect(Collectors.toMap(
-                            symbol -> symbol,
-                            symbol -> new Constant(symbol.type(), null)));
-
-            return optimizer.process(expression, session, symbolAllocator, inputs).orElse(expression);
         }
 
         private boolean joinEqualityExpression(Expression expression, Collection<Symbol> leftSymbols, Collection<Symbol> rightSymbols)
