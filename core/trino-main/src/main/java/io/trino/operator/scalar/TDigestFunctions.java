@@ -23,6 +23,7 @@ import io.trino.spi.function.SqlType;
 import io.trino.spi.type.StandardTypes;
 
 import static com.google.common.collect.Comparators.isInOrder;
+import static io.trino.operator.scalar.QuantileDigestFunctions.verifyQuantile;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.util.Failures.checkCondition;
@@ -39,7 +40,7 @@ public final class TDigestFunctions
     @SqlType(StandardTypes.DOUBLE)
     public static double valueAtQuantile(@SqlType(StandardTypes.TDIGEST) TDigest input, @SqlType(StandardTypes.DOUBLE) double quantile)
     {
-        return input.valueAt(quantile);
+        return input.valueAt(verifyQuantile(quantile));
     }
 
     @ScalarFunction("values_at_quantiles")
@@ -49,7 +50,7 @@ public final class TDigestFunctions
     {
         double[] percentiles = new double[percentilesArrayBlock.getPositionCount()];
         for (int i = 0; i < percentiles.length; i++) {
-            percentiles[i] = DOUBLE.getDouble(percentilesArrayBlock, i);
+            percentiles[i] = verifyQuantile(DOUBLE.getDouble(percentilesArrayBlock, i));
         }
         checkCondition(isInOrder(Doubles.asList(percentiles), naturalOrder()), INVALID_FUNCTION_ARGUMENT, "percentiles must be sorted in increasing order");
         BlockBuilder output = DOUBLE.createFixedSizeBlockBuilder(percentilesArrayBlock.getPositionCount());

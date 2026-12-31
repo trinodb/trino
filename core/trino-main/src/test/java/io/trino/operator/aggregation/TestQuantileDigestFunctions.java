@@ -13,9 +13,11 @@
  */
 package io.trino.operator.aggregation;
 
+import com.google.common.collect.ImmutableList;
 import io.airlift.stats.QuantileDigest;
 import io.trino.spi.type.SqlVarbinary;
 import io.trino.sql.query.QueryAssertions;
+import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -24,6 +26,8 @@ import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.stream.IntStream;
 
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -129,6 +133,34 @@ public class TestQuantileDigestFunctions
                 .expression("quantile_at_value(CAST(a AS qdigest(double)),value_at_quantile(CAST(a AS qdigest(double)), .6))")
                 .binding("a", "X'%s'".formatted(toHexString(qdigest))))
                 .isEqualTo(.6);
+    }
+
+    @Test
+    public void testQuantileOutOfRange()
+    {
+        for (String type : ImmutableList.of("bigint", "double", "real")) {
+            for (String quantile : ImmutableList.of("-1e0", "-1e-10", "1.0000000001e0", "2e0", "nan()", "infinity()", "-infinity()")) {
+                assertQuantileOutOfRange("value_at_quantile(CAST(a AS qdigest(%s)), %s)".formatted(type, quantile));
+                assertQuantileOutOfRange("values_at_quantiles(CAST(a AS qdigest(%s)), ARRAY[0e0, %s])".formatted(type, quantile));
+            }
+        }
+    }
+
+    private void assertQuantileOutOfRange(@Language("SQL") String expression)
+    {
+        QuantileDigest empty = new QuantileDigest(1);
+        QuantileDigest nonEmpty = new QuantileDigest(1);
+        addAll(nonEmpty, 0, 1, 2);
+
+        for (QuantileDigest qdigest : ImmutableList.of(empty, nonEmpty)) {
+            assertTrinoExceptionThrownBy(assertions.expression(expression)
+                    .binding("a", "X'%s'".formatted(toHexString(qdigest)))::evaluate)
+                    .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                    .hasMessageStartingWith("Quantile must be between 0 and 1, was ");
+            assertThat(assertions.expression("TRY(" + expression + ")")
+                    .binding("a", "X'%s'".formatted(toHexString(qdigest))))
+                    .isNull();
+        }
     }
 
     private static void addAll(QuantileDigest digest, long... values)

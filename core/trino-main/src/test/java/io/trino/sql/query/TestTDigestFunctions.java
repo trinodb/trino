@@ -13,6 +13,7 @@
  */
 package io.trino.sql.query;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.testing.MaterializedResult;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
@@ -23,6 +24,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static java.lang.Math.round;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -81,6 +83,27 @@ public class TestTDigestFunctions
                 "SELECT values_at_quantiles(tdigest_agg(d), ARRAY[1e0, 0e0]) " +
                         "FROM (VALUES 0.1e0) T(d)"))
                 .failure().hasMessage("percentiles must be sorted in increasing order");
+    }
+
+    @Test
+    public void testQuantileOutOfRange()
+    {
+        for (String quantile : ImmutableList.of("-1e0", "-1e-10", "1.0000000001e0", "2e0", "nan()", "infinity()", "-infinity()")) {
+            assertQuantileOutOfRange("value_at_quantile(tdigest_agg(d), %s)".formatted(quantile));
+            assertQuantileOutOfRange("values_at_quantiles(tdigest_agg(d), ARRAY[%s])".formatted(quantile));
+        }
+        assertQuantileOutOfRange("values_at_quantiles(tdigest_agg(d), ARRAY[0e0, 2e0])");
+        assertQuantileOutOfRange("values_at_quantiles(tdigest_agg(d), ARRAY[0e0, nan()])");
+    }
+
+    private void assertQuantileOutOfRange(String expression)
+    {
+        assertThat(assertions.query("SELECT " + expression + " FROM (VALUES 0.1e0, 0.2e0, 0.3e0) T(d)"))
+                .failure()
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessageStartingWith("Quantile must be between 0 and 1, was ");
+        assertThat(assertions.query("SELECT TRY(" + expression + ") IS NULL FROM (VALUES 0.1e0, 0.2e0, 0.3e0) T(d)"))
+                .matches("VALUES true");
     }
 
     @Test
