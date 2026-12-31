@@ -21,6 +21,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.List;
+
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.SqlDecimal.decimal;
@@ -125,5 +127,41 @@ public class TestDataSizeFunctions
         assertTrinoExceptionThrownBy(assertions.function("parse_data_size", "'99999999999999YB'")::evaluate)
                 .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
                 .hasMessage("Value out of range: '99999999999999YB' ('120892581961461708544797985370825293824B')");
+    }
+
+    @Test
+    public void testParseDataSizeOutOfRange()
+    {
+        assertThat(assertions.function("parse_data_size", "'99999999999999999999999999999999999999B'"))
+                .isEqualTo(decimal("99999999999999999999999999999999999999", DECIMAL));
+
+        // 10^38
+        assertParseDataSizeOutOfRange("100000000000000000000000000000000000000B", "100000000000000000000000000000000000000");
+        // 2^127 - 1
+        assertParseDataSizeOutOfRange("170141183460469231731687303715884105727B", "170141183460469231731687303715884105727");
+        // 2^127
+        assertParseDataSizeOutOfRange("170141183460469231731687303715884105728B", "170141183460469231731687303715884105728");
+        assertParseDataSizeOutOfRange("99999999999999999999999999YB", "120892581961462917470617598791074180385370825293824");
+        assertParseDataSizeOutOfRange("9".repeat(1000) + "B", "9".repeat(1000));
+    }
+
+    private void assertParseDataSizeOutOfRange(String dataSize, String bytes)
+    {
+        String expectedMessage = "Value out of range: '%s' ('%sB')".formatted(dataSize, bytes);
+
+        for (String function : List.of("parse_data_size", "parse_presto_data_size")) {
+            assertTrinoExceptionThrownBy(assertions.function(function, "'%s'".formatted(dataSize))::evaluate)
+                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                    .hasMessage(expectedMessage);
+
+            assertTrinoExceptionThrownBy(assertions.expression(function + "(a)")
+                    .binding("a", "'%s'".formatted(dataSize))::evaluate)
+                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                    .hasMessage(expectedMessage);
+
+            assertThat(assertions.expression("try(%s(a))".formatted(function))
+                    .binding("a", "'%s'".formatted(dataSize)))
+                    .isNull(DECIMAL);
+        }
     }
 }
