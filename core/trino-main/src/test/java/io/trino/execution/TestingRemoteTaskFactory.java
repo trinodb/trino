@@ -54,6 +54,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -174,6 +175,7 @@ public class TestingRemoteTaskFactory
         private final AtomicLong nextTaskStatusVersion = new AtomicLong(TaskStatus.STARTING_VERSION);
 
         private final AtomicBoolean started = new AtomicBoolean();
+        private final AtomicReference<DataSize> memoryReservation = new AtomicReference<>(DataSize.of(0, BYTE));
         private final Set<PlanNodeId> noMoreSplits = ConcurrentHashMap.newKeySet();
         @GuardedBy("this")
         private final Multimap<PlanNodeId, Split> splits = ArrayListMultimap.create();
@@ -267,8 +269,8 @@ public class TestingRemoteTaskFactory
                     DataSize.of(0, BYTE),
                     DataSize.of(0, BYTE),
                     OptionalInt.empty(),
-                    DataSize.of(0, BYTE),
-                    DataSize.of(0, BYTE),
+                    memoryReservation.get(),
+                    memoryReservation.get(),
                     DataSize.of(0, BYTE),
                     0,
                     new Duration(0, MILLISECONDS),
@@ -289,6 +291,11 @@ public class TestingRemoteTaskFactory
         public boolean isStarted()
         {
             return started.get();
+        }
+
+        public void setMemoryReservation(DataSize memoryReservation)
+        {
+            this.memoryReservation.set(requireNonNull(memoryReservation, "memoryReservation is null"));
         }
 
         @Override
