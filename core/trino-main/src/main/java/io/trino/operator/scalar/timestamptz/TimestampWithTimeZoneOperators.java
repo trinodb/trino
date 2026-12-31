@@ -351,7 +351,7 @@ public final class TimestampWithTimeZoneOperators
         return dateTimeDifference(
                 TimestampWithTimeZoneOperators.class,
                 TIMESTAMP_WITH_TIME_ZONE,
-                false,
+                true,
                 "subtractShort",
                 "subtractLongToShort",
                 "subtractLongToLong");
