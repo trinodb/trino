@@ -57,6 +57,7 @@ import io.trino.operator.TaskContext;
 import io.trino.operator.WindowFunctionDefinition;
 import io.trino.operator.aggregation.AccumulatorFactory;
 import io.trino.operator.aggregation.AggregatorFactory;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.aggregation.partial.PartialAggregationController;
 import io.trino.operator.exchange.LocalExchange;
 import io.trino.operator.function.RegularTableFunctionPartition.PassThroughColumnSpecification;
@@ -310,6 +311,7 @@ public final class V2LocalExecutionPlanner
     private final DataSize maxLocalExchangeBufferSize;
     private final DataSize maxPartialMemory;
     private final FlatHashStrategyCompiler hashStrategyCompiler;
+    private final FusedAggregationCompiler fusedAggregationCompiler;
     private final boolean specializeAggregationLoops;
     private final NonEvictableCache<ResolvedFunction, AccumulatorFactory> accumulators = buildNonEvictableCache(CacheBuilder.newBuilder()
             .maximumSize(1000)
@@ -344,6 +346,7 @@ public final class V2LocalExecutionPlanner
             BlockTypeOperators blockTypeOperators,
             TaskManagerConfig config,
             FlatHashStrategyCompiler hashStrategyCompiler,
+            FusedAggregationCompiler fusedAggregationCompiler,
             CompilerConfig compilerConfig,
             ColumnarFilterCompiler columnarFilterCompiler,
             PageFunctionCompiler pageFunctionCompiler,
@@ -372,6 +375,7 @@ public final class V2LocalExecutionPlanner
         this.maxPartialMemory = config.getMaxPartialAggregationMemoryUsage();
         this.maxSpillMergeFanIn = config.getV2SpillMaxMergeFanIn();
         this.hashStrategyCompiler = requireNonNull(hashStrategyCompiler, "hashStrategyCompiler is null");
+        this.fusedAggregationCompiler = requireNonNull(fusedAggregationCompiler, "fusedAggregationCompiler is null");
         this.specializeAggregationLoops = compilerConfig.isSpecializeAggregationLoops();
         this.columnarFilterCompiler = requireNonNull(columnarFilterCompiler, "columnarFilterCompiler is null");
         this.pageFunctionCompiler = requireNonNull(pageFunctionCompiler, "pageFunctionCompiler is null");
@@ -4100,6 +4104,7 @@ public final class V2LocalExecutionPlanner
                         10_000,
                         maxPartialMemory,
                         hashStrategyCompiler,
+                        fusedAggregationCompiler,
                         decomposable ? spillStorage.orElse(null) : null,
                         partialAggregationController,
                         general));

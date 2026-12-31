@@ -29,6 +29,7 @@ import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.FlatSortCodecCompiler;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PagesIndex;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.server.protocol.spooling.QueryDataEncoders;
 import io.trino.server.protocol.spooling.SpoolingEnabledConfig;
 import io.trino.spi.NodeVersion;
@@ -117,6 +118,7 @@ public final class TestingV2LocalExecutionPlanner
                 new BlockTypeOperators(PLANNER_CONTEXT.getTypeOperators()),
                 taskManagerConfig,
                 new FlatHashStrategyCompiler(PLANNER_CONTEXT.getTypeOperators(), hashCompiler),
+                new FusedAggregationCompiler(),
                 new CompilerConfig(),
                 columnarFilterCompiler,
                 pageFunctionCompiler,
