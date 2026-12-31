@@ -41,6 +41,7 @@ import static io.trino.server.testing.TestingTrinoServer.SESSION_START_TIME_PROP
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
+import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
@@ -434,6 +435,54 @@ public class TestDateTimeFunctions
 
         assertThat(assertions.expression("from_iso8601_timestamp_nanos('2001-08-22T03:34:56.123456789')", session))
                 .matches("TIMESTAMP '2001-08-22 03:34:56.123456789 -09:00'");
+    }
+
+    @Test
+    public void testFromIso8601NanosRange()
+    {
+        assertFromIso8601Nanos("+73326-09-11T20:14:45.247999999Z", "73326-09-11 20:14:45.247999999 UTC");
+        assertFromIso8601Nanos("-69387-04-22T03:45:14.752Z", "-69387-04-22 03:45:14.752000000 UTC");
+        assertFromIso8601NanosOutOfRange("+73326-09-11T20:14:45.248Z");
+        assertFromIso8601NanosOutOfRange("-69387-04-22T03:45:14.751999999Z");
+
+        // zone offset
+        assertFromIso8601Nanos("+73326-09-11T21:14:45.247999999+01:00", "73326-09-11 21:14:45.247999999 +01:00");
+        assertFromIso8601Nanos("-69387-04-22T02:45:14.752-01:00", "-69387-04-22 02:45:14.752000000 -01:00");
+        assertFromIso8601NanosOutOfRange("+73326-09-11T20:14:45.247999999-01:00");
+        assertFromIso8601NanosOutOfRange("-69387-04-22T03:45:14.752+01:00");
+
+        // session zone
+        assertFromIso8601Nanos("+73326-09-12T09:14:45.247999999", "73326-09-12 09:14:45.247999999 Pacific/Apia");
+        assertFromIso8601NanosOutOfRange("+73326-09-12T09:14:45.248");
+
+        // epoch milliseconds do not fit in a bigint
+        assertFromIso8601NanosOutOfRange("+300000000-01-01T00:00:00Z");
+        assertFromIso8601NanosOutOfRange("-300000000-01-01T00:00:00Z");
+        assertFromIso8601NanosOutOfRange("+999999999-12-31T23:59:59.999999999Z");
+        assertFromIso8601NanosOutOfRange("-999999999-01-01T00:00:00Z");
+        assertFromIso8601NanosOutOfRange("+999999999-12-31T23:59:59.999999999");
+        assertFromIso8601NanosOutOfRange("-999999999-01-01T00:00:00");
+    }
+
+    private void assertFromIso8601Nanos(String value, String expected)
+    {
+        assertThat(assertions.expression("from_iso8601_timestamp_nanos('%s')".formatted(value)))
+                .matches("TIMESTAMP '%s'".formatted(expected));
+        assertThat(assertions.expression("from_iso8601_timestamp_nanos(a)")
+                .binding("a", "'%s'".formatted(value)))
+                .matches("TIMESTAMP '%s'".formatted(expected));
+    }
+
+    private void assertFromIso8601NanosOutOfRange(String value)
+    {
+        assertTrinoExceptionThrownBy(assertions.expression("from_iso8601_timestamp_nanos('%s')".formatted(value))::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+        assertTrinoExceptionThrownBy(assertions.expression("from_iso8601_timestamp_nanos(a)")
+                .binding("a", "'%s'".formatted(value))::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+        assertThat(assertions.expression("TRY(from_iso8601_timestamp_nanos(a))")
+                .binding("a", "'%s'".formatted(value)))
+                .isNull(createTimestampWithTimeZoneType(9));
     }
 
     @Test
