@@ -13,11 +13,15 @@
  */
 package io.trino.sql.ir;
 
+import com.google.common.collect.ImmutableList;
+import io.trino.spi.type.FunctionType;
+import io.trino.sql.planner.BuiltinFunctionCallBuilder;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.type.CharVarcharCoercion;
 
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.operator.scalar.TryFunction.TRY_FUNCTION_NAME;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 
@@ -51,5 +55,14 @@ public final class TestingIr
     public static Expression nullIf(SymbolAllocator allocator, Expression first, Expression second)
     {
         return IrExpressions.nullIf(PLANNER_CONTEXT.getMetadata(), PLANNER_CONTEXT.getTypeManager(), CHAR_VARCHAR_COERCION, allocator, first, second);
+    }
+
+    /// Builds the IR form of `TRY(expression)`.
+    public static Expression tryExpression(Expression expression)
+    {
+        return BuiltinFunctionCallBuilder.resolve(PLANNER_CONTEXT.getMetadata(), CHAR_VARCHAR_COERCION)
+                .setName(TRY_FUNCTION_NAME)
+                .addArgument(new FunctionType(ImmutableList.of(), expression.type()), new Lambda(ImmutableList.of(), expression))
+                .build();
     }
 }
