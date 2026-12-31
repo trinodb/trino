@@ -5319,6 +5319,62 @@ public class TestDeltaLakeBasic
         assertUpdate("DROP TABLE " + tableName);
     }
 
+    /**
+     * @see deltalake.cdf_noop_merge
+     */
+    @Test
+    void testTableChangesSkipsNoopMerge()
+            throws Exception
+    {
+        String tableName = "test_table_changes_noop_merge_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("deltalake/cdf_noop_merge").toURI()).toPath(), tableLocation);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        assertThat(query("SELECT id, balance, _change_type, _commit_version FROM TABLE(system.table_changes(CURRENT_SCHEMA, '" + tableName + "'))"))
+                .matches(
+                        """
+                        VALUES
+                        (1, 10, VARCHAR 'insert', BIGINT '1'),
+                        (2, 20, VARCHAR 'insert', BIGINT '1'),
+                        (2, 20, VARCHAR 'update_preimage', BIGINT '3'),
+                        (2, 21, VARCHAR 'update_postimage', BIGINT '3')
+                        """);
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    /**
+     * @see deltalake.cdf_noop_merge
+     */
+    @Test
+    void testTableChangesFailsWhenMergeIsNotKnownToBeNoop()
+            throws Exception
+    {
+        // A missing metric, and a metric that reports a changed row
+        testTableChangesFailsWhenMergeIsNotKnownToBeNoop("\"numTargetRowsDeleted\":\"0\",", "");
+        testTableChangesFailsWhenMergeIsNotKnownToBeNoop("\"numTargetRowsDeleted\":\"0\"", "\"numTargetRowsDeleted\":\"1\"");
+    }
+
+    private void testTableChangesFailsWhenMergeIsNotKnownToBeNoop(String metric, String replacement)
+            throws Exception
+    {
+        String tableName = "test_table_changes_unknown_merge_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("deltalake/cdf_noop_merge").toURI()).toPath(), tableLocation);
+        Path mergeCommit = tableLocation.resolve("_delta_log/00000000000000000002.json");
+        String commit = Files.readString(mergeCommit);
+        assertThat(commit).contains(metric);
+        Files.writeString(mergeCommit, commit.replace(metric, replacement));
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        assertQueryFails(
+                "SELECT * FROM TABLE(system.table_changes(CURRENT_SCHEMA, '" + tableName + "'))",
+                "Change Data Feed is not enabled at version 2. Version contains 'remove' entries without 'cdc' entries");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
     private static ProtocolEntry loadProtocolEntry(long entryNumber, Path tableLocation)
             throws IOException
     {
