@@ -99,6 +99,21 @@ final class BlockUtil
         return (int) newBytes;
     }
 
+    static void appendPositionsToField(Block fieldBlock, int[] positions, int offset, int length, BlockBuilder fieldBlockBuilder)
+    {
+        switch (fieldBlock) {
+            case RunLengthEncodedBlock rleBlock -> fieldBlockBuilder.appendRepeated(rleBlock.getValue(), 0, length);
+            case DictionaryBlock dictionaryBlock -> {
+                int[] newPositions = new int[length];
+                for (int i = 0; i < newPositions.length; i++) {
+                    newPositions[i] = dictionaryBlock.getId(positions[offset + i]);
+                }
+                fieldBlockBuilder.appendPositions(dictionaryBlock.getDictionary(), newPositions, 0, length);
+            }
+            case ValueBlock valueBlock -> fieldBlockBuilder.appendPositions(valueBlock, positions, offset, length);
+        }
+    }
+
     static Block buildBlockRegion(BlockBuilder blockBuilder, int startPosition, int length)
     {
         return switch (blockBuilder) {
