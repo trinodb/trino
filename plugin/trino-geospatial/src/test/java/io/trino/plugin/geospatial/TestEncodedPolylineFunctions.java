@@ -171,6 +171,45 @@ public class TestEncodedPolylineFunctions
     }
 
     @Test
+    public void testToEncodedPolylineValueRange()
+    {
+        assertLargeCoordinatesRoundTrip("LINESTRING (46116860184273.875 -46116860184273.88, 92233720368547.75 -92233720368547.77)");
+        assertLargeCoordinatesRoundTrip("LINESTRING (40000000000000 0, 80000000000000 0, 92233720368547.77 0)");
+
+        assertCannotEncode("LINESTRING (0 0, 1e14 0)");
+        assertCannotEncode("LINESTRING (0 0, 50000000000000 -50000000000000)");
+        assertCannotEncode("LINESTRING (46116860184273.88 0, 40000000000000 0)");
+        assertCannotEncode("LINESTRING (0 -46116860184273.89, 0 -40000000000000)");
+        assertCannotEncode("LINESTRING (0 -30000000000000, 0 30000000000000)");
+        assertCannotEncode("LINESTRING (-40000000000000 0, -80000000000000 0, 80000000000000 0)");
+        assertCannotEncode("LINESTRING (40000000000000 0, 80000000000000 0, 92233720368547.78 0)");
+        assertCannotEncode("LINESTRING (0 -40000000000000, 0 -80000000000000, 0 -92233720368547.78)");
+        assertCannotEncode("MULTIPOINT (0 0, 0 1e14)");
+    }
+
+    @Test
+    public void testToEncodedPolylineNonFiniteCoordinates()
+    {
+        assertCannotEncode("LINESTRING (0 0, Infinity 0)");
+        assertCannotEncode("LINESTRING (0 -Infinity, 0 0)");
+        assertCannotEncode("LINESTRING (0 0, NaN 0)");
+        assertCannotEncode("LINESTRING (0 NaN, 0 0)");
+        assertCannotEncode("MULTIPOINT (0 0, 0 Infinity)");
+        assertCannotEncode("MULTIPOINT (-Infinity 0, 0 0)");
+    }
+
+    private void assertCannotEncode(String wkt)
+    {
+        assertTrinoExceptionThrownBy(assertions.function("to_encoded_polyline", "ST_GeometryFromText('%s')".formatted(wkt))::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Cannot encode polyline: value out of range");
+
+        assertThat(assertions.expression("TRY(to_encoded_polyline(ST_GeometryFromText(wkt)))")
+                .binding("wkt", "'%s'".formatted(wkt)))
+                .isNull(VARCHAR);
+    }
+
+    @Test
     public void testEncodedPolylineMetadata()
     {
         assertThat(assertions.function("ST_SRID", "from_encoded_polyline('_p~iF~ps|U_ulLnnqC_mqNvxq`@')"))
