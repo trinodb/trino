@@ -65,7 +65,7 @@ public final class QuantileDigestFunctions
     @SqlType(StandardTypes.BIGINT)
     public static long valueAtQuantileBigint(@SqlType("qdigest(bigint)") Slice input, @SqlType(StandardTypes.DOUBLE) double quantile)
     {
-        return new QuantileDigest(input).getQuantile(quantile);
+        return new QuantileDigest(input).getQuantile(verifyQuantile(quantile));
     }
 
     @ScalarFunction("quantile_at_value")
@@ -108,7 +108,7 @@ public final class QuantileDigestFunctions
         QuantileDigest digest = new QuantileDigest(input);
         BlockBuilder output = DOUBLE.createFixedSizeBlockBuilder(percentilesArrayBlock.getPositionCount());
         for (int i = 0; i < percentilesArrayBlock.getPositionCount(); i++) {
-            DOUBLE.writeDouble(output, sortableLongToDouble(digest.getQuantile(DOUBLE.getDouble(percentilesArrayBlock, i))));
+            DOUBLE.writeDouble(output, sortableLongToDouble(digest.getQuantile(verifyQuantile(DOUBLE.getDouble(percentilesArrayBlock, i)))));
         }
         return output.build();
     }
@@ -121,7 +121,7 @@ public final class QuantileDigestFunctions
         QuantileDigest digest = new QuantileDigest(input);
         BlockBuilder output = REAL.createFixedSizeBlockBuilder(percentilesArrayBlock.getPositionCount());
         for (int i = 0; i < percentilesArrayBlock.getPositionCount(); i++) {
-            REAL.writeLong(output, floatToRawIntBits(sortableIntToFloat((int) digest.getQuantile(DOUBLE.getDouble(percentilesArrayBlock, i)))));
+            REAL.writeLong(output, floatToRawIntBits(sortableIntToFloat((int) digest.getQuantile(verifyQuantile(DOUBLE.getDouble(percentilesArrayBlock, i))))));
         }
         return output.build();
     }
@@ -134,9 +134,15 @@ public final class QuantileDigestFunctions
         QuantileDigest digest = new QuantileDigest(input);
         BlockBuilder output = BIGINT.createFixedSizeBlockBuilder(percentilesArrayBlock.getPositionCount());
         for (int i = 0; i < percentilesArrayBlock.getPositionCount(); i++) {
-            BIGINT.writeLong(output, digest.getQuantile(DOUBLE.getDouble(percentilesArrayBlock, i)));
+            BIGINT.writeLong(output, digest.getQuantile(verifyQuantile(DOUBLE.getDouble(percentilesArrayBlock, i))));
         }
         return output.build();
+    }
+
+    public static double verifyQuantile(double quantile)
+    {
+        checkCondition(0 <= quantile && quantile <= 1, INVALID_FUNCTION_ARGUMENT, "Quantile must be between 0 and 1, was %s", quantile);
+        return quantile;
     }
 
     public static double verifyAccuracy(double accuracy)
