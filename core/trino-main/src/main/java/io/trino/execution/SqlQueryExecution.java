@@ -898,7 +898,7 @@ public class SqlQueryExecution
         private final OutputStatsEstimatorFactory outputStatsEstimatorFactory;
         private final TaskExecutionStats taskExecutionStats;
         private final StageExecutionStats stageExecutionStats;
-        private final List<PlanOptimizer> planOptimizers;
+        private final PlanOptimizersFactory planOptimizersFactory;
         private final List<AdaptivePlanOptimizer> adaptivePlanOptimizers;
         private final PlanFragmenter planFragmenter;
         private final RemoteTaskFactory remoteTaskFactory;
@@ -974,8 +974,7 @@ public class SqlQueryExecution
             this.nodeManager = requireNonNull(nodeManager, "nodeManager is null");
             this.nodeTaskMap = requireNonNull(nodeTaskMap, "nodeTaskMap is null");
             this.executionPolicies = requireNonNull(executionPolicies, "executionPolicies is null");
-            requireNonNull(planOptimizersFactory, "planOptimizersFactory is null");
-            this.planOptimizers = planOptimizersFactory.getPlanOptimizers();
+            this.planOptimizersFactory = requireNonNull(planOptimizersFactory, "planOptimizersFactory is null");
             this.adaptivePlanOptimizers = planOptimizersFactory.getAdaptivePlanOptimizers();
             this.statsCalculator = requireNonNull(statsCalculator, "statsCalculator is null");
             this.costCalculator = requireNonNull(costCalculator, "costCalculator is null");
@@ -1017,7 +1016,7 @@ public class SqlQueryExecution
                     outputStatsEstimatorFactory,
                     taskExecutionStats,
                     stageExecutionStats,
-                    planOptimizers,
+                    planOptimizersFactory.getPlanOptimizers(stateMachine.getSession()),
                     adaptivePlanOptimizers,
                     planFragmenter,
                     remoteTaskFactory,

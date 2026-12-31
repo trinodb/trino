@@ -944,7 +944,8 @@ public class PlanTester
                 new CostComparator(optimizerConfig),
                 taskCountEstimator,
                 nodePartitioningManager,
-                new RuleStatsRecorder());
+                new RuleStatsRecorder(),
+                Optional.empty());
     }
 
     public Plan createPlan(Session session, @Language("SQL") String sql, List<PlanOptimizer> optimizers, LogicalPlanner.Stage stage, WarningCollector warningCollector, PlanOptimizersStatsCollector planOptimizersStatsCollector)

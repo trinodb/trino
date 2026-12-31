@@ -182,7 +182,7 @@ public class TaskManagerConfig
     }
 
     @Config("experimental.v2-execution-enabled")
-    @ConfigDescription("Enable the experimental V2 execution engine and use it by default for supported tasks")
+    @ConfigDescription("Make the experimental V2 execution engine and V2 optimizer available. Supported tasks then use V2 execution, unless the session sets v2_execution_enabled=false")
     public TaskManagerConfig setV2ExecutionEnabled(boolean v2ExecutionEnabled)
     {
         this.v2ExecutionEnabled = v2ExecutionEnabled;

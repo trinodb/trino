@@ -179,6 +179,8 @@ import io.trino.sql.planner.PartitionFunctionProvider;
 import io.trino.sql.planner.RuleStatsRecorder;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolKeyDeserializer;
+import io.trino.sql.planner.v2.V2OptimizerConfig;
+import io.trino.sql.planner.v2.V2OptimizerSessionProperties;
 import io.trino.tracing.ForTracing;
 import io.trino.tracing.TracingMetadata;
 import io.trino.type.BlockTypeOperators;
@@ -349,6 +351,8 @@ public class ServerMainModule
             binder.bind(V2LocalExecutionPlanner.class).in(Scopes.SINGLETON);
             newOptionalBinder(binder, SpillStorage.class).setBinding().to(LocalSpillStorage.class).in(Scopes.SINGLETON);
             newSetBinder(binder, SystemSessionPropertiesProvider.class).addBinding().to(V2SessionProperties.class).in(Scopes.SINGLETON);
+            configBinder(binder).bindConfig(V2OptimizerConfig.class);
+            newSetBinder(binder, SystemSessionPropertiesProvider.class).addBinding().to(V2OptimizerSessionProperties.class).in(Scopes.SINGLETON);
 
             // V2 control plane: every node hosts tasks for the control sessions of the coordinator
             configBinder(binder).bindConfig(V2ControlPlaneConfig.class);
