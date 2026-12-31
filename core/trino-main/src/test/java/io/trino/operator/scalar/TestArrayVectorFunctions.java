@@ -19,12 +19,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.function.Consumer;
+
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.lang.Double.NEGATIVE_INFINITY;
 import static java.lang.Double.NaN;
 import static java.lang.Double.POSITIVE_INFINITY;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.withinPercentage;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
@@ -302,7 +305,7 @@ final class TestArrayVectorFunctions
                 .isEqualTo(NaN);
         assertThat(assertions.function("cosine_distance", "ARRAY[DOUBLE '-1.7976931348623157E+308']", "ARRAY[DOUBLE '-1.7976931348623157E+308']"))
                 .hasType(DOUBLE)
-                .isEqualTo(NaN);
+                .isEqualTo(0.0);
         assertThat(assertions.function("cosine_distance", "ARRAY[DOUBLE '1.7976931348623157E+309']", "ARRAY[DOUBLE '-1.7976931348623157E+308']"))
                 .hasType(DOUBLE)
                 .isEqualTo(NaN);
@@ -407,7 +410,7 @@ final class TestArrayVectorFunctions
                 .isEqualTo(NaN);
         assertThat(assertions.function("cosine_similarity", "ARRAY[DOUBLE '-1.7976931348623157E+308']", "ARRAY[DOUBLE '-1.7976931348623157E+308']"))
                 .hasType(DOUBLE)
-                .isEqualTo(NaN);
+                .isEqualTo(1.0);
         assertThat(assertions.function("cosine_similarity", "ARRAY[DOUBLE '1.7976931348623157E+309']", "ARRAY[DOUBLE '-1.7976931348623157E+308']"))
                 .hasType(DOUBLE)
                 .isEqualTo(NaN);
@@ -450,5 +453,138 @@ final class TestArrayVectorFunctions
                 .hasMessage("The arguments must have the same length");
         assertTrinoExceptionThrownBy(assertions.function("cosine_similarity", "ARRAY[1, 2]", "ARRAY[1]")::evaluate)
                 .hasMessage("The arguments must have the same length");
+    }
+
+    @Test
+    void testEuclideanDistanceOfVeryLargeValues()
+    {
+        assertThat(assertions.function("euclidean_distance", "ARRAY[3e200, 4e200]", "ARRAY[0e0, 0e0]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(5e200));
+        assertThat(assertions.function("euclidean_distance", "ARRAY[1.7976931348623157E308]", "ARRAY[0e0]"))
+                .hasType(DOUBLE)
+                .isEqualTo(Double.MAX_VALUE);
+        assertThat(assertions.function("euclidean_distance", "ARRAY[1.7976931348623157E308]", "ARRAY[-1.7976931348623157E308]"))
+                .hasType(DOUBLE)
+                .isEqualTo(POSITIVE_INFINITY);
+    }
+
+    @Test
+    void testEuclideanDistanceOfVerySmallValues()
+    {
+        assertThat(assertions.function("euclidean_distance", "ARRAY[3e-200, 4e-200]", "ARRAY[0e0, 0e0]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(5e-200));
+        assertThat(assertions.function("euclidean_distance", "ARRAY[3e-160, 4e-160]", "ARRAY[0e0, 0e0]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(5e-160));
+        assertThat(assertions.function("euclidean_distance", "ARRAY[4.9E-324]", "ARRAY[0e0]"))
+                .hasType(DOUBLE)
+                .isEqualTo(Double.MIN_VALUE);
+    }
+
+    @Test
+    void testCosineDistanceOfVeryLargeValues()
+    {
+        assertThat(assertions.function("cosine_distance", "ARRAY[1e80, 2e80]", "ARRAY[3e80, 4e80]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "ARRAY[1e200, 2e200]", "ARRAY[3e200, 4e200]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "ARRAY[1e200, 2e200]", "ARRAY[3e0, 4e0]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "ARRAY[3e0, 4e0]", "ARRAY[1e200, 2e200]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "ARRAY[1.7976931348623157E308]", "ARRAY[-1.7976931348623157E308]"))
+                .hasType(DOUBLE)
+                .isEqualTo(2.0);
+        assertThat(assertions.function("cosine_distance", "ARRAY[1e200, nan()]", "ARRAY[1e200, 1e0]"))
+                .hasType(DOUBLE)
+                .isEqualTo(NaN);
+    }
+
+    @Test
+    void testCosineDistanceOfVerySmallValues()
+    {
+        assertThat(assertions.function("cosine_distance", "ARRAY[1e-90, 2e-90]", "ARRAY[3e-90, 4e-90]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "ARRAY[1e-200, 2e-200]", "ARRAY[3e-200, 4e-200]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "ARRAY[1e-160, 2e-160]", "ARRAY[3e10, 4e10]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "ARRAY[3e10, 4e10]", "ARRAY[1e-160, 2e-160]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "ARRAY[1e-200, 2e-200]", "ARRAY[3e200, 4e200]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "ARRAY[4.9E-324]", "ARRAY[-4.9E-324]"))
+                .hasType(DOUBLE)
+                .isEqualTo(2.0);
+        assertTrinoExceptionThrownBy(assertions.function("cosine_distance", "ARRAY[0e0]", "ARRAY[1e-200]")::evaluate)
+                .hasMessage("Vector magnitude cannot be zero");
+        assertTrinoExceptionThrownBy(assertions.function("cosine_distance", "ARRAY[1e200]", "ARRAY[0e0]")::evaluate)
+                .hasMessage("Vector magnitude cannot be zero");
+    }
+
+    @Test
+    void testCosineSimilarityOfVeryLargeValues()
+    {
+        assertThat(assertions.function("cosine_similarity", "ARRAY[1e80, 2e80]", "ARRAY[3e80, 4e80]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "ARRAY[1e200, 2e200]", "ARRAY[3e200, 4e200]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "ARRAY[1e200, 2e200]", "ARRAY[3e0, 4e0]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "ARRAY[3e0, 4e0]", "ARRAY[1e200, 2e200]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "ARRAY[1.7976931348623157E308]", "ARRAY[-1.7976931348623157E308]"))
+                .hasType(DOUBLE)
+                .isEqualTo(-1.0);
+        assertThat(assertions.function("cosine_similarity", "ARRAY[1e200, nan()]", "ARRAY[1e200, 1e0]"))
+                .hasType(DOUBLE)
+                .isEqualTo(NaN);
+    }
+
+    @Test
+    void testCosineSimilarityOfVerySmallValues()
+    {
+        assertThat(assertions.function("cosine_similarity", "ARRAY[1e-90, 2e-90]", "ARRAY[3e-90, 4e-90]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "ARRAY[1e-200, 2e-200]", "ARRAY[3e-200, 4e-200]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "ARRAY[1e-160, 2e-160]", "ARRAY[3e10, 4e10]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "ARRAY[3e10, 4e10]", "ARRAY[1e-160, 2e-160]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "ARRAY[1e-200, 2e-200]", "ARRAY[3e200, 4e200]"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "ARRAY[4.9E-324]", "ARRAY[-4.9E-324]"))
+                .hasType(DOUBLE)
+                .isEqualTo(-1.0);
+        assertTrinoExceptionThrownBy(assertions.function("cosine_similarity", "ARRAY[0e0]", "ARRAY[1e-200]")::evaluate)
+                .hasMessage("Vector magnitude cannot be zero");
+        assertTrinoExceptionThrownBy(assertions.function("cosine_similarity", "ARRAY[1e200]", "ARRAY[0e0]")::evaluate)
+                .hasMessage("Vector magnitude cannot be zero");
+    }
+
+    private static Consumer<Object> closeTo(double expected)
+    {
+        return actual -> assertThat((double) actual).isCloseTo(expected, withinPercentage(1e-11));
     }
 }

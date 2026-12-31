@@ -25,6 +25,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.math.BigDecimal;
+import java.util.function.Consumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.spi.StandardErrorCode.DIVISION_BY_ZERO;
@@ -46,6 +47,7 @@ import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.withinPercentage;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
@@ -4038,6 +4040,86 @@ public class TestMathFunctions
     }
 
     @Test
+    public void testCosineSimilarityOfVeryLargeValues()
+    {
+        assertThat(assertions.function("cosine_similarity", "map(ARRAY['a', 'b'], ARRAY[1e200, 2e200])", "map(ARRAY['a', 'b'], ARRAY[3e200, 4e200])"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "map(ARRAY['a', 'b'], ARRAY[1e200, 2e200])", "map(ARRAY['a', 'b'], ARRAY[3e0, 4e0])"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "map(ARRAY['a', 'b'], ARRAY[3e0, 4e0])", "map(ARRAY['a', 'b'], ARRAY[1e200, 2e200])"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "map(ARRAY['a'], ARRAY[1.7976931348623157E308])", "map(ARRAY['a'], ARRAY[-1.7976931348623157E308])"))
+                .hasType(DOUBLE)
+                .isEqualTo(-1.0);
+    }
+
+    @Test
+    public void testCosineSimilarityOfVerySmallValues()
+    {
+        assertThat(assertions.function("cosine_similarity", "map(ARRAY['a', 'b'], ARRAY[1e-200, 2e-200])", "map(ARRAY['a', 'b'], ARRAY[3e-200, 4e-200])"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "map(ARRAY['a', 'b'], ARRAY[1e-160, 2e-160])", "map(ARRAY['a', 'b'], ARRAY[3e10, 4e10])"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "map(ARRAY['a', 'b'], ARRAY[3e10, 4e10])", "map(ARRAY['a', 'b'], ARRAY[1e-160, 2e-160])"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "map(ARRAY['a', 'b'], ARRAY[1e-200, 2e-200])", "map(ARRAY['a', 'b'], ARRAY[3e200, 4e200])"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.9838699100999074));
+        assertThat(assertions.function("cosine_similarity", "map(ARRAY['a'], ARRAY[4.9E-324])", "map(ARRAY['a'], ARRAY[-4.9E-324])"))
+                .hasType(DOUBLE)
+                .isEqualTo(-1.0);
+        assertThat(assertions.function("cosine_similarity", "map(ARRAY['a'], ARRAY[0e0])", "map(ARRAY['a'], ARRAY[1e-200])"))
+                .hasType(DOUBLE)
+                .isEqualTo(Double.NaN);
+    }
+
+    @Test
+    public void testCosineDistanceOfVeryLargeValues()
+    {
+        assertThat(assertions.function("cosine_distance", "map(ARRAY['a', 'b'], ARRAY[1e200, 2e200])", "map(ARRAY['a', 'b'], ARRAY[3e200, 4e200])"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "map(ARRAY['a', 'b'], ARRAY[1e200, 2e200])", "map(ARRAY['a', 'b'], ARRAY[3e0, 4e0])"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "map(ARRAY['a', 'b'], ARRAY[3e0, 4e0])", "map(ARRAY['a', 'b'], ARRAY[1e200, 2e200])"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "map(ARRAY['a'], ARRAY[1.7976931348623157E308])", "map(ARRAY['a'], ARRAY[-1.7976931348623157E308])"))
+                .hasType(DOUBLE)
+                .isEqualTo(2.0);
+    }
+
+    @Test
+    public void testCosineDistanceOfVerySmallValues()
+    {
+        assertThat(assertions.function("cosine_distance", "map(ARRAY['a', 'b'], ARRAY[1e-200, 2e-200])", "map(ARRAY['a', 'b'], ARRAY[3e-200, 4e-200])"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "map(ARRAY['a', 'b'], ARRAY[1e-160, 2e-160])", "map(ARRAY['a', 'b'], ARRAY[3e10, 4e10])"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "map(ARRAY['a', 'b'], ARRAY[3e10, 4e10])", "map(ARRAY['a', 'b'], ARRAY[1e-160, 2e-160])"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "map(ARRAY['a', 'b'], ARRAY[1e-200, 2e-200])", "map(ARRAY['a', 'b'], ARRAY[3e200, 4e200])"))
+                .hasType(DOUBLE)
+                .satisfies(closeTo(0.01613008990009257));
+        assertThat(assertions.function("cosine_distance", "map(ARRAY['a'], ARRAY[4.9E-324])", "map(ARRAY['a'], ARRAY[-4.9E-324])"))
+                .hasType(DOUBLE)
+                .isEqualTo(2.0);
+        assertThat(assertions.function("cosine_distance", "map(ARRAY['a'], ARRAY[0e0])", "map(ARRAY['a'], ARRAY[1e-200])"))
+                .hasType(DOUBLE)
+                .isEqualTo(Double.NaN);
+    }
+
+    @Test
     public void testInverseNormalCdf()
     {
         assertThat(assertions.function("inverse_normal_cdf", "0", "1", "0.3"))
@@ -4242,5 +4324,10 @@ public class TestMathFunctions
         BigDecimal bigDecimal = new BigDecimal(Double.toString(value));
         checkArgument(bigDecimal.doubleValue() == value, "Value %s cannot be represented as a BigDecimal losslessly", value);
         return new SqlNumber(new TrinoNumber.BigDecimalValue(bigDecimal.stripTrailingZeros()));
+    }
+
+    private static Consumer<Object> closeTo(double expected)
+    {
+        return actual -> assertThat((double) actual).isCloseTo(expected, withinPercentage(1e-11));
     }
 }

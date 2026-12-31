@@ -53,6 +53,7 @@ import java.math.RoundingMode;
 import java.util.concurrent.ThreadLocalRandom;
 
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.operator.scalar.ArrayVectorFunctions.vectorScale;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION;
@@ -1649,14 +1650,23 @@ public final class MathFunctions
             @SqlType("map(varchar,double)") SqlMap leftMap,
             @SqlType("map(varchar,double)") SqlMap rightMap)
     {
-        Double normLeftMap = mapL2Norm(leftMap);
-        Double normRightMap = mapL2Norm(rightMap);
+        double leftScale = 1.0;
+        double rightScale = 1.0;
+        Double normLeftMap = mapL2Norm(leftMap, leftScale);
+        Double normRightMap = mapL2Norm(rightMap, rightScale);
 
         if (normLeftMap == null || normRightMap == null) {
             return null;
         }
 
-        double dotProduct = mapDotProduct(varcharIdentical, varcharHashCode, leftMap, rightMap);
+        if (!isNormInSafeRange(normLeftMap) || !isNormInSafeRange(normRightMap)) {
+            leftScale = vectorScale(leftMap.getRawValueBlock(), leftMap.getRawOffset(), leftMap.getSize());
+            rightScale = vectorScale(rightMap.getRawValueBlock(), rightMap.getRawOffset(), rightMap.getSize());
+            normLeftMap = mapL2Norm(leftMap, leftScale);
+            normRightMap = mapL2Norm(rightMap, rightScale);
+        }
+
+        double dotProduct = mapDotProduct(varcharIdentical, varcharHashCode, leftMap, leftScale, rightMap, rightScale);
 
         return dotProduct / (normLeftMap * normRightMap);
     }
@@ -1687,7 +1697,19 @@ public final class MathFunctions
         return 1.0 - cosineSimilarity;
     }
 
-    private static double mapDotProduct(BlockPositionIsIdentical varcharIdentical, BlockPositionHashCode varcharHashCode, SqlMap leftMap, SqlMap rightMap)
+    /// Whether the squares summed up in the norm, and the products of two such vectors, neither overflow nor lose precision to underflow
+    private static boolean isNormInSafeRange(double norm)
+    {
+        return norm >= 0x1p-511 && norm <= 0x1p511;
+    }
+
+    private static double mapDotProduct(
+            BlockPositionIsIdentical varcharIdentical,
+            BlockPositionHashCode varcharHashCode,
+            SqlMap leftMap,
+            double leftScale,
+            SqlMap rightMap,
+            double rightScale)
     {
         int leftRawOffset = leftMap.getRawOffset();
         Block leftRawKeyBlock = leftMap.getRawKeyBlock();
@@ -1708,15 +1730,15 @@ public final class MathFunctions
             int rightIndex = rightMapKeys.positionOf(leftRawKeyBlock, leftRawOffset + leftIndex);
 
             if (rightIndex != -1) {
-                result += DOUBLE.getDouble(leftRawValueBlock, leftRawOffset + leftIndex) *
-                        DOUBLE.getDouble(rightRawValueBlock, rightRawOffset + rightIndex);
+                result += (DOUBLE.getDouble(leftRawValueBlock, leftRawOffset + leftIndex) * leftScale) *
+                        (DOUBLE.getDouble(rightRawValueBlock, rightRawOffset + rightIndex) * rightScale);
             }
         }
 
         return result;
     }
 
-    private static Double mapL2Norm(SqlMap map)
+    private static Double mapL2Norm(SqlMap map, double scale)
     {
         int rawOffset = map.getRawOffset();
         Block rawValueBlock = map.getRawValueBlock();
@@ -1727,7 +1749,8 @@ public final class MathFunctions
             if (rawValueBlock.isNull(rawOffset + i)) {
                 return null;
             }
-            norm += DOUBLE.getDouble(rawValueBlock, rawOffset + i) * DOUBLE.getDouble(rawValueBlock, rawOffset + i);
+            double value = DOUBLE.getDouble(rawValueBlock, rawOffset + i) * scale;
+            norm += value * value;
         }
 
         return Math.sqrt(norm);
