@@ -53,6 +53,7 @@ import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -76,6 +77,7 @@ import static io.trino.sql.planner.iterative.rule.UnwrapCastInComparison.falseIf
 import static io.trino.type.DateTimes.scaleFactor;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
+import static java.lang.Math.multiplyExact;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
@@ -218,7 +220,27 @@ public class UnwrapDateTruncInComparison
                 return Optional.empty();
             }
 
-            Object rangeLow = functionInvoker.invoke(resolvedFunction, session.toConnectorSession(), ImmutableList.of(unitName, rightValue));
+            Object rangeLow;
+            Object rangeEndInclusive;
+            try {
+                rangeLow = functionInvoker.invoke(resolvedFunction, session.toConnectorSession(), ImmutableList.of(unitName, rightValue));
+                if (rightType == DATE) {
+                    // date_trunc does not check that the result is a valid date
+                    toIntExact((long) rangeLow);
+                }
+                rangeEndInclusive = calculateRangeEndInclusive(rangeLow, rightType, unit);
+            }
+            catch (ArithmeticException _) {
+                // The range containing the constant extends beyond the values of the type
+                return Optional.empty();
+            }
+            catch (TrinoException e) {
+                // The same holds for a constant that truncates below the minimum timestamp
+                if (!e.getErrorCode().equals(NUMERIC_VALUE_OUT_OF_RANGE.toErrorCode())) {
+                    throw e;
+                }
+                return Optional.empty();
+            }
             int compare = compare(rightType, rangeLow, rightValue);
             verify(compare <= 0, "Truncation of %s value %s resulted in a bigger value %s", rightType, rightValue, rangeLow);
             boolean rightValueAtRangeLow = compare == 0;
@@ -233,7 +255,7 @@ public class UnwrapDateTruncInComparison
                             symbolAllocator,
                             argument,
                             new Constant(rightType, rangeLow),
-                            new Constant(rightType, calculateRangeEndInclusive(rangeLow, rightType, unit)));
+                            new Constant(rightType, rangeEndInclusive));
                 }
                 case NOT_EQUAL -> {
                     if (!rightValueAtRangeLow) {
@@ -245,7 +267,7 @@ public class UnwrapDateTruncInComparison
                             symbolAllocator,
                             argument,
                             new Constant(rightType, rangeLow),
-                            new Constant(rightType, calculateRangeEndInclusive(rangeLow, rightType, unit))));
+                            new Constant(rightType, rangeEndInclusive)));
                 }
                 case IDENTICAL -> {
                     if (!rightValueAtRangeLow) {
@@ -258,25 +280,25 @@ public class UnwrapDateTruncInComparison
                                     symbolAllocator,
                                     operand,
                                     new Constant(rightType, rangeLow),
-                                    new Constant(rightType, calculateRangeEndInclusive(rangeLow, rightType, unit)))));
+                                    new Constant(rightType, rangeEndInclusive))));
                 }
                 case LESS_THAN -> {
                     if (rightValueAtRangeLow) {
                         yield comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), LESS_THAN, argument, new Constant(rightType, rangeLow));
                     }
-                    yield comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), LESS_THAN_OR_EQUAL, argument, new Constant(rightType, calculateRangeEndInclusive(rangeLow, rightType, unit)));
+                    yield comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), LESS_THAN_OR_EQUAL, argument, new Constant(rightType, rangeEndInclusive));
                 }
                 case LESS_THAN_OR_EQUAL -> {
-                    yield comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), LESS_THAN_OR_EQUAL, argument, new Constant(rightType, calculateRangeEndInclusive(rangeLow, rightType, unit)));
+                    yield comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), LESS_THAN_OR_EQUAL, argument, new Constant(rightType, rangeEndInclusive));
                 }
                 case GREATER_THAN -> {
-                    yield comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), GREATER_THAN, argument, new Constant(rightType, calculateRangeEndInclusive(rangeLow, rightType, unit)));
+                    yield comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), GREATER_THAN, argument, new Constant(rightType, rangeEndInclusive));
                 }
                 case GREATER_THAN_OR_EQUAL -> {
                     if (rightValueAtRangeLow) {
                         yield comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), GREATER_THAN_OR_EQUAL, argument, new Constant(rightType, rangeLow));
                     }
-                    yield comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), GREATER_THAN, argument, new Constant(rightType, calculateRangeEndInclusive(rangeLow, rightType, unit)));
+                    yield comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), GREATER_THAN, argument, new Constant(rightType, rangeEndInclusive));
                 }
             });
         }
@@ -297,7 +319,7 @@ public class UnwrapDateTruncInComparison
                     case QUARTER -> date.plusMonths(3);
                     case YEAR -> date.plusYears(1);
                 };
-                return endExclusive.toEpochDay() - 1;
+                return (long) toIntExact(endExclusive.toEpochDay() - 1);
             }
             if (type instanceof TimestampType timestampType) {
                 if (timestampType.isShort()) {
@@ -315,7 +337,7 @@ public class UnwrapDateTruncInComparison
                         case YEAR -> dateTime.plusYears(1);
                     };
                     verify(endExclusive.getNano() == 0, "Unexpected nanos in %s, value not rounded to %s", endExclusive, rangeUnit);
-                    long endExclusiveMicros = endExclusive.toEpochSecond(ZoneOffset.UTC) * MICROSECONDS_PER_SECOND;
+                    long endExclusiveMicros = multiplyExact(endExclusive.toEpochSecond(ZoneOffset.UTC), MICROSECONDS_PER_SECOND);
                     return endExclusiveMicros - scaleFactor(timestampType.getPrecision(), 6);
                 }
                 LongTimestamp longTimestamp = (LongTimestamp) rangeStart;
