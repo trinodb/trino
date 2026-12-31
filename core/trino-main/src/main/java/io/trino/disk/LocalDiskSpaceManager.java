@@ -856,6 +856,9 @@ public final class LocalDiskSpaceManager
             for (int attempt = 1; attempt < MAX_READ_ATTEMPTS && writtenBytesChangedSince(reading); attempt++) {
                 reading = readOnce();
             }
+            if (deviceFailure().isPresent()) {
+                log.info("Space of device %s can be read again", device);
+            }
             return reading;
         }
 
@@ -877,7 +880,10 @@ public final class LocalDiskSpaceManager
                 usedBytes = max(0, totalBytes - device.usableBytes());
             }
             catch (IOException | RuntimeException e) {
-                log.warn(e, "Cannot read space of device %s", device);
+                // an unreadable device is read again every second, so only the first failure is logged
+                if (deviceFailure().isEmpty()) {
+                    log.warn(e, "Cannot read space of device %s", device);
+                }
                 throw new IOException("Cannot read space of device " + device, e);
             }
             Map<CacheAccount, Long> cachesUsedBytes = new IdentityHashMap<>();
