@@ -16,8 +16,11 @@ package io.trino.sql.planner.iterative.rule;
 import com.google.common.collect.ImmutableSet;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.plan.ProjectNode;
+
+import java.util.List;
 
 import static io.trino.sql.planner.plan.Patterns.project;
 
@@ -28,14 +31,16 @@ public class RemoveRedundantIdentityProjections
         implements Rule<ProjectNode>
 {
     private static final Pattern<ProjectNode> PATTERN = project()
-            .matching(ProjectNode::isIdentity)
-            // only drop this projection if it does not constrain the outputs
-            // of its child
-            .matching(RemoveRedundantIdentityProjections::outputsSameAsSource);
+            .matching(RemoveRedundantIdentityProjections::isRedundantIdentityProjection);
 
-    private static boolean outputsSameAsSource(ProjectNode node)
+    static boolean isRedundantIdentityProjection(ProjectNode node)
     {
-        return ImmutableSet.copyOf(node.getOutputSymbols()).equals(ImmutableSet.copyOf(node.getSource().getOutputSymbols()));
+        if (!node.isIdentity()) {
+            return false;
+        }
+        // Only drop an identity projection if it does not constrain the outputs of its child.
+        List<Symbol> sourceOutputs = node.getSource().getOutputSymbols();
+        return node.getOutputSymbols().equals(sourceOutputs) || node.getAssignments().outputs().equals(ImmutableSet.copyOf(sourceOutputs));
     }
 
     @Override
