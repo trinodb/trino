@@ -367,5 +367,11 @@ encoding, compared to the default on the cluster.
 The JVM process using the JDBC driver must have network access to the spooling
 object storage.
 
+The driver downloads the segments that follow the one being read in the
+background, and holds them in memory until they are read. The memory comes from
+a budget shared across the JVM, which is the smaller of 32 MB and one eighth of
+the maximum heap size. Segments that do not fit the remaining budget or lack a
+declared size are downloaded on demand.
+
 The driver retries a segment download that fails with a transient HTTP error or
 a dropped connection, and resumes it where it stopped.
