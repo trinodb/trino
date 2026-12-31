@@ -13,7 +13,7 @@
  */
 package io.trino.util;
 
-import java.util.stream.DoubleStream;
+import java.util.NoSuchElementException;
 
 import static java.lang.Double.NaN;
 import static java.lang.Double.isNaN;
@@ -42,18 +42,54 @@ public final class MoreMath
         return diff / Math.min(absA + absB, Double.MAX_VALUE) < epsilon;
     }
 
+    public static double min(double first, double second)
+    {
+        return Math.min(first, second);
+    }
+
     public static double min(double... values)
     {
-        return DoubleStream.of(values)
-                .min()
-                .orElseThrow();
+        if (values.length == 0) {
+            throw new NoSuchElementException("No value present");
+        }
+        double result = values[0];
+        for (int i = 1; i < values.length; i++) {
+            result = Math.min(result, values[i]);
+        }
+        return result;
+    }
+
+    public static double max(double first, double second)
+    {
+        return Math.max(first, second);
+    }
+
+    public static double max(double first, double second, double third)
+    {
+        return Math.max(Math.max(first, second), third);
     }
 
     public static double max(double... values)
     {
-        return DoubleStream.of(values)
-                .max()
-                .orElseThrow();
+        if (values.length == 0) {
+            throw new NoSuchElementException("No value present");
+        }
+        double result = values[0];
+        for (int i = 1; i < values.length; i++) {
+            result = Math.max(result, values[i]);
+        }
+        return result;
+    }
+
+    public static double firstNonNaN(double first, double second)
+    {
+        if (!isNaN(first)) {
+            return first;
+        }
+        if (!isNaN(second)) {
+            return second;
+        }
+        throw new IllegalArgumentException("All values are NaN");
     }
 
     public static double firstNonNaN(double... values)
