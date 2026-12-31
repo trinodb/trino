@@ -41,6 +41,7 @@ import io.trino.sql.planner.assertions.BasePlanTest;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.sql.planner.assertions.RowNumberSymbolMatcher;
 import io.trino.sql.planner.plan.AggregationNode.Step;
+import io.trino.sql.planner.plan.ExplainAnalyzeNode;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.JoinNode.DistributionType;
@@ -57,6 +58,7 @@ import static io.trino.SystemSessionProperties.COLOCATED_JOIN;
 import static io.trino.SystemSessionProperties.DISTINCT_AGGREGATIONS_STRATEGY;
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
 import static io.trino.SystemSessionProperties.ENABLE_STATS_CALCULATOR;
+import static io.trino.SystemSessionProperties.FORCE_SINGLE_NODE_OUTPUT;
 import static io.trino.SystemSessionProperties.IGNORE_DOWNSTREAM_PREFERENCES;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT;
@@ -1451,15 +1453,36 @@ public class TestAddExchangesPlans
     @Test
     public void testUnionAllOnSourceAndHashDistributedChildren()
     {
-        assertDistributedPlan(
+        String query =
                 """
-                     SELECT * FROM ((SELECT nationkey FROM nation) UNION ALL (SELECT nationkey FROM nation)) UNION ALL (SELECT sum(nationkey) FROM nation GROUP BY nationkey)
-                """,
+                SELECT * FROM ((SELECT nationkey FROM nation) UNION ALL (SELECT nationkey FROM nation))
+                UNION ALL
+                (SELECT sum(nationkey) FROM nation GROUP BY nationkey)
+                """;
+
+        assertDistributedPlan(
+                query,
                 noJoinReordering(),
                 output(
                         exchange(REMOTE,
                                 GATHER,
                                 SINGLE_DISTRIBUTION,
+                                tableScan("nation"),
+                                tableScan("nation"),
+                                project(
+                                        anyTree(
+                                                exchange(REMOTE, REPARTITION, FIXED_HASH_DISTRIBUTION,
+                                                        aggregation(ImmutableMap.of("partial_sum", aggregationFunction("sum", ImmutableList.of("nationkey"))),
+                                                                PARTIAL,
+                                                                tableScan("nation", ImmutableMap.of("nationkey", "nationkey")))))))));
+
+        assertDistributedPlan(
+                query,
+                spooled(noJoinReordering()),
+                output(
+                        exchange(REMOTE,
+                                REPARTITION,
+                                FIXED_ARBITRARY_DISTRIBUTION,
                                 tableScan("nation"),
                                 tableScan("nation"),
                                 project(
@@ -1493,6 +1516,30 @@ public class TestAddExchangesPlans
                                                         REPLICATE,
                                                         FIXED_BROADCAST_DISTRIBUTION,
                                                         tableScan("region")))))));
+
+        String rootUnionQuery = "SELECT nationkey FROM nation UNION ALL SELECT nationkey FROM mock.default.nation";
+
+        // Without protocol spooling, root cross-catalog UNION ALL gathers to a single node
+        assertDistributedPlan(
+                rootUnionQuery,
+                noJoinReordering(),
+                output(
+                        exchange(REMOTE,
+                                GATHER,
+                                SINGLE_DISTRIBUTION,
+                                tableScan("nation"),
+                                node(TableScanNode.class))));
+
+        // With protocol spooling, root cross-catalog UNION ALL distributes with FIXED_ARBITRARY_DISTRIBUTION
+        assertDistributedPlan(
+                rootUnionQuery,
+                spooled(noJoinReordering()),
+                output(
+                        exchange(REMOTE,
+                                REPARTITION,
+                                FIXED_ARBITRARY_DISTRIBUTION,
+                                tableScan("nation"),
+                                node(TableScanNode.class))));
     }
 
     @Test
@@ -1613,6 +1660,28 @@ public class TestAddExchangesPlans
         Session session = noJoinReordering();
         // Check that fragmenting succeeds when a single-node table-function input joins a distributed scan
         subplan(nonSpooledQuery, OPTIMIZED_AND_VALIDATED, false, session);
+
+        String spooledQuery =
+                """
+                SELECT nationkey FROM nation
+                UNION ALL
+                SELECT x FROM JSON_TABLE('1', 'lax $' COLUMNS(x bigint PATH 'lax $'))
+                """;
+        Session spooledSession = spooled(session);
+        assertDistributedPlan(
+                spooledQuery,
+                spooledSession,
+                output(
+                        exchange(LOCAL,
+                                REPARTITION,
+                                FIXED_ARBITRARY_DISTRIBUTION,
+                                node(TableFunctionProcessorNode.class, any()),
+                                exchange(REMOTE,
+                                        GATHER,
+                                        SINGLE_DISTRIBUTION,
+                                        tableScan("nation")))));
+        // Check that fragmenting succeeds for spooled root UNION ALL with JSON_TABLE
+        subplan(spooledQuery, OPTIMIZED_AND_VALIDATED, false, spooledSession);
     }
 
     @Test
@@ -1692,6 +1761,113 @@ public class TestAddExchangesPlans
                                                         tableScan("region")))))));
         // Check that fragmenting succeeds under task retries
         subplan(query, OPTIMIZED_AND_VALIDATED, false, taskRetrySession);
+    }
+
+    @Test
+    public void testSpooledUnionAllSameCatalogDistributed()
+    {
+        String query =
+                """
+                SELECT nationkey FROM nation
+                UNION ALL
+                SELECT nationkey FROM nation
+                """;
+
+        // Without protocol spooling, OutputNode prefers undistributed so UNION ALL gathers to a single node
+        assertDistributedPlan(
+                query,
+                noJoinReordering(),
+                output(
+                        exchange(REMOTE,
+                                GATHER,
+                                SINGLE_DISTRIBUTION,
+                                tableScan("nation"),
+                                tableScan("nation"))));
+
+        // With protocol spooling enabled, UNION ALL remains distributed across workers
+        assertDistributedPlan(
+                query,
+                spooled(noJoinReordering()),
+                output(
+                        exchange(LOCAL,
+                                REPARTITION,
+                                FIXED_ARBITRARY_DISTRIBUTION,
+                                tableScan("nation"),
+                                tableScan("nation"))));
+
+        // EXPLAIN ANALYZE uses the same child preference as OutputNode so it measures the distributed union
+        assertDistributedPlan(
+                "EXPLAIN ANALYZE " + query,
+                spooled(noJoinReordering()),
+                output(
+                        node(ExplainAnalyzeNode.class,
+                                exchange(LOCAL,
+                                        GATHER,
+                                        SINGLE_DISTRIBUTION,
+                                        exchange(REMOTE,
+                                                GATHER,
+                                                SINGLE_DISTRIBUTION,
+                                                exchange(LOCAL,
+                                                        REPARTITION,
+                                                        FIXED_ARBITRARY_DISTRIBUTION,
+                                                        tableScan("nation"),
+                                                        tableScan("nation")))))));
+
+        // force_single_node_output still overrides and forces a single-node gather
+        assertDistributedPlan(
+                query,
+                Session.builder(spooled(noJoinReordering()))
+                        .setSystemProperty(FORCE_SINGLE_NODE_OUTPUT, "true")
+                        .build(),
+                output(
+                        exchange(REMOTE,
+                                GATHER,
+                                SINGLE_DISTRIBUTION,
+                                tableScan("nation"),
+                                tableScan("nation"))));
+    }
+
+    @Test
+    public void testSpooledUnionAllOfTwoGroupBysUsesLocalUnion()
+    {
+        String query =
+                """
+                SELECT nationkey, count(*) FROM nation GROUP BY nationkey
+                UNION ALL
+                SELECT regionkey, count(*) FROM region GROUP BY regionkey
+                """;
+
+        for (RetryPolicy retryPolicy : ImmutableList.of(RetryPolicy.NONE, RetryPolicy.TASK)) {
+            Session session = Session.builder(spooled(noJoinReordering()))
+                    .setSystemProperty(RETRY_POLICY, retryPolicy.name())
+                    .build();
+            assertDistributedPlan(
+                    query,
+                    session,
+                    output(
+                            exchange(LOCAL,
+                                    REPARTITION,
+                                    FIXED_ARBITRARY_DISTRIBUTION,
+                                    anyTree(
+                                            exchange(REMOTE,
+                                                    REPARTITION,
+                                                    FIXED_HASH_DISTRIBUTION,
+                                                    anyTree(tableScan("nation")))),
+                                    anyTree(
+                                            exchange(REMOTE,
+                                                    REPARTITION,
+                                                    FIXED_HASH_DISTRIBUTION,
+                                                    anyTree(tableScan("region")))))));
+            // Check that fragmenting succeeds when two hash-repartitioned branches share a local union
+            subplan(query, OPTIMIZED_AND_VALIDATED, false, session);
+        }
+    }
+
+    private static Session spooled(Session session)
+    {
+        return Session.builder(session)
+                .setQueryDataEncoding(Optional.of("json+zstd"))
+                .build();
     }
 
     private Session spillEnabledWithJoinDistributionType(JoinDistributionType joinDistributionType)

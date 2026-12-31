@@ -208,7 +208,7 @@ public class AddExchanges
         @Override
         public PlanWithProperties visitOutput(OutputNode node, PreferredProperties preferredProperties)
         {
-            PlanWithProperties child = planChild(node, PreferredProperties.undistributed());
+            PlanWithProperties child = planChild(node, outputChildPreferredProperties());
 
             if (!child.getProperties().isSingleNode() && isForceSingleNodeOutput(session)) {
                 child = withDerivedProperties(
@@ -217,6 +217,14 @@ public class AddExchanges
             }
 
             return rebaseAndDeriveProperties(node, child);
+        }
+
+        private PreferredProperties outputChildPreferredProperties()
+        {
+            // Protocol spooling encodes and uploads output segments inside OutputNode,
+            // so avoid gathering distributed plans (such as UNION ALL) onto a single worker.
+            boolean preferDistributedOutput = session.getQueryDataEncoding().isPresent() && !isForceSingleNodeOutput(session);
+            return preferDistributedOutput ? PreferredProperties.any() : PreferredProperties.undistributed();
         }
 
         @Override
@@ -876,7 +884,7 @@ public class AddExchanges
         public PlanWithProperties visitExplainAnalyze(ExplainAnalyzeNode node, PreferredProperties preferredProperties)
         {
             // Same PreferredProperties as OutputNode
-            PlanWithProperties child = planChild(node, PreferredProperties.undistributed());
+            PlanWithProperties child = planChild(node, outputChildPreferredProperties());
 
             // Always add an exchange because ExplainAnalyze should be in its own stage
             child = withDerivedProperties(
