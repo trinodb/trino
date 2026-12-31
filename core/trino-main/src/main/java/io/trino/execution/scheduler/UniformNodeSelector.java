@@ -161,12 +161,20 @@ public class UniformNodeSelector
         NodeMap nodeMap = this.nodeMap.get().get();
         NodeAssignmentStats assignmentStats = new NodeAssignmentStats(nodeTaskMap, nodeMap, existingTasks);
         queueSizeAdjuster.update(existingTasks, assignmentStats);
-        Set<InternalNode> blockedExactNodes = new HashSet<>();
+        Set<InternalNode> blockedNodes = new HashSet<>();
         boolean splitWaitingForAnyNode = false;
 
         List<InternalNode> filteredNodes = filterNodes(nodeMap, includeCoordinator, ImmutableSet.of());
         ResettableRandomizedIterator<InternalNode> randomCandidates = new ResettableRandomizedIterator<>(filteredNodes);
-        Set<InternalNode> schedulableNodes = new HashSet<>(filteredNodes);
+        Set<String> schedulableNodeIds = new HashSet<>();
+        filteredNodes.forEach(node -> schedulableNodeIds.add(node.getNodeIdentifier()));
+        if (!includeCoordinator) {
+            for (RemoteTask task : existingTasks) {
+                if (nodeMap.getCoordinatorNodeIds().contains(task.getNodeId())) {
+                    schedulableNodeIds.add(task.getNodeId());
+                }
+            }
+        }
 
         for (Split split : splits) {
             randomCandidates.reset();
@@ -225,29 +233,25 @@ public class UniformNodeSelector
                 assignmentStats.addAssignedSplit(chosenNode, split.getSplitWeight());
             }
             else {
-                candidateNodes.forEach(schedulableNodes::remove);
+                candidateNodes.forEach(node -> schedulableNodeIds.remove(node.getNodeIdentifier()));
                 if (!exactNodes) {
                     splitWaitingForAnyNode = true;
                 }
-                // Exact node set won't matter, if a split is waiting for any node
-                else if (!splitWaitingForAnyNode) {
-                    blockedExactNodes.addAll(candidateNodes);
+                else {
+                    blockedNodes.addAll(candidateNodes);
                 }
 
-                if (splitWaitingForAnyNode && schedulableNodes.isEmpty()) {
+                if (splitWaitingForAnyNode && schedulableNodeIds.isEmpty()) {
                     // All nodes assigned, no need to test if we can assign new split
                     break;
                 }
             }
         }
 
-        ListenableFuture<Void> blocked;
         if (splitWaitingForAnyNode) {
-            blocked = toWhenHasSplitQueueSpaceFuture(existingTasks, calculateLowWatermark(minPendingSplitsWeightPerTask));
+            blockedNodes.addAll(filteredNodes);
         }
-        else {
-            blocked = toWhenHasSplitQueueSpaceFuture(blockedExactNodes, existingTasks, calculateLowWatermark(minPendingSplitsWeightPerTask));
-        }
+        ListenableFuture<Void> blocked = toWhenHasSplitQueueSpaceFuture(blockedNodes, existingTasks, calculateLowWatermark(minPendingSplitsWeightPerTask));
 
         return new SplitPlacementResult(blocked, assignment);
     }

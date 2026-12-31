@@ -223,17 +223,6 @@ public class NodeScheduler
         return asVoid(whenAnyCompleteCancelOthers(blockedFutures));
     }
 
-    public static ListenableFuture<Void> toWhenHasSplitQueueSpaceFuture(List<RemoteTask> existingTasks, long weightSpaceThreshold)
-    {
-        if (existingTasks.isEmpty()) {
-            return immediateVoidFuture();
-        }
-        List<ListenableFuture<Void>> stateChangeFutures = existingTasks.stream()
-                .map(remoteTask -> remoteTask.whenSplitQueueHasSpace(weightSpaceThreshold))
-                .collect(toImmutableList());
-        return asVoid(whenAnyCompleteCancelOthers(stateChangeFutures));
-    }
-
     private static <T> ListenableFuture<Void> asVoid(ListenableFuture<T> future)
     {
         return Futures.transform(future, _ -> null, directExecutor());

@@ -126,7 +126,7 @@ public class TopologyAwareNodeSelector
 
         int[] topologicCounters = new int[topologicalSplitCounters.size()];
         Set<NetworkLocation> filledLocations = new HashSet<>();
-        Set<InternalNode> blockedExactNodes = new HashSet<>();
+        Set<InternalNode> blockedNodes = new HashSet<>();
         boolean splitWaitingForAnyNode = false;
         for (Split split : splits) {
             SplitWeight splitWeight = split.getSplitWeight();
@@ -141,9 +141,8 @@ public class TopologyAwareNodeSelector
                     assignment.put(chosenNode, split);
                     assignmentStats.addAssignedSplit(chosenNode, splitWeight);
                 }
-                // Exact node set won't matter, if a split is waiting for any node
-                else if (!splitWaitingForAnyNode) {
-                    blockedExactNodes.addAll(candidateNodes);
+                else {
+                    blockedNodes.addAll(candidateNodes);
                 }
                 continue;
             }
@@ -199,14 +198,11 @@ public class TopologyAwareNodeSelector
             }
         }
 
-        ListenableFuture<Void> blocked;
-        long minPendingForWildcardNetworkAffinity = calculateMinPendingSplitsWeightPerTask(0, topologicalSplitCounters.size() - 1);
         if (splitWaitingForAnyNode) {
-            blocked = toWhenHasSplitQueueSpaceFuture(existingTasks, calculateLowWatermark(minPendingForWildcardNetworkAffinity));
+            blockedNodes.addAll(nodeMap.getWorkersByNetworkPath().get(ROOT_LOCATION));
         }
-        else {
-            blocked = toWhenHasSplitQueueSpaceFuture(blockedExactNodes, existingTasks, calculateLowWatermark(minPendingForWildcardNetworkAffinity));
-        }
+        long minPendingForWildcardNetworkAffinity = calculateMinPendingSplitsWeightPerTask(0, topologicalSplitCounters.size() - 1);
+        ListenableFuture<Void> blocked = toWhenHasSplitQueueSpaceFuture(blockedNodes, existingTasks, calculateLowWatermark(minPendingForWildcardNetworkAffinity));
         return new SplitPlacementResult(blocked, assignment);
     }
 
