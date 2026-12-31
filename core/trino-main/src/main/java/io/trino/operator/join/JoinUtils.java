@@ -14,6 +14,8 @@
 package io.trino.operator.join;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.Session;
+import io.trino.operator.RetryPolicy;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.type.Type;
@@ -42,6 +44,9 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.trino.SystemSessionProperties.getRetryPolicy;
+import static io.trino.SystemSessionProperties.isEnableBloomDynamicFiltering;
+import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
@@ -157,6 +162,14 @@ public final class JoinUtils
                 dynamicFilterId);
         verify(dynamicFilterSourceNodes.size() == 1, "Expected only 1 dynamic filter source node");
         return Optional.of(getOnlyElement(((DynamicFilterSourceNode) getOnlyElement(dynamicFilterSourceNodes)).getDynamicFilters().keySet()));
+    }
+
+    /// Whether the session's partitioned joins filter their probe sides with Bloom filters: dynamic filtering and Bloom
+    /// dynamic filtering are enabled, and the query runs without retries, whose attempts would need separate generations
+    /// of filters. Only then do the query's tasks exchange runtime constraints.
+    public static boolean isBloomFilterJoinEnabled(Session session)
+    {
+        return isEnableDynamicFiltering(session) && isEnableBloomDynamicFiltering(session) && getRetryPolicy(session) == RetryPolicy.NONE;
     }
 
     /// Whether the join's tasks can drop, before the probe side is shuffled to them, the probe rows that match no build row,

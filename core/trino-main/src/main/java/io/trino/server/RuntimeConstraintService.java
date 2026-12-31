@@ -22,7 +22,6 @@ import io.trino.Session;
 import io.trino.execution.DynamicFilterConfig;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
-import io.trino.operator.RetryPolicy;
 import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.server.remotetask.RuntimeConstraintContributionSink;
 import io.trino.server.remotetask.RuntimeConstraintPayloadStore;
@@ -47,9 +46,7 @@ import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
-import static io.trino.SystemSessionProperties.getRetryPolicy;
-import static io.trino.SystemSessionProperties.isEnableBloomDynamicFiltering;
-import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
+import static io.trino.operator.join.JoinUtils.isBloomFilterJoinEnabled;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.CLOSED;
 import static java.util.Objects.requireNonNull;
 
@@ -84,7 +81,7 @@ public class RuntimeConstraintService
     /// generations of constraints.
     public void registerQuery(Session session)
     {
-        if (!isEnableDynamicFiltering(session) || !isEnableBloomDynamicFiltering(session) || getRetryPolicy(session) != RetryPolicy.NONE) {
+        if (!isBloomFilterJoinEnabled(session)) {
             return;
         }
         QueryId queryId = session.getQueryId();
