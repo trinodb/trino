@@ -1757,26 +1757,26 @@ public final class HashJoin
     // The least headroom that funds a spill write
     static long minSpillWriteBytes(SpillStorage storage)
     {
-        return MIN_SPILL_WRITE_BYTES + storage.serdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        return MIN_SPILL_WRITE_BYTES + storage.writerSerdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
     }
 
     MaintenanceHeadroom.Ticket acquireSpillWriteHeadroom(OperatorMemory memory)
     {
         return memory.acquireHeadroom(
                 minSpillWriteBytes(spillStorage),
-                MAX_SPILL_WRITE_BYTES + spillStorage.serdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES));
+                MAX_SPILL_WRITE_BYTES + spillStorage.writerSerdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES));
     }
 
     // What a spill write's ticket leaves for the writer's IO buffers
     long spillWriterBufferBytes(MaintenanceHeadroom.Ticket ticket)
     {
-        return ticket.bytes() - spillStorage.serdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        return ticket.bytes() - spillStorage.writerSerdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
     }
 
     // What a run reader holds besides the pages it returns
     long spillReaderBytes()
     {
-        return SPILL_BUFFER_BYTES + spillStorage.serdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        return SPILL_BUFFER_BYTES + spillStorage.readerSerdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
     }
 
     private <T> T readRun(SpillRunHandle run, ExecutionContext context, Allocation readBuffer, Function<SlabRunReader, T> read)

@@ -113,13 +113,13 @@ public final class SortedRunMerger
     /// The budget an intermediate pass needs for each run it reads.
     public static long bytesPerReader(SpillStorage storage)
     {
-        return READER_BYTES + storage.serdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        return READER_BYTES + storage.readerSerdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
     }
 
     /// The budget an intermediate pass needs for the run it writes.
     public static long bytesPerWriter(SpillStorage storage)
     {
-        return WRITER_BYTES + storage.serdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        return WRITER_BYTES + storage.writerSerdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
     }
 
     /// The smallest budget that funds an intermediate pass.
@@ -173,7 +173,7 @@ public final class SortedRunMerger
     private long perReaderBytes(SpillRunHandle run)
     {
         long decodedPageBytes = min(DEFAULT_MAX_PAGE_SIZE_IN_BYTES, max(MIN_DECODED_PAGE_BYTES, run.uncompressedBytes()));
-        return readerBufferBytes(run) + 2 * decodedPageBytes + storage.serdeBufferBytes(decodedPageBytes);
+        return readerBufferBytes(run) + 2 * decodedPageBytes + storage.readerSerdeBufferBytes(decodedPageBytes);
     }
 
     /// The largest fan-in, up to `maxFanIn`, whose final merge fits

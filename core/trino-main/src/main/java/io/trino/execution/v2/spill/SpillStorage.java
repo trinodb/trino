@@ -23,15 +23,19 @@ import java.util.List;
 /// handles, so a durable store can replace local disk without changing them.
 ///
 /// A writer or reader keeps its IO buffers within `bufferBytes`, next to the
-/// [#serdeBufferBytes] of its pages. The caller funds both until `close()`
-/// returns: from a maintenance headroom ticket
+/// [#writerSerdeBufferBytes] or [#readerSerdeBufferBytes] of its pages. The
+/// caller funds both until `close()` returns: from a maintenance headroom ticket
 /// when writing a run or merging runs into a run, and from its own query
 /// allocation when a final merge emits output.
 public interface SpillStorage
 {
-    /// The buffers a writer or reader keeps between pages of up to `pageBytes`
-    /// to compress and encrypt them, which is none when the storage does neither.
-    long serdeBufferBytes(long pageBytes);
+    /// The memory a writer needs, next to its IO buffers, to serialize, compress
+    /// and encrypt pages of up to `pageBytes`.
+    long writerSerdeBufferBytes(long pageBytes);
+
+    /// The memory a reader needs, next to its IO buffers, to decrypt, decompress
+    /// and deserialize pages of up to `pageBytes`.
+    long readerSerdeBufferBytes(long pageBytes);
 
     /// Start a run. The writer waits for IO on the driver through `context`.
     SpillRunWriter createRun(List<Type> types, long bufferBytes, ExecutionContext context);

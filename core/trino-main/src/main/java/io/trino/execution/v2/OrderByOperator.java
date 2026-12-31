@@ -417,7 +417,7 @@ public final class OrderByOperator
     // only the partial run.
     private void writeRun(long startNanos)
     {
-        long serdeBytes = spill.storage().serdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        long serdeBytes = spill.storage().writerSerdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
         try (MaintenanceHeadroom.Ticket ticket = memory.acquireHeadroom(MIN_SPILL_BYTES + serdeBytes, PREFERRED_SPILL_BYTES + serdeBytes);
                 SpillRunWriter writer = spill.storage().createRun(types, ticket.bytes() - DEFAULT_MAX_PAGE_SIZE_IN_BYTES - serdeBytes, context)) {
             // The ticket also funds the sorted page being built.

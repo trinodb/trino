@@ -2792,18 +2792,12 @@ final class TestV2HashAggregationSpill
 
     private static SpillStorage wrapSpillStorage(SpillStorage delegate, Consumer<SpillRunHandle> onSeal, Runnable onOpenRange)
     {
-        return new SpillStorage()
+        return new ForwardingSpillStorage(delegate)
         {
-            @Override
-            public long serdeBufferBytes(long pageBytes)
-            {
-                return delegate.serdeBufferBytes(pageBytes);
-            }
-
             @Override
             public SpillRunWriter createRun(List<Type> types, long bufferBytes, ExecutionContext context)
             {
-                SpillRunWriter writer = delegate.createRun(types, bufferBytes, context);
+                SpillRunWriter writer = super.createRun(types, bufferBytes, context);
                 return new SpillRunWriter()
                 {
                     @Override
@@ -2835,28 +2829,10 @@ final class TestV2HashAggregationSpill
             }
 
             @Override
-            public SpillRunReader openRun(SpillRunHandle handle, List<Type> types, long bufferBytes, ExecutionContext context)
-            {
-                return delegate.openRun(handle, types, bufferBytes, context);
-            }
-
-            @Override
             public SpillRunReader openRunRange(SpillRunHandle handle, List<Type> types, long offset, long length, long bufferBytes, ExecutionContext context)
             {
                 onOpenRange.run();
-                return delegate.openRunRange(handle, types, offset, length, bufferBytes, context);
-            }
-
-            @Override
-            public void deleteRun(SpillRunHandle handle)
-            {
-                delegate.deleteRun(handle);
-            }
-
-            @Override
-            public void deleteTaskRuns(TaskId taskId)
-            {
-                delegate.deleteTaskRuns(taskId);
+                return super.openRunRange(handle, types, offset, length, bufferBytes, context);
             }
         };
     }
