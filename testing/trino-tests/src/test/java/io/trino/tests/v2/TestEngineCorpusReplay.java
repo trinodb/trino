@@ -638,7 +638,8 @@ public class TestEngineCorpusReplay
      * fragment and consumes the join's filter, waiting for the build. TPC-DS q54 bounds month
      * sequences by two scalar subqueries in a hash-distributed fragment with no scan, so only other
      * stages consume those filters. V2 gives stock's exact answer, and the coordinator collects the
-     * domains stock collects. Every task of the join stage finishes on V2, with every
+     * domains stock collects, except that it may miss a filter V2 applied in the join's own stage,
+     * see {@link #appliedInJoinStage}. Every task of the join stage finishes on V2, with every
      * driver completed.
      * <p>
      * A run that completes runs every planned task on V2 by the exact route. On this data q54 cancels
@@ -681,11 +682,16 @@ public class TestEngineCorpusReplay
             assertThat(operators).filteredOn("NestedLoopJoinOperator"::equals).hasSize(joins);
         });
 
+        Set<DynamicFilterId> appliedInJoinStage = appliedInJoinStage(comparison.v2());
         for (JoinNode join : v2.joins()) {
             assertThat(join.getDynamicFilters()).describedAs(where).isNotEmpty();
             Map<DynamicFilterId, String> domains = filterDomains(comparison.stock(), join);
             assertThat(domains.keySet()).describedAs("%s: filters stock collected for join %s", where, join.getId()).isEqualTo(join.getDynamicFilters().keySet());
-            assertThat(filterDomains(comparison.v2(), join)).describedAs("%s: domains V2 collected for join %s", where, join.getId()).isEqualTo(domains);
+            Map<DynamicFilterId, String> v2Domains = filterDomains(comparison.v2(), join);
+            assertThat(domains).describedAs("%s: domains V2 collected for join %s", where, join.getId()).containsAllEntriesOf(v2Domains);
+            assertThat(Sets.difference(domains.keySet(), v2Domains.keySet()))
+                    .describedAs("%s: filters of join %s the coordinator missed on V2, which must have been applied in the join's own stage", where, join.getId())
+                    .isSubsetOf(appliedInJoinStage);
         }
     }
 
@@ -926,13 +932,24 @@ public class TestEngineCorpusReplay
     /**
      * Each join collects the dynamic filters it collected on stock. Only the filters compare, not
      * their domains, which depend on each engine's collection limits and on which task builds which
-     * keys.
+     * keys. A filter the coordinator missed counts as collected when V2 applied it in the join's own
+     * stage, see {@link #appliedInJoinStage}.
      */
     private void assertSameCollectedFilters(String name, Outcome stock, Outcome v2)
     {
-        assertThat(collectedFilters(v2))
-                .describedAs("%s: dynamic filters collected by each join of %s, expected those of %s", name, v2.queryId(), stock.queryId())
-                .isEqualTo(collectedFilters(stock));
+        Map<PlanNodeId, Set<DynamicFilterId>> expected = collectedFilters(stock);
+        Set<DynamicFilterId> appliedInJoinStage = appliedInJoinStage(v2);
+        Map<PlanNodeId, Set<DynamicFilterId>> actual = collectedFilters(v2).entrySet().stream()
+                .collect(toImmutableMap(Map.Entry::getKey, join -> {
+                    Set<DynamicFilterId> missed = Sets.difference(Sets.intersection(expected.getOrDefault(join.getKey(), ImmutableSet.of()), appliedInJoinStage), join.getValue());
+                    if (!missed.isEmpty()) {
+                        log.info("Replay %s: join %s of %s applied filters %s in its own stage, inferred from filtered splits, which the coordinator had not collected when the query ended", name, join.getKey(), v2.queryId(), missed);
+                    }
+                    return Sets.union(join.getValue(), missed).immutableCopy();
+                }));
+        assertThat(actual)
+                .describedAs("%s: dynamic filters collected by each join of %s, with filters it applied in the join's own stage %s, expected those of %s", name, v2.queryId(), appliedInJoinStage, stock.queryId())
+                .isEqualTo(expected);
     }
 
     // The dynamic filters the coordinator collected, by the join that produces them
@@ -946,6 +963,54 @@ public class TestEngineCorpusReplay
                 .map(JoinNode.class::cast)
                 .filter(join -> !join.getDynamicFilters().isEmpty())
                 .collect(toImmutableMap(JoinNode::getId, join -> Sets.intersection(join.getDynamicFilters().keySet(), collected).immutableCopy()));
+    }
+
+    /**
+     * The dynamic filters whose every consuming scan runs in the stage of the join that builds them
+     * and opened splits under a dynamic filter that was not ALL. Such a scan waits for its own task's
+     * build before it reads, so the filter was applied even when the query ended before the
+     * coordinator fetched it. A filter another stage consumes reaches it only through the
+     * coordinator, so it is never here. Split counts are per scan, so for a scan with several
+     * filters this shows only that one arrived.
+     */
+    private Set<DynamicFilterId> appliedInJoinStage(Outcome outcome)
+    {
+        Map<DynamicFilterId, Integer> buildStages = new HashMap<>();
+        Map<DynamicFilterId, List<ConsumingScan>> consumers = new HashMap<>();
+        for (StageInfo stage : stages(outcome)) {
+            int stageId = stage.stageId().id();
+            for (PlanNode node : searchFrom(stage.plan().getRoot()).whereIsInstanceOfAny(JoinNode.class, SemiJoinNode.class, FilterNode.class).findAll()) {
+                switch (node) {
+                    case JoinNode join -> join.getDynamicFilters().keySet().forEach(filter -> buildStages.put(filter, stageId));
+                    case SemiJoinNode semiJoin -> semiJoin.getDynamicFilterId().ifPresent(filter -> buildStages.put(filter, stageId));
+                    case FilterNode filter when filter.getSource() instanceof TableScanNode scan -> {
+                        ConsumingScan consumer = new ConsumingScan(stageId, dynamicFilterSplits(stage, scan.getId()) > 0);
+                        DynamicFilters.extractDynamicFilters(filter.getPredicate()).dynamicConjuncts().forEach(descriptor ->
+                                consumers.computeIfAbsent(descriptor.getId(), _ -> new ArrayList<>()).add(consumer));
+                    }
+                    default -> {}
+                }
+            }
+        }
+        return consumers.entrySet().stream()
+                .filter(filter -> buildStages.containsKey(filter.getKey()))
+                .filter(filter -> filter.getValue().stream().allMatch(scan -> scan.stage() == buildStages.get(filter.getKey()) && scan.openedFilteredSplits()))
+                .map(Map.Entry::getKey)
+                .collect(toImmutableSet());
+    }
+
+    // A scan that consumes a dynamic filter, the stage it runs in, and whether its tasks opened splits under a dynamic filter that was not ALL
+    private record ConsumingScan(int stage, boolean openedFilteredSplits) {}
+
+    // The splits the stage's tasks opened for the scan under a dynamic filter that was not ALL
+    private static long dynamicFilterSplits(StageInfo stage, PlanNodeId scan)
+    {
+        return stage.tasks().stream()
+                .flatMap(task -> task.stats().pipelines().stream())
+                .flatMap(pipeline -> pipeline.getOperatorSummaries().stream())
+                .filter(operator -> operator.getPlanNodeId().equals(scan))
+                .mapToLong(OperatorStats::getDynamicFilterSplitsProcessed)
+                .sum();
     }
 
     /**
