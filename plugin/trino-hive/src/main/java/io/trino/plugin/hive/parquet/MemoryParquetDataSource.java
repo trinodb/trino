@@ -112,7 +112,7 @@ public class MemoryParquetDataSource
     }
 
     @Override
-    public <K> Map<K, ChunkedInputStream> planRead(ListMultimap<K, DiskRange> diskRanges, AggregatedMemoryContext memoryContext)
+    public <K> Map<K, ChunkedInputStream> planRead(ListMultimap<K, DiskRange> diskRanges, AggregatedMemoryContext memoryContext, RangeMergeOptions mergeOptions)
     {
         requireNonNull(diskRanges, "diskRanges is null");
 

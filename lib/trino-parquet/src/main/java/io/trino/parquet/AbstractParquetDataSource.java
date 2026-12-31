@@ -41,7 +41,9 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.Lists.transform;
 import static io.trino.plugin.base.util.Closables.closeAllSuppress;
+import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.util.Comparator.comparingLong;
@@ -200,21 +202,33 @@ public abstract class AbstractParquetDataSource
     }
 
     @Override
-    public final <K> Map<K, ChunkedInputStream> planRead(ListMultimap<K, DiskRange> diskRanges, AggregatedMemoryContext memoryContext)
+    public final <K> Map<K, ChunkedInputStream> planRead(
+            ListMultimap<K, DiskRange> diskRanges,
+            AggregatedMemoryContext memoryContext,
+            RangeMergeOptions mergeOptions)
     {
         requireNonNull(diskRanges, "diskRanges is null");
+        requireNonNull(mergeOptions, "mergeOptions is null");
 
         if (diskRanges.isEmpty()) {
             return ImmutableMap.of();
         }
 
-        return planChunksRead(diskRanges, memoryContext).asMap()
+        return planChunksRead(diskRanges, memoryContext, mergeOptions).asMap()
                 .entrySet().stream()
                 .collect(toImmutableMap(Entry::getKey, entry -> new ChunkedInputStream(entry.getValue(), isPrefetchEnabled())));
     }
 
     @VisibleForTesting
     public <K> ListMultimap<K, ChunkReader> planChunksRead(ListMultimap<K, DiskRange> diskRanges, AggregatedMemoryContext memoryContext)
+    {
+        return planChunksRead(diskRanges, memoryContext, RangeMergeOptions.readerLimits());
+    }
+
+    private <K> ListMultimap<K, ChunkReader> planChunksRead(
+            ListMultimap<K, DiskRange> diskRanges,
+            AggregatedMemoryContext memoryContext,
+            RangeMergeOptions mergeOptions)
     {
         checkArgument(!diskRanges.isEmpty(), "diskRanges is empty");
 
@@ -238,7 +252,7 @@ public abstract class AbstractParquetDataSource
 
         // read ranges
         ImmutableListMultimap.Builder<K, ChunkReader> slices = ImmutableListMultimap.builder();
-        slices.putAll(readSmallDiskRanges(smallRanges, memoryContext));
+        slices.putAll(readSmallDiskRanges(smallRanges, memoryContext, mergeOptions));
         slices.putAll(readLargeDiskRanges(largeRanges, memoryContext));
         // Re-order ChunkReaders by their DiskRange offsets as ParquetColumnChunkIterator expects
         // the input slices to be in the order that they're present in the file
@@ -267,68 +281,80 @@ public abstract class AbstractParquetDataSource
         return ranges.build();
     }
 
-    private <K> ListMultimap<K, ChunkReader> readSmallDiskRanges(ListMultimap<K, DiskRange> diskRanges, AggregatedMemoryContext memoryContext)
+    private <K> ListMultimap<K, ChunkReader> readSmallDiskRanges(
+            ListMultimap<K, DiskRange> diskRanges,
+            AggregatedMemoryContext memoryContext,
+            RangeMergeOptions mergeOptions)
     {
         if (diskRanges.isEmpty()) {
             return ImmutableListMultimap.of();
         }
 
-        Iterable<DiskRange> mergedRanges = mergeAdjacentDiskRanges(diskRanges.values(), options.getMaxMergeDistance(), options.getMaxBufferSize());
+        // Preserve the request order for ranges with the same offset and key.
+        List<Entry<K, DiskRange>> sortedEntries = new ArrayList<>(diskRanges.entries());
+        sortedEntries.sort(comparingLong(entry -> entry.getValue().offset()));
+        List<DiskRange> mergedRanges = mergeSortedRanges(
+                transform(sortedEntries, Entry::getValue),
+                options.getMaxMergeDistance(),
+                options.getMaxBufferSize(),
+                mergeOptions);
 
         ImmutableListMultimap.Builder<K, ChunkReader> slices = ImmutableListMultimap.builder();
+        int entryIndex = 0;
         for (DiskRange mergedRange : mergedRanges) {
             ReferenceCountedReader mergedRangeLoader = new ReferenceCountedReader(mergedRange, memoryContext);
 
-            for (Entry<K, DiskRange> diskRangeEntry : diskRanges.entries()) {
+            while (entryIndex < sortedEntries.size() && mergedRange.contains(sortedEntries.get(entryIndex).getValue())) {
+                Entry<K, DiskRange> diskRangeEntry = sortedEntries.get(entryIndex);
                 DiskRange diskRange = diskRangeEntry.getValue();
-                if (mergedRange.contains(diskRange)) {
-                    mergedRangeLoader.addReference();
+                entryIndex++;
+                mergedRangeLoader.addReference();
 
-                    slices.put(diskRangeEntry.getKey(), new ChunkReader()
+                slices.put(diskRangeEntry.getKey(), new ChunkReader()
+                {
+                    @Override
+                    public long getDiskOffset()
                     {
-                        @Override
-                        public long getDiskOffset()
-                        {
-                            return diskRange.offset();
-                        }
+                        return diskRange.offset();
+                    }
 
-                        @Override
-                        public long getReadOffset()
-                        {
-                            return mergedRange.offset();
-                        }
+                    @Override
+                    public long getReadOffset()
+                    {
+                        return mergedRange.offset();
+                    }
 
-                        @Override
-                        public void prefetch(boolean soon)
-                        {
-                            mergedRangeLoader.prefetch(soon);
-                        }
+                    @Override
+                    public void prefetch(boolean soon)
+                    {
+                        mergedRangeLoader.prefetch(soon);
+                    }
 
-                        @Override
-                        public boolean isReadStarted()
-                        {
-                            return mergedRangeLoader.isReadStarted();
-                        }
+                    @Override
+                    public boolean isReadStarted()
+                    {
+                        return mergedRangeLoader.isReadStarted();
+                    }
 
-                        @Override
-                        public Slice read()
-                                throws IOException
-                        {
-                            int offset = toIntExact(diskRange.offset() - mergedRange.offset());
-                            return mergedRangeLoader.read().slice(offset, toIntExact(diskRange.length()));
-                        }
+                    @Override
+                    public Slice read()
+                            throws IOException
+                    {
+                        int offset = toIntExact(diskRange.offset() - mergedRange.offset());
+                        return mergedRangeLoader.read().slice(offset, toIntExact(diskRange.length()));
+                    }
 
-                        @Override
-                        public void free()
-                        {
-                            mergedRangeLoader.free();
-                        }
-                    });
-                }
+                    @Override
+                    public void free()
+                    {
+                        mergedRangeLoader.free();
+                    }
+                });
             }
 
             mergedRangeLoader.free();
         }
+        verify(entryIndex == sortedEntries.size(), "Unassigned disk ranges remaining: %s of %s", sortedEntries.size() - entryIndex, sortedEntries.size());
 
         ListMultimap<K, ChunkReader> sliceStreams = slices.build();
         verify(sliceStreams.keySet().equals(diskRanges.keySet()));
@@ -348,38 +374,69 @@ public abstract class AbstractParquetDataSource
         return slices.build();
     }
 
-    private static List<DiskRange> mergeAdjacentDiskRanges(Collection<DiskRange> diskRanges, DataSize maxMergeDistance, DataSize maxReadSize)
+    public static List<DiskRange> mergeDiskRanges(
+            Collection<DiskRange> diskRanges,
+            DataSize maxMergeDistance,
+            DataSize maxReadSize,
+            RangeMergeOptions mergeOptions)
     {
-        // sort ranges by start offset
+        requireNonNull(diskRanges, "diskRanges is null");
+        requireNonNull(maxMergeDistance, "maxMergeDistance is null");
+        requireNonNull(maxReadSize, "maxReadSize is null");
+        requireNonNull(mergeOptions, "mergeOptions is null");
+
+        if (diskRanges.isEmpty()) {
+            return ImmutableList.of();
+        }
+
         List<DiskRange> ranges = new ArrayList<>(diskRanges);
         ranges.sort(comparingLong(DiskRange::offset));
+        return mergeSortedRanges(ranges, maxMergeDistance, maxReadSize, mergeOptions);
+    }
 
-        long maxReadSizeBytes = maxReadSize.toBytes();
-        long maxMergeDistanceBytes = maxMergeDistance.toBytes();
+    private static List<DiskRange> mergeSortedRanges(List<DiskRange> ranges, DataSize maxMergeDistance, DataSize maxReadSize, RangeMergeOptions mergeOptions)
+    {
+        long maxReadSizeBytes = min(maxReadSize.toBytes(), mergeOptions.maxReadSize().toBytes());
+        long maxMergeDistanceBytes = min(maxMergeDistance.toBytes(), mergeOptions.maxMergeDistance().toBytes());
 
-        // merge overlapping ranges
         ImmutableList.Builder<DiskRange> result = ImmutableList.builder();
-        DiskRange last = ranges.get(0);
-        for (int i = 1; i < ranges.size(); i++) {
+        DiskRange last = null;
+        long usefulBytes = 0;
+        for (int i = 0; i < ranges.size(); i++) {
+            // Consider the widest range at each offset before deciding whether to bridge a gap.
             DiskRange current = ranges.get(i);
-            DiskRange merged = null;
-            boolean blockTooLong = false;
-            try {
-                merged = last.span(current);
+            while (i + 1 < ranges.size() && ranges.get(i + 1).offset() == current.offset()) {
+                DiskRange next = ranges.get(++i);
+                if (next.length() > current.length()) {
+                    current = next;
+                }
             }
-            catch (ArithmeticException e) {
-                blockTooLong = true;
+            if (last == null) {
+                last = current;
+                usefulBytes = last.length();
+                continue;
             }
-            if (!blockTooLong && merged.length() <= maxReadSizeBytes && last.end() + maxMergeDistanceBytes >= current.offset()) {
-                last = merged;
+            if (last.contains(current)) {
+                continue;
+            }
+            long gap = max(0, current.offset() - last.end());
+            long addedUsefulBytes = current.end() - max(current.offset(), last.end());
+            long mergedLength = current.end() - last.offset();
+            long mergedUsefulBytes = usefulBytes + addedUsefulBytes;
+            if (mergedLength <= maxReadSizeBytes && gap <= maxMergeDistanceBytes &&
+                    mergeOptions.bridgeGap(gap, addedUsefulBytes, mergedLength, mergedUsefulBytes)) {
+                last = last.span(current);
+                usefulBytes = mergedUsefulBytes;
             }
             else {
                 result.add(last);
                 last = current;
+                usefulBytes = current.length();
             }
         }
-        result.add(last);
-
+        if (last != null) {
+            result.add(last);
+        }
         return result.build();
     }
 

@@ -24,6 +24,7 @@ import io.airlift.units.DataSize;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.parquet.ChunkReader;
 import io.trino.parquet.DiskRange;
+import io.trino.parquet.ParquetDataSource.RangeMergeOptions;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.spi.connector.MemoryContext;
 import org.junit.jupiter.api.Test;
@@ -43,9 +44,11 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.memory.context.AggregatedMemoryContext.newAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.parquet.AbstractParquetDataSource.mergeDiskRanges;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.lang.Math.toIntExact;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -584,6 +587,113 @@ public class TestParquetDataSource
         inputStreams.get("3").getSlice(50);
         // no merged read due to max-merge-distance
         assertThat(memoryContext.getBytes()).isEqualTo(50);
+    }
+
+    @Test
+    public void testBoundedRangeMergeOptions()
+    {
+        DiskRange small = new DiskRange(0, 500);
+        DiskRange large = new DiskRange(0, 32 * 1024);
+        DiskRange oversized = new DiskRange(0, 2 * 1024 * 1024);
+
+        // Only small gaps can be larger than the useful bytes they add.
+        assertThat(mergeBoundedRanges(small, new DiskRange(8_500, 500))).containsExactly(new DiskRange(0, 9_000));
+        DiskRange distant = new DiskRange(256 * 1024, 500);
+        assertThat(mergeBoundedRanges(small, distant)).containsExactly(small, distant);
+        DiskRange tinyPayload = new DiskRange(500 + 20 * 1024, 500);
+        assertThat(mergeBoundedRanges(small, tinyPayload)).containsExactly(small, tinyPayload);
+        assertThat(mergeBoundedRanges(large, new DiskRange(56 * 1024, 32 * 1024))).containsExactly(new DiskRange(0, 88 * 1024));
+
+        // A large contiguous prefix must not subsidize an expensive gap for a tiny tail.
+        DiskRange tail = new DiskRange(232 * 1024, 500);
+        assertThat(mergeBoundedRanges(new DiskRange(0, 64 * 1024), new DiskRange(64 * 1024, 64 * 1024), new DiskRange(128 * 1024, 64 * 1024), tail))
+                .containsExactly(new DiskRange(0, 192 * 1024), tail);
+
+        // Previously bridged small gaps count against the total amplification budget too.
+        DiskRange first = new DiskRange(0, 1);
+        DiskRange second = new DiskRange(8_193, 1);
+        DiskRange third = new DiskRange(8_194 + 10 * 1024, 10 * 1024);
+        assertThat(mergeBoundedRanges(first, second, third)).containsExactly(new DiskRange(0, 8_194), third);
+
+        // A single oversized range can absorb contained ranges but cannot grow.
+        DiskRange adjacent = new DiskRange(oversized.end(), 500);
+        assertThat(mergeBoundedRanges(oversized, adjacent)).containsExactly(oversized, adjacent);
+        assertThat(mergeBoundedRanges(oversized, new DiskRange(1024 * 1024, 100))).containsExactly(oversized);
+        assertThat(mergeBoundedRanges(small, oversized)).containsExactly(oversized);
+        assertThat(mergeBoundedRanges(new DiskRange(0, 4096), new DiskRange(1024, 2048), new DiskRange(3072, 4096), distant))
+                .containsExactly(new DiskRange(0, 7168), distant);
+
+        // The reader's merge distance remains an upper bound.
+        DiskRange nearby = new DiskRange(4_500, 500);
+        assertThat(mergeDiskRanges(
+                ImmutableList.of(small, nearby),
+                DataSize.of(2, KILOBYTE),
+                DataSize.of(8, MEGABYTE),
+                new RangeMergeOptions(DataSize.of(64, KILOBYTE), DataSize.of(1, MEGABYTE), DataSize.of(8, KILOBYTE))))
+                .containsExactly(small, nearby);
+        assertThatThrownBy(() -> new RangeMergeOptions(DataSize.of(1, KILOBYTE), DataSize.of(4, KILOBYTE), DataSize.of(2, KILOBYTE)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("smallGap");
+    }
+
+    private static List<DiskRange> mergeBoundedRanges(DiskRange... ranges)
+    {
+        return mergeDiskRanges(
+                ImmutableList.copyOf(ranges),
+                DataSize.of(1, MEGABYTE),
+                DataSize.of(8, MEGABYTE),
+                new RangeMergeOptions(DataSize.of(64, KILOBYTE), DataSize.of(1, MEGABYTE), DataSize.of(8, KILOBYTE)));
+    }
+
+    @Test
+    public void testBoundedPlanReadContainedAndOverlappingRanges()
+            throws IOException
+    {
+        Slice testingInput = createTestingInput();
+        TrackingParquetDataSource dataSource = new TrackingParquetDataSource(
+                testingInput,
+                ParquetReaderOptions.builder()
+                        .withMaxBufferSize(DataSize.ofBytes(2000))
+                        .withMaxMergeDistance(DataSize.ofBytes(2000))
+                        .build());
+        // maxReadSize (500) < maxBufferSize (2000): ranges [0, 1000) and [500, 1500) stay separate,
+        // while contained range [600, 700) must be assigned to only one read and return exact 100 bytes.
+        RangeMergeOptions bounded = new RangeMergeOptions(DataSize.ofBytes(500), DataSize.ofBytes(500), DataSize.ofBytes(100));
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        Map<String, ChunkedInputStream> streams = dataSource.planRead(
+                ImmutableListMultimap.<String, DiskRange>builder()
+                        .put("outer1", new DiskRange(0, 1000))
+                        .put("outer2", new DiskRange(500, 1000))
+                        .put("inner", new DiskRange(600, 100))
+                        .put("sameStart", new DiskRange(0, 100))
+                        .build(),
+                memoryContext,
+                bounded);
+        try {
+            assertThat(streams.get("inner").readAllBytes()).isEqualTo(testingInput.slice(600, 100).getBytes());
+            assertThat(streams.get("sameStart").readAllBytes()).isEqualTo(testingInput.slice(0, 100).getBytes());
+            assertThat(streams.get("outer1").readAllBytes()).isEqualTo(testingInput.slice(0, 1000).getBytes());
+            assertThat(streams.get("outer2").readAllBytes()).isEqualTo(testingInput.slice(500, 1000).getBytes());
+        }
+        finally {
+            streams.values().forEach(ChunkedInputStream::close);
+        }
+        assertThat(dataSource.getRangeReads()).containsExactlyInAnyOrder(new DiskRange(0, 1000), new DiskRange(500, 1000));
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testRangeOrderAtSameOffset()
+            throws IOException
+    {
+        Slice input = createTestingInput();
+        TrackingParquetDataSource source = new TrackingParquetDataSource(input, ParquetReaderOptions.defaultOptions());
+        var ranges = ImmutableListMultimap.of("key", new DiskRange(1, 2), "key", new DiskRange(1, 4));
+        try (ChunkedInputStream stream = source.planRead(ranges, newSimpleAggregatedMemoryContext()).get("key")) {
+            assertThat(stream.readNBytes(2)).isEqualTo(input.slice(1, 2).getBytes());
+            assertThat(stream.readAllBytes()).isEqualTo(input.slice(1, 4).getBytes());
+        }
+        assertThat(source.getRangeReads()).containsExactly(new DiskRange(1, 4));
     }
 
     private static Slice createTestingInput()

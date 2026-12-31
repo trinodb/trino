@@ -925,7 +925,7 @@ class TestIcebergPageSourceProvider
         }
 
         @Override
-        public <K> Map<K, ChunkedInputStream> planRead(ListMultimap<K, DiskRange> diskRanges, AggregatedMemoryContext memoryContext)
+        public <K> Map<K, ChunkedInputStream> planRead(ListMultimap<K, DiskRange> diskRanges, AggregatedMemoryContext memoryContext, RangeMergeOptions mergeOptions)
         {
             throw new UnsupportedOperationException();
         }
