@@ -47,6 +47,7 @@ import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.tree.ComparisonPredicate;
 import io.trino.sql.tree.ExistsPredicate;
 import io.trino.sql.tree.InPredicate;
+import io.trino.sql.tree.Join;
 import io.trino.sql.tree.LambdaArgumentDeclaration;
 import io.trino.sql.tree.MatchPredicate;
 import io.trino.sql.tree.Node;
@@ -63,6 +64,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -71,8 +73,11 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Streams.stream;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.sql.analyzer.ScopeReferenceExtractor.hasReferencesToScope;
+import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.IrExpressions.cast;
 import static io.trino.sql.ir.IrExpressions.comparison;
@@ -132,7 +137,76 @@ class SubqueryPlanner
 
     public PlanBuilder handleSubqueries(PlanBuilder builder, io.trino.sql.tree.Expression expression, Analysis.SubqueryAnalysis subqueries)
     {
-        List<Node> allSubExpressions = ImmutableList.copyOf(Traverser.forTree(recurseExpression(builder)).depthFirstPreOrder(expression));
+        return handleSubqueries(builder, (Node) expression, subqueries);
+    }
+
+    public record JoinSidePlanBuilders(PlanBuilder left, PlanBuilder right)
+    {
+        public JoinSidePlanBuilders
+        {
+            requireNonNull(left, "left is null");
+            requireNonNull(right, "right is null");
+        }
+    }
+
+    /**
+     * Route each uncorrelated subquery in NEAREST WHERE/MATCH criteria to the join side that
+     * produces its operand, rejecting operands that reference both sides.
+     */
+    public JoinSidePlanBuilders handleNearestSubqueries(
+            PlanBuilder leftPlanBuilder,
+            PlanBuilder rightPlanBuilder,
+            Scope leftScope,
+            Scope rightScope,
+            Analysis.SubqueryAnalysis subqueries,
+            Join.Type joinType)
+    {
+        requireNonNull(leftPlanBuilder, "leftPlanBuilder is null");
+        requireNonNull(rightPlanBuilder, "rightPlanBuilder is null");
+        requireNonNull(leftScope, "leftScope is null");
+        requireNonNull(rightScope, "rightScope is null");
+        requireNonNull(subqueries, "subqueries is null");
+        requireNonNull(joinType, "joinType is null");
+
+        List<OperandAndPredicate> operandPredicates = Stream.of(
+                        subqueries.getInPredicates(),
+                        subqueries.getQuantifiedComparisons(),
+                        subqueries.getMatchPredicates())
+                .flatMap(List::stream)
+                .toList();
+        for (OperandAndPredicate entry : operandPredicates) {
+            boolean referencesLeft = hasReferencesToScope(entry.operand(), analysis, leftScope);
+            boolean referencesRight = hasReferencesToScope(entry.operand(), analysis, rightScope);
+            if (referencesLeft && referencesRight) {
+                throw semanticException(NOT_SUPPORTED, entry.operand(), "Subquery predicate in %s JOIN NEAREST criteria involving both sides of the join is not supported", joinType.name());
+            }
+            if (referencesLeft) {
+                leftPlanBuilder = handleSubqueries(leftPlanBuilder, entry.predicate(), subqueries);
+            }
+            else {
+                rightPlanBuilder = handleSubqueries(rightPlanBuilder, entry.predicate(), subqueries);
+            }
+        }
+
+        List<io.trino.sql.tree.Expression> standaloneSubqueries = Stream.of(
+                        subqueries.getSubqueries(),
+                        subqueries.getExistsSubqueries(),
+                        subqueries.getUniquePredicates())
+                .flatMap(List::stream)
+                .map(io.trino.sql.tree.Expression.class::cast)
+                .toList();
+        for (io.trino.sql.tree.Expression subquery : standaloneSubqueries) {
+            if (!leftPlanBuilder.canTranslate(subquery) && !rightPlanBuilder.canTranslate(subquery)) {
+                rightPlanBuilder = handleSubqueries(rightPlanBuilder, subquery, subqueries);
+            }
+        }
+
+        return new JoinSidePlanBuilders(leftPlanBuilder, rightPlanBuilder);
+    }
+
+    private PlanBuilder handleSubqueries(PlanBuilder builder, Node node, Analysis.SubqueryAnalysis subqueries)
+    {
+        List<Node> allSubExpressions = ImmutableList.copyOf(Traverser.forTree(recurseExpression(builder)).depthFirstPreOrder(node));
 
         // Relational subquery predicates - `x IN (subquery)`, `x <op> ANY (subquery)`, and the
         // extended-CASE WHEN fragments over the implicit case operand - are registered by the
