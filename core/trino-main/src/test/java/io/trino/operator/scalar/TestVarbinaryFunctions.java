@@ -737,6 +737,25 @@ public class TestVarbinaryFunctions
     }
 
     @Test
+    public void testPadResultTooLarge()
+    {
+        for (String function : ImmutableList.of("lpad", "rpad")) {
+            for (String targetLength : ImmutableList.of("2147483640", "2147483647")) {
+                assertTrinoExceptionThrownBy(assertions.function(function, "x'12'", targetLength, "x'45'")::evaluate)
+                        .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                        .hasMessage("Padded value is too large");
+
+                assertTrinoExceptionThrownBy(assertions.expression(function + "(value, target_length, pad_bytes)")
+                        .binding("value", "x'12'")
+                        .binding("target_length", "BIGINT '" + targetLength + "'")
+                        .binding("pad_bytes", "x'45'")::evaluate)
+                        .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                        .hasMessage("Padded value is too large");
+            }
+        }
+    }
+
+    @Test
     public void testMd5()
     {
         assertThat(assertions.function("md5", "CAST('' AS VARBINARY)"))
