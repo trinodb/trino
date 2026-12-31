@@ -19,6 +19,7 @@ import io.trino.cost.CostComparator;
 import io.trino.cost.PlanNodeStatsEstimate;
 import io.trino.cost.SymbolStatsEstimate;
 import io.trino.cost.TaskCountEstimator;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Type;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.planner.OptimizerConfig.JoinDistributionType;
@@ -86,6 +87,32 @@ public class TestDetermineSemiJoinDistributionType
                                 p.symbol("output"),
                                 Optional.of(REPLICATED)))
                 .doesNotFire();
+    }
+
+    @Test
+    public void testReplicateWhenEqualityMayBeUnknown()
+    {
+        Type symbolType = new ArrayType(BIGINT);
+        assertDetermineSemiJoinDistributionType()
+                .setSystemProperty(JOIN_DISTRIBUTION_TYPE, JoinDistributionType.PARTITIONED.name())
+                .on(p -> {
+                    Symbol a1 = p.symbol("A1", symbolType);
+                    Symbol b1 = p.symbol("B1", symbolType);
+                    return p.semiJoin(
+                            p.values(new PlanNodeId("valuesA"), 10_000, a1),
+                            p.values(new PlanNodeId("valuesB"), 10_000, b1),
+                            a1,
+                            b1,
+                            p.symbol("output"),
+                            Optional.empty());
+                })
+                .matches(semiJoin(
+                        "A1",
+                        "B1",
+                        "output",
+                        Optional.of(REPLICATED),
+                        values(ImmutableMap.of("A1", 0)),
+                        values(ImmutableMap.of("B1", 0))));
     }
 
     @Test
@@ -355,6 +382,6 @@ public class TestDetermineSemiJoinDistributionType
 
     private RuleBuilder assertDetermineSemiJoinDistributionType(CostComparator costComparator)
     {
-        return tester.assertThat(new DetermineSemiJoinDistributionType(costComparator, new TaskCountEstimator(() -> NODES_COUNT)));
+        return tester.assertThat(new DetermineSemiJoinDistributionType(costComparator, new TaskCountEstimator(() -> NODES_COUNT), tester.getPlannerContext().getTypeOperators()));
     }
 }

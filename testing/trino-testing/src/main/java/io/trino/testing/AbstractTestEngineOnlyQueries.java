@@ -71,6 +71,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static io.airlift.units.Duration.nanosSince;
 import static io.trino.SystemSessionProperties.IGNORE_DOWNSTREAM_PREFERENCES;
+import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
@@ -3942,8 +3943,8 @@ public abstract class AbstractTestEngineOnlyQueries
         assertQuery("SELECT * FROM region r, LATERAL (SELECT r.* LIMIT 0)", "SELECT *, * FROM region LIMIT 0");
         assertQuery("SELECT * FROM region r, LATERAL (SELECT r.* WHERE true)", "SELECT *, * FROM region");
         assertQuery("SELECT region.* FROM region, LATERAL (SELECT region.*) region", "SELECT *, * FROM region");
-        assertQueryFails("SELECT * FROM region r, LATERAL (SELECT r.* WHERE false)", UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
-        assertQueryFails("SELECT * FROM region r, LATERAL (SELECT r.* WHERE r.name = 'ASIA')", UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+        assertQueryReturnsEmptyResult("SELECT * FROM region r, LATERAL (SELECT r.* WHERE false)");
+        assertQuery("SELECT * FROM region r, LATERAL (SELECT r.* WHERE r.name = 'ASIA')", "SELECT *, * FROM region WHERE name = 'ASIA'");
 
         // reference to further outer scope relation
         assertQuery("SELECT * FROM region r, LATERAL (SELECT t.* from (VALUES 1) t, LATERAL (SELECT r.*))", "SELECT *, 1 FROM region");
@@ -4610,22 +4611,25 @@ public abstract class AbstractTestEngineOnlyQueries
                 "VALUES (1,1,FALSE), (2,4,TRUE), (3,5,FALSE), (4,NULL,NULL), (30,2,NULL), (40,NULL,FALSE)");
 
         // subquery with LIMIT (correlated filter below any unhandled node type)
-        assertQueryFails(
-                "SELECT orderkey FROM orders o WHERE clerk IN (SELECT clerk FROM orders s WHERE s.custkey = o.custkey AND s.orderkey < o.orderkey ORDER BY 1 LIMIT 1)",
-                UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+        assertQuery(
+                "SELECT orderkey FROM orders o WHERE clerk IN (SELECT clerk FROM orders s WHERE s.custkey = o.custkey AND s.orderkey < o.orderkey ORDER BY 1 LIMIT 1)");
 
-        assertQueryFails("SELECT 1 IN (SELECT l.orderkey) FROM lineitem l", UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
-        assertQueryFails("SELECT 1 IN (SELECT 2 * l.orderkey) FROM lineitem l", UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
-        assertQueryFails("SELECT * FROM lineitem l WHERE 1 IN (SELECT 2 * l.orderkey)", UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
-        assertQueryFails("SELECT * FROM lineitem l ORDER BY 1 IN (SELECT 2 * l.orderkey)", UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+        assertQuery("SELECT 1 IN (SELECT l.orderkey) FROM lineitem l", "SELECT orderkey = 1 FROM lineitem");
+        assertQuery("SELECT 1 IN (SELECT 2 * l.orderkey) FROM lineitem l", "SELECT 2 * orderkey = 1 FROM lineitem");
+        assertQueryReturnsEmptyResult("SELECT * FROM lineitem l WHERE 1 IN (SELECT 2 * l.orderkey)");
+        assertQuery("SELECT count(*) FROM (SELECT * FROM lineitem l ORDER BY 1 IN (SELECT 2 * l.orderkey))", "SELECT count(*) FROM lineitem");
 
         // group by
-        assertQueryFails("SELECT max(l.quantity), 2 * l.orderkey, 1 IN (SELECT l.orderkey) FROM lineitem l GROUP BY l.orderkey", UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
-        assertQueryFails("SELECT max(l.quantity), 2 * l.orderkey FROM lineitem l GROUP BY l.orderkey HAVING max(l.quantity) IN (SELECT l.orderkey)", UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
-        assertQueryFails("SELECT max(l.quantity), 2 * l.orderkey FROM lineitem l GROUP BY l.orderkey, 1 IN (SELECT l.orderkey)", UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+        assertQuery("SELECT max(l.quantity), 2 * l.orderkey, 1 IN (SELECT l.orderkey) FROM lineitem l GROUP BY l.orderkey", "SELECT max(quantity), 2 * orderkey, orderkey = 1 FROM lineitem GROUP BY orderkey");
+        assertQuery(
+                "SELECT max(l.quantity), 2 * l.orderkey FROM lineitem l GROUP BY l.orderkey HAVING max(l.quantity) IN (SELECT l.orderkey)",
+                "SELECT max(quantity), 2 * orderkey FROM lineitem GROUP BY orderkey HAVING max(quantity) = orderkey");
+        assertQuery("SELECT max(l.quantity), 2 * l.orderkey FROM lineitem l GROUP BY l.orderkey, 1 IN (SELECT l.orderkey)", "SELECT max(quantity), 2 * orderkey FROM lineitem GROUP BY orderkey, orderkey = 1");
 
         // join
-        assertQueryFails("SELECT * FROM lineitem l1 JOIN lineitem l2 ON l1.orderkey IN (SELECT l2.orderkey)", UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+        assertQuery(
+                "SELECT count(*), count(DISTINCT l1.orderkey), sum(l2.linenumber) FROM lineitem l1 JOIN lineitem l2 ON l1.orderkey IN (SELECT l2.orderkey)",
+                "SELECT count(*), count(DISTINCT l1.orderkey), sum(l2.linenumber) FROM lineitem l1 JOIN lineitem l2 ON l1.orderkey = l2.orderkey");
 
         // subrelation
         assertQueryFails(
@@ -4676,10 +4680,9 @@ public abstract class AbstractTestEngineOnlyQueries
         assertQuery(
                 "SELECT count(*) FROM orders o " +
                         "WHERE EXISTS (SELECT avg(l.orderkey) FROM lineitem l WHERE o.orderkey = l.orderkey GROUP BY l.linenumber)");
-        assertQueryFails(
+        assertQuery(
                 "SELECT count(*) FROM orders o " +
-                        "WHERE EXISTS (SELECT count(*) FROM lineitem l WHERE o.orderkey = l.orderkey HAVING count(*) > 3)",
-                UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+                        "WHERE EXISTS (SELECT count(*) FROM lineitem l WHERE o.orderkey = l.orderkey HAVING count(*) > 3)");
 
         // with duplicated rows
         assertQuery(
@@ -4720,6 +4723,23 @@ public abstract class AbstractTestEngineOnlyQueries
     }
 
     @Test
+    public void testInPredicateWithNestedNullsPartitioned()
+    {
+        // a probe value and a build value whose comparison is unknown can hash to different nodes
+        Session session = Session.builder(getSession())
+                .setSystemProperty(JOIN_DISTRIBUTION_TYPE, "PARTITIONED")
+                .build();
+        assertQuery(
+                session,
+                "SELECT count(*), count_if(x IS NULL) FROM (SELECT ARRAY[n.nationkey, 1] IN (SELECT ARRAY[r.nationkey, CAST(NULL AS bigint)] FROM nation r) x FROM nation n)",
+                "VALUES (25, 25)");
+        assertQuery(
+                session,
+                "SELECT count(*), count_if(x IS NULL) FROM (SELECT ROW(n.nationkey, BIGINT '1') NOT IN (SELECT r.nationkey, CAST(NULL AS bigint) FROM nation r) x FROM nation n)",
+                "VALUES (25, 25)");
+    }
+
+    @Test
     public void testCorrelatedScalarSubqueries()
     {
         assertQuery("SELECT (SELECT n.nationkey) FROM nation n");
@@ -4735,9 +4755,9 @@ public abstract class AbstractTestEngineOnlyQueries
 
         // join
         assertQuery("SELECT * FROM nation n1 JOIN nation n2 ON n1.nationkey = (SELECT n2.nationkey)");
-        assertQueryFails(
-                "SELECT (SELECT l3.* FROM lineitem l2 CROSS JOIN (SELECT l1.orderkey) l3 LIMIT 1) FROM lineitem l1",
-                UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+        assertQuery(
+                "SELECT count(*), sum(x) FROM (SELECT (SELECT l3.* FROM lineitem l2 CROSS JOIN (SELECT l1.orderkey) l3 LIMIT 1) x FROM lineitem l1)",
+                "SELECT count(*), sum(orderkey) FROM lineitem");
 
         // subrelation
         assertQuery(
@@ -4752,10 +4772,10 @@ public abstract class AbstractTestEngineOnlyQueries
 
         // explicit LIMIT in subquery
         assertQuery("SELECT (SELECT count(*) FROM (VALUES (7,1)) t(orderkey, value) WHERE orderkey = corr_key GROUP BY value LIMIT 1) FROM (values 7) t(corr_key)");
-        // Limit(1) and non-constant output symbol of the subquery (count)
-        assertQueryFails(
-                "SELECT (SELECT count(*) FROM (VALUES (7,1), (7,2)) t(orderkey, value) WHERE orderkey = corr_key GROUP BY value LIMIT 1) FROM (values 7) t(corr_key)",
-                UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+        // Limit(1) and non-constant output symbol of the subquery (count) — the dependent-join
+        // framework decorrelates this (the legacy decorrelator rejected it); both groups count 1,
+        // so the bound result is deterministic
+        assertQuery("SELECT (SELECT count(*) FROM (VALUES (7,1), (7,2)) t(orderkey, value) WHERE orderkey = corr_key GROUP BY value LIMIT 1) FROM (values 7) t(corr_key)");
     }
 
     @Test
@@ -4766,11 +4786,15 @@ public abstract class AbstractTestEngineOnlyQueries
         assertQuery("SELECT * FROM orders o ORDER BY (SELECT count(*) WHERE o.orderkey = 0)");
         assertQuery(
                 "SELECT count(*) FROM nation n WHERE " +
-                        "(SELECT count(*) FROM region r WHERE n.regionkey = r.regionkey) > 1");
-        assertQueryFails(
+                        "(SELECT count(*) FROM region r WHERE n.regionkey = r.regionkey) = 1",
+                "VALUES 25");
+        assertQuery(
+                "SELECT orderkey FROM orders o WHERE 3 IN (SELECT o.custkey FROM lineitem l WHERE (SELECT l.orderkey = o.orderkey))",
+                "SELECT o.orderkey FROM orders o WHERE o.custkey = 3 AND EXISTS (SELECT 1 FROM lineitem l WHERE l.orderkey = o.orderkey)");
+        assertQuery(
                 "SELECT count(*) FROM nation n WHERE " +
                         "(SELECT avg(a) FROM (SELECT count(*) FROM region r WHERE n.regionkey = r.regionkey) t(a)) > 1",
-                UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+                "SELECT count(*) FROM nation WHERE false");
 
         // with duplicated rows
         assertQuery(
@@ -4831,22 +4855,22 @@ public abstract class AbstractTestEngineOnlyQueries
         // correlation used in subquery output
         assertQueryFails(
                 "SELECT name FROM nation n WHERE 'AFRICA' = (SELECT n.name FROM region WHERE regionkey > n.regionkey)",
-                UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+                subqueryReturnedTooManyRows);
 
         assertQuery(
                 "SELECT (SELECT 2 WHERE o.orderkey = 1) FROM orders o ORDER BY orderkey LIMIT 5",
                 "VALUES 2, null, null, null, null");
-        // outputs plain correlated orderkey symbol which causes ambiguity with outer query orderkey symbol
-        assertQueryFails(
+        // outputs plain correlated orderkey symbol, which must stay distinct from the outer query orderkey symbol
+        assertQuery(
                 "SELECT (SELECT o.orderkey WHERE o.orderkey = 1) FROM orders o ORDER BY orderkey LIMIT 5",
-                UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
-        assertQueryFails(
+                "VALUES 1, null, null, null, null");
+        assertQuery(
                 "SELECT (SELECT o.orderkey * 2 WHERE o.orderkey = 1) FROM orders o ORDER BY orderkey LIMIT 5",
-                UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+                "SELECT CASE WHEN orderkey = 1 THEN orderkey * 2 END FROM orders ORDER BY orderkey LIMIT 5");
         // correlation used outside the subquery
-        assertQueryFails(
+        assertQuery(
                 "SELECT o.orderkey, (SELECT o.orderkey * 2 WHERE o.orderkey = 1) FROM orders o ORDER BY orderkey LIMIT 5",
-                UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+                "SELECT orderkey, CASE WHEN orderkey = 1 THEN orderkey * 2 END FROM orders ORDER BY orderkey LIMIT 5");
 
         // aggregation with having
         assertQuery("SELECT (SELECT avg(totalprice) FROM orders GROUP BY custkey, orderdate HAVING avg(totalprice) < a) FROM (VALUES 900) t(a)");
@@ -4855,16 +4879,16 @@ public abstract class AbstractTestEngineOnlyQueries
         assertQuery("SELECT name FROM nation n WHERE 'AFRICA' = (SELECT name FROM region WHERE regionkey = n.regionkey)");
 
         // same correlation in predicate and projection
-        assertQueryFails(
+        assertQuery(
                 "SELECT nationkey FROM nation n WHERE " +
                         "(SELECT n.regionkey * 2 FROM region r WHERE n.regionkey = r.regionkey) > 6",
-                UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+                "SELECT nationkey FROM nation WHERE regionkey * 2 > 6");
 
         // different correlation in predicate and projection
-        assertQueryFails(
+        assertQuery(
                 "SELECT nationkey FROM nation n WHERE " +
                         "(SELECT n.nationkey * 2 FROM region r WHERE n.regionkey = r.regionkey) > 6",
-                UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+                "SELECT nationkey FROM nation WHERE nationkey * 2 > 6");
 
         // correlation used in subrelation
         assertQuery(

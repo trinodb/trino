@@ -22,6 +22,7 @@ import io.trino.cost.StatsProvider;
 import io.trino.cost.TaskCountEstimator;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
+import io.trino.spi.type.TypeOperators;
 import io.trino.sql.planner.OptimizerConfig.JoinDistributionType;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.plan.PlanNode;
@@ -37,6 +38,7 @@ import static io.trino.cost.PlanNodeStatsEstimateMath.getSourceTablesSizeInBytes
 import static io.trino.sql.planner.plan.Patterns.semiJoin;
 import static io.trino.sql.planner.plan.SemiJoinNode.DistributionType.PARTITIONED;
 import static io.trino.sql.planner.plan.SemiJoinNode.DistributionType.REPLICATED;
+import static io.trino.type.TypeUtils.equalityMayBeUnknown;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -49,13 +51,15 @@ public class DetermineSemiJoinDistributionType
 {
     private final TaskCountEstimator taskCountEstimator;
     private final CostComparator costComparator;
+    private final TypeOperators typeOperators;
 
     private static final Pattern<SemiJoinNode> PATTERN = semiJoin().matching(semiJoin -> semiJoin.getDistributionType().isEmpty());
 
-    public DetermineSemiJoinDistributionType(CostComparator costComparator, TaskCountEstimator taskCountEstimator)
+    public DetermineSemiJoinDistributionType(CostComparator costComparator, TaskCountEstimator taskCountEstimator, TypeOperators typeOperators)
     {
         this.costComparator = requireNonNull(costComparator, "costComparator is null");
         this.taskCountEstimator = requireNonNull(taskCountEstimator, "taskCountEstimator is null");
+        this.typeOperators = requireNonNull(typeOperators, "typeOperators is null");
     }
 
     @Override
@@ -67,6 +71,12 @@ public class DetermineSemiJoinDistributionType
     @Override
     public Result apply(SemiJoinNode semiJoinNode, Captures captures, Context context)
     {
+        // Partitioning hashes the whole value, so a probe value can be sent to a different node than
+        // a build value whose comparison with it is unknown, and the result would be false instead of null
+        if (equalityMayBeUnknown(semiJoinNode.getSourceJoinSymbol().type(), typeOperators)) {
+            return Result.ofPlanNode(semiJoinNode.withDistributionType(REPLICATED));
+        }
+
         JoinDistributionType joinDistributionType = getJoinDistributionType(context.getSession());
         return switch (joinDistributionType) {
             case AUTOMATIC -> Result.ofPlanNode(getCostBasedDistributionType(semiJoinNode, context));

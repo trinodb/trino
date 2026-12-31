@@ -25,6 +25,9 @@ import io.trino.operator.SetBuilderOperator.SetSupplier;
 import io.trino.operator.join.JoinBridgeManager;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.MapBlockBuilder;
+import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.JoinCompiler;
@@ -332,6 +335,39 @@ public class TestHashSemiJoinOperator
         setBuilderOperator.finish();
         assertThat(operatorContext.getOperatorStats().getUserMemoryReservation().toBytes()).isEqualTo(after);
         assertThat(getDone(setSupplierManager.getJoinBridge().getChannelSet()).getEstimatedSizeInBytes()).isEqualTo(after);
+    }
+
+    @Test
+    public void testPublishedMapSetReservesBuiltValues()
+    {
+        MapType mapType = new MapType(BIGINT, BIGINT, typeOperators);
+        DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
+        JoinBridgeManager<SetSupplier> setSupplierManager = createSetSupplierManager(mapType);
+        SetBuilderOperatorFactory setBuilderOperatorFactory = new SetBuilderOperatorFactory(
+                1,
+                new PlanNodeId("test"),
+                setSupplierManager,
+                0,
+                10,
+                new JoinCompiler(typeOperators),
+                typeOperators);
+        Operator setBuilderOperator = setBuilderOperatorFactory.createOperator(driverContext);
+        OperatorContext operatorContext = setBuilderOperator.getOperatorContext();
+
+        // maps with null values keep their distinct values, and building them allocates hash tables
+        BlockBuilder maps = mapType.createBlockBuilder(null, 1000);
+        for (long i = 0; i < 1000; i++) {
+            long key = i;
+            ((MapBlockBuilder) maps).buildEntry((keyBuilder, valueBuilder) -> {
+                BIGINT.writeLong(keyBuilder, key);
+                valueBuilder.appendNull();
+            });
+        }
+        setBuilderOperator.addInput(new Page(maps.build()));
+        setBuilderOperator.finish();
+
+        ChannelSet set = getDone(setSupplierManager.getJoinBridge().getChannelSet());
+        assertThat(operatorContext.getOperatorStats().getUserMemoryReservation().toBytes()).isEqualTo(set.getEstimatedSizeInBytes());
     }
 
     @Test
