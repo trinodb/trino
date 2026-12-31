@@ -302,6 +302,19 @@ public class TestTupleDomain
     }
 
     @Test
+    public void testBatchedIntersectionWithOnlyNull()
+    {
+        TupleDomain<ColumnHandle> distinctFromOne = TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(BIGINT, 1L).complement()));
+        TupleDomain<ColumnHandle> distinctFromTwo = TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(BIGINT, 2L).complement()));
+        TupleDomain<ColumnHandle> onlyNull = TupleDomain.withColumnDomains(Map.of(A, Domain.onlyNull(BIGINT)));
+        TupleDomain<ColumnHandle> threeOrNull = TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(BIGINT, 3L, true)));
+        TupleDomain<ColumnHandle> three = TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(BIGINT, 3L)));
+
+        assertThat(TupleDomain.intersect(List.of(distinctFromOne, distinctFromTwo, onlyNull, threeOrNull))).isEqualTo(onlyNull);
+        assertThat(TupleDomain.intersect(List.of(distinctFromOne, distinctFromTwo, onlyNull, three))).isEqualTo(TupleDomain.none());
+    }
+
+    @Test
     public void testIntersectListRandomizedParity()
     {
         Random random = new Random(98765);
