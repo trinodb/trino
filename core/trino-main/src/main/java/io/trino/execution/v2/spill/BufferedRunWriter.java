@@ -31,6 +31,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.Uninterruptibles.getUninterruptibly;
 import static java.lang.Math.addExact;
+import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
@@ -58,6 +59,7 @@ final class BufferedRunWriter
     private long rowCount;
     private long uncompressedBytes;
     private long diskBytes;
+    private int maxFrameBytes;
     private boolean failed;
     private boolean sealed;
     private boolean closed;
@@ -92,6 +94,7 @@ final class BufferedRunWriter
             // Charge the disk before writing, so a query or node over its spill limit fails here.
             output.charge(frameBytes);
             diskBytes += frameBytes;
+            maxFrameBytes = max(maxFrameBytes, frameBytes);
             spillerStats.addToTotalSpilledBytes(frameBytes);
             rowCount += page.getPositionCount();
             uncompressedBytes += page.getSizeInBytes();
@@ -122,7 +125,7 @@ final class BufferedRunWriter
                 flush();
             }
             context.awaitSpillIo(write);
-            handle = output.seal(rowCount, uncompressedBytes, diskBytes);
+            handle = output.seal(rowCount, uncompressedBytes, diskBytes, maxFrameBytes);
         }
         catch (Throwable failure) {
             failed = true;

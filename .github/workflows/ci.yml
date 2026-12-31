@@ -583,7 +583,7 @@ jobs:
             $MAVEN test ${MAVEN_TEST} -pl :trino-spi,:trino-parquet
           fi
           if [ ! -f gib-impacted.log ] || grep -q 'core/trino-main' gib-impacted.log; then
-            $MAVEN test ${MAVEN_TEST} -pl :trino-main -Dtest=TestPagesSerde
+            $MAVEN test ${MAVEN_TEST} -pl :trino-main -Dtest=TestPagesSerde,TestSpillFrameCodec
           fi
       - name: Upload test results
         uses: $/.github/actions/process-test-results

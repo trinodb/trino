@@ -269,8 +269,8 @@ final class TestSortedRunMerger
         assertThat(finalFanIn(storage, 0, 8, true)).isEqualTo(1);
 
         // Short runs need only twice their disk bytes for buffers, and their own size for each page.
-        SpillRunHandle shortRun = new SpillRunHandle("short", 1, 100 * 1024, 16 * 1024);
-        SpillRunHandle tinyRun = new SpillRunHandle("tiny", 1, 1, 1);
+        SpillRunHandle shortRun = new SpillRunHandle("short", 1, 100 * 1024, 16 * 1024, 16 * 1024);
+        SpillRunHandle tinyRun = new SpillRunHandle("tiny", 1, 1, 1, 1);
         long shortBytes = (32 + 2 * 100) * 1024;
         long tinyBytes = (8 + 2 * 64) * 1024;
         try (SortedRunMerger merger = new SortedRunMerger(storage, ImmutableList.of(shortRun, tinyRun), TYPES, BY_KEY, 2, new SpillRunMetrics(), context())) {
@@ -292,7 +292,7 @@ final class TestSortedRunMerger
         // Two readers and a writer
         assertThat(minPassBytes(storage)).isEqualTo(DataSize.of(9, MEGABYTE).toBytes() + 3L * serdeBuffers * block);
         // A short run's blocks are no larger than its pages.
-        SpillRunHandle shortRun = new SpillRunHandle("short", 1, 100 * 1024, 16 * 1024);
+        SpillRunHandle shortRun = new SpillRunHandle("short", 1, 100 * 1024, 16 * 1024, 16 * 1024);
         try (SortedRunMerger merger = new SortedRunMerger(storage, ImmutableList.of(shortRun), TYPES, BY_KEY, 2, new SpillRunMetrics(), context())) {
             assertThat(merger.finalMergeBytes(false)).isEqualTo((32 + (2 + serdeBuffers) * 100) * 1024L);
         }

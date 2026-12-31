@@ -40,7 +40,7 @@ interface SpillRunOutput
 
     /// Commit the run once all of its bytes are written, and return its
     /// handle. Runs on the driver thread.
-    SpillRunHandle seal(long rowCount, long uncompressedBytes, long diskBytes);
+    SpillRunHandle seal(long rowCount, long uncompressedBytes, long diskBytes, int maxFrameBytes);
 
     /// Delete the partial run and release its charge. Must not wait through
     /// the driver, which cannot wait once it is canceled.

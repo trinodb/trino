@@ -105,6 +105,7 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.util.Ciphers.createRandomAesEncryptionKey;
+import static java.lang.Math.max;
 import static java.util.Arrays.fill;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
@@ -148,18 +149,22 @@ final class TestLocalSpillStorage
         ExecutionContext context = context(task(QUERY_ID, DataSize.of(1, GIGABYTE)));
         List<Page> expected = new ArrayList<>();
         SpillRunHandle run;
+        long maxFrameBytes = 0;
         try (SpillRunWriter writer = storage.createRun(TYPES, SMALL_BUFFERS, context)) {
             for (int positions : new int[] {1000, 10, 500}) {
                 long[] keys = LongStream.range(0, positions).toArray();
                 Page page = typesPage(keys);
                 expected.add(withKeys(page, keys.clone()));
+                long offset = writer.writtenDiskBytes();
                 writer.append(page);
+                maxFrameBytes = max(maxFrameBytes, writer.writtenDiskBytes() - offset);
                 // The writer keeps no page, so the caller may reuse its storage.
                 fill(keys, -1);
             }
             run = writer.seal();
         }
         assertThat(run.rowCount()).isEqualTo(1510);
+        assertThat(run.maxFrameBytes()).isEqualTo(maxFrameBytes);
         assertThat(spillerStats.getTotalSpilledBytes()).isEqualTo(run.diskBytes());
         assertThat(spillSpace.getCurrentBytes()).isEqualTo(run.diskBytes());
 

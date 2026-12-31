@@ -17,7 +17,10 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
 
 /// An immutable, sealed spill run.
-public record SpillRunHandle(String id, long rowCount, long uncompressedBytes, long diskBytes)
+///
+/// @param maxFrameBytes the stored size of the run's largest page frame, or zero for an
+///         empty run
+public record SpillRunHandle(String id, long rowCount, long uncompressedBytes, long diskBytes, int maxFrameBytes)
 {
     public SpillRunHandle
     {
@@ -25,5 +28,7 @@ public record SpillRunHandle(String id, long rowCount, long uncompressedBytes, l
         checkArgument(rowCount >= 0, "rowCount is negative");
         checkArgument(uncompressedBytes >= 0, "uncompressedBytes is negative");
         checkArgument(diskBytes >= 0, "diskBytes is negative");
+        checkArgument(maxFrameBytes >= 0, "maxFrameBytes is negative");
+        checkArgument(maxFrameBytes <= diskBytes, "maxFrameBytes is greater than diskBytes");
     }
 }
