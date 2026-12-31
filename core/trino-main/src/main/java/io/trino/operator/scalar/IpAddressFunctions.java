@@ -57,7 +57,13 @@ public final class IpAddressFunctions
 
         byte[] cidrBytes = toBytes(cidrAddress);
 
-        int prefixLength = Integer.parseInt(cidr.substring(separator + 1));
+        int prefixLength;
+        try {
+            prefixLength = Integer.parseInt(cidr.substring(separator + 1));
+        }
+        catch (NumberFormatException e) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid prefix length");
+        }
         if (prefixLength < 0) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid prefix length");
         }

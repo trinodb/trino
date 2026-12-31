@@ -13,6 +13,7 @@
  */
 package io.trino.operator.scalar;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -20,6 +21,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -486,6 +488,19 @@ public class TestIpAddressFunctions
                 .hasMessage("Invalid network IP address");
         assertTrinoExceptionThrownBy(assertions.function("contains", "'2001:0DB8:0:CD3/60'", "IPADDRESS '2001:0DB8::CD30:0:0:0:0'")::evaluate)
                 .hasMessage("Invalid network IP address");
+    }
+
+    @Test
+    public void testContainsMalformedPrefixLength()
+    {
+        for (String prefixLength : ImmutableList.of("", "x", "8x", " 8", "8 ", "+", "-", "8/8", "2147483648", "-2147483649", "99999999999")) {
+            assertTrinoExceptionThrownBy(assertions.function("contains", "'10.0.0.0/%s'".formatted(prefixLength), "IPADDRESS '10.0.0.1'")::evaluate)
+                    .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                    .hasMessage("Invalid prefix length");
+            assertTrinoExceptionThrownBy(assertions.function("contains", "'2001:db8::/%s'".formatted(prefixLength), "IPADDRESS '2001:db8::1'")::evaluate)
+                    .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                    .hasMessage("Invalid prefix length");
+        }
     }
 
     @Test
