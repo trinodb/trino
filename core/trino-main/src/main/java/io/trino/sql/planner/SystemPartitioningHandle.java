@@ -94,6 +94,11 @@ public final class SystemPartitioningHandle
         return partitioning.name();
     }
 
+    public boolean isFixed()
+    {
+        return partitioning == SystemPartitioning.FIXED;
+    }
+
     @Override
     public boolean isSingleNode()
     {

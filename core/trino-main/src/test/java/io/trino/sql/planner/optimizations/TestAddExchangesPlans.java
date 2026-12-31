@@ -20,9 +20,12 @@ import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.connector.MockConnectorColumnHandle;
 import io.trino.connector.MockConnectorFactory;
+import io.trino.connector.MockConnectorPlugin;
 import io.trino.connector.MockConnectorTableHandle;
+import io.trino.connector.TestingTableFunctions.SimpleTableFunction;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.RetryPolicy;
 import io.trino.plugin.tpch.TpchConnectorFactory;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.SchemaTableName;
@@ -39,8 +42,10 @@ import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.sql.planner.assertions.RowNumberSymbolMatcher;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.JoinNode.DistributionType;
 import io.trino.sql.planner.plan.MarkDistinctNode;
+import io.trino.sql.planner.plan.TableFunctionProcessorNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.WindowNode;
 import io.trino.testing.PlanTester;
@@ -58,6 +63,7 @@ import static io.trino.SystemSessionProperties.JOIN_PARTITIONED_BUILD_MIN_ROW_CO
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.MIN_INPUT_ROWS_PER_TASK;
 import static io.trino.SystemSessionProperties.PUSH_FILTER_INTO_VALUES_MAX_ROW_COUNT;
+import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.SystemSessionProperties.SPILL_ENABLED;
 import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.SystemSessionProperties.USE_COST_BASED_PARTITIONING;
@@ -69,6 +75,7 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.TestingIr.comparison;
+import static io.trino.sql.planner.LogicalPlanner.Stage.OPTIMIZED_AND_VALIDATED;
 import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.PARTITIONED;
 import static io.trino.sql.planner.OptimizerConfig.JoinReorderingStrategy.ELIMINATE_CROSS_JOINS;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
@@ -125,6 +132,16 @@ public class TestAddExchangesPlans
                 .build();
         PlanTester planTester = PlanTester.create(session);
         planTester.createCatalog("tpch", new TpchConnectorFactory(1), ImmutableMap.of());
+        planTester.installPlugin(new MockConnectorPlugin(MockConnectorFactory.builder()
+                .withName("mock")
+                .withGetColumns(_ -> ImmutableList.of(new ColumnMetadata("nationkey", BigintType.BIGINT)))
+                .withGetTableHandle((_, _) -> new MockConnectorTableHandle(
+                        SchemaTableName.schemaTableName("default", "nation"),
+                        TupleDomain.all(),
+                        Optional.of(ImmutableList.of(new MockConnectorColumnHandle("nationkey", BigintType.BIGINT)))))
+                .withTableFunctions(ImmutableSet.of(new SimpleTableFunction()))
+                .build()));
+        planTester.createCatalog("mock", "mock", ImmutableMap.of());
         return planTester;
     }
 
@@ -1456,17 +1473,6 @@ public class TestAddExchangesPlans
     @Test
     public void testUnionAllOnDifferentCatalogs()
     {
-        MockConnectorFactory connectorFactory = MockConnectorFactory.builder()
-                .withGetColumns(_ -> ImmutableList.of(
-                        new ColumnMetadata("nationkey", BigintType.BIGINT)))
-                .withGetTableHandle((_, schemaTableName) -> new MockConnectorTableHandle(
-                        SchemaTableName.schemaTableName("default", "nation"),
-                        TupleDomain.all(),
-                        Optional.of(ImmutableList.of(new MockConnectorColumnHandle("nationkey", BigintType.BIGINT)))))
-                .withName("mock")
-                .build();
-        getPlanTester().createCatalog("mock", connectorFactory, ImmutableMap.of());
-
         // Need to use JOIN as parent of UNION ALL to expose replacing remote exchange with local exchange
         assertDistributedPlan(
                 """
@@ -1516,6 +1522,176 @@ public class TestAddExchangesPlans
                                                         REPLICATE,
                                                         FIXED_BROADCAST_DISTRIBUTION,
                                                         tableScan("region")))))));
+    }
+
+    @Test
+    public void testUnionAllOnGroupByAndTableFunction()
+    {
+        // Reach arbitraryDistributeUnion without spooling through a replicated cross join
+        String query =
+                """
+                SELECT * FROM (
+                    SELECT sum(nationkey) = 0 FROM nation GROUP BY nationkey
+                    UNION ALL
+                    SELECT col FROM TABLE(mock.system.simple_table_function())
+                ), region
+                """;
+
+        Session session = noJoinReordering();
+        assertDistributedPlan(
+                query,
+                session,
+                output(
+                        join(INNER, join -> join
+                                .left(exchange(
+                                        REMOTE,
+                                        REPARTITION,
+                                        FIXED_ARBITRARY_DISTRIBUTION,
+                                        project(
+                                                anyTree(
+                                                        exchange(REMOTE, REPARTITION, FIXED_HASH_DISTRIBUTION,
+                                                                aggregation(ImmutableMap.of("partial_sum", aggregationFunction("sum", ImmutableList.of("nationkey"))),
+                                                                        PARTIAL,
+                                                                        tableScan("nation", ImmutableMap.of("nationkey", "nationkey")))))),
+                                        node(TableFunctionProcessorNode.class)))
+                                .right(
+                                        exchange(LOCAL, GATHER, SINGLE_DISTRIBUTION,
+                                                exchange(REMOTE,
+                                                        REPLICATE,
+                                                        FIXED_BROADCAST_DISTRIBUTION,
+                                                        tableScan("region")))))));
+        // Check that fragmenting succeeds without distribution conflicts
+        subplan(query, OPTIMIZED_AND_VALIDATED, false, session);
+    }
+
+    @Test
+    public void testUnionAllOnTableScanAndTableFunction()
+    {
+        String query =
+                """
+                SELECT * FROM (
+                    SELECT nationkey = 0 FROM nation
+                    UNION ALL
+                    SELECT col FROM TABLE(mock.system.simple_table_function())
+                ), region
+                """;
+
+        Session session = noJoinReordering();
+        assertDistributedPlan(
+                query,
+                session,
+                output(
+                        join(INNER, join -> join
+                                .left(exchange(
+                                        REMOTE,
+                                        REPARTITION,
+                                        FIXED_ARBITRARY_DISTRIBUTION,
+                                        project(tableScan("nation")),
+                                        node(TableFunctionProcessorNode.class)))
+                                .right(
+                                        exchange(LOCAL, GATHER, SINGLE_DISTRIBUTION,
+                                                exchange(REMOTE,
+                                                        REPLICATE,
+                                                        FIXED_BROADCAST_DISTRIBUTION,
+                                                        tableScan("region")))))));
+        // Check that fragmenting succeeds without multi-catalog source stage conflicts
+        subplan(query, OPTIMIZED_AND_VALIDATED, false, session);
+    }
+
+    @Test
+    public void testUnionAllOnTableScanAndJsonTable()
+    {
+        String nonSpooledQuery =
+                """
+                SELECT * FROM (
+                    SELECT nationkey FROM nation
+                    UNION ALL
+                    SELECT x FROM JSON_TABLE('1', 'lax $' COLUMNS(x bigint PATH 'lax $'))
+                ) LIMIT 100000
+                """;
+
+        Session session = noJoinReordering();
+        // Check that fragmenting succeeds when a single-node table-function input joins a distributed scan
+        subplan(nonSpooledQuery, OPTIMIZED_AND_VALIDATED, false, session);
+    }
+
+    @Test
+    public void testUnionAllOnGroupByAndCrossJoinRetryPolicies()
+    {
+        String query =
+                """
+                SELECT * FROM (
+                    SELECT sum(nationkey) FROM nation GROUP BY nationkey
+                    UNION ALL
+                    SELECT a.orderkey FROM (SELECT orderkey FROM orders LIMIT 100000) a CROSS JOIN orders b
+                ), region
+                """;
+
+        // Outside task retries, pipelined execution accepts FIXED_HASH and FIXED_ARBITRARY inputs in one local union fragment
+        Session pipelinedSession = noJoinReordering();
+        assertDistributedPlan(
+                query,
+                pipelinedSession,
+                output(
+                        join(INNER, join -> join
+                                .left(exchange(
+                                        LOCAL,
+                                        REPARTITION,
+                                        FIXED_ARBITRARY_DISTRIBUTION,
+                                        project(
+                                                anyTree(
+                                                        exchange(REMOTE, REPARTITION, FIXED_HASH_DISTRIBUTION,
+                                                                aggregation(ImmutableMap.of("partial_sum", aggregationFunction("sum", ImmutableList.of("nationkey"))),
+                                                                        PARTIAL,
+                                                                        tableScan("nation", ImmutableMap.of("nationkey", "nationkey")))))),
+                                        node(JoinNode.class,
+                                                exchange(REMOTE,
+                                                        REPARTITION,
+                                                        FIXED_ARBITRARY_DISTRIBUTION,
+                                                        anyTree(tableScan("orders"))),
+                                                anyTree(tableScan("orders")))))
+                                .right(
+                                        exchange(LOCAL, GATHER, SINGLE_DISTRIBUTION,
+                                                exchange(REMOTE,
+                                                        REPLICATE,
+                                                        FIXED_BROADCAST_DISTRIBUTION,
+                                                        tableScan("region")))))));
+        // Check that fragmenting succeeds in pipelined mode
+        subplan(query, OPTIMIZED_AND_VALIDATED, false, pipelinedSession);
+
+        // Under retry_policy=TASK, hash and round-robin remote inputs get separate stages via a remote arbitrary exchange
+        Session taskRetrySession = Session.builder(noJoinReordering())
+                .setSystemProperty(RETRY_POLICY, RetryPolicy.TASK.name())
+                .build();
+        assertDistributedPlan(
+                query,
+                taskRetrySession,
+                output(
+                        join(INNER, join -> join
+                                .left(exchange(
+                                        REMOTE,
+                                        REPARTITION,
+                                        FIXED_ARBITRARY_DISTRIBUTION,
+                                        project(
+                                                anyTree(
+                                                        exchange(REMOTE, REPARTITION, FIXED_HASH_DISTRIBUTION,
+                                                                aggregation(ImmutableMap.of("partial_sum", aggregationFunction("sum", ImmutableList.of("nationkey"))),
+                                                                        PARTIAL,
+                                                                        tableScan("nation", ImmutableMap.of("nationkey", "nationkey")))))),
+                                        node(JoinNode.class,
+                                                exchange(REMOTE,
+                                                        REPARTITION,
+                                                        FIXED_ARBITRARY_DISTRIBUTION,
+                                                        anyTree(tableScan("orders"))),
+                                                anyTree(tableScan("orders")))))
+                                .right(
+                                        exchange(LOCAL, GATHER, SINGLE_DISTRIBUTION,
+                                                exchange(REMOTE,
+                                                        REPLICATE,
+                                                        FIXED_BROADCAST_DISTRIBUTION,
+                                                        tableScan("region")))))));
+        // Check that fragmenting succeeds under task retries
+        subplan(query, OPTIMIZED_AND_VALIDATED, false, taskRetrySession);
     }
 
     private Session spillEnabledWithJoinDistributionType(JoinDistributionType joinDistributionType)

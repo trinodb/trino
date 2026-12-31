@@ -359,10 +359,17 @@ public final class PropertyDerivations
         @Override
         public ActualProperties visitTableFunctionProcessor(TableFunctionProcessorNode node, List<ActualProperties> inputProperties)
         {
+            Global global = arbitraryPartition();
             ImmutableList.Builder<LocalProperty<Symbol>> localProperties = ImmutableList.builder();
 
             if (node.getSource().isPresent()) {
                 ActualProperties properties = Iterables.getOnlyElement(inputProperties);
+                if (properties.isCoordinatorOnly()) {
+                    global = coordinatorSinglePartition();
+                }
+                else if (properties.isSingleNode()) {
+                    global = singlePartition();
+                }
 
                 // Only the partitioning properties of the source are passed-through, because the pass-through mechanism preserves the partitioning values.
                 // Sorting properties might be broken because input rows can be shuffled or nulls can be inserted as the result of pass-through.
@@ -388,6 +395,7 @@ public final class PropertyDerivations
             // TODO add global single stream property when there's Specification present with no partitioning columns
 
             return ActualProperties.builder()
+                    .global(global)
                     .local(localProperties.build())
                     .build()
                     // Crop properties to output columns.
