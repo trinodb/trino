@@ -19,8 +19,11 @@ import io.airlift.bootstrap.Bootstrap;
 import io.airlift.bootstrap.LifeCycleManager;
 import io.airlift.configuration.ConfigPropertyMetadata;
 import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.hdfs.ConfigurationInitializer;
 import io.trino.hdfs.HdfsModule;
 import io.trino.hdfs.authentication.HdfsAuthenticationModule;
+import io.trino.hdfs.nativefs.NativeFileSystemConfigurationInitializer;
+import io.trino.hdfs.nativefs.NativeFileSystemRegistry;
 import io.trino.plugin.base.ConnectorContextModule;
 import io.trino.plugin.base.jmx.ConnectorObjectNameGeneratorModule;
 import io.trino.plugin.base.jmx.MBeanServerModule;
@@ -33,6 +36,7 @@ import java.util.Map;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.inject.multibindings.Multibinder.newSetBinder;
 
 public final class HdfsFileSystemManager
 {
@@ -55,6 +59,9 @@ public final class HdfsFileSystemManager
         modules.add(new HdfsAuthenticationModule());
         modules.add(new ConnectorContextModule(catalogName, context));
 
+        modules.add(binder -> newSetBinder(binder, ConfigurationInitializer.class).addBinding()
+                .to(NativeFileSystemConfigurationInitializer.class));
+
         bootstrap = new Bootstrap("io.trino.bootstrap.catalog." + catalogName, modules)
                 .doNotInitializeLogging()
                 .setRequiredConfigurationProperties(Map.of())
@@ -68,9 +75,14 @@ public final class HdfsFileSystemManager
                 .collect(toImmutableMap(ConfigPropertyMetadata::name, ConfigPropertyMetadata::securitySensitive));
     }
 
-    public TrinoFileSystemFactory create()
+    /**
+     * @param nativeFileSystemFactories native file system factories by scheme, exposed to Hadoop
+     *         file systems that resolve child file systems by scheme, such as ViewFS mount links
+     */
+    public TrinoFileSystemFactory create(Map<String, TrinoFileSystemFactory> nativeFileSystemFactories)
     {
         checkState(lifecycleManager == null, "Already created");
+        NativeFileSystemRegistry.register(nativeFileSystemFactories);
         Injector injector = bootstrap.initialize();
         lifecycleManager = injector.getInstance(LifeCycleManager.class);
         return injector.getInstance(HdfsFileSystemFactory.class);

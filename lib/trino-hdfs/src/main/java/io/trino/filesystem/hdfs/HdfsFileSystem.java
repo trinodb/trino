@@ -28,12 +28,18 @@ import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.permission.FsPermission;
 import org.apache.hadoop.fs.viewfs.ViewFileSystem;
+import org.apache.hadoop.fs.viewfs.ViewFileSystem.MountPoint;
+import org.apache.hadoop.fs.viewfs.ViewFileSystemOverloadScheme;
 import org.apache.hadoop.hdfs.DistributedFileSystem;
+import org.apache.hadoop.hdfs.ViewDistributedFileSystem;
+import org.apache.hadoop.hdfs.protocol.EncryptionZone;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,6 +54,7 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.filesystem.hdfs.HadoopPaths.hadoopPath;
 import static io.trino.filesystem.hdfs.HdfsFileIterator.listedLocation;
 import static io.trino.hdfs.FileSystemUtils.getRawFileSystem;
+import static java.util.Comparator.comparingInt;
 import static java.util.Objects.requireNonNull;
 import static java.util.UUID.randomUUID;
 import static java.util.stream.Collectors.groupingBy;
@@ -61,7 +68,8 @@ class HdfsFileSystem
     private final HdfsContext context;
     private final TrinoHdfsFileSystemStats stats;
 
-    private final Map<FileSystem, Boolean> hierarchicalFileSystemCache = new IdentityHashMap<>();
+    private final Map<HierarchicalCacheKey, Boolean> hierarchicalFileSystemCache = new HashMap<>();
+    private final IdentityHashMap<FileSystem, Boolean> regexMountLinksCache = new IdentityHashMap<>();
 
     public HdfsFileSystem(HdfsEnvironment environment, HdfsContext context, TrinoHdfsFileSystemStats stats)
     {
@@ -394,13 +402,31 @@ class HdfsFileSystem
                 Location temporaryLocation = Location.of(temporaryPath.toString());
 
                 if (!hierarchical(fileSystem, temporaryLocation)) {
+                    // Fail as with ViewDistributedFileSystem
+                    if (rawFileSystem instanceof ViewFileSystemOverloadScheme) {
+                        throw stagingNotSupported(targetPath, null);
+                    }
                     return Optional.empty();
                 }
 
-                // files cannot be moved between encryption zones
-                if ((rawFileSystem instanceof DistributedFileSystem distributedFileSystem) &&
-                        (distributedFileSystem.getEZForPath(targetPath) != null)) {
-                    return Optional.empty();
+                if (rawFileSystem instanceof DistributedFileSystem distributedFileSystem) {
+                    // files cannot be moved between encryption zones
+                    if (encryptionZone(distributedFileSystem, targetPath) != null) {
+                        return Optional.empty();
+                    }
+                    // The absolute temporary prefix can resolve to a different mount link than the target, and ViewFS
+                    // supports encryption zones only for mount links to HDFS. Fail before any data is written.
+                    if (rawFileSystem instanceof ViewDistributedFileSystem) {
+                        try {
+                            distributedFileSystem.getEZForPath(temporaryRoot);
+                        }
+                        catch (UnsupportedOperationException e) {
+                            throw stagingNotSupported(temporaryRoot, e);
+                        }
+                        catch (IOException _) {
+                            // For example, no read access to the staging root, which creating the directory does not need
+                        }
+                    }
                 }
 
                 Optional<FsPermission> permission = environment.getNewDirectoryPermissions();
@@ -421,15 +447,52 @@ class HdfsFileSystem
         });
     }
 
+    private static EncryptionZone encryptionZone(DistributedFileSystem fileSystem, Path path)
+            throws IOException
+    {
+        try {
+            return fileSystem.getEZForPath(path);
+        }
+        catch (UnsupportedOperationException e) {
+            // ViewFS overload scheme on hdfs:// does not support encryption zones for mount links to other file systems, such as object storage
+            throw stagingNotSupported(path, e);
+        }
+    }
+
+    private static IOException stagingNotSupported(Path path, Throwable cause)
+    {
+        return new IOException(
+                """
+                Temporary staging directory is not supported for %s, which ViewFS resolves to a file system other than HDFS. \
+                Set hive.temporary-staging-directory-enabled=false to write directly to the target location""".formatted(path),
+                cause);
+    }
+
     private boolean hierarchical(FileSystem fileSystem, Location rootLocation)
     {
-        if ("hdfs".equals(fileSystem.getScheme())) {
+        // The ViewFS overload scheme (ViewFileSystemOverloadScheme) reports the hdfs scheme also for mount links to
+        // other file systems, such as object storage, so probe ViewFS like other file systems
+        FileSystem rawFileSystem = getRawFileSystem(fileSystem);
+        if ("hdfs".equals(fileSystem.getScheme()) && !(rawFileSystem instanceof ViewFileSystem)) {
             return true;
         }
 
-        Boolean cachedResult = hierarchicalFileSystemCache.get(fileSystem);
-        if (cachedResult != null) {
-            return cachedResult;
+        // Cache the result for each ViewFS mount link, as they can have different target file systems
+        Optional<String> mountPoint = Optional.empty();
+        boolean cacheable = true;
+        if (rawFileSystem instanceof ViewFileSystem viewFileSystem) {
+            mountPoint = mountPoint(viewFileSystem.getMountPoints(), hadoopPath(rootLocation))
+                    .map(link -> link.getMountedOnPath().toUri().getPath());
+            // ViewFS does not list regex mount links, and resolves them first
+            cacheable = !hasRegexMountLinks(viewFileSystem);
+        }
+        HierarchicalCacheKey cacheKey = new HierarchicalCacheKey(fileSystem, mountPoint);
+
+        if (cacheable) {
+            Boolean cachedResult = hierarchicalFileSystemCache.get(cacheKey);
+            if (cachedResult != null) {
+                return cachedResult;
+            }
         }
 
         // Hierarchical file systems will fail to list directories which do not exist.
@@ -437,14 +500,34 @@ class HdfsFileSystem
         // Attempt to list a path which does not exist to know which one we have.
         try {
             fileSystem.listStatus(hadoopPath(rootLocation.appendPath(UUID.randomUUID().toString())));
-            hierarchicalFileSystemCache.putIfAbsent(fileSystem, false);
+            if (cacheable) {
+                hierarchicalFileSystemCache.putIfAbsent(cacheKey, false);
+            }
             return false;
         }
         catch (IOException e) {
             // Being overly broad to avoid throwing an exception with the random UUID path in it.
             // Instead, defer to later calls to fail with a more appropriate message.
-            hierarchicalFileSystemCache.putIfAbsent(fileSystem, true);
+            if (cacheable) {
+                hierarchicalFileSystemCache.putIfAbsent(cacheKey, true);
+            }
             return true;
+        }
+    }
+
+    private boolean hasRegexMountLinks(ViewFileSystem fileSystem)
+    {
+        return regexMountLinksCache.computeIfAbsent(fileSystem, _ ->
+                !fileSystem.getConf().getValByRegex("^fs\\.viewfs\\.mounttable\\..+\\.linkRegex\\.").isEmpty());
+    }
+
+    // FileSystem does not override equals, so file systems are compared by identity
+    private record HierarchicalCacheKey(FileSystem fileSystem, Optional<String> mountPoint)
+    {
+        private HierarchicalCacheKey
+        {
+            requireNonNull(fileSystem, "fileSystem is null");
+            requireNonNull(mountPoint, "mountPoint is null");
         }
     }
 
@@ -452,5 +535,28 @@ class HdfsFileSystem
     {
         throwable.initCause(cause);
         return throwable;
+    }
+
+    /**
+     * Returns the ViewFS mount link that serves the path, or empty if the path is outside the mount links.
+     */
+    private static Optional<MountPoint> mountPoint(MountPoint[] mountPoints, Path path)
+    {
+        if (mountPoints == null) {
+            return Optional.empty();
+        }
+        String pathString = path.toUri().getPath();
+        // The innermost of nested mount links serves the path
+        return Arrays.stream(mountPoints)
+                .filter(mountPoint -> isWithin(pathString, mountPoint.getMountedOnPath().toUri().getPath()))
+                .max(comparingInt(mountPoint -> mountPoint.getMountedOnPath().toUri().getPath().length()));
+    }
+
+    private static boolean isWithin(String path, String directory)
+    {
+        if (directory.equals("/")) {
+            return true;
+        }
+        return path.equals(directory) || path.startsWith(directory + "/");
     }
 }
