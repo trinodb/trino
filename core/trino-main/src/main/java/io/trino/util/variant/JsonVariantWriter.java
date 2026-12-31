@@ -37,6 +37,8 @@ import java.util.function.IntUnaryOperator;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
+import static io.trino.spi.type.Decimals.MAX_PRECISION;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_BOOLEAN_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL16_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_DOUBLE_SIZE;
@@ -113,7 +115,7 @@ final class JsonVariantWriter
             case ID_NUMBER_INT, ID_NUMBER_FLOAT -> switch (parser.getNumberType()) {
                 case INT -> new PlannedIntValue(parser.getIntValue());
                 case LONG -> new PlannedLongValue(parser.getLongValue());
-                case BIG_INTEGER -> new PlannedDecimal16Value(parser.getBigIntegerValue(), 0);
+                case BIG_INTEGER -> planBigInteger(parser.getBigIntegerValue());
                 case FLOAT -> new PlannedFloatValue(parser.getFloatValue());
                 case DOUBLE -> new PlannedDoubleValue(parser.getDoubleValue());
                 case BIG_DECIMAL -> {
@@ -126,6 +128,15 @@ final class JsonVariantWriter
 
             default -> throw new IllegalArgumentException("Unsupported JSON token for VARIANT: " + token);
         };
+    }
+
+    private static PlannedValue planBigInteger(BigInteger value)
+    {
+        int precision = new BigDecimal(value).precision();
+        if (precision > MAX_PRECISION) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "JSON integer is out of range for VARIANT: %s digits, maximum is %s".formatted(precision, MAX_PRECISION));
+        }
+        return new PlannedDecimal16Value(value, 0);
     }
 
     private static PlannedValue planObject(JsonParser parser, Metadata.Builder metadataBuilder)

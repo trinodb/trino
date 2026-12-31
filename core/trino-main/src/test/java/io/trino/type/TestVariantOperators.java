@@ -1061,6 +1061,44 @@ class TestVariantOperators
     }
 
     @Test
+    void testCastJsonIntegerWithMaxDecimalPrecisionToVariant()
+    {
+        BigDecimal maxDecimal = new BigDecimal("9".repeat(38));
+        for (BigDecimal value : List.of(maxDecimal, maxDecimal.negate())) {
+            assertCastToVariant("JSON '%s'".formatted(value), value);
+            assertCastToVariant("JSON '[%s]'".formatted(value), List.of(value));
+            assertCastToVariant("JSON '{\"a\": %s}'".formatted(value), Map.of("a", value));
+
+            assertThat(assertions.expression("CAST(CAST(a AS VARIANT) AS DECIMAL(38, 0))")
+                    .binding("a", "JSON '%s'".formatted(value)))
+                    .isEqualTo(new SqlDecimal(value.unscaledValue(), 38, 0));
+        }
+    }
+
+    @Test
+    void testCastJsonIntegerExceedingDecimalPrecisionToVariant()
+    {
+        assertCastJsonIntegerToVariantFails(BigInteger.TEN.pow(38), 39);
+        assertCastJsonIntegerToVariantFails(BigInteger.TWO.pow(127).subtract(BigInteger.ONE), 39);
+        assertCastJsonIntegerToVariantFails(BigInteger.TWO.pow(127), 39);
+        assertCastJsonIntegerToVariantFails(BigInteger.TEN.pow(39), 40);
+        assertCastJsonIntegerToVariantFails(new BigInteger("1234567890".repeat(30)), 300);
+    }
+
+    private void assertCastJsonIntegerToVariantFails(BigInteger magnitude, int digits)
+    {
+        for (BigInteger value : List.of(magnitude, magnitude.negate())) {
+            for (String json : List.of("%s", "[%s]", "{\"a\": %s}")) {
+                assertTrinoExceptionThrownBy(() -> assertions.expression("CAST(a AS VARIANT)")
+                        .binding("a", "JSON '%s'".formatted(json.formatted(value)))
+                        .evaluate())
+                        .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                        .hasMessage("JSON integer is out of range for VARIANT: %s digits, maximum is 38".formatted(digits));
+            }
+        }
+    }
+
+    @Test
     void testCastJsonArraysAndObjectsRoundTrip()
     {
         // Simple array
