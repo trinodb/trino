@@ -386,6 +386,9 @@ public class UnaliasSymbolReferences
         {
             Map<Symbol, Symbol> mapping = new HashMap<>(context.getCorrelationMapping());
             SymbolMapper mapper = symbolMapper(mapping);
+            if (mapper.isKnownIdentity() && node.getStatistics().isEmpty()) {
+                return new PlanAndMappings(node, mapping);
+            }
 
             List<Symbol> newOutputs = mapper.map(node.getOutputSymbols());
 
