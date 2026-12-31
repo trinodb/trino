@@ -20,6 +20,8 @@ import io.airlift.slice.Slice;
 import io.airlift.stats.TDigest;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.AggregationMetrics;
+import io.trino.operator.aggregation.minmaxbyn.TypedKeyValueHeap;
+import io.trino.operator.aggregation.minmaxn.TypedHeap;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
@@ -35,6 +37,7 @@ import java.util.OptionalInt;
 
 import static io.airlift.slice.SizeOf.DOUBLE_INSTANCE_SIZE;
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOfByteArray;
 import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.block.BlockAssertions.createDoublesBlock;
@@ -60,6 +63,42 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class TestAggregationMemory
 {
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
+
+    @ParameterizedTest
+    @EnumSource(value = Step.class, names = {"SINGLE", "FINAL"})
+    public void testBigintMinMaxN(Step step)
+    {
+        int recordSize = BIGINT.getFlatFixedSize();
+        long heapSize = instanceSize(TypedHeap.class);
+        Input first = new Input(
+                new Page(createLongsBlock(1L), createLongsBlock(10_000L)),
+                heapSize + sizeOfByteArray((8 + 1) * recordSize));
+        Input rest = new Input(
+                new Page(createLongSequenceBlock(2, 10), createLongRepeatBlock(10_000, 8)),
+                heapSize + sizeOfByteArray((16 + 1) * recordSize));
+        ImmutableList<Long> values = ImmutableList.of(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L);
+
+        assertAggregationMemory(FUNCTION_RESOLUTION.getAggregateFunction("min", fromTypes(BIGINT, BIGINT)), step, values, first, rest);
+        assertAggregationMemory(FUNCTION_RESOLUTION.getAggregateFunction("max", fromTypes(BIGINT, BIGINT)), step, values.reverse(), first, rest);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Step.class, names = {"SINGLE", "FINAL"})
+    public void testBigintMinMaxByN(Step step)
+    {
+        int recordSize = 1 + 2 * BIGINT.getFlatFixedSize();
+        long heapSize = instanceSize(TypedKeyValueHeap.class);
+        Input first = new Input(
+                new Page(createLongsBlock(1L), createLongsBlock(9L), createLongsBlock(10_000L)),
+                heapSize + sizeOfByteArray((8 + 1) * recordSize));
+        Input rest = new Input(
+                new Page(createLongSequenceBlock(2, 10), createLongSequenceBlock(1, 9), createLongRepeatBlock(10_000, 8)),
+                heapSize + sizeOfByteArray((16 + 1) * recordSize));
+        ImmutableList<Long> values = ImmutableList.of(2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 1L);
+
+        assertAggregationMemory(FUNCTION_RESOLUTION.getAggregateFunction("min_by", fromTypes(BIGINT, BIGINT, BIGINT)), step, values, first, rest);
+        assertAggregationMemory(FUNCTION_RESOLUTION.getAggregateFunction("max_by", fromTypes(BIGINT, BIGINT, BIGINT)), step, values.reverse(), first, rest);
+    }
 
     @ParameterizedTest
     @EnumSource(value = Step.class, names = {"SINGLE", "FINAL"})

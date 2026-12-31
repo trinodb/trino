@@ -50,13 +50,13 @@ public class TestTypedHeap
     @Test
     public void testAscending()
     {
-        test(IntStream.range(0, INPUT_SIZE).boxed().toList());
+        test(IntStream.range(0, INPUT_SIZE).boxed().toList(), OUTPUT_SIZE);
     }
 
     @Test
     public void testDescending()
     {
-        test(IntStream.range(0, INPUT_SIZE).map(x -> INPUT_SIZE - 1 - x).boxed().toList());
+        test(IntStream.range(0, INPUT_SIZE).map(x -> INPUT_SIZE - 1 - x).boxed().toList(), OUTPUT_SIZE);
     }
 
     @Test
@@ -64,12 +64,18 @@ public class TestTypedHeap
     {
         List<Integer> list = IntStream.range(0, INPUT_SIZE).boxed().collect(Collectors.toList());
         Collections.shuffle(list);
-        test(list);
+        test(list, OUTPUT_SIZE);
     }
 
-    private static void test(List<Integer> testData)
+    @Test
+    public void testSparse()
     {
-        test(BIGINT, testData.stream().map(Long::valueOf).toList(), Comparator.naturalOrder());
+        test(IntStream.range(0, 25).boxed().toList(), 10_000);
+    }
+
+    private static void test(List<Integer> testData, int capacity)
+    {
+        test(BIGINT, testData.stream().map(Long::valueOf).toList(), Comparator.naturalOrder(), capacity);
 
         // convert data to text numbers, which will not be sorted numerically
         List<Slice> sliceData = testData.stream()
@@ -77,22 +83,22 @@ public class TestTypedHeap
                 .map(value -> value + " ".repeat(22) + "x") // ensure value is longer than 12 bytes
                 .map(Slices::utf8Slice)
                 .toList();
-        test(VARCHAR, sliceData, Comparator.naturalOrder());
+        test(VARCHAR, sliceData, Comparator.naturalOrder(), capacity);
     }
 
     @Test
     public void testEmptyVariableWidth()
     {
-        test(VARBINARY, Collections.nCopies(INPUT_SIZE, Slices.EMPTY_SLICE), Comparator.naturalOrder());
+        test(VARBINARY, Collections.nCopies(INPUT_SIZE, Slices.EMPTY_SLICE), Comparator.naturalOrder(), OUTPUT_SIZE);
     }
 
-    private static <T> void test(Type type, List<T> testData, Comparator<T> comparator)
+    private static <T> void test(Type type, List<T> testData, Comparator<T> comparator, int capacity)
     {
-        test(type, true, testData, comparator);
-        test(type, false, testData, comparator);
+        test(type, true, testData, comparator, capacity);
+        test(type, false, testData, comparator, capacity);
     }
 
-    private static <T> void test(Type type, boolean min, List<T> testData, Comparator<T> comparator)
+    private static <T> void test(Type type, boolean min, List<T> testData, Comparator<T> comparator, int capacity)
     {
         MethodHandle readFlat = TYPE_OPERATORS.getReadValueOperator(type, simpleConvention(BLOCK_BUILDER, FLAT));
         MethodHandle writeFlat = TYPE_OPERATORS.getReadValueOperator(type, simpleConvention(FLAT_RETURN, VALUE_BLOCK_POSITION_NOT_NULL));
@@ -109,11 +115,11 @@ public class TestTypedHeap
             comparator = comparator.reversed();
         }
 
-        ValueBlock expected = toBlock(type, testData.stream().sorted(comparator).limit(OUTPUT_SIZE).toList());
+        ValueBlock expected = toBlock(type, testData.stream().sorted(comparator).limit(capacity).toList());
         ValueBlock inputData = toBlock(type, testData);
 
         // verify basic build
-        TypedHeap heap = new TypedHeap(min, readFlat, writeFlat, comparisonFlatFlat, comparisonFlatBlock, type, OUTPUT_SIZE);
+        TypedHeap heap = new TypedHeap(min, readFlat, writeFlat, comparisonFlatFlat, comparisonFlatBlock, type, capacity);
         addAll(heap, inputData);
         assertEqual(heap, type, expected);
 
@@ -121,19 +127,25 @@ public class TestTypedHeap
         assertEqual(new TypedHeap(heap), type, expected);
 
         // build in two parts and merge together
-        TypedHeap part1 = new TypedHeap(min, readFlat, writeFlat, comparisonFlatFlat, comparisonFlatBlock, type, OUTPUT_SIZE);
-        addAll(part1, inputData.getRegion(0, inputData.getPositionCount() / 2));
+        TypedHeap part1 = new TypedHeap(min, readFlat, writeFlat, comparisonFlatFlat, comparisonFlatBlock, type, capacity);
+        int splitPoint = inputData.getPositionCount() / 2;
+        addAll(part1, inputData.getRegion(0, splitPoint));
+        ValueBlock remaining = inputData.getRegion(splitPoint, inputData.getPositionCount() - splitPoint);
+        TypedHeap copy = new TypedHeap(part1);
+        addAll(copy, remaining);
+        assertEqual(copy, type, expected);
+
         BlockBuilder part1BlockBuilder = type.createBlockBuilder(null, part1.getCapacity());
         part1.writeAllUnsorted(part1BlockBuilder);
         ValueBlock part1Block = part1BlockBuilder.buildValueBlock();
 
-        TypedHeap part2 = new TypedHeap(min, readFlat, writeFlat, comparisonFlatFlat, comparisonFlatBlock, type, OUTPUT_SIZE);
-        addAll(part2, inputData.getRegion(inputData.getPositionCount() / 2, inputData.getPositionCount() - (inputData.getPositionCount() / 2)));
+        TypedHeap part2 = new TypedHeap(min, readFlat, writeFlat, comparisonFlatFlat, comparisonFlatBlock, type, capacity);
+        addAll(part2, remaining);
         BlockBuilder part2BlockBuilder = type.createBlockBuilder(null, part2.getCapacity());
         part2.writeAllUnsorted(part2BlockBuilder);
         ValueBlock part2Block = part2BlockBuilder.buildValueBlock();
 
-        TypedHeap merged = new TypedHeap(min, readFlat, writeFlat, comparisonFlatFlat, comparisonFlatBlock, type, OUTPUT_SIZE);
+        TypedHeap merged = new TypedHeap(min, readFlat, writeFlat, comparisonFlatFlat, comparisonFlatBlock, type, capacity);
         addAll(merged, part1Block);
         addAll(merged, part2Block);
         assertEqual(merged, type, expected);
@@ -148,7 +160,7 @@ public class TestTypedHeap
 
     private static void assertEqual(TypedHeap heap, Type type, ValueBlock expected)
     {
-        BlockBuilder resultBlockBuilder = type.createBlockBuilder(null, OUTPUT_SIZE);
+        BlockBuilder resultBlockBuilder = type.createBlockBuilder(null, expected.getPositionCount());
         heap.writeAllSorted(resultBlockBuilder);
         ValueBlock actual = resultBlockBuilder.buildValueBlock();
         assertBlockEquals(type, actual, expected);
@@ -156,7 +168,7 @@ public class TestTypedHeap
 
     private static <T> ValueBlock toBlock(Type type, List<T> inputStream)
     {
-        BlockBuilder blockBuilder = type.createBlockBuilder(null, INPUT_SIZE);
+        BlockBuilder blockBuilder = type.createBlockBuilder(null, inputStream.size());
         inputStream.forEach(value -> writeNativeValue(type, blockBuilder, value));
         return blockBuilder.buildValueBlock();
     }

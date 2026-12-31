@@ -31,11 +31,15 @@ import static io.trino.operator.VariableWidthData.EMPTY_CHUNK;
 import static io.trino.operator.VariableWidthData.POINTER_SIZE;
 import static io.trino.operator.VariableWidthData.getChunkOffset;
 import static io.trino.operator.aggregation.minmaxn.TypedHeap.compactIfNecessary;
+import static java.lang.Math.addExact;
+import static java.lang.Math.clamp;
+import static java.lang.Math.multiplyExact;
 import static java.util.Objects.requireNonNull;
 
 public final class TypedKeyValueHeap
 {
     private static final int INSTANCE_SIZE = instanceSize(TypedKeyValueHeap.class);
+    private static final int INITIAL_CAPACITY = 8;
 
     private final boolean min;
     private final MethodHandle keyReadFlat;
@@ -61,10 +65,11 @@ public final class TypedKeyValueHeap
      *     <li>N byte fixed size data for the key type</li>
      *     <li>N byte fixed size data for the value type</li>
      * </ul>
-     * The pointer is placed first to simplify the offset calculations for variable with code.
-     * This chunk contains {@code capacity + 1} records. The extra record is used for the swap operation.
+     * The pointer is placed first to simplify the offset calculations for variable width data.
+     * This chunk contains {@code allocatedCapacity + 1} records. The extra record is used for the swap operation.
      */
-    private final byte[] fixedChunk;
+    private byte[] fixedChunk;
+    private int allocatedCapacity;
 
     private final boolean keyVariableWidth;
     private final boolean valueVariableWidth;
@@ -93,6 +98,7 @@ public final class TypedKeyValueHeap
         this.compareFlatBlock = requireNonNull(compareFlatBlock, "compareFlatBlock is null");
         this.keyType = requireNonNull(keyType, "keyType is null");
         this.valueType = requireNonNull(valueType, "valueType is null");
+        checkArgument(capacity > 0, "capacity must be positive: %s", capacity);
         this.capacity = capacity;
 
         keyVariableWidth = keyType.isFlatVariableWidth();
@@ -106,8 +112,9 @@ public final class TypedKeyValueHeap
         recordValueOffset = recordKeyOffset + keyType.getFlatFixedSize();
         recordSize = recordValueOffset + valueType.getFlatFixedSize();
 
-        // allocate the fixed chunk with on extra slot for use in swap
-        fixedChunk = new byte[recordSize * (capacity + 1)];
+        // allocate the fixed chunk with one extra slot for use in swap
+        allocatedCapacity = Math.min(capacity, INITIAL_CAPACITY);
+        fixedChunk = new byte[multiplyExact(recordSize, allocatedCapacity + 1)];
     }
 
     public TypedKeyValueHeap(TypedKeyValueHeap typedHeap)
@@ -122,6 +129,7 @@ public final class TypedKeyValueHeap
         this.keyType = typedHeap.keyType;
         this.valueType = typedHeap.valueType;
         this.capacity = typedHeap.capacity;
+        this.allocatedCapacity = typedHeap.allocatedCapacity;
         this.positionCount = typedHeap.positionCount;
 
         this.keyVariableWidth = typedHeap.keyVariableWidth;
@@ -250,10 +258,20 @@ public final class TypedKeyValueHeap
             siftDown();
         }
         else {
+            if (positionCount == allocatedCapacity) {
+                grow();
+            }
             set(positionCount, keyBlock, keyPosition, valueBlock, valuePosition);
             positionCount++;
             siftUp();
         }
+    }
+
+    private void grow()
+    {
+        int newAllocatedCapacity = clamp(allocatedCapacity * 2L, 0, capacity);
+        fixedChunk = Arrays.copyOf(fixedChunk, multiplyExact(recordSize, addExact(newAllocatedCapacity, 1)));
+        allocatedCapacity = newAllocatedCapacity;
     }
 
     private void clear(int index)
@@ -356,7 +374,7 @@ public final class TypedKeyValueHeap
     {
         int leftOffset = getRecordOffset(leftPosition);
         int rightOffset = getRecordOffset(rightPosition);
-        int tempOffset = getRecordOffset(capacity);
+        int tempOffset = getRecordOffset(allocatedCapacity);
         System.arraycopy(fixedChunk, leftOffset, fixedChunk, tempOffset, recordSize);
         System.arraycopy(fixedChunk, rightOffset, fixedChunk, leftOffset, recordSize);
         System.arraycopy(fixedChunk, tempOffset, fixedChunk, rightOffset, recordSize);

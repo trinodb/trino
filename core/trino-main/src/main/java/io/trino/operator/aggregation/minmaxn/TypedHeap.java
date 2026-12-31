@@ -35,12 +35,15 @@ import static io.trino.operator.VariableWidthData.POINTER_SIZE;
 import static io.trino.operator.VariableWidthData.getChunkOffset;
 import static io.trino.operator.VariableWidthData.getValueLength;
 import static io.trino.operator.VariableWidthData.writePointer;
+import static java.lang.Math.addExact;
 import static java.lang.Math.clamp;
+import static java.lang.Math.multiplyExact;
 import static java.util.Objects.requireNonNull;
 
 public final class TypedHeap
 {
     private static final int INSTANCE_SIZE = instanceSize(TypedHeap.class);
+    private static final int INITIAL_CAPACITY = 8;
 
     private final boolean min;
     private final MethodHandle readFlat;
@@ -59,10 +62,11 @@ public final class TypedHeap
      *     <li>12 byte optional pointer to variable width data (only present if the type is variable width)</li>
      *     <li>N byte fixed size data for the element type</li>
      * </ul>
-     * The pointer is placed first to simplify the offset calculations for variable with code.
-     * This chunk contains {@code capacity + 1} records. The extra record is used for the swap operation.
+     * The pointer is placed first to simplify the offset calculations for variable width data.
+     * This chunk contains {@code allocatedCapacity + 1} records. The extra record is used for the swap operation.
      */
-    private final byte[] fixedChunk;
+    private byte[] fixedChunk;
+    private int allocatedCapacity;
 
     private VariableWidthData variableWidthData;
 
@@ -83,6 +87,7 @@ public final class TypedHeap
         this.compareFlatFlat = requireNonNull(compareFlatFlat, "compareFlatFlat is null");
         this.compareFlatBlock = requireNonNull(compareFlatBlock, "compareFlatBlock is null");
         this.elementType = requireNonNull(elementType, "elementType is null");
+        checkArgument(capacity > 0, "capacity must be positive: %s", capacity);
         this.capacity = capacity;
 
         boolean variableWidth = elementType.isFlatVariableWidth();
@@ -91,8 +96,9 @@ public final class TypedHeap
 
         recordSize = recordElementOffset + elementType.getFlatFixedSize();
 
-        // allocate the fixed chunk with on extra slow for use in swap
-        fixedChunk = new byte[recordSize * (capacity + 1)];
+        // allocate the fixed chunk with one extra slot for use in swap
+        allocatedCapacity = Math.min(capacity, INITIAL_CAPACITY);
+        fixedChunk = new byte[multiplyExact(recordSize, allocatedCapacity + 1)];
     }
 
     public TypedHeap(TypedHeap typedHeap)
@@ -104,6 +110,7 @@ public final class TypedHeap
         this.compareFlatBlock = typedHeap.compareFlatBlock;
         this.elementType = typedHeap.elementType;
         this.capacity = typedHeap.capacity;
+        this.allocatedCapacity = typedHeap.allocatedCapacity;
         this.positionCount = typedHeap.positionCount;
 
         this.recordElementOffset = typedHeap.recordElementOffset;
@@ -200,10 +207,20 @@ public final class TypedHeap
             siftDown();
         }
         else {
+            if (positionCount == allocatedCapacity) {
+                grow();
+            }
             set(positionCount, block, position);
             positionCount++;
             siftUp();
         }
+    }
+
+    private void grow()
+    {
+        int newAllocatedCapacity = clamp(allocatedCapacity * 2L, 0, capacity);
+        fixedChunk = Arrays.copyOf(fixedChunk, multiplyExact(recordSize, addExact(newAllocatedCapacity, 1)));
+        allocatedCapacity = newAllocatedCapacity;
     }
 
     private void clear(int index)
@@ -285,7 +302,7 @@ public final class TypedHeap
     {
         int leftOffset = getRecordOffset(leftPosition);
         int rightOffset = getRecordOffset(rightPosition);
-        int tempOffset = getRecordOffset(capacity);
+        int tempOffset = getRecordOffset(allocatedCapacity);
         System.arraycopy(fixedChunk, leftOffset, fixedChunk, tempOffset, recordSize);
         System.arraycopy(fixedChunk, rightOffset, fixedChunk, leftOffset, recordSize);
         System.arraycopy(fixedChunk, tempOffset, fixedChunk, rightOffset, recordSize);
