@@ -20,9 +20,9 @@ import io.trino.metadata.TableHandle;
 import io.trino.spi.statistics.TableStatistics;
 
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.WeakHashMap;
 import java.util.function.Supplier;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -35,7 +35,9 @@ public class CachingTableStatsProvider
     private final Session session;
     private final Supplier<Boolean> isQueryDone;
 
-    private final Map<TableHandle, TableStatistics> cache = new WeakHashMap<>();
+    // Hold keys strongly: a connector can replace a handle with an equal new instance, and the
+    // final plan statistics, which read only this cache, must still find its entry
+    private final Map<TableHandle, TableStatistics> cache = new HashMap<>();
 
     public CachingTableStatsProvider(Metadata metadata, Session session, Supplier<Boolean> isQueryDone)
     {
