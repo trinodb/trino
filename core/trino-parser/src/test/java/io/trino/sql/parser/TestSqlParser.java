@@ -16,6 +16,7 @@ package io.trino.sql.parser;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import io.trino.grammar.sql.SqlBaseParser;
 import io.trino.sql.tree.AddColumn;
 import io.trino.sql.tree.AliasedRelation;
 import io.trino.sql.tree.AllColumns;
@@ -272,8 +273,10 @@ import io.trino.sql.tree.ZeroOrOneQuantifier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.trino.sql.parser.ParserAssert.assertExpressionIsInvalid;
 import static io.trino.sql.parser.ParserAssert.assertStatementIsInvalid;
@@ -524,6 +527,24 @@ public class TestSqlParser
                       1 * -12
                 )
                 """);
+    }
+
+    @Test
+    public void testParenthesizedExpressionLookahead()
+    {
+        // Prediction must not read to the closing parenthesis to tell a grouping from a row or a qualified datetime difference
+        AtomicReference<SqlBaseParser> antlrParser = new AtomicReference<>();
+        SqlParser parser = new SqlParser((_, sqlBaseParser) -> {
+            sqlBaseParser.setProfile(true);
+            antlrParser.set(sqlBaseParser);
+        });
+        parser.createExpression("(" + "1 + ".repeat(200) + "1)");
+        assertThat(Arrays.stream(antlrParser.get().getParseInfo().getDecisionInfo())
+                .filter(decision -> antlrParser.get().getATN().getDecisionState(decision.decision).ruleIndex == SqlBaseParser.RULE_primaryExpression)
+                .mapToLong(decision -> decision.SLL_MaxLook)
+                .max()
+                .orElseThrow())
+                .isLessThan(10);
     }
 
     @Test
