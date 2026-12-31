@@ -573,7 +573,6 @@ final class TestFakerQueries
                 .add(new TestDataType("rnd_real", "real", Map.of("max", "1.4E-45"), "count(distinct rnd_real)", "1"))
                 .add(new TestDataType("rnd_double", "double", Map.of("max", "4.9E-324"), "count(distinct rnd_double)", "1"))
                 // interval literals can't represent smallest possible values allowed by the engine, so they're not included here
-                // can't test timestamps because their extreme values cannot be expressed as literals
                 .add(new TestDataType("rnd_time", "time", Map.of("max", "00:00:00.000"), "count(distinct rnd_time)", "1"))
                 .add(new TestDataType("rnd_time0", "time(0)", Map.of("max", "00:00:00"), "count(distinct rnd_time0)", "1"))
                 .add(new TestDataType("rnd_time6", "time(6)", Map.of("max", "00:00:00.000000"), "count(distinct rnd_time6)", "1"))
@@ -583,6 +582,9 @@ final class TestFakerQueries
                 .add(new TestDataType("rnd_timetz6", "time(6) with time zone", Map.of("max", "00:00:00.000000 +01:00"), "count(distinct rnd_timetz6)", "1"))
                 .add(new TestDataType("rnd_timetz9", "time(9) with time zone", Map.of("max", "00:00:00.000000000 +01:00"), "count(distinct rnd_timetz9)", "1"))
                 .add(new TestDataType("rnd_timetz12", "time(12) with time zone", Map.of("max", "00:00:00.000000000000 +01:00"), "count(distinct rnd_timetz12)", "1"))
+                // the smallest timestamps, whose seconds alone scaled to microseconds fall below the range of a long
+                .add(new TestDataType("rnd_timestamp6", "timestamp(6)", Map.of("max", "-290308-12-21 19:59:05.224192"), "min(rnd_timestamp6) = TIMESTAMP '-290308-12-21 19:59:05.224192'", "true"))
+                .add(new TestDataType("rnd_timestamp12", "timestamp(12)", Map.of("max", "-290308-12-21 19:59:05.224192000000"), "min(rnd_timestamp12) = TIMESTAMP '-290308-12-21 19:59:05.224192000000'", "true"))
                 .build();
 
         for (TestDataType testCase : testCases) {
@@ -742,6 +744,32 @@ final class TestFakerQueries
         assertQueryFails(
                 "CREATE TABLE out_of_range_tinyint (v tinyint WITH (allowed_values = ARRAY['0', '128']))",
                 "The `allowed_values` property must only contain valid tinyint literals, failed to parse `128`");
+    }
+
+    @Test
+    void testOutOfRangeDateTimeProperties()
+    {
+        assertQueryFails(
+                "CREATE TABLE out_of_range_date (v date WITH (min = '9999999-01-01'))",
+                "The `min` property must be a valid date literal");
+        assertQueryFails(
+                "CREATE TABLE out_of_range_timestamp_tz (v timestamp(3) with time zone WITH (allowed_values = ARRAY['584556019-01-01 00:00:00 UTC']))",
+                "The `allowed_values` property must only contain valid timestamp\\(3\\) with time zone literals, failed to parse `584556019-01-01 00:00:00 UTC`");
+        assertQueryFails(
+                "CREATE TABLE out_of_range_timestamp (v timestamp(6) WITH (min = '300000-01-01 00:00:00.000'))",
+                "The `min` property must be a valid timestamp\\(6\\) literal");
+        assertQueryFails(
+                "CREATE TABLE past_long_timestamp_range (v timestamp(12) WITH (min = '294247-01-10 04:00:54.7758080'))",
+                "The `min` property must be a valid timestamp\\(12\\) literal");
+        assertQueryFails(
+                "CREATE TABLE past_timestamp_range (v timestamp(6) WITH (min = '294247-01-10 04:00:54.775808'))",
+                "The `min` property must be a valid timestamp\\(6\\) literal");
+        assertQueryFails(
+                "CREATE TABLE past_java_time_date_range (v date WITH (min = '1000000000-01-01'))",
+                "The `min` property must be a valid date literal");
+        assertQueryFails(
+                "CREATE TABLE past_java_time_timestamp_range (v timestamp(6) WITH (min = '1000000000-01-01 00:00:00'))",
+                "The `min` property must be a valid timestamp\\(6\\) literal");
     }
 
     @Test
