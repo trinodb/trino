@@ -43,6 +43,7 @@ The following configuration properties are available:
 | ---------------------------------------- | -------------------------------------------------------------------------- |
 | `mongodb.connection-url`                 | The connection url that the driver uses to connect to a MongoDB deployment |
 | `mongodb.schema-collection`              | A collection which contains schema information                             |
+| `mongodb.table-cache-ttl`                | Duration to cache MongoDB table definitions                                 |
 | `mongodb.case-insensitive-name-matching` | Match database and collection names case insensitively                     |
 | `mongodb.min-connections-per-host`       | The minimum size of the connection pool per host                           |
 | `mongodb.connections-per-host`           | The maximum size of the connection pool per host                           |
@@ -89,6 +90,15 @@ The initial guess can be incorrect for your specific collection. In that case, y
 Creating new tables using `CREATE TABLE` and `CREATE TABLE AS SELECT` automatically create an entry for you.
 
 This property is optional; the default is `_schema`.
+
+### `mongodb.table-cache-ttl`
+
+Duration to cache MongoDB table definitions. A shorter duration makes changes
+to table definitions visible sooner, while a longer duration reduces metadata
+requests to MongoDB.
+
+This property is optional; the default is `1m`. Set it to `0s` to disable
+caching.
 
 ### `mongodb.case-insensitive-name-matching`
 
