@@ -379,10 +379,10 @@ final class TestLocalBlobCache
             throws IOException
     {
         List<TestingSource> sources = sources(20);
-        List<Path> oldPages = storedPages();
+        List<Path> expectedPages = expected ? storedPages() : ImmutableList.of();
         try (TestingCache cache = new TestingCache(config)) {
             cache.awaitInitialized();
-            assertEqualsIgnoreOrder(storedPages(), expected ? oldPages : ImmutableList.of());
+            assertEqualsIgnoreOrder(storedPages(), expectedPages);
             assertThat(cache.cache.getCachedBytes()).isEqualTo(storedBytes());
             sources.forEach(source -> cache.assertRead(source, 0, PAGE_SIZE));
             assertThat(sources).allMatch(source -> source.takeLoads().isEmpty() == expected);
@@ -682,7 +682,8 @@ final class TestLocalBlobCache
             assertThat(storedPages(first)).hasSizeBetween(160, 340);
             assertThat(storedPages(second)).hasSizeBetween(660, 840);
             cache.cache.tryInvalidate(source.key, cache.salt);
-            assertThat(storedPages()).isEmpty();
+            assertThat(storedPages(first)).isEmpty();
+            assertThat(storedPages(second)).isEmpty();
         }
     }
 
@@ -949,7 +950,8 @@ final class TestLocalBlobCache
 
     private static List<Path> storedPages(Path directory)
     {
-        try (Stream<Path> files = Files.walk(directory)) {
+        // Only page files, as temporary files come and go while the tree is walked
+        try (Stream<Path> files = Files.walk(directory.resolve("v1/data"))) {
             return files.filter(file -> PageId.fromFileName(file.getFileName().toString().replaceFirst("\\..*", "")).isPresent())
                     .collect(toImmutableList());
         }
