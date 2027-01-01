@@ -1172,6 +1172,43 @@ public class TestUnwrapCastInComparison
         }
     }
 
+    @Test
+    public void testCastTimestampWithTimeZoneToHigherPrecision()
+    {
+        Session session = Session.builder(withZone(getPlanTester().getDefaultSession(), TimeZoneKey.UTC_KEY))
+                .setSystemProperty(FUNCTION_PREIMAGES_ENABLED, "false")
+                .build();
+        String coulmnType = "timestamp(3) with time zone";
+        Reference a = new Reference(createTimestampWithTimeZoneType(3), "a");
+        Constant exact = timestampWithTimeZone(3, "2026-10-26 11:02:18.123 UTC");
+        Constant next = timestampWithTimeZone(3, "2026-10-26 11:02:18.124 UTC");
+
+        // literal round-trips exactly through timestamp(3) with timezone: plain comparison on the column
+        testUnwrap(session, coulmnType, "a=TIMESTAMP '2026-10-26 11:02:18.123000 UTC'", comparison(EQUAL, a, exact));
+        testUnwrap(session, coulmnType, "a <> TIMESTAMP '2026-10-26 11:02:18.123000 UTC'", comparison(NOT_EQUAL, a, exact));
+        testUnwrap(session, coulmnType, "a < TIMESTAMP '2026-10-26 11:02:18.123000 UTC'", comparison(LESS_THAN, a, exact));
+        testUnwrap(session, coulmnType, "a <= TIMESTAMP '2026-10-26 11:02:18.123000 UTC'", comparison(LESS_THAN_OR_EQUAL, a, exact));
+        testUnwrap(session, coulmnType, "a > TIMESTAMP '2026-10-26 11:02:18.123000 UTC'", comparison(GREATER_THAN, a, exact));
+        testUnwrap(session, coulmnType, "a >= TIMESTAMP '2026-10-26 11:02:18.123000 UTC'", comparison(GREATER_THAN_OR_EQUAL, a, exact));
+        testUnwrap(session, coulmnType, "a IS NOT DISTINCT FROM TIMESTAMP '2026-10-26 11:02:18.123000 UTC'", comparison(IDENTICAL, a, exact));
+        testUnwrap(session, coulmnType, "a IS DISTINCT FROM TIMESTAMP '2026-10-26 11:02:18.123000 UTC'", not(comparison(IDENTICAL, a, exact)));
+
+        // literal rounds up to .124
+        testUnwrap(session, coulmnType, "a < TIMESTAMP '2026-10-26 11:02:18.123600 UTC'", comparison(LESS_THAN, a, next));
+        testUnwrap(session, coulmnType, "a <= TIMESTAMP '2026-10-26 11:02:18.123600 UTC'", comparison(LESS_THAN, a, next));
+        testUnwrap(session, coulmnType, "a > TIMESTAMP '2026-10-26 11:02:18.123600 UTC'", comparison(GREATER_THAN_OR_EQUAL, a, next));
+        testUnwrap(session, coulmnType, "a >= TIMESTAMP '2026-10-26 11:02:18.123600 UTC'", comparison(GREATER_THAN_OR_EQUAL, a, next));
+
+        // predicates from the bug report
+        testUnwrap(session, coulmnType, "a<=TIMESTAMP '2026-01-01 23:59:59.999999 UTC'", comparison(LESS_THAN, a, timestampWithTimeZone(3, "2026-01-02 00:00:00.000 UTC")));
+        testUnwrap(session, coulmnType, "a>=TIMESTAMP '2026-01-05 00:00:00.000001 UTC'", comparison(GREATER_THAN, a, timestampWithTimeZone(3, "2026-01-05 00:00:00.000 UTC")));
+    }
+
+    private static Constant timestampWithTimeZone(int precision, String value)
+    {
+        return new Constant(createTimestampWithTimeZoneType(precision), DateTimes.parseTimestampWithTimeZone(precision, value));
+    }
+
     private static int occurrences(Expression tree, Expression target)
     {
         int count = 0;
