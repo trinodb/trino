@@ -13,14 +13,21 @@
  */
 package io.trino.sql.planner.v2;
 
+import com.google.common.collect.ImmutableSetMultimap;
+import io.trino.sql.planner.iterative.GroupReference;
+import io.trino.sql.planner.iterative.Lookup;
+import io.trino.sql.planner.optimizations.BeginTableWrite;
 import io.trino.sql.planner.optimizations.Cardinality;
+import io.trino.sql.planner.optimizations.IndexJoinOptimizer;
 import io.trino.sql.planner.optimizations.PartialAggregationUtil;
 import io.trino.sql.planner.optimizations.PlanNodeSearcher;
 import io.trino.sql.planner.optimizations.PlanOptimizer;
 import io.trino.sql.planner.optimizations.QueryCardinalityUtil;
 import io.trino.sql.planner.optimizations.SymbolMapper;
 import io.trino.sql.planner.optimizations.WindowNodeUtil;
+import io.trino.sql.planner.optimizations.WriterPartitioning;
 import io.trino.sql.planner.optimizations.joins.CrossJoins;
+import io.trino.sql.planner.v2.cascades.GroupStatsEstimator;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -46,7 +53,8 @@ class TestV2OptimizerDependencies
                     PlanOptimizer.class,
                     QueryCardinalityUtil.class,
                     SymbolMapper.class,
-                    WindowNodeUtil.class)
+                    WindowNodeUtil.class,
+                    WriterPartitioning.class)
             .map(Class::getName)
             .collect(toImmutableSet());
 
@@ -54,7 +62,14 @@ class TestV2OptimizerDependencies
     void testDoesNotUseRules()
             throws IOException
     {
-        assertThat(plannerDependencies(V2OptimizerFactory.class, TestV2OptimizerDependencies::isLegacy).asMap()).isEmpty();
+        assertThat(plannerDependencies(V2OptimizerFactory.class, TestV2OptimizerDependencies::isLegacy)).isEqualTo(ImmutableSetMultimap.builder()
+                // Finds the queries that are left to the default optimizer
+                .put(CascadesPlanOptimizer.class.getName(), IndexJoinOptimizer.class.getName())
+                // Must stay visible to EXPLAIN, which skips it
+                .put(CascadesOptimizerFactory.class.getName(), BeginTableWrite.class.getName())
+                // The statistics API takes a lookup, because the rules estimate plans with references to groups
+                .putAll(GroupStatsEstimator.class.getName(), GroupReference.class.getName(), Lookup.class.getName())
+                .build());
     }
 
     private static boolean isLegacy(String className)

@@ -16,6 +16,10 @@ package io.trino.sql.planner.v2;
 import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.ConfigHidden;
+import io.airlift.units.Duration;
+import jakarta.validation.constraints.NotNull;
+
+import static java.util.concurrent.TimeUnit.MINUTES;
 
 /**
  * Configures the V2 optimizer. Only a cluster that enables V2 has these properties.
@@ -23,6 +27,7 @@ import io.airlift.configuration.ConfigHidden;
 public class V2OptimizerConfig
 {
     private boolean enabled;
+    private Duration timeout = new Duration(3, MINUTES); // same as iterative optimizer timeout
     private boolean removeDerivedGroupingKeys = true;
     private boolean limitAggregationInput = true;
     private boolean correlatedAggregationWindowsEnabled = true;
@@ -39,6 +44,21 @@ public class V2OptimizerConfig
     public V2OptimizerConfig setEnabled(boolean enabled)
     {
         this.enabled = enabled;
+        return this;
+    }
+
+    @NotNull
+    public Duration getTimeout()
+    {
+        return timeout;
+    }
+
+    @ConfigHidden
+    @Config("v2-optimizer.timeout")
+    @ConfigDescription("Time after which the V2 optimizer stops searching and uses the best plan found so far")
+    public V2OptimizerConfig setTimeout(Duration timeout)
+    {
+        this.timeout = timeout;
         return this;
     }
 

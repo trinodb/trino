@@ -14,6 +14,7 @@
 package io.trino.sql.planner.v2;
 
 import com.google.common.collect.ImmutableMap;
+import io.airlift.units.Duration;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
@@ -21,6 +22,8 @@ import java.util.Map;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 class TestV2OptimizerConfig
 {
@@ -29,6 +32,7 @@ class TestV2OptimizerConfig
     {
         assertRecordedDefaults(recordDefaults(V2OptimizerConfig.class)
                 .setEnabled(false)
+                .setTimeout(new Duration(3, MINUTES))
                 .setRemoveDerivedGroupingKeys(true)
                 .setLimitAggregationInput(true)
                 .setCorrelatedAggregationWindowsEnabled(true)
@@ -40,6 +44,7 @@ class TestV2OptimizerConfig
     {
         Map<String, String> properties = ImmutableMap.<String, String>builder()
                 .put("v2-optimizer.enabled", "true")
+                .put("v2-optimizer.timeout", "10s")
                 .put("v2-optimizer.remove-derived-grouping-keys", "false")
                 .put("v2-optimizer.limit-aggregation-input", "false")
                 .put("v2-optimizer.correlated-aggregation-windows.enabled", "false")
@@ -48,6 +53,7 @@ class TestV2OptimizerConfig
 
         V2OptimizerConfig expected = new V2OptimizerConfig()
                 .setEnabled(true)
+                .setTimeout(new Duration(10, SECONDS))
                 .setRemoveDerivedGroupingKeys(false)
                 .setLimitAggregationInput(false)
                 .setCorrelatedAggregationWindowsEnabled(false)

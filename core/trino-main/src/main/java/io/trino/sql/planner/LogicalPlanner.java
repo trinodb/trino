@@ -20,6 +20,7 @@ import io.airlift.log.Logger;
 import io.airlift.slice.Slices;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanBuilder;
+import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Context;
 import io.trino.Session;
 import io.trino.connector.CatalogHandle;
@@ -325,7 +326,7 @@ public class LogicalPlanner
     private PlanNode runOptimizer(PlanNode root, TableStatsProvider tableStatsProvider, PlanOptimizer optimizer)
     {
         PlanNode result;
-        try (var _ = optimizerSpan(optimizer)) {
+        try (var _ = optimizerSpan(plannerContext.getTracer(), optimizer)) {
             result = optimizer.optimize(root, new PlanOptimizer.Context(session, symbolAllocator, idAllocator, warningCollector, planOptimizersStatsCollector, tableStatsProvider, RuntimeInfoProvider.noImplementation()));
         }
         if (result == null) {
@@ -347,7 +348,7 @@ public class LogicalPlanner
     }
 
     @MustBeClosed
-    private ScopedSpan optimizerSpan(PlanOptimizer optimizer)
+    public static ScopedSpan optimizerSpan(Tracer tracer, PlanOptimizer optimizer)
     {
         if (!Span.fromContext(Context.current()).isRecording()) {
             return null;
@@ -355,7 +356,7 @@ public class LogicalPlanner
         String optimizerName = (optimizer instanceof IterativeOptimizer iterative)
                 ? "Iterative:" + iterative.getName()
                 : optimizer.getClass().getSimpleName();
-        SpanBuilder builder = plannerContext.getTracer().spanBuilder("optimize")
+        SpanBuilder builder = tracer.spanBuilder("optimize")
                 .setAttribute(TrinoAttributes.OPTIMIZER_NAME, optimizerName);
         return scopedSpan(builder.startSpan());
     }
