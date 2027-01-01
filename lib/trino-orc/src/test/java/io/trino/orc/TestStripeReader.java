@@ -377,6 +377,87 @@ public class TestStripeReader
         }
     }
 
+    @Test
+    public void testIndependentRowGroupStatistics()
+            throws Exception
+    {
+        int columnCount = 50;
+        int rowGroupCount = 20;
+        int rowGroupSize = 100;
+
+        try (TempFile tempFile = new TempFile()) {
+            List<String> columnNames = new ArrayList<>(columnCount);
+            List<Type> types = new ArrayList<>(columnCount);
+            for (int c = 0; c < columnCount; c++) {
+                columnNames.add("c" + c);
+                types.add(BIGINT);
+            }
+
+            OrcWriterOptions writerOptions = new OrcWriterOptions()
+                    .withStripeMinSize(DataSize.of(32, MEGABYTE))
+                    .withStripeMaxSize(DataSize.of(64, MEGABYTE))
+                    .withStripeMaxRowCount(rowGroupCount * rowGroupSize * 2)
+                    .withRowGroupMaxRowCount(rowGroupSize);
+
+            try (OrcWriter writer = new OrcWriter(
+                    OutputStreamOrcDataSink.create(new LocalOutputFile(tempFile.getFile())),
+                    columnNames,
+                    types,
+                    OrcType.createRootOrcType(columnNames, types),
+                    CompressionKind.LZ4,
+                    writerOptions,
+                    ImmutableMap.of(),
+                    false,
+                    HASHED,
+                    new OrcWriterStats())) {
+                for (int rowGroup = 0; rowGroup < rowGroupCount; rowGroup++) {
+                    Block[] blocks = new Block[columnCount];
+                    for (int c = 0; c < columnCount; c++) {
+                        long[] values = new long[rowGroupSize];
+                        long base = rowGroup * 10_000L + c;
+                        for (int r = 0; r < rowGroupSize; r++) {
+                            values[r] = base + r * 100L;
+                        }
+                        blocks[c] = new LongArrayBlock(rowGroupSize, Optional.empty(), values);
+                    }
+                    writer.write(new Page(rowGroupSize, blocks));
+                }
+            }
+
+            OrcReaderOptions options = UNCACHED_OPTIONS;
+            try (FileOrcDataSource dataSource = new FileOrcDataSource(tempFile.getFile(), options)) {
+                OrcReader reader = OrcReader.createOrcReader(dataSource, options).orElseThrow();
+                Footer footer = reader.getFooter();
+                assertThat(footer.getStripes()).hasSize(1);
+
+                List<ColumnMetadata<ColumnStatistics>> capturedStats = new ArrayList<>();
+                OrcPredicate capturingPredicate = (_, allColumnStatistics) -> {
+                    capturedStats.add(allColumnStatistics);
+                    long min = allColumnStatistics.get(new OrcColumnId(1)).getIntegerStatistics().getMin();
+                    return min == 50_000L || min == 150_000L;
+                };
+
+                StripeReader stripeReader = createStripeReader(reader, dataSource, capturingPredicate, new OrcMetadataReader(options), Optional.empty());
+
+                Stripe stripe = stripeReader.readStripe(footer.getStripes().get(0), newSimpleAggregatedMemoryContext());
+                assertThat(stripe).isNotNull();
+                assertThat(stripe.getRowGroups()).extracting(RowGroup::getGroupId).containsExactly(5, 15);
+                assertThat(capturedStats).hasSize(rowGroupCount);
+
+                // Verify every captured ColumnMetadata snapshot retained its own unmutated row group stats
+                for (int rowGroup = 0; rowGroup < rowGroupCount; rowGroup++) {
+                    ColumnMetadata<ColumnStatistics> snapshot = capturedStats.get(rowGroup);
+                    assertThat(snapshot.get(new OrcColumnId(0))).isNull();
+                    for (int c = 0; c < columnCount; c++) {
+                        ColumnStatistics stats = snapshot.get(new OrcColumnId(c + 1));
+                        assertThat(stats).isNotNull();
+                        assertThat(stats.getIntegerStatistics().getMin()).isEqualTo(rowGroup * 10_000L + c);
+                    }
+                }
+            }
+        }
+    }
+
     private static void assertStripeFailureFreesMemory(
             File file,
             OrcReaderOptions options,
