@@ -27,6 +27,7 @@ import io.trino.type.IntervalYearMonthType;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createLongsBlock;
@@ -34,6 +35,7 @@ import static io.trino.block.BlockAssertions.createRowBlock;
 import static io.trino.plugin.functions.python.TrinoTypes.binaryToJava;
 import static io.trino.plugin.functions.python.TrinoTypes.javaToBinary;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -41,6 +43,7 @@ import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExcept
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
 import static java.lang.Math.toIntExact;
+import static java.util.Arrays.asList;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class TestTrinoTypes
@@ -64,6 +67,60 @@ class TestTrinoTypes
         assertBlockEquals(row, array.getObject(result.getRawFieldBlock(0), result.getRawIndex()), rows);
         assertThat(BIGINT.getLong(result.getRawFieldBlock(1), result.getRawIndex())).isEqualTo(99);
         assertThat(input.available()).isZero();
+    }
+
+    @Test
+    void testMapFieldsInArrayOfRows()
+    {
+        MapType attributes = new MapType(BIGINT, RowType.anonymousRow(BIGINT), new TypeOperators());
+        RowType account = RowType.anonymousRow(BIGINT, attributes, BIGINT);
+        DynamicSliceOutput output = new DynamicSliceOutput(128);
+        output.appendByte(1).appendInt(5); // five rows of (id, attributes, tag)
+        output.appendByte(1).appendByte(1).appendLong(7).appendByte(1).appendInt(0).appendByte(1).appendLong(11);
+        output.appendByte(0); // null row
+        output.appendByte(1).appendByte(0).appendByte(0).appendByte(1).appendLong(12);
+        output.appendByte(1).appendByte(1).appendLong(8).appendByte(1).appendInt(1);
+        output.appendByte(1).appendLong(5).appendByte(1).appendByte(1).appendLong(13);
+        output.appendByte(1).appendLong(14);
+        output.appendByte(1).appendByte(1).appendLong(-1).appendByte(1).appendInt(0).appendByte(0);
+
+        SliceInput input = output.slice().getInput();
+        Block result = (Block) binaryToJava(new ArrayType(account), input);
+        assertThat(result.getPositionCount()).isEqualTo(5);
+        assertThat(account.getObjectValue(result, 0)).isEqualTo(List.of(7L, Map.of(), 11L));
+        assertThat(result.isNull(1)).isTrue();
+        assertThat(account.getObjectValue(result, 2)).isEqualTo(asList(null, null, 12L));
+        assertThat(account.getObjectValue(result, 3)).isEqualTo(List.of(8L, Map.of(5L, List.of(13L)), 14L));
+        assertThat(account.getObjectValue(result, 4)).isEqualTo(asList(-1L, Map.of(), null));
+        assertThat(input.available()).isZero();
+    }
+
+    @Test
+    void testMapFieldErrorOrder()
+    {
+        MapType attributes = new MapType(BIGINT, RowType.anonymousRow(INTERVAL_DAY_TIME), new TypeOperators());
+        ArrayType accounts = new ArrayType(RowType.anonymousRow(attributes, INTERVAL_DAY_TIME));
+        for (boolean invalidValue : List.of(false, true)) {
+            DynamicSliceOutput output = new DynamicSliceOutput(64);
+            output.appendByte(1).appendInt(1); // one row
+            output.appendByte(1).appendByte(1).appendInt(1); // one map entry
+            output.appendByte(0); // null key
+            output.appendByte(1).appendByte(1).appendLong(invalidValue ? Long.MAX_VALUE : 0);
+            output.appendByte(1).appendLong(Long.MAX_VALUE); // invalid field after the map
+
+            SliceInput input = output.slice().getInput();
+            if (invalidValue) {
+                assertTrinoExceptionThrownBy(() -> binaryToJava(accounts, input))
+                        .hasErrorCode(FUNCTION_IMPLEMENTATION_ERROR)
+                        .hasMessage("Python function returned an interval outside the supported range");
+            }
+            else {
+                assertTrinoExceptionThrownBy(() -> binaryToJava(accounts, input))
+                        .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                        .hasMessage("map key cannot be null");
+            }
+            assertThat(input.available()).isEqualTo(1 + Long.BYTES);
+        }
     }
 
     @Test

@@ -2249,6 +2249,26 @@ public class TestPythonFunctions
     }
 
     @Test
+    public void testMapFieldsInArrayOfRows()
+    {
+        String accounts = "CAST(ARRAY[ROW(7, map(), 11), NULL, ROW(8, map(ARRAY[5], ARRAY[ROW(13)]), 14)] AS array(row(bigint, map(bigint, row(bigint)), bigint)))";
+        assertThat(assertions.query(
+                """
+                WITH FUNCTION round_trip(x array(row(bigint, map(bigint, row(bigint)), bigint)))
+                RETURNS array(row(bigint, map(bigint, row(bigint)), bigint))
+                LANGUAGE PYTHON
+                WITH (handler = 'round_trip')
+                AS $$
+                def round_trip(x):
+                    assert x == [(7, {}, 11), None, (8, {5: (13,)}, 14)]
+                    return x
+                $$
+                SELECT round_trip(%s)
+                """.formatted(accounts)))
+                .matches("SELECT " + accounts);
+    }
+
+    @Test
     public void testTypeMap()
     {
         assertThat(assertions.query(

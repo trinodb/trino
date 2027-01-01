@@ -22,6 +22,7 @@ import io.trino.json.JsonItems;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
@@ -416,7 +417,7 @@ final class TrinoTypes
         return switch (type) {
             case RowType rowType -> rowBinaryToJava(rowType, input);
             case ArrayType arrayType -> binaryArrayToJava(arrayType, input);
-            case MapType mapType -> binaryMapToJava(mapType, input);
+            case MapType mapType -> binaryMapToJava(mapType, input, input.readInt());
             case DecimalType decimalType -> {
                 BigDecimal decimal = new BigDecimal(input.readSlice(input.readInt()).toStringUtf8());
                 try {
@@ -473,14 +474,19 @@ final class TrinoTypes
 
     private static Object rowBinaryToJava(RowType rowType, SliceInput input)
     {
-        return buildRowValue(rowType, fields -> readRowFields(rowType, input, fields));
+        return buildRowValue(rowType, fields -> readRowFields(rowType, input, fields, false));
     }
 
-    private static void readRowFields(RowType rowType, SliceInput input, List<BlockBuilder> fields)
+    private static void readRowFields(RowType rowType, SliceInput input, List<BlockBuilder> fields, boolean arrayElement)
     {
         for (int i = 0; i < fields.size(); i++) {
             Type fieldType = rowType.getFieldTypes().get(i);
-            writeNativeValue(fieldType, fields.get(i), binaryToJava(fieldType, input));
+            if (arrayElement && fieldType instanceof MapType mapType && mapType.getValueType() instanceof RowType) {
+                readMapField(mapType, input, (MapBlockBuilder) fields.get(i));
+            }
+            else {
+                writeNativeValue(fieldType, fields.get(i), binaryToJava(fieldType, input));
+            }
         }
     }
 
@@ -491,7 +497,7 @@ final class TrinoTypes
             RowBlockBuilder rows = rowType.createBlockBuilder(null, count);
             for (int i = 0; i < count; i++) {
                 if (input.readBoolean()) {
-                    rows.buildEntry(fields -> readRowFields(rowType, input, fields));
+                    rows.buildEntry(fields -> readRowFields(rowType, input, fields, true));
                 }
                 else {
                     rows.appendNull();
@@ -508,9 +514,24 @@ final class TrinoTypes
         });
     }
 
-    private static Object binaryMapToJava(MapType mapType, SliceInput input)
+    private static void readMapField(MapType mapType, SliceInput input, MapBlockBuilder maps)
     {
+        if (!input.readBoolean()) {
+            maps.appendNull();
+            return;
+        }
+
         int count = input.readInt();
+        if (count == 0) {
+            maps.buildEntry((_, _) -> {});
+            return;
+        }
+        // Validate keys before reading the next field.
+        writeNativeValue(mapType, maps, binaryMapToJava(mapType, input, count));
+    }
+
+    private static Object binaryMapToJava(MapType mapType, SliceInput input, int count)
+    {
         return buildMapValue(mapType, count, (keyBuilder, valueBuilder) -> {
             for (int i = 0; i < count; i++) {
                 Object key = binaryToJava(mapType.getKeyType(), input);
