@@ -64,7 +64,6 @@ import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
 import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
-import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.sql.ir.IrExpressions.mayFail;
 import static io.trino.sql.ir.IrUtils.preOrder;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
@@ -266,13 +265,11 @@ public final class ProjectOperator
 
     private static boolean canDefer(PlannerContext plannerContext, CharVarcharCoercion coercion, Expression expression)
     {
-        // mayFail assumes casts to VARCHAR and division by nonzero constants
-        // are safe, and skips lambda bodies. Keep those eager: e.g. BIGINT
-        // minimum divided by -1 overflows.
+        // mayFail assumes that implicit coercions and most casts to VARCHAR are
+        // safe, and skips lambda bodies. Keep those eager: e.g. a DATE can be
+        // out of range for TIMESTAMP.
         return isDeterministic(expression) &&
-                preOrder(expression).noneMatch(node -> node instanceof Cast ||
-                        node instanceof Lambda ||
-                        (node instanceof Call call && call.function().name().equals(builtinFunctionName(DIVIDE)))) &&
+                preOrder(expression).noneMatch(node -> node instanceof Cast || node instanceof Lambda) &&
                 !mayFail(plannerContext, coercion, expression);
     }
 
