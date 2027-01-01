@@ -15,11 +15,9 @@ package io.trino.parquet.reader;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableListMultimap;
-import com.google.common.collect.Iterables;
 import com.google.common.collect.ListMultimap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
-import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.parquet.ChunkReader;
@@ -44,6 +42,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.airlift.slice.Slices.allocate;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.memory.context.AggregatedMemoryContext.newAggregatedMemoryContext;
@@ -105,9 +105,9 @@ public class TestParquetDataSource
                         .build(),
                 memoryContext);
 
-        ChunkReader firstReader = Iterables.getOnlyElement(chunkReaders.get("1"));
-        ChunkReader secondReader = Iterables.getOnlyElement(chunkReaders.get("2"));
-        ChunkReader thirdReader = Iterables.getOnlyElement(chunkReaders.get("3"));
+        ChunkReader firstReader = getOnlyElement(chunkReaders.get("1"));
+        ChunkReader secondReader = getOnlyElement(chunkReaders.get("2"));
+        ChunkReader thirdReader = getOnlyElement(chunkReaders.get("3"));
         assertThat(memoryContext.getBytes()).isEqualTo(0);
         firstReader.read();
         // first and second range are merged
@@ -147,7 +147,7 @@ public class TestParquetDataSource
             }
         };
         ListMultimap<String, ChunkReader> chunkReaders = dataSource.planChunksRead(ImmutableListMultimap.of("1", new DiskRange(0, 200)), memoryContext);
-        ChunkReader reader = Iterables.getOnlyElement(chunkReaders.get("1"));
+        ChunkReader reader = getOnlyElement(chunkReaders.get("1"));
 
         // a failed read rethrows its failure and releases its charge
         assertThatThrownBy(reader::read).isSameAs(readFailure);
@@ -231,7 +231,7 @@ public class TestParquetDataSource
             }
             reservedBytes.set(bytes);
         });
-        Slice input = Slices.allocate(toIntExact(DataSize.of(2, MEGABYTE).toBytes()));
+        Slice input = allocate(toIntExact(DataSize.of(2, MEGABYTE).toBytes()));
         DataSize rangeSize = DataSize.of(1, MEGABYTE);
         ParquetReaderOptions options = ParquetReaderOptions.builder()
                 .withMaxBufferSize(rangeSize)
@@ -385,9 +385,9 @@ public class TestParquetDataSource
                         .put("3", new DiskRange(700, 200))
                         .build(),
                 memoryContext);
-        ChunkReader firstReader = Iterables.getOnlyElement(chunkReaders.get("1"));
-        ChunkReader secondReader = Iterables.getOnlyElement(chunkReaders.get("2"));
-        ChunkReader thirdReader = Iterables.getOnlyElement(chunkReaders.get("3"));
+        ChunkReader firstReader = getOnlyElement(chunkReaders.get("1"));
+        ChunkReader secondReader = getOnlyElement(chunkReaders.get("2"));
+        ChunkReader thirdReader = getOnlyElement(chunkReaders.get("3"));
         assertThat(events).isEmpty();
 
         firstReader.read();
@@ -479,7 +479,7 @@ public class TestParquetDataSource
         };
         memoryContext.set(newAggregatedMemoryContext(engine));
         // a range larger than the buffer size is read as a 500 byte chunk, then a 200 byte chunk
-        ChunkedInputStream input = Iterables.getOnlyElement(dataSource.planRead(ImmutableListMultimap.of("column", new DiskRange(0, 700)), memoryContext.get()).values());
+        ChunkedInputStream input = getOnlyElement(dataSource.planRead(ImmutableListMultimap.of("column", new DiskRange(0, 700)), memoryContext.get()).values());
 
         input.getSlice(advance == Advance.SKIP ? 100 : 500);
         switch (advance) {
@@ -493,7 +493,7 @@ public class TestParquetDataSource
 
         // the first chunk's range is released before the second chunk is charged and waits,
         // so while it waits only the second chunk is charged, rounded up for the engine
-        AtWait atWait = Iterables.getOnlyElement(atSecondWait);
+        AtWait atWait = getOnlyElement(atSecondWait);
         assertThat(atWait.bytes()).isEqualTo(200);
         assertThat(atWait.reportedBytes()).isEqualTo(REPORTED_GRANULARITY_BYTES);
         if (advance == Advance.REFUSED) {
@@ -696,9 +696,114 @@ public class TestParquetDataSource
         assertThat(source.getRangeReads()).containsExactly(new DiskRange(1, 4));
     }
 
+    @Test
+    public void testPruningPrefetcherLookaheadAndNonMonotonicOffsets()
+            throws Exception
+    {
+        Slice input = allocate(4000);
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        // maxBufferSize=200, maxMergeDistance=300:
+        // "s0" [0, 50) and "s2" [100, 150) merge into [0, 150) (readOffset=0),
+        // "large" [50, 300) exceeds maxBufferSize -> split into [50, 250) + [250, 300) (readOffset=50),
+        // "s3" [1000, 1050) and "s4" [2000, 2050) stay separate.
+        ParquetReaderOptions options = ParquetReaderOptions.builder()
+                .withMaxBufferSize(DataSize.ofBytes(200))
+                .withMaxMergeDistance(DataSize.ofBytes(300))
+                .withPrefetchEnabled(true)
+                .withMaxPrefetchSize(DataSize.ofBytes(2000))
+                .build();
+        try (BlockingParquetDataSource dataSource = new BlockingParquetDataSource(input, options, 2)) {
+            List<String> keys = ImmutableList.of("s0", "large", "s2", "s3", "s4");
+            Map<String, ChunkedInputStream> streams = dataSource.planRead(
+                    ImmutableListMultimap.<String, DiskRange>builder()
+                            .put("s0", new DiskRange(0, 50))
+                            .put("large", new DiskRange(50, 250))
+                            .put("s2", new DiskRange(100, 50))
+                            .put("s3", new DiskRange(1000, 50))
+                            .put("s4", new DiskRange(2000, 50))
+                            .build(),
+                    memoryContext);
+            try {
+                PruningPrefetcher prefetcher = PruningPrefetcher.create(dataSource, keys, streams);
+                assertThat(prefetcher).isNotNull();
+
+                // At index 0 ("s0", readOffset=0): "large" (50) and "s3" (1000) prefetch (limiter cap=2),
+                // "s2" shares readOffset=0 so it is skipped, and "s4" waits for a limiter slot.
+                prefetcher.prefetchAhead(0);
+                assertThat(dataSource.awaitStartedPrefetches(2))
+                        .containsExactly(new DiskRange(50, 200), new DiskRange(1000, 50));
+                assertThat(streams.get("s4").isFirstChunkReadStarted()).isFalse();
+
+                // Unblock and consume "large" (index 1); now "s4" gets prefetched.
+                dataSource.unblockPrefetches();
+                streams.get("s0").getSlice(50);
+                streams.get("s0").close();
+                prefetcher.prefetchAhead(1);
+                streams.get("large").getSlice(250);
+                streams.get("large").close();
+                prefetcher.prefetchAhead(2);
+                assertThat(dataSource.awaitStartedPrefetches(1))
+                        .containsExactly(new DiskRange(2000, 50));
+            }
+            finally {
+                streams.values().forEach(ChunkedInputStream::close);
+            }
+        }
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testPruningPrefetcherLookaheadCapAndEviction()
+            throws Exception
+    {
+        int totalStreams = 20;
+        Slice input = allocate(totalStreams * 1000);
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        ParquetReaderOptions options = ParquetReaderOptions.builder()
+                .withMaxBufferSize(DataSize.ofBytes(200))
+                .withMaxMergeDistance(DataSize.ofBytes(0))
+                .withPrefetchEnabled(true)
+                .withMaxPrefetchSize(DataSize.ofBytes(10_000))
+                .build();
+        try (BlockingParquetDataSource dataSource = new BlockingParquetDataSource(input, options, totalStreams)) {
+            ImmutableList.Builder<Integer> keysBuilder = ImmutableList.builder();
+            ImmutableListMultimap.Builder<Integer, DiskRange> rangesBuilder = ImmutableListMultimap.builder();
+            for (int i = 0; i < totalStreams; i++) {
+                keysBuilder.add(i);
+                rangesBuilder.put(i, new DiskRange(i * 1000L, 100));
+            }
+            List<Integer> keys = keysBuilder.build();
+            Map<Integer, ChunkedInputStream> streams = dataSource.planRead(rangesBuilder.build(), memoryContext);
+            try {
+                PruningPrefetcher prefetcher = PruningPrefetcher.create(dataSource, keys, streams);
+                assertThat(prefetcher).isNotNull();
+
+                // Even with limiter capacity = 20, lookahead caps in-flight prefetches at 16 (indices 1..16)
+                prefetcher.prefetchAhead(0);
+                assertThat(dataSource.awaitStartedPrefetches(16)).hasSize(16);
+                assertThat(streams.get(16).isFirstChunkReadStarted()).isTrue();
+                assertThat(streams.get(17).isFirstChunkReadStarted()).isFalse();
+
+                // Advancing past indices 1..3 evicts them from the lookahead window and starts indices 17..19
+                dataSource.unblockPrefetches();
+                for (int i = 0; i < 4; i++) {
+                    streams.get(i).getSlice(100);
+                    streams.get(i).close();
+                }
+                prefetcher.prefetchAhead(3);
+                assertThat(dataSource.awaitStartedPrefetches(3))
+                        .containsExactly(new DiskRange(17_000, 100), new DiskRange(18_000, 100), new DiskRange(19_000, 100));
+            }
+            finally {
+                streams.values().forEach(ChunkedInputStream::close);
+            }
+        }
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
     private static Slice createTestingInput()
     {
-        Slice testingInput = Slices.allocate(4000);
+        Slice testingInput = allocate(4000);
         SliceOutput out = testingInput.getOutput();
         IntStream.range(0, 1000).forEach(out::appendInt);
         return testingInput;

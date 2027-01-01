@@ -35,8 +35,8 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * A single continuous {@link InputStream} over multiple {@link Slice}s read on demand using given collection of {@link ChunkReader}s.
- * It is used to read parquet column chunk in limited (small) byte chunks (8MB by default, controlled by {@link ParquetReaderOptions#getMaxReadBlockSize()}).
- * Column chunks consists of multiple pages.
+ * It is used to read parquet column chunk in limited (small) byte chunks (8MB by default, controlled by {@link ParquetReaderOptions#getMaxBufferSize()}).
+ * Column chunks consist of multiple pages.
  * This abstraction is used because the page size is unknown until the page header is read
  * and page header and page data can be split between two or more byte chunks.
  */
@@ -92,6 +92,19 @@ public final class ChunkedInputStream
             return true;
         }
         return prefetch(0, soon);
+    }
+
+    long firstChunkReadOffset()
+    {
+        return chunks.getFirst().getReadOffset();
+    }
+
+    /**
+     * True once the first chunk is being read, has been consumed or skipped, or the stream is closed.
+     */
+    boolean isFirstChunkReadStarted()
+    {
+        return current == null || nextChunk > 0 || chunks.getFirst().isReadStarted();
     }
 
     /**
