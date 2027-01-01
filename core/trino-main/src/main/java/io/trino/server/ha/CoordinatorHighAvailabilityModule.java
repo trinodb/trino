@@ -25,6 +25,7 @@ import io.trino.execution.v2.control.V2ControlPlaneConfig;
 import io.trino.server.BasicQueryInfo;
 import io.trino.server.ServerConfig;
 import io.trino.server.ui.ClusterStats;
+import io.trino.spi.memory.ClusterMemoryPoolManager;
 
 import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static io.airlift.configuration.ConfigBinder.configBinder;
@@ -82,6 +83,8 @@ public class CoordinatorHighAvailabilityModule
             jaxrsBinder(binder).bind(ForwardedRequestFilter.class);
             jaxrsBinder(binder).bind(QueryForwardingDynamicFeature.class);
 
+            binder.bind(CohortMemoryPools.class).in(Scopes.SINGLETON);
+            newOptionalBinder(binder, ClusterMemoryPoolManager.class).setBinding().to(CohortMemoryPools.class);
             binder.bind(ClusterAdmissionManager.class).in(Scopes.SINGLETON);
             binder.bind(ClusterResourceGroupManager.class).in(Scopes.SINGLETON);
             newOptionalBinder(binder, ResourceGroupManager.class).setBinding().to(ClusterResourceGroupManager.class);

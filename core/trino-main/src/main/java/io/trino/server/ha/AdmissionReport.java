@@ -30,13 +30,16 @@ import static java.util.Objects.requireNonNull;
  * All unfinished queries of a coordinator, as the owner of the admission needs to know them. Every report is
  * complete, so an owner that missed some reports, or that just became the owner, catches up with the next one.
  *
+ * @param cohort cohort of the coordinator
+ * @param cohortMemoryBytes memory for queries on the workers of the cohort
  * @param sequence increases with every report of a coordinator, so that the owner can ignore a report that arrives late
  */
-public record AdmissionReport(String coordinatorId, long sequence, List<ReportedQuery> queries)
+public record AdmissionReport(String coordinatorId, String cohort, long cohortMemoryBytes, long sequence, List<ReportedQuery> queries)
 {
     public AdmissionReport
     {
         requireNonNull(coordinatorId, "coordinatorId is null");
+        requireNonNull(cohort, "cohort is null");
         queries = ImmutableList.copyOf(queries);
     }
 

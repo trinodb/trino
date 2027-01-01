@@ -46,6 +46,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.node.NodeState.ACTIVE;
@@ -66,6 +67,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TestClusterAdmissionManager
 {
     private final TestingTicker ticker = new TestingTicker();
+    private final AtomicLong clusterMemory = new AtomicLong();
     private Set<PeerCoordinator> peers = ImmutableSet.of(peer(ACTIVE));
     private final InternalResourceGroupManager<?> resourceGroupManager = new InternalResourceGroupManager<>(
             new CountingConfigurationManager(),
@@ -77,6 +79,7 @@ class TestClusterAdmissionManager
             resourceGroupManager,
             "local",
             () -> peers,
+            clusterMemory::set,
             new Duration(10, SECONDS),
             ticker);
     private final AtomicInteger selections = new AtomicInteger();
@@ -179,9 +182,32 @@ class TestClusterAdmissionManager
         assertThat(report("local", query("d", QUEUED))).containsExactly(Map.entry("d", RUN));
     }
 
+    @Test
+    void testCountsMemoryOfAllCohorts()
+    {
+        report("local", "1", 100);
+        report("peer", "1", 90);
+        report("upgraded", "2", 30);
+        assertThat(clusterMemory).hasValue(130);
+
+        peers = ImmutableSet.of(peer(GONE));
+        manager.checkLeases();
+        assertThat(clusterMemory).hasValue(130);
+
+        ticker.increment(11, SECONDS);
+        report("local", "1", 110);
+        manager.checkLeases();
+        assertThat(clusterMemory).hasValue(110);
+    }
+
     private Map<String, Decision> report(String coordinatorId, ReportedQuery... queries)
     {
-        return manager.report(new AdmissionReport(coordinatorId, sequence++, List.of(queries))).queries().stream()
+        return report(coordinatorId, "1", 100, queries);
+    }
+
+    private Map<String, Decision> report(String coordinatorId, String cohort, long cohortMemoryBytes, ReportedQuery... queries)
+    {
+        return manager.report(new AdmissionReport(coordinatorId, cohort, cohortMemoryBytes, sequence++, List.of(queries))).queries().stream()
                 .collect(toImmutableMap(decision -> decision.queryId().id(), AdmissionDecisions.QueryDecision::decision));
     }
 
