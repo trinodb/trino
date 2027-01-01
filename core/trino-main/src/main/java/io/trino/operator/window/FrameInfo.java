@@ -28,6 +28,7 @@ import static io.trino.sql.planner.plan.FrameBoundType.PRECEDING;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
 import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
+import static io.trino.sql.planner.plan.WindowFrameType.GROUPS;
 import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
 import static java.util.Objects.requireNonNull;
 
@@ -124,6 +125,14 @@ public class FrameInfo
     public boolean hasEndOffset()
     {
         return endType == PRECEDING || endType == FOLLOWING;
+    }
+
+    /**
+     * Returns true if the frame has a bound that is a number of peer groups away from the current row.
+     */
+    public boolean hasGroupsOffset()
+    {
+        return type == GROUPS && (hasStartOffset() || hasEndOffset());
     }
 
     public int getSortKeyChannel()

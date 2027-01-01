@@ -14,6 +14,7 @@
 package io.trino.operator.window;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.operator.PagesHashStrategy;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexComparator;
@@ -24,6 +25,7 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowIndex;
 import io.trino.sql.planner.plan.FrameExclusion;
+import jakarta.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -49,6 +51,8 @@ public final class RegularWindowPartition
     private final List<MappedWindowFunction> windowFunctions;
 
     private final PositionComparator peerGroupComparator;
+    @Nullable
+    private final PeerGroupIndex peerGroupIndex;
 
     private int peerGroupStart;
     private int peerGroupEnd;
@@ -67,7 +71,8 @@ public final class RegularWindowPartition
             List<MappedWindowFunction> windowFunctions,
             List<FrameInfo> frames,
             PagesHashStrategy peerGroupHashStrategy,
-            Map<FrameBoundKey, PagesIndexComparator> frameBoundComparators)
+            Map<FrameBoundKey, PagesIndexComparator> frameBoundComparators,
+            AggregatedMemoryContext memoryContext)
     {
         checkArgument(partitionStart >= 0 && partitionStart < partitionEnd, "Invalid partition range [%s, %s)", partitionStart, partitionEnd);
 
@@ -78,6 +83,9 @@ public final class RegularWindowPartition
         this.windowFunctions = ImmutableList.copyOf(windowFunctions);
         this.frames = ImmutableList.copyOf(frames);
         this.peerGroupComparator = (first, second) -> pagesIndex.positionIdenticalToPosition(peerGroupHashStrategy, first, second);
+        this.peerGroupIndex = frames.stream().anyMatch(FrameInfo::hasGroupsOffset)
+                ? new PeerGroupIndex(partitionStart, partitionEnd, peerGroupComparator, memoryContext)
+                : null;
 
         // reset functions for new partition
         WindowIndex windowIndex = new PagesWindowIndex(pagesIndex, partitionStart, partitionEnd);
@@ -120,15 +128,7 @@ public final class RegularWindowPartition
                     }
                 }
                 case ROWS -> framing = new RowsFraming(frame, partitionStart, partitionEnd, pagesIndex);
-                case GROUPS -> {
-                    framing = new GroupsFraming(
-                            frame,
-                            partitionStart,
-                            partitionEnd,
-                            pagesIndex,
-                            peerGroupHashStrategy,
-                            peerGroupEnd - partitionStart - 1);
-                }
+                case GROUPS -> framing = new GroupsFraming(frame, partitionStart, partitionEnd, pagesIndex, peerGroupIndex);
                 default -> throw new UnsupportedOperationException("not yet implemented");
             }
 
@@ -164,6 +164,9 @@ public final class RegularWindowPartition
                 processRows(i, currentPosition, endPosition, pageBuilder.getBlockBuilder(outputChannels.length + i));
             }
             currentPosition = endPosition;
+        }
+        if (currentPosition == partitionEnd && peerGroupIndex != null) {
+            peerGroupIndex.close();
         }
     }
 

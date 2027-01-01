@@ -16,6 +16,7 @@ package io.trino.execution.v2;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.units.DataSize;
+import io.trino.RowPagesBuilder;
 import io.trino.execution.v2.OrderByOperator.SpillPlan;
 import io.trino.execution.v2.V2DriverHarness.MergedStreams;
 import io.trino.execution.v2.memory.DynamicQueryBudget;
@@ -242,6 +243,40 @@ final class TestV2WindowOperator
                         .row(100L, 1L, 10L, 1L, 5L, 15L, 300L, 300L, 100L, 200L, 300L)
                         .row(200L, 1L, 12L, 1L, 7L, 17L, 300L, 300L, 300L, 100L, 300L)
                         .build());
+    }
+
+    @Test
+    void testVaryingGroupsOffset()
+            throws Exception
+    {
+        // Columns: [partition, sortKey, offset], where every other bound moves back
+        int rows = 1000;
+        FrameInfo frame = new FrameInfo(GROUPS, PRECEDING, Optional.of(2), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.of(1), Optional.of(ASC_NULLS_LAST), NO_OTHERS);
+        OperatorFactory operator = WindowOperator.createOperatorFactory(
+                1,
+                ID,
+                PREFIX_TYPES,
+                ImmutableList.of(0),
+                ImmutableList.of(),
+                ImmutableList.of(1),
+                ImmutableList.of(ASC_NULLS_LAST),
+                0,
+                ImmutableList.of(aggregate("sum", BIGINT, frame)),
+                INDEX_FACTORY,
+                Optional.empty());
+        RowPagesBuilder input = rowPagesBuilder(PREFIX_TYPES);
+        RowPagesBuilder expected = rowPagesBuilder(PREFIX_RESULT_TYPES);
+        for (long partition = 0; partition < 3; partition++) {
+            for (long row = 0; row < rows; row++) {
+                long offset = row % 2 == 0 ? 0 : rows / 2;
+                input.row(partition, row, offset);
+                long first = Math.max(0, row - offset);
+                // the sum of the first column
+                expected.row(partition, row, offset, partition * (row - first + 1));
+            }
+        }
+        assertSameDataInOrder(PREFIX_RESULT_TYPES, run(input.build(), operator), expected.build());
+        harness.assertReservation(0);
     }
 
     @Test
