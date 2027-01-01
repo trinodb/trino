@@ -114,6 +114,32 @@ public final class FastutilSetHelper
         return set.contains(objectValue);
     }
 
+    /**
+     * Hash strategy for sets and maps with keys of a {@code long} based type. The handles must be the
+     * {@code HASH_CODE} and {@code EQUAL} operators of the type: the methods generated from them are
+     * cached by type. Comparing the keys must never return NULL.
+     */
+    public static LongHash.Strategy longHashStrategy(MethodHandle hashCodeHandle, MethodHandle equalsHandle, Type type)
+    {
+        return new LongStrategy(hashCodeHandle, equalsHandle, type);
+    }
+
+    /**
+     * Same as {@link #longHashStrategy}, for {@code double} based types.
+     */
+    public static DoubleHash.Strategy doubleHashStrategy(MethodHandle hashCodeHandle, MethodHandle equalsHandle, Type type)
+    {
+        return new DoubleStrategy(hashCodeHandle, equalsHandle, type);
+    }
+
+    /**
+     * Same as {@link #longHashStrategy}, for types that are not based on a primitive.
+     */
+    public static Hash.Strategy<Object> objectHashStrategy(MethodHandle hashCodeHandle, MethodHandle equalsHandle, Type type)
+    {
+        return new ObjectStrategy(hashCodeHandle, equalsHandle, type);
+    }
+
     public static final class LongBitSetFilter
             extends AbstractLongSet
     {
@@ -225,7 +251,7 @@ public final class FastutilSetHelper
         public boolean equals(long a, long b)
         {
             Boolean result = longEquals.equals(a, b);
-            // FastutilHashSet is not intended be used for indeterminate values lookup
+            // Hash sets and maps are not intended to be used for indeterminate values lookup
             verifyNotNull(result, "result is null");
             return result;
         }
@@ -269,7 +295,7 @@ public final class FastutilSetHelper
         public boolean equals(double a, double b)
         {
             Boolean result = doubleEquals.equals(a, b);
-            // FastutilHashSet is not intended be used for indeterminate values lookup
+            // Hash sets and maps are not intended to be used for indeterminate values lookup
             verifyNotNull(result, "result is null");
             return result;
         }
@@ -325,7 +351,7 @@ public final class FastutilSetHelper
                 return a == null && b == null;
             }
             Boolean result = objectEquals.equals(a, b);
-            // FastutilHashSet is not intended be used for indeterminate values lookup
+            // Hash sets and maps are not intended to be used for indeterminate values lookup
             verifyNotNull(result, "result is null");
             return result;
         }
