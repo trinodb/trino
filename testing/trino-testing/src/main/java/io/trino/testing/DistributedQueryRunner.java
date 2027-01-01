@@ -434,14 +434,7 @@ public final class DistributedQueryRunner
             throws Exception
     {
         URI baseUrl = server.getBaseUrl();
-        checkState(servers.remove(server), "Server not found: %s", server);
-        HttpServer workerHttpServer = server.getInstance(Key.get(HttpServer.class));
-        // Prevent any HTTP communication with the worker, as if the worker process was killed.
-        Field serverField = HttpServer.class.getDeclaredField("server");
-        serverField.setAccessible(true);
-        Connector httpConnector = getOnlyElement(asList(((Server) serverField.get(workerHttpServer)).getConnectors()));
-        httpConnector.stop();
-        server.close();
+        killWorker(server);
         refreshNodes();
 
         Map<String, String> reusePort = Map.of("http-server.http.port", Integer.toString(baseUrl.getPort()));
@@ -454,6 +447,22 @@ public final class DistributedQueryRunner
                 .filter(baseUrl::equals))
                 .hasSize(1);
         // Do not wait for new server to be fully registered with other servers
+    }
+
+    /**
+     * Simulate the loss of a worker. The other servers have to find out by themselves.
+     */
+    public void killWorker(TestingTrinoServer server)
+            throws Exception
+    {
+        checkState(servers.remove(server), "Server not found: %s", server);
+        HttpServer workerHttpServer = server.getInstance(Key.get(HttpServer.class));
+        // Prevent any HTTP communication with the worker, as if the worker process was killed.
+        Field serverField = HttpServer.class.getDeclaredField("server");
+        serverField.setAccessible(true);
+        Connector httpConnector = getOnlyElement(asList(((Server) serverField.get(workerHttpServer)).getConnectors()));
+        httpConnector.stop();
+        server.close();
     }
 
     public TestingTrinoClient getClient()
