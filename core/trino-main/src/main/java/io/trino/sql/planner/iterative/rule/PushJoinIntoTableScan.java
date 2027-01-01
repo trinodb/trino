@@ -258,6 +258,7 @@ public class PushJoinIntoTableScan
             case LEFT -> JoinType.LEFT_OUTER;
             case RIGHT -> JoinType.RIGHT_OUTER;
             case FULL -> JoinType.FULL_OUTER;
+            case LEFT_SEMI, LEFT_ANTI, RIGHT_SEMI, RIGHT_ANTI, LEFT_MARK, RIGHT_MARK -> throw new IllegalArgumentException("Unsupported join type: " + joinNode.getType());
         };
     }
 }

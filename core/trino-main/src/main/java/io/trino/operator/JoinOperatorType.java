@@ -34,6 +34,7 @@ public class JoinOperatorType
             case LEFT -> probeOuterJoin(outputSingleMatch);
             case RIGHT -> lookupOuterJoin(waitForBuild);
             case FULL -> fullOuterJoin();
+            case LEFT_SEMI, LEFT_ANTI, RIGHT_SEMI, RIGHT_ANTI, LEFT_MARK, RIGHT_MARK -> throw new IllegalArgumentException("Unsupported join type: " + joinNodeType);
         };
     }
 

@@ -245,7 +245,7 @@ public final class StreamPropertyDerivations
                 case INNER -> leftProperties
                         .translate(column -> PropertyDerivations.filterOrRewrite(node.getOutputSymbols(), node.getCriteria(), column))
                         .unordered(unordered);
-                case LEFT -> leftProperties
+                case LEFT, LEFT_SEMI, LEFT_ANTI, LEFT_MARK -> leftProperties
                         .translate(column -> PropertyDerivations.filterIfMissing(node.getOutputSymbols(), column))
                         .unordered(unordered);
                 // since this is a right join, none of the matched output rows will contain nulls
@@ -257,11 +257,13 @@ public final class StreamPropertyDerivations
                 // we can't say that the output is partitioned on empty set, but we can say that
                 // it is partitioned on the left join symbols
                 // todo do something smarter after https://github.com/prestodb/presto/pull/5877 is merged
-                case RIGHT -> new StreamProperties(MULTIPLE, Optional.empty(), false);
+                case RIGHT, RIGHT_MARK -> new StreamProperties(MULTIPLE, Optional.empty(), false);
                 // the left can contain nulls in any stream so we can't say anything about the
                 // partitioning, and nulls from the right are produced from a extra new stream
                 // so we will always have multiple streams.
                 case FULL -> new StreamProperties(MULTIPLE, Optional.empty(), false);
+                // the rows come from the build side, and no left column is in the output
+                case RIGHT_SEMI, RIGHT_ANTI -> new StreamProperties(MULTIPLE, Optional.empty(), false);
             };
         }
 
@@ -538,6 +540,7 @@ public final class StreamPropertyDerivations
             return switch (node.getJoinType()) {
                 case INNER, LEFT -> translatedProperties;
                 case RIGHT, FULL -> translatedProperties.unordered(true);
+                case LEFT_SEMI, LEFT_ANTI, RIGHT_SEMI, RIGHT_ANTI, LEFT_MARK, RIGHT_MARK -> throw new IllegalArgumentException("Unsupported unnest join type: " + node.getJoinType());
             };
         }
 

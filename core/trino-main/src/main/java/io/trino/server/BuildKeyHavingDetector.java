@@ -117,8 +117,8 @@ final class BuildKeyHavingDetector
                 case JoinNode join -> {
                     List<PlanNode> sources = switch (join.getType()) {
                         case INNER -> ImmutableList.of(join.getLeft(), join.getRight());
-                        case LEFT -> ImmutableList.of(join.getLeft());
-                        case RIGHT -> ImmutableList.of(join.getRight());
+                        case LEFT, LEFT_SEMI, LEFT_ANTI, LEFT_MARK -> ImmutableList.of(join.getLeft());
+                        case RIGHT, RIGHT_SEMI, RIGHT_ANTI, RIGHT_MARK -> ImmutableList.of(join.getRight());
                         case FULL -> ImmutableList.of();
                     };
                     for (PlanNode source : sources) {

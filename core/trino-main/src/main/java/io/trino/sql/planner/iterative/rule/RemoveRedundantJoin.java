@@ -54,6 +54,7 @@ public class RemoveRedundantJoin
             case LEFT -> isEmpty(left, lookup);
             case RIGHT -> isEmpty(right, lookup);
             case FULL -> isEmpty(left, lookup) && isEmpty(right, lookup);
+            case LEFT_SEMI, LEFT_ANTI, RIGHT_SEMI, RIGHT_ANTI, LEFT_MARK, RIGHT_MARK -> false;
         };
     }
 }

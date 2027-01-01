@@ -62,6 +62,7 @@ public class UnnestNode
         this.mappings = ImmutableList.copyOf(mappings);
         this.ordinalitySymbol = requireNonNull(ordinalitySymbol, "ordinalitySymbol is null");
         this.joinType = requireNonNull(joinType, "joinType is null");
+        checkArgument(!joinType.isSemiOrAnti() && !joinType.isMark(), "Unsupported unnest join type: %s", joinType);
 
         ImmutableList.Builder<Symbol> outputSymbolsBuilder = ImmutableList.builder();
         outputSymbolsBuilder.addAll(this.replicateSymbols);

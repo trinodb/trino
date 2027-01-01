@@ -40,6 +40,8 @@ import static io.trino.cost.ComparisonStatsCalculator.estimateSymbolEqualityRowC
 import static io.trino.cost.ComparisonStatsCalculator.symbolEquality;
 import static io.trino.cost.FilterStatsCalculator.UNKNOWN_FILTER_COEFFICIENT;
 import static io.trino.cost.PlanNodeStatsEstimateMath.combineCorrelatedConjunctionRowCounts;
+import static io.trino.cost.SemiJoinStatsCalculator.computeAntiJoin;
+import static io.trino.cost.SemiJoinStatsCalculator.computeSemiJoin;
 import static io.trino.cost.SymbolStatsEstimate.buildFrom;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.planner.plan.JoinType.INNER;
@@ -92,9 +94,59 @@ public class JoinStatsRule
             case LEFT -> Optional.of(computeLeftJoinStats(node, leftStats, rightStats, innerJoinStats));
             case RIGHT -> Optional.of(computeRightJoinStats(node, leftStats, rightStats, innerJoinStats));
             case FULL -> Optional.of(computeFullJoinStats(node, leftStats, rightStats, innerJoinStats));
+            case LEFT_SEMI -> Optional.of(computeSemiJoinStats(leftStats, rightStats, node.getCriteria()));
+            case LEFT_ANTI -> Optional.of(computeAntiJoinStats(leftStats, rightStats, node.getCriteria()));
+            case RIGHT_SEMI -> Optional.of(computeSemiJoinStats(rightStats, leftStats, flippedCriteria(node)));
+            case RIGHT_ANTI -> Optional.of(computeAntiJoinStats(rightStats, leftStats, flippedCriteria(node)));
+            case LEFT_MARK -> Optional.of(computeMarkJoinStats(leftStats, rightStats, node.getCriteria(), node.getRightOutputSymbols()));
+            case RIGHT_MARK -> Optional.of(computeMarkJoinStats(rightStats, leftStats, flippedCriteria(node), node.getLeftOutputSymbols()));
         };
     }
 
+    /**
+     * Each kept row once, and the columns of the other side are null in the kept rows without a match
+     */
+    private static PlanNodeStatsEstimate computeMarkJoinStats(PlanNodeStatsEstimate keptStats, PlanNodeStatsEstimate otherStats, List<EquiJoinClause> criteria, List<Symbol> otherOutputs)
+    {
+        if (keptStats.isOutputRowCountUnknown()) {
+            return PlanNodeStatsEstimate.unknown();
+        }
+        double keptRowCount = keptStats.getOutputRowCount();
+        double matchedRowCount = computeSemiJoinStats(keptStats, otherStats, criteria).getOutputRowCount();
+        double matchedFraction = keptRowCount == 0 || isNaN(matchedRowCount) ? NaN : min(1, matchedRowCount / keptRowCount);
+        PlanNodeStatsEstimate.Builder result = PlanNodeStatsEstimate.buildFrom(keptStats);
+        for (Symbol symbol : otherOutputs) {
+            SymbolStatsEstimate stats = otherStats.getSymbolStatistics(symbol);
+            result.addSymbolStatistics(symbol, stats.mapNullsFraction(nullsFraction -> 1 - matchedFraction * (1 - nullsFraction)));
+        }
+        return result.build();
+    }
+
+    private static PlanNodeStatsEstimate computeSemiJoinStats(PlanNodeStatsEstimate outputStats, PlanNodeStatsEstimate otherStats, List<EquiJoinClause> criteria)
+    {
+        // TODO: account for the other criteria and the filter
+        EquiJoinClause clause = criteria.getFirst();
+        return computeSemiJoin(outputStats, otherStats, clause.getLeft(), clause.getRight());
+    }
+
+    private static PlanNodeStatsEstimate computeAntiJoinStats(PlanNodeStatsEstimate outputStats, PlanNodeStatsEstimate otherStats, List<EquiJoinClause> criteria)
+    {
+        // TODO: account for the other criteria and the filter
+        EquiJoinClause clause = criteria.getFirst();
+        Symbol key = clause.getLeft();
+        PlanNodeStatsEstimate nonNullKeyStats = computeAntiJoin(outputStats, otherStats, key, clause.getRight());
+        double nullKeyRowCount = outputStats.getOutputRowCount() * outputStats.getSymbolStatistics(key).getNullsFraction();
+        if (nullKeyRowCount == 0 || nonNullKeyStats.isOutputRowCountUnknown()) {
+            return nonNullKeyStats;
+        }
+        // A NULL key matches nothing, so each row with one is in the output
+        double outputRowCount = nonNullKeyStats.getOutputRowCount() + nullKeyRowCount;
+        return nonNullKeyStats
+                .mapOutputRowCount(_ -> outputRowCount)
+                .mapSymbolColumnStatistics(key, keyStats -> keyStats.mapNullsFraction(_ -> nullKeyRowCount / outputRowCount));
+    }
+
+    @SuppressWarnings("ArgumentSelectionDefectChecker")
     private PlanNodeStatsEstimate computeEquiJoinStats(
             JoinNode node,
             PlanNodeStatsEstimate leftStats,

@@ -69,6 +69,7 @@ public class CorrelatedJoinNode
         requireNonNull(input, "input is null");
         requireNonNull(subquery, "subquery is null");
         requireNonNull(correlation, "correlation is null");
+        checkArgument(!type.isSemiOrAnti(), "Unsupported correlated join type: %s", type);
         requireNonNull(filter, "filter is null");
         requireNonNull(originSubquery, "originSubquery is null");
 

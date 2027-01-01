@@ -1330,6 +1330,7 @@ public final class V2LocalExecutionPlanner
                 case INNER, LEFT -> join.getDistributionType().equals(Optional.of(REPLICATED)) && isBuildSideReplicated(join) && readsPartitionedRows(join.getLeft());
                 case RIGHT, FULL -> join.getDistributionType().equals(Optional.of(PARTITIONED)) && !isBuildSideReplicated(join) && readsPartitionedRows(join.getRight()) &&
                         (join.getType() == RIGHT || readsPartitionedRows(join.getLeft()));
+                case LEFT_SEMI, LEFT_ANTI, RIGHT_SEMI, RIGHT_ANTI, LEFT_MARK, RIGHT_MARK -> false;
             };
         }
 
@@ -1677,8 +1678,8 @@ public final class V2LocalExecutionPlanner
                 case WindowNode window -> readsPartitionedRows(window.getSource());
                 case AggregationNode aggregation -> !aggregation.hasEmptyGroupingSet() && readsPartitionedRows(aggregation.getSource());
                 case JoinNode join -> switch (join.getType()) {
-                    case INNER, LEFT -> readsPartitionedRows(join.getLeft());
-                    case RIGHT, FULL -> readsPartitionedRows(join.getLeft()) && readsPartitionedRows(join.getRight());
+                    case INNER, LEFT, LEFT_SEMI, LEFT_ANTI, LEFT_MARK -> readsPartitionedRows(join.getLeft());
+                    case RIGHT, FULL, RIGHT_SEMI, RIGHT_ANTI, RIGHT_MARK -> readsPartitionedRows(join.getLeft()) && readsPartitionedRows(join.getRight());
                 };
                 case ExchangeNode exchange -> exchange.getScope() == LOCAL && exchange.getSources().stream().allMatch(Planning::readsPartitionedRows);
                 default -> false;
@@ -4550,6 +4551,7 @@ public final class V2LocalExecutionPlanner
                 case LEFT -> JoinType.PROBE_OUTER;
                 case RIGHT -> JoinType.LOOKUP_OUTER;
                 case FULL -> JoinType.FULL_OUTER;
+                case LEFT_SEMI, LEFT_ANTI, RIGHT_SEMI, RIGHT_ANTI, LEFT_MARK, RIGHT_MARK -> throw new IllegalArgumentException("Unsupported join type: " + join.getType());
             };
             if (canSpill && spill.branchReplay()) {
                 // The replay branch runs the operators above the join, as an outer driver does

@@ -329,6 +329,7 @@ public class EffectivePredicateExtractor
             return switch (node.getJoinType()) {
                 case INNER, LEFT -> pullExpressionThroughSymbols(extract(node.getSource()), node.getOutputSymbols());
                 case RIGHT, FULL -> TRUE;
+                case LEFT_SEMI, LEFT_ANTI, RIGHT_SEMI, RIGHT_ANTI, LEFT_MARK, RIGHT_MARK -> throw new IllegalArgumentException("Unsupported unnest join type: " + node.getJoinType());
             };
         }
 
@@ -343,18 +344,20 @@ public class EffectivePredicateExtractor
                     .collect(toImmutableList());
 
             return switch (node.getType()) {
-                case INNER -> pullExpressionThroughSymbols(combineConjuncts(ImmutableList.<Expression>builder()
+                // Each row a semi join outputs has a match, so everything known about the pair holds
+                case INNER, LEFT_SEMI, RIGHT_SEMI -> pullExpressionThroughSymbols(combineConjuncts(ImmutableList.<Expression>builder()
                         .add(leftPredicate)
                         .add(rightPredicate)
                         .add(combineConjuncts(joinConjuncts))
                         .add(node.getFilter().orElse(TRUE))
                         .build()), node.getOutputSymbols());
-                case LEFT -> combineConjuncts(ImmutableList.<Expression>builder()
+                // The columns of the other side of a mark join come from a match, or are null
+                case LEFT, LEFT_MARK -> combineConjuncts(ImmutableList.<Expression>builder()
                         .add(pullExpressionThroughSymbols(leftPredicate, node.getOutputSymbols()))
                         .addAll(pullNullableConjunctsThroughOuterJoin(extractConjuncts(rightPredicate), node.getOutputSymbols(), node.getRight().getOutputSymbols()::contains))
                         .addAll(pullNullableConjunctsThroughOuterJoin(joinConjuncts, node.getOutputSymbols(), node.getRight().getOutputSymbols()::contains))
                         .build());
-                case RIGHT -> combineConjuncts(ImmutableList.<Expression>builder()
+                case RIGHT, RIGHT_MARK -> combineConjuncts(ImmutableList.<Expression>builder()
                         .add(pullExpressionThroughSymbols(rightPredicate, node.getOutputSymbols()))
                         .addAll(pullNullableConjunctsThroughOuterJoin(extractConjuncts(leftPredicate), node.getOutputSymbols(), node.getLeft().getOutputSymbols()::contains))
                         .addAll(pullNullableConjunctsThroughOuterJoin(joinConjuncts, node.getOutputSymbols(), node.getLeft().getOutputSymbols()::contains))
@@ -364,6 +367,8 @@ public class EffectivePredicateExtractor
                         .addAll(pullNullableConjunctsThroughOuterJoin(extractConjuncts(rightPredicate), node.getOutputSymbols(), node.getRight().getOutputSymbols()::contains))
                         .addAll(pullNullableConjunctsThroughOuterJoin(joinConjuncts, node.getOutputSymbols(), node.getLeft().getOutputSymbols()::contains, node.getRight().getOutputSymbols()::contains))
                         .build());
+                case LEFT_ANTI -> pullExpressionThroughSymbols(leftPredicate, node.getOutputSymbols());
+                case RIGHT_ANTI -> pullExpressionThroughSymbols(rightPredicate, node.getOutputSymbols());
             };
         }
 

@@ -120,6 +120,7 @@ public class ReplaceRedundantJoinWithSource
                 }
                 yield Result.empty();
             }
+            case LEFT_SEMI, LEFT_ANTI, RIGHT_SEMI, RIGHT_ANTI, LEFT_MARK, RIGHT_MARK -> Result.empty();
         };
     }
 }
