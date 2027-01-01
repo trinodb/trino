@@ -187,10 +187,10 @@ public final class IcebergAvroDataConversion
         if (type instanceof VarcharType varcharType) {
             return varcharType.getSlice(block, position).toStringUtf8();
         }
+        if (icebergType.typeId() == FIXED) {
+            return type.getSlice(block, position).getBytes();
+        }
         if (type instanceof VarbinaryType varbinaryType) {
-            if (icebergType.typeId().equals(FIXED)) {
-                return varbinaryType.getSlice(block, position).getBytes();
-            }
             return ByteBuffer.wrap(varbinaryType.getSlice(block, position).getBytes());
         }
         if (type.equals(DATE)) {

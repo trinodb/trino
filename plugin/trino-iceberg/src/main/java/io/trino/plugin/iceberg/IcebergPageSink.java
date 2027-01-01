@@ -80,6 +80,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
@@ -98,7 +99,6 @@ import static io.trino.plugin.iceberg.IcebergFileFormat.ORC;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getOrcWriterValidatePercentage;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isSortedWritingEnabled;
-import static io.trino.plugin.iceberg.IcebergUtil.getTopLevelColumns;
 import static io.trino.plugin.iceberg.PartitionTransforms.getColumnTransform;
 import static io.trino.plugin.iceberg.util.Timestamps.getTimestampTzMicros;
 import static io.trino.plugin.iceberg.util.Timestamps.getTimestampTzNanos;
@@ -176,7 +176,7 @@ public class IcebergPageSink
     @GuardedBy("this")
     private int nextWriterToFinish;
     private final DiskSpaceManager diskSpaceManager;
-    private final List<Type> columnTypes;
+    private final IcebergWriteSchema writeSchema;
     // Per sort field: index path from root struct to the leaf field (e.g. [1, 0] for top.nested)
     private final List<List<Integer>> sortIndexPaths;
     // Maps column index to top-level types that contain geometry
@@ -252,9 +252,7 @@ public class IcebergPageSink
         this.writerCloser = new IcebergWriterCloser(closeExecutor, this::commitWriter);
         this.writerCommitExecutor = requireNonNull(writerCommitExecutor, "writerCommitExecutor is null");
         this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
-        this.columnTypes = getTopLevelColumns(outputSchema, typeManager).stream()
-                .map(IcebergColumnHandle::getType)
-                .collect(toImmutableList());
+        this.writeSchema = fileWriterFactory.prepareDataFileSchema(outputSchema);
 
         // Build mapping of top-level columns that contain geospatial values
         ImmutableMap.Builder<Integer, org.apache.iceberg.types.Type> columnsWithGeometry = ImmutableMap.builder();
@@ -262,11 +260,12 @@ public class IcebergPageSink
         List<Types.NestedField> columns = outputSchema.columns();
         for (int i = 0; i < columns.size(); i++) {
             Types.NestedField field = columns.get(i);
-            if (containsGeospatial(field.type())) {
+            Type inputType = writeSchema.inputTypes().get(i);
+            if (!inputType.equals(writeSchema.writerTypes().get(i))) {
                 columnsWithGeometry.put(i, field.type());
             }
             int channel = i;
-            fixedLengthCheck(outputSchema, field).ifPresent(check -> fixedLengthChecks.put(channel, check));
+            fixedLengthCheck(outputSchema, field, inputType).ifPresent(check -> fixedLengthChecks.put(channel, check));
         }
         this.columnsWithGeometry = columnsWithGeometry.buildOrThrow();
         this.fixedLengthChecks = fixedLengthChecks.buildOrThrow();
@@ -568,17 +567,17 @@ public class IcebergPageSink
             Block block = page.getBlock(channel);
             org.apache.iceberg.types.Type icebergType = columnsWithGeometry.get(channel);
             if (icebergType != null) {
-                block = transformGeometryBlockForWrite(columnTypes.get(channel), icebergType, block, channel);
+                block = transformGeometryBlockForWrite(writeSchema.inputTypes().get(channel), writeSchema.writerTypes().get(channel), icebergType, block, channel);
             }
             blocks[channel] = block;
         }
         return new Page(page.getPositionCount(), blocks);
     }
 
-    // Trino writes a fixed column as varbinary, so a value can have a different length than the column
-    private static Optional<Consumer<Block>> fixedLengthCheck(Schema schema, Types.NestedField field)
+    // A fixed column written as varbinary can have a value with a different length than the column
+    private static Optional<Consumer<Block>> fixedLengthCheck(Schema schema, Types.NestedField field, Type inputType)
     {
-        if (field.type() instanceof Types.FixedType fixedType) {
+        if (field.type() instanceof Types.FixedType fixedType && inputType instanceof VarbinaryType) {
             String columnName = schema.findColumnName(field.fieldId());
             return Optional.of(block -> {
                 VariableWidthBlock valueBlock = (VariableWidthBlock) block.getUnderlyingValueBlock();
@@ -596,8 +595,16 @@ public class IcebergPageSink
         if (!field.type().isNestedType()) {
             return Optional.empty();
         }
-        List<Optional<Consumer<Block>>> checks = field.type().asNestedType().fields().stream()
-                .map(nestedField -> fixedLengthCheck(schema, nestedField))
+        List<Types.NestedField> nestedFields = field.type().asNestedType().fields();
+        List<Type> nestedTypes = switch (inputType) {
+            case RowType row -> row.getFieldTypes();
+            case ArrayType array -> ImmutableList.of(array.getElementType());
+            case MapType map -> ImmutableList.of(map.getKeyType(), map.getValueType());
+            default -> throw new VerifyException("Unexpected nested type: " + inputType);
+        };
+        verify(nestedFields.size() == nestedTypes.size(), "Input type %s does not match column type %s", inputType, field.type());
+        List<Optional<Consumer<Block>>> checks = IntStream.range(0, nestedFields.size())
+                .mapToObj(i -> fixedLengthCheck(schema, nestedFields.get(i), nestedTypes.get(i)))
                 .collect(toImmutableList());
         if (checks.stream().allMatch(Optional::isEmpty)) {
             return Optional.empty();
@@ -619,22 +626,11 @@ public class IcebergPageSink
         });
     }
 
-    private static boolean containsGeospatial(org.apache.iceberg.types.Type type)
+    private static Block transformGeometryBlockForWrite(Type inputType, Type writerType, org.apache.iceberg.types.Type icebergType, Block block, int columnIndex)
     {
-        return switch (type.typeId()) {
-            case GEOMETRY, GEOGRAPHY -> true;
-            case LIST -> containsGeospatial(type.asListType().elementType());
-            case MAP -> containsGeospatial(type.asMapType().keyType()) || containsGeospatial(type.asMapType().valueType());
-            case STRUCT -> type.asStructType().fields().stream().anyMatch(field -> containsGeospatial(field.type()));
-            default -> false;
-        };
-    }
-
-    private static Block transformGeometryBlockForWrite(Type trinoType, org.apache.iceberg.types.Type icebergType, Block block, int columnIndex)
-    {
-        BlockBuilder builder = trinoType.createBlockBuilder(null, block.getPositionCount());
+        BlockBuilder builder = writerType.createBlockBuilder(null, block.getPositionCount());
         for (int position = 0; position < block.getPositionCount(); position++) {
-            appendTransformedGeometryValueForWrite(trinoType, icebergType, block, position, builder, columnIndex);
+            appendTransformedGeometryValueForWrite(inputType, icebergType, block, position, builder, columnIndex);
         }
         return builder.build();
     }
@@ -765,7 +761,7 @@ public class IcebergPageSink
                         writerContext.getWriter(),
                         sortingFileWriterBufferSize,
                         sortingFileWriterMaxOpenFiles,
-                        columnTypes,
+                        writeSchema.inputTypes(),
                         sortIndexPaths,
                         sortFields,
                         pageSorter,
@@ -882,7 +878,7 @@ public class IcebergPageSink
         IcebergFileWriter writer = fileWriterFactory.createDataFileWriter(
                 fileSystem,
                 Location.of(outputPath),
-                outputSchema,
+                writeSchema,
                 session,
                 fileFormat,
                 metricsConfig,

@@ -138,6 +138,7 @@ import static org.apache.iceberg.TableProperties.PARQUET_SHRED_VARIANTS;
 import static org.apache.iceberg.TableProperties.SPLIT_SIZE;
 import static org.apache.iceberg.encryption.EncryptedFiles.encryptedOutput;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.geometryType;
+import static org.apache.parquet.schema.LogicalTypeAnnotation.uuidType;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -2962,6 +2963,52 @@ public class TestIcebergV3
                                 "(1, VARCHAR 'SRID=4326;POINT Z (1 2 3)'), " +
                                 "(2, VARCHAR 'SRID=4326;POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))')");
             }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testSortedWritesWithNestedBinaryTypes(IcebergFileFormat format)
+    {
+        String tableName = "test_sorted_nested_binary_" + randomNameSuffix();
+        Schema schema = new Schema(
+                Types.NestedField.optional(1, "part", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "payload", Types.StructType.of(
+                        Types.NestedField.optional(3, "id", Types.UUIDType.get()),
+                        Types.NestedField.optional(4, "bytes", Types.FixedType.ofLength(16)),
+                        Types.NestedField.optional(5, "point", Types.GeometryType.of("EPSG:3857")))));
+        Table table = createV3Table(tableName, schema, PartitionSpec.builderFor(schema).identity("part").build(), format.name());
+        try {
+            table.replaceSortOrder().asc("payload.id").commit();
+            assertUpdate(
+                    """
+                    INSERT INTO %s VALUES
+                        (1, ROW(UUID '12345678-1234-5678-90ab-1234567890ab', X'00112233445566778899AABBCCDDEEFF', ST_SetSRID(ST_Point(1, 2), 3857))),
+                        (2, ROW(NULL, NULL, ST_SetSRID(ST_Point(3, 4), 3857))),
+                        (1, NULL)
+                    """.formatted(tableName),
+                    3);
+            assertThat(query("SELECT part, payload.id, payload.bytes, ST_AsEWKT(payload.point) FROM " + tableName))
+                    .matches(
+                            """
+                            VALUES
+                                (1, UUID '12345678-1234-5678-90ab-1234567890ab', X'00112233445566778899AABBCCDDEEFF', VARCHAR 'SRID=3857;POINT (1 2)'),
+                                (2, NULL, NULL, VARCHAR 'SRID=3857;POINT (3 4)'),
+                                (1, NULL, NULL, NULL)
+                            """);
+
+            if (format == IcebergFileFormat.PARQUET) {
+                assertThat(parquetFiles(tableName)).hasSizeGreaterThanOrEqualTo(2).allSatisfy(file -> {
+                    MessageType fileSchema = file.getFileMetaData().getSchema();
+                    assertThat(fileSchema.getType("payload", "id").getLogicalTypeAnnotation()).isEqualTo(uuidType());
+                    assertThat(fileSchema.getType("payload", "bytes").getLogicalTypeAnnotation()).isNull();
+                    assertThat(fileSchema.getType("payload", "bytes").asPrimitiveType().getTypeLength()).isEqualTo(16);
+                    assertThat(fileSchema.getType("payload", "point").getLogicalTypeAnnotation()).isEqualTo(geometryType("EPSG:3857"));
+                });
+            }
+        }
+        finally {
+            catalog.dropTable(SESSION, new SchemaTableName("tpch", tableName));
         }
     }
 
