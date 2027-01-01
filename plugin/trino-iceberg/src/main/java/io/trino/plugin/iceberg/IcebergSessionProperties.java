@@ -275,7 +275,7 @@ public final class IcebergSessionProperties
                         false))
                 .add(booleanProperty(
                         PARQUET_PREFETCH_ENABLED,
-                        "Read Parquet column data from object storage ahead of its use",
+                        "Prefetch Parquet column data and the page indexes, Bloom filters and dictionaries used for row group pruning from object storage",
                         icebergConfig.isParquetPrefetchEnabled(),
                         false))
                 .add(integerProperty(

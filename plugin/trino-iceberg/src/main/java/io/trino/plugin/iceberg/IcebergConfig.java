@@ -802,7 +802,7 @@ public class IcebergConfig
     }
 
     @Config("iceberg.parquet-prefetch.enabled")
-    @ConfigDescription("Read Parquet column data from object storage ahead of its use")
+    @ConfigDescription("Prefetch Parquet column data and the page indexes, Bloom filters and dictionaries used for row group pruning from object storage")
     public IcebergConfig setParquetPrefetchEnabled(boolean parquetPrefetchEnabled)
     {
         this.parquetPrefetchEnabled = parquetPrefetchEnabled;
@@ -817,7 +817,7 @@ public class IcebergConfig
     }
 
     @Config("iceberg.parquet-prefetch.max-size")
-    @ConfigDescription("Maximum size of the Parquet column data read ahead of its use for a file")
+    @ConfigDescription("Maximum size per file of prefetched Parquet column data, page indexes, Bloom filters and dictionaries waiting to be used")
     public IcebergConfig setParquetPrefetchMaxSize(DataSize parquetPrefetchMaxSize)
     {
         this.parquetPrefetchMaxSize = parquetPrefetchMaxSize;
