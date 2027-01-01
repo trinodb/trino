@@ -65,12 +65,12 @@ public class FileBasedAccessControlModule
             return ForwardingConnectorAccessControl.of(memoizeWithExpiration(
                     () -> {
                         log.info("Refreshing access control for catalog '%s' from: %s", catalogName, config.getConfigFile());
-                        return new FileBasedAccessControl(catalogName, rulesProvider.get());
+                        return new FileBasedAccessControl(catalogName, rulesProvider.get(), config.isShowCreateTableWithSelectEnabled());
                     },
                     config.getRefreshPeriod().toMillis(),
                     MILLISECONDS));
         }
-        return new FileBasedAccessControl(catalogName, rulesProvider.get());
+        return new FileBasedAccessControl(catalogName, rulesProvider.get(), config.isShowCreateTableWithSelectEnabled());
     }
 
     private static class LocalAccessControlModule

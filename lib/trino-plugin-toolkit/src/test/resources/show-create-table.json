@@ -1,0 +1,55 @@
+{
+  "tables": [
+    {
+      "user": "admin",
+      "privileges": ["SELECT", "INSERT", "UPDATE", "DELETE", "OWNERSHIP"]
+    },
+    {
+      "user": "alice",
+      "table": "owned",
+      "privileges": ["OWNERSHIP"]
+    },
+    {
+      "user": "bob",
+      "table": "select",
+      "privileges": ["SELECT"]
+    },
+    {
+      "user": "bob",
+      "table": "grant_select",
+      "privileges": ["GRANT_SELECT"]
+    },
+    {
+      "user": "bob",
+      "table": "masked_column",
+      "privileges": ["SELECT"],
+      "columns": [
+        {
+          "name": "masked",
+          "mask": "'mask'"
+        }
+      ]
+    },
+    {
+      "user": "bob",
+      "table": "restricted_column",
+      "privileges": ["SELECT"],
+      "columns": [
+        {
+          "name": "restricted",
+          "allow": false
+        }
+      ]
+    },
+    {
+      "user": "bob",
+      "table": "insert",
+      "privileges": ["INSERT"]
+    },
+    {
+      "user": "bob",
+      "table": "no_privileges",
+      "privileges": []
+    }
+  ]
+}

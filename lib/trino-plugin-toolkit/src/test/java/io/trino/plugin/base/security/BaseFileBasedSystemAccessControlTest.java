@@ -784,6 +784,42 @@ public abstract class BaseFileBasedSystemAccessControlTest
     }
 
     @Test
+    public void testShowCreateTableWithSelect()
+            throws Exception
+    {
+        SystemAccessControl accessControl = newFileBasedSystemAccessControl(
+                getResourcePath("file-based-system-access-show-create-table.json"),
+                ImmutableMap.of("security.show-create-table-with-select.enabled", "true"));
+
+        // OWNERSHIP is sufficient, with or without SELECT
+        accessControl.checkCanShowCreateTable(ADMIN, new CatalogSchemaTableName("some-catalog", "test", "any"));
+        accessControl.checkCanShowCreateTable(ALICE, new CatalogSchemaTableName("some-catalog", "test", "owned"));
+
+        accessControl.checkCanShowCreateTable(BOB, new CatalogSchemaTableName("some-catalog", "test", "select"));
+        accessControl.checkCanShowCreateTable(BOB, new CatalogSchemaTableName("some-catalog", "test", "grant_select"));
+        accessControl.checkCanShowCreateTable(BOB, new CatalogSchemaTableName("some-catalog", "test", "masked_column"));
+        accessControl.checkCanShowCreateTable(BOB, new CatalogSchemaTableName("read-only-catalog", "test", "select"));
+
+        assertAccessDenied(() -> accessControl.checkCanShowCreateTable(BOB, new CatalogSchemaTableName("some-catalog", "test", "restricted_column")), CREATE_TABLE_ACCESS_DENIED_MESSAGE);
+        assertAccessDenied(() -> accessControl.checkCanShowCreateTable(BOB, new CatalogSchemaTableName("some-catalog", "test", "insert")), CREATE_TABLE_ACCESS_DENIED_MESSAGE);
+        assertAccessDenied(() -> accessControl.checkCanShowCreateTable(BOB, new CatalogSchemaTableName("some-catalog", "test", "no_privileges")), CREATE_TABLE_ACCESS_DENIED_MESSAGE);
+        assertAccessDenied(() -> accessControl.checkCanShowCreateTable(BOB, new CatalogSchemaTableName("some-catalog", "test", "no_matching_rule")), CREATE_TABLE_ACCESS_DENIED_MESSAGE);
+        assertAccessDenied(() -> accessControl.checkCanShowCreateTable(BOB, new CatalogSchemaTableName("hidden-catalog", "test", "select")), CREATE_TABLE_ACCESS_DENIED_MESSAGE);
+    }
+
+    @Test
+    public void testShowCreateTableWithSelectDisabled()
+            throws Exception
+    {
+        SystemAccessControl accessControl = newFileBasedSystemAccessControl("file-based-system-access-show-create-table.json");
+
+        accessControl.checkCanShowCreateTable(ADMIN, new CatalogSchemaTableName("some-catalog", "test", "any"));
+        accessControl.checkCanShowCreateTable(ALICE, new CatalogSchemaTableName("some-catalog", "test", "owned"));
+        assertAccessDenied(() -> accessControl.checkCanShowCreateTable(BOB, new CatalogSchemaTableName("some-catalog", "test", "select")), CREATE_TABLE_ACCESS_DENIED_MESSAGE);
+        assertAccessDenied(() -> accessControl.checkCanShowCreateTable(BOB, new CatalogSchemaTableName("some-catalog", "test", "grant_select")), CREATE_TABLE_ACCESS_DENIED_MESSAGE);
+    }
+
+    @Test
     public void testTableRulesForCheckCanAddColumn()
             throws Exception
     {

@@ -118,6 +118,7 @@ The following table summarizes the permissions required for each SQL command:
 | ALTER TABLE ... ADD COLUMN         | all       |         | owner                |                                                                   |
 | ALTER TABLE ... DROP COLUMN        | all       |         | owner                |                                                                   |
 | ALTER TABLE ... RENAME COLUMN      | all       |         | owner                |                                                                   |
+| SHOW CREATE TABLE                  | all       |         | owner                | See [](system-file-auth-show-create-table)                        |
 | SHOW COLUMNS                       | read-only |         | any                  |                                                                   |
 | SELECT FROM table                  | read-only |         | select               |                                                                   |
 | SELECT FROM view                   | read-only |         | select, grant_select |                                                                   |
@@ -527,6 +528,37 @@ Table procedures are executed using the
 File-based access control does not support privileges for table procedures and
 therefore all are effectively allowed.
 
+(system-file-auth-show-create-table)=
+#### Show create table access
+
+By default, `SHOW CREATE TABLE`, `SHOW CREATE VIEW`, and
+`SHOW CREATE MATERIALIZED VIEW` require the `OWNERSHIP` privilege on the table
+or view. To also allow these statements for users who can read the table or view,
+set the following property in the `etc/access-control.properties` file:
+
+```text
+security.show-create-table-with-select.enabled=true
+```
+
+When the property is enabled, a user without the `OWNERSHIP` privilege can run
+these statements if both of the following conditions are met:
+
+- The user has at least `read-only` access to the catalog.
+- The first matching table rule grants `SELECT` or `GRANT_SELECT`, and does not
+  deny access to any column with `"allow": false`. The output of the statements
+  includes all columns.
+
+The property also applies to `CREATE TABLE ... (LIKE ... INCLUDING PROPERTIES)`,
+which requires the same access to the source table in order to copy its table
+properties.
+
+:::{warning}
+The output includes the complete definition of the table or view, such as the
+table location and other table properties, and the SQL text of a view. Enable the
+property only if users who can read a table or view are allowed to see its
+definition.
+:::
+
 (verify-rules)=
 #### Verify configuration
 
@@ -846,6 +878,11 @@ security.config-file=etc/catalog/rules.json
 
 Catalog-level access control files are supported on a per-connector basis, refer
 to the connector documentation for more information.
+
+The `security.show-create-table-with-select.enabled` property is also supported
+as a catalog configuration property. It applies to the rules of that catalog as
+described in [](system-file-auth-show-create-table), except that there is no
+catalog access condition.
 
 :::{note}
 These rules do not apply to system-defined tables in the
