@@ -37,7 +37,6 @@ import java.util.function.Supplier;
 import static com.google.common.base.Throwables.getCausalChain;
 import static com.google.common.net.MediaType.JSON_UTF_8;
 import static com.google.common.util.concurrent.Futures.addCallback;
-import static io.airlift.http.client.FullJsonResponseHandler.createFullJsonResponseHandler;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
 import static io.airlift.http.client.HttpUriBuilder.uriBuilderFrom;
 import static io.airlift.http.client.Request.Builder.prepareGet;
@@ -45,6 +44,7 @@ import static io.airlift.units.Duration.nanosSince;
 import static io.trino.server.InternalHeaders.TRINO_MAX_WAIT_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_NODE_INSTANCE_ID_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_RUNTIME_CONSTRAINT_SEQUENCE_HEADER;
+import static io.trino.server.remotetask.TaskResponseHandler.createTaskResponseHandler;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static java.lang.Math.max;
 import static java.lang.String.format;
@@ -177,7 +177,7 @@ class RuntimeConstraintFetcher
                 .build();
 
         errorTracker.startRequest();
-        future = httpClient.executeAsync(request, createFullJsonResponseHandler(codec));
+        future = httpClient.executeAsync(request, createTaskResponseHandler(codec));
         addCallback(future, new SimpleHttpResponseHandler<>(
                 new ResponseCallback(targetSequence, localSequence),
                 request.getUri(),

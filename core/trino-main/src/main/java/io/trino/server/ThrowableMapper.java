@@ -15,6 +15,7 @@ package io.trino.server;
 
 import com.google.common.base.Throwables;
 import com.google.inject.Inject;
+import io.airlift.jaxrs.JsonError;
 import io.airlift.jaxrs.JsonParsingException;
 import jakarta.ws.rs.BadRequestException;
 import jakarta.ws.rs.ForbiddenException;
@@ -27,11 +28,16 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.Response.ResponseBuilder;
 import jakarta.ws.rs.ext.ExceptionMapper;
 import org.eclipse.jetty.io.EofException;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.TokenStreamLocation;
 
+import java.util.Map;
 import java.util.concurrent.TimeoutException;
 
 import static jakarta.ws.rs.core.HttpHeaders.CONTENT_TYPE;
+import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON_TYPE;
 import static jakarta.ws.rs.core.MediaType.TEXT_PLAIN;
+import static java.util.stream.Collectors.joining;
 
 public class ThrowableMapper
         implements ExceptionMapper<Throwable>
@@ -86,8 +92,10 @@ public class ThrowableMapper
                     .entity("Error 408 Timeout: " + timeoutException.getMessage())
                     .build();
             case WebApplicationException webApplicationException -> webApplicationException.getResponse();
+            // The same answer as Airlift's JsonParsingExceptionMapper, except for the message
             case JsonParsingException parsingException -> Response.status(Response.Status.BAD_REQUEST)
-                    .entity(Throwables.getStackTraceAsString(parsingException))
+                    .type(APPLICATION_JSON_TYPE)
+                    .entity(new JsonError("JSON_PARSING_ERROR", describeParsingError(parsingException)))
                     .build();
             // Workaround for Jetty managed async hang issue,
             // see: https://github.com/jetty/jetty.project/issues/13066#issuecomment-2886850448
@@ -103,6 +111,40 @@ public class ThrowableMapper
                 yield responseBuilder.build();
             }
         };
+    }
+
+    /**
+     * The messages of the parser quote the request, which can hold user data, so this only names the kind of error and its place.
+     */
+    private static String describeParsingError(JsonParsingException exception)
+    {
+        if (!(exception.getCause() instanceof JacksonException cause)) {
+            return "Invalid JSON";
+        }
+        StringBuilder description = new StringBuilder("Invalid JSON: ").append(cause.getClass().getSimpleName());
+        if (!cause.getPath().isEmpty()) {
+            description.append(" at ").append(cause.getPath().stream()
+                    .map(ThrowableMapper::describeReference)
+                    .collect(joining()));
+        }
+        TokenStreamLocation location = cause.getLocation();
+        // A failure to read the request has no place in it
+        if (location != null && location.getLineNr() > 0) {
+            description.append(" (line %s, column %s)".formatted(location.getLineNr(), location.getColumnNr()));
+        }
+        return description.toString();
+    }
+
+    private static String describeReference(JacksonException.Reference reference)
+    {
+        if (reference.getPropertyName() == null) {
+            return "[%s]".formatted(reference.getIndex());
+        }
+        // The keys of a map are part of the request's data
+        if (reference.from() instanceof Map || (reference.from() instanceof Class<?> type && Map.class.isAssignableFrom(type))) {
+            return "[key]";
+        }
+        return "." + reference.getPropertyName();
     }
 
     private static ResponseBuilder plainTextError(Response.Status status)

@@ -26,11 +26,11 @@ import static io.airlift.http.client.HttpStatus.BAD_REQUEST;
 import static io.airlift.http.client.HttpStatus.OK;
 import static java.util.Objects.requireNonNull;
 
-/// Reads the task status or info that a worker sends. A status and the request it answers can hold
-/// values of partitioning keys, which are user data. A worker that cannot read a request answers
-/// with status code 400 and quotes it. So nothing is kept of the body of that response, or of one
-/// that cannot be decoded, because its exception fails the query and gets logged. Any other error
-/// keeps the worker's message.
+/// Reads what a worker sends about a task, such as its status, info or dynamic filters. These and
+/// the requests they answer can hold values of join and partitioning keys, which are user data. So
+/// nothing is kept of the body of a response that cannot be decoded, or that rejects a request with
+/// status code 400, because its exception fails the query or gets logged. Any other error keeps the
+/// worker's message.
 final class TaskResponseHandler<T>
         implements ResponseHandler<JsonResponse<T>, RuntimeException>
 {

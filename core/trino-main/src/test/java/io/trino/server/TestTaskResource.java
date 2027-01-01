@@ -108,6 +108,7 @@ import static io.airlift.http.client.StaticBodyGenerator.createStaticBodyGenerat
 import static io.airlift.http.client.StatusResponseHandler.createStatusResponseHandler;
 import static io.airlift.http.client.StringResponseHandler.createStringResponseHandler;
 import static io.airlift.json.JsonCodec.jsonCodec;
+import static io.airlift.json.JsonCodec.mapJsonCodec;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
@@ -137,6 +138,7 @@ import static io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilter.BLOCK
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -552,6 +554,31 @@ final class TestTaskResource
         assertThat(response.statusCode()).isEqualTo(OK.code());
         assertThat(response.headers().get(TRINO_TASK_INSTANCE_ID_HEADER)).hasSize(1);
         assertThat(response.body().length()).isZero();
+    }
+
+    @Test
+    void testInvalidJsonIsNotQuoted()
+    {
+        // extra credentials are a map, whose keys are data too
+        assertInvalidJson("{\"initialState\": {\"extraCredentials\": {\"secret\": {}}}}", "MismatchedInputException at .initialState.extraCredentials[key] (line 1, column 50)");
+        assertInvalidJson("{\"splitAssignments\": [\"secret\"]}", "MismatchedInputException at .splitAssignments[0] (line 1, column 23)");
+        assertInvalidJson("{\"speculative\":\n secret}", "StreamReadException (line 2, column 2)");
+    }
+
+    private void assertInvalidJson(String json, String error)
+    {
+        StringResponse response = httpClient.execute(
+                preparePost()
+                        .setUri(uriBuilderFrom(server.getBaseUrl()).appendPath("/v1/task/invalid_json.0.0.0").build())
+                        .setHeader(CONTENT_TYPE, JSON_UTF_8.toString())
+                        .setBodyGenerator(createStaticBodyGenerator(json, UTF_8))
+                        .build(),
+                createStringResponseHandler());
+        assertThat(response.getStatusCode()).isEqualTo(BAD_REQUEST.code());
+        assertThat(response.getHeader(CONTENT_TYPE)).hasValue(APPLICATION_JSON);
+        assertThat(mapJsonCodec(String.class, String.class).fromJson(response.getBody())).isEqualTo(ImmutableMap.of(
+                "code", "JSON_PARSING_ERROR",
+                "message", "Invalid JSON: " + error));
     }
 
     @Test
