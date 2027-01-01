@@ -109,6 +109,8 @@ public class TaskSystemTable
         for (TaskInfo taskInfo : taskManager.getAllTaskInfo(true)) {
             TaskStats stats = taskInfo.stats();
             TaskStatus taskStatus = taskInfo.taskStatus();
+            // The task can have read rows that the user of the query must not know about
+            boolean rowsHidden = taskManager.isRowsHidden(taskStatus.taskId());
             table.addRow(
                     nodeId,
 
@@ -117,24 +119,24 @@ public class TaskSystemTable
                     taskStatus.taskId().queryId().toString(),
                     taskStatus.state().toString(),
 
-                    (long) stats.totalDrivers(),
-                    (long) stats.queuedDrivers(),
-                    (long) stats.runningDrivers(),
-                    (long) stats.completedDrivers(),
+                    rowsHidden ? null : (long) stats.totalDrivers(),
+                    rowsHidden ? null : (long) stats.queuedDrivers(),
+                    rowsHidden ? null : (long) stats.runningDrivers(),
+                    rowsHidden ? null : (long) stats.completedDrivers(),
 
                     toMillis(stats.totalScheduledTime()),
                     toMillis(stats.totalCpuTime()),
                     toMillis(stats.totalBlockedTime()),
 
-                    toBytes(stats.internalNetworkInputDataSize()),
+                    rowsHidden ? null : toBytes(stats.internalNetworkInputDataSize()),
 
-                    toBytes(stats.processedInputDataSize()),
-                    stats.processedInputPositions(),
+                    rowsHidden ? null : toBytes(stats.processedInputDataSize()),
+                    rowsHidden ? null : stats.processedInputPositions(),
 
-                    toBytes(stats.outputDataSize()),
-                    stats.outputPositions(),
+                    rowsHidden ? null : toBytes(stats.outputDataSize()),
+                    rowsHidden ? null : stats.outputPositions(),
 
-                    toBytes(stats.physicalInputDataSize()),
+                    rowsHidden ? null : toBytes(stats.physicalInputDataSize()),
                     toBytes(stats.physicalWrittenDataSize()),
 
                     toTimestampWithTimeZoneMillis(stats.createTime()),

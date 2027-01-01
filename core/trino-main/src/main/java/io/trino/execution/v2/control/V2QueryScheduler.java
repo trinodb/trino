@@ -124,6 +124,7 @@ import static io.trino.server.DynamicFilterService.getOutboundDynamicFilters;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.NO_NODES_AVAILABLE;
 import static io.trino.spi.StandardErrorCode.REMOTE_TASK_FAILED;
+import static io.trino.sql.planner.v2.V2OptimizerSessionProperties.withRowsHidden;
 import static io.trino.util.Failures.toFailure;
 import static java.lang.Math.max;
 import static java.util.Comparator.comparing;
@@ -1354,7 +1355,7 @@ public final class V2QueryScheduler
         {
             channel.register(taskId, this);
             TaskUpdateRequest request = new TaskUpdateRequest(
-                    session.toSessionRepresentation(),
+                    (queryStateMachine.isRowsHidden() ? withRowsHidden(session) : session).toSessionRepresentation(),
                     session.getIdentity().getExtraCredentials(),
                     stage.stateMachine.getStageSpan(),
                     // as the default scheduler does, the worker needs no statistics or costs

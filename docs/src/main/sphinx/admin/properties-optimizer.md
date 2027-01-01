@@ -321,5 +321,13 @@ For a query that reads a table with row filters, `EXPLAIN` and `EXPLAIN ANALYZE`
 show only the output of the row filters, and no estimates. `SHOW STATS` returns no
 statistics for such a table.
 
+The query statistics in clients and the Web UI, such as the processed rows, count
+the output of the row filters instead of the rows that the scan reads, once the
+stage with the scan is complete. Sizes in bytes are typical ones for the number of
+rows and their types. In `system.runtime.tasks`, the numbers of splits and the
+input and output of the tasks are `NULL`. This also applies to administrators.
+Event listeners still get the measured statistics and the whole plan, and limits
+such as `query.max-scan-physical-bytes` still count everything that the query reads.
+
 If the configuration property is `true`, users cannot disable it with the session
 property.

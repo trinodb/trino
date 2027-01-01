@@ -15,7 +15,9 @@ package io.trino.dispatcher;
 
 import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.execution.ManagedQueryExecution;
+import io.trino.execution.QueryInfo;
 import io.trino.execution.QueryTracker.TrackedQuery;
+import io.trino.server.BasicQueryInfo;
 
 public interface DispatchQuery
         extends TrackedQuery, ManagedQueryExecution
@@ -25,6 +27,16 @@ public interface DispatchQuery
     ListenableFuture<Void> getDispatchedFuture();
 
     DispatchInfo getDispatchInfo();
+
+    /**
+     * Whether a security barrier hides rows from the user of this query. The info of such a query is only for the server itself,
+     * and users get the visible info.
+     */
+    boolean isRowsHidden();
+
+    BasicQueryInfo getVisibleBasicQueryInfo();
+
+    QueryInfo getVisibleFullQueryInfo();
 
     void cancel();
 }

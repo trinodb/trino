@@ -14,6 +14,7 @@
 package io.trino.sql.planner.v2;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
 import io.airlift.units.Duration;
 import io.trino.Session;
@@ -22,6 +23,7 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.session.PropertyMetadata;
 
 import java.util.List;
+import java.util.Map;
 
 import static io.trino.plugin.base.session.PropertyMetadataUtil.durationProperty;
 import static io.trino.spi.StandardErrorCode.INVALID_SESSION_PROPERTY;
@@ -41,6 +43,7 @@ public final class V2OptimizerSessionProperties
     public static final String CORRELATED_AGGREGATION_WINDOWS_ENABLED = "correlated_aggregation_windows_enabled";
     public static final String TOPN_LATE_MATERIALIZATION_ENABLED = "topn_late_materialization_enabled";
     public static final String V2_OPTIMIZER_ROW_FILTER_SECURITY_BARRIER_ENABLED = "v2_optimizer_row_filter_security_barrier_enabled";
+    public static final String V2_OPTIMIZER_ROWS_HIDDEN = "v2_optimizer_rows_hidden";
 
     private final List<PropertyMetadata<?>> sessionProperties;
 
@@ -88,7 +91,12 @@ public final class V2OptimizerSessionProperties
                                 throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s cannot be disabled, because it is enabled in the server configuration", V2_OPTIMIZER_ROW_FILTER_SECURITY_BARRIER_ENABLED));
                             }
                         },
-                        false));
+                        false),
+                booleanProperty(
+                        V2_OPTIMIZER_ROWS_HIDDEN,
+                        "Tells the workers that row filters hide rows from the user of a query. The coordinator sets this for the tasks of the query",
+                        false,
+                        true));
     }
 
     /**
@@ -107,6 +115,27 @@ public final class V2OptimizerSessionProperties
     public static boolean isRowFilterSecurityBarrierEnabled(Session session)
     {
         return isEnabled(session, V2_OPTIMIZER_ROW_FILTER_SECURITY_BARRIER_ENABLED);
+    }
+
+    /**
+     * Returns the session for the tasks of a query with a security barrier that hides rows from the user. A worker cannot tell from
+     * the fragment of a task whether it reads hidden rows for a barrier in another fragment.
+     */
+    public static Session withRowsHidden(Session session)
+    {
+        Map<String, String> systemProperties = ImmutableMap.<String, String>builder()
+                .putAll(session.getSystemProperties())
+                .put(V2_OPTIMIZER_ROWS_HIDDEN, "true")
+                .buildKeepingLast();
+        return session.withProperties(systemProperties, session.getCatalogProperties());
+    }
+
+    /**
+     * Returns whether a security barrier hides rows from the user of the query that a task belongs to.
+     */
+    public static boolean isRowsHidden(Session taskSession)
+    {
+        return isEnabled(taskSession, V2_OPTIMIZER_ROWS_HIDDEN);
     }
 
     private static boolean isEnabled(Session session, String property)

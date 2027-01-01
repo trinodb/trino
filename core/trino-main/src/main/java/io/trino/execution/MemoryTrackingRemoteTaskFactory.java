@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import static io.trino.sql.planner.v2.V2OptimizerSessionProperties.withRowsHidden;
 import static java.util.Objects.requireNonNull;
 
 public class MemoryTrackingRemoteTaskFactory
@@ -62,7 +63,7 @@ public class MemoryTrackingRemoteTaskFactory
             boolean summarizeTaskInfo)
     {
         RemoteTask task = remoteTaskFactory.createRemoteTask(
-                session,
+                stateMachine.isRowsHidden() ? withRowsHidden(session) : session,
                 stageSpan,
                 taskId,
                 node,

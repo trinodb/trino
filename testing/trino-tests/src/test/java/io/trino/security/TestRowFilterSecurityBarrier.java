@@ -17,37 +17,52 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultiset;
 import com.google.common.collect.Multiset;
+import io.airlift.http.client.HttpClient;
+import io.airlift.http.client.StringResponseHandler.StringResponse;
+import io.airlift.http.client.jetty.JettyHttpClient;
+import io.airlift.json.JsonCodec;
 import io.trino.Session;
+import io.trino.client.StatementStats;
+import io.trino.dispatcher.DispatchQuery;
 import io.trino.metadata.QualifiedObjectName;
 import io.trino.plugin.iceberg.IcebergPlugin;
+import io.trino.spi.QueryId;
 import io.trino.spi.security.Identity;
 import io.trino.spi.security.ViewExpression;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.MaterializedRow;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.testing.tpch.IndexedTpchPlugin;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.regex.MatchResult;
 import java.util.regex.Pattern;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.http.client.Request.Builder.prepareGet;
+import static io.airlift.http.client.StringResponseHandler.createStringResponseHandler;
 import static io.trino.SystemSessionProperties.ADAPTIVE_FILTER_REORDERING_ENABLED;
 import static io.trino.SystemSessionProperties.ALLOW_UNSAFE_PUSHDOWN;
 import static io.trino.SystemSessionProperties.COLUMNAR_FILTER_EVALUATION_ENABLED;
+import static io.trino.execution.v2.V2SessionProperties.V2_CONTROL_PLANE_ENABLED;
+import static io.trino.execution.v2.V2SessionProperties.V2_CONTROL_PLANE_STRICT;
 import static io.trino.execution.v2.V2SessionProperties.V2_EXECUTION_ENABLED;
 import static io.trino.sql.planner.v2.V2OptimizerSessionProperties.V2_OPTIMIZER_ENABLED;
 import static io.trino.sql.planner.v2.V2OptimizerSessionProperties.V2_OPTIMIZER_ROW_FILTER_SECURITY_BARRIER_ENABLED;
 import static io.trino.testing.AbstractTestIndexedQueries.INDEX_SPEC;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.nio.file.Files.createTempDirectory;
+import static java.util.stream.Collectors.toList;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.SoftAssertions.assertSoftly;
@@ -180,6 +195,8 @@ final class TestRowFilterSecurityBarrier
             .addAll(QUERIES)
             .build();
 
+    private HttpClient httpClient;
+
     private enum Evaluator
     {
         ROWS(ImmutableMap.of(COLUMNAR_FILTER_EVALUATION_ENABLED, "false")),
@@ -197,9 +214,12 @@ final class TestRowFilterSecurityBarrier
     protected QueryRunner createQueryRunner()
             throws Exception
     {
+        httpClient = closeAfterClass(new JettyHttpClient());
         DistributedQueryRunner queryRunner = DistributedQueryRunner.builder(testSessionBuilder().build())
                 .addExtraProperty("experimental.v2-execution-enabled", "true")
                 .addExtraProperty("v2-optimizer.row-filter-security-barrier-enabled", "true")
+                .addCoordinatorProperty("web-ui.authentication.type", "fixed")
+                .addCoordinatorProperty("web-ui.user", ADMIN)
                 .build();
         try {
             queryRunner.installPlugin(new IcebergPlugin());
@@ -498,9 +518,18 @@ final class TestRowFilterSecurityBarrier
                     String plan = explain(user, "complete", statement);
                     assertThat(plan).contains("SecurityBarrier[]", "Output: 2000 rows").doesNotContain("revoked", "tenant_id = ", "Estimates");
                     assertThat(mostRows(plan)).as(plan).isEqualTo(2_000);
+                    assertThat(rows(plan)).as(plan).isEqualTo(rows(explain(user, "visible", statement)));
                 }
             }
         }
+    }
+
+    private static List<String> rows(String plan)
+    {
+        // With the size of the rows
+        return Pattern.compile("[0-9.]+ rows( \\([^)]*\\))?").matcher(plan).results()
+                .map(MatchResult::group)
+                .collect(toImmutableList());
     }
 
     private static double mostRows(String plan)
@@ -510,6 +539,97 @@ final class TestRowFilterSecurityBarrier
                 .max()
                 .orElseThrow();
     }
+
+    /**
+     * Two tables with the same visible rows have the same numbers of rows, bytes, splits, and tasks for a restricted user, in the
+     * progress of the client, the Web UI, and the system tables.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testQueryStatisticsHideHiddenRows(boolean controlPlane)
+    {
+        for (String query : ImmutableList.of(
+                "SELECT id, text FROM items",
+                "SELECT id FROM items WHERE secret < 50 AND position < 50",
+                "SELECT secret, sum(id) FROM items GROUP BY secret",
+                "SELECT * FROM items i JOIN numbers n ON i.secret = n.id")) {
+            ReportedQuery unrestricted = report(controlPlane, ADMIN, "complete", query);
+            assertThat(unrestricted.client().getProcessedRows()).as(query).isGreaterThanOrEqualTo(20_000);
+            assertThat(unrestricted.tasks()).as(query).doesNotContainNull();
+            assertThat(unrestricted.workerStatus()).as(query).isEqualTo(200);
+
+            for (String user : ImmutableList.of(TENANT, GRANTEE)) {
+                String description = "%s: %s".formatted(user, query);
+                ReportedQuery complete = report(controlPlane, user, "complete", query);
+                // The join reads the numbers as well, from the table and then from the other stage
+                assertThat(complete.client().getProcessedRows()).as(description).isEqualTo(query.contains("JOIN") ? 2_000 + 41 + 41 : 2_000);
+                assertThat(complete.numbers()).as(description).isEqualTo(report(controlPlane, user, "visible", query).numbers());
+                assertThat(complete.json()).as(description).doesNotContain("tenant_id = ", "revoked");
+                assertThat(complete.tasks()).as(description).containsOnlyNulls();
+                assertThat(complete.workerStatus()).as(description).isEqualTo(403);
+
+                // The server itself still knows what the query has read, also to limit it
+                DispatchQuery dispatchQuery = getDistributedQueryRunner().getCoordinator().getDispatchManager().getQuery(complete.queryId());
+                assertThat(dispatchQuery.getFullQueryInfo().getQueryStats().getPhysicalInputPositions()).as(description).isGreaterThanOrEqualTo(20_000);
+                // Pruning drops the plan that has the barrier
+                dispatchQuery.pruneInfo();
+                assertThat(numbers(get("/ui/api/query/" + complete.queryId()).getBody())).as(description)
+                        .contains("\"processedInputPositions\":" + complete.client().getProcessedRows())
+                        .isSubsetOf(complete.numbers());
+            }
+        }
+    }
+
+    private ReportedQuery report(boolean controlPlane, String user, String schema, @Language("SQL") String query)
+    {
+        Session session = Session.builder(session(user, schema))
+                .setSystemProperty(V2_CONTROL_PLANE_ENABLED, Boolean.toString(controlPlane))
+                .setSystemProperty(V2_CONTROL_PLANE_STRICT, Boolean.toString(controlPlane))
+                .build();
+        MaterializedResultWithPlan result = getDistributedQueryRunner().executeWithPlan(session, query);
+        QueryId queryId = result.queryId();
+        StatementStats client = result.result().getStatementStats().orElseThrow();
+        List<MaterializedRow> tasks = getQueryRunner().execute(session(user, schema),
+                """
+                SELECT
+                    node_id,
+                    task_id,
+                    splits, queued_splits, running_splits, completed_splits,
+                    internal_network_input_bytes, processed_input_bytes, processed_input_rows, output_bytes, output_rows, physical_input_bytes
+                FROM system.runtime.tasks
+                WHERE query_id = '%s'
+                """.formatted(queryId)).getMaterializedRows();
+        String json = JsonCodec.jsonCodec(StatementStats.class).toJson(client) +
+                get("/ui/api/query/" + queryId).getBody() +
+                get("/ui/api/query/" + queryId + "/plan").getBody();
+        return new ReportedQuery(
+                queryId,
+                client,
+                json,
+                numbers(json),
+                tasks.stream()
+                        .flatMap(task -> task.getFields().stream().skip(2))
+                        .collect(toList()),
+                get("/ui/api/worker/%s/task/%s".formatted(tasks.getFirst().getField(0), tasks.getFirst().getField(1))).getStatusCode());
+    }
+
+    private static List<String> numbers(String json)
+    {
+        return Pattern.compile("\"(?!peakMemory|spilled)\\w*(Positions|Rows|DataSize|Bytes|Drivers|Splits|[tT]asks)\":(\"[^\"]*\"|\\d+)").matcher(json).results()
+                .map(MatchResult::group)
+                .collect(toImmutableList());
+    }
+
+    private StringResponse get(String path)
+    {
+        return httpClient.execute(
+                prepareGet()
+                        .setUri(getDistributedQueryRunner().getCoordinator().getBaseUrl().resolve(path))
+                        .build(),
+                createStringResponseHandler());
+    }
+
+    private record ReportedQuery(QueryId queryId, StatementStats client, String json, List<String> numbers, List<Object> tasks, int workerStatus) {}
 
     private static Session withoutProperty(String user, String property)
     {

@@ -121,7 +121,7 @@ public class QueryManagerStats
 
         public StatisticsListener(DispatchQuery managedQueryExecution)
         {
-            finalQueryInfoSupplier = () -> Optional.of(managedQueryExecution.getBasicQueryInfo());
+            finalQueryInfoSupplier = () -> Optional.of(managedQueryExecution.getVisibleBasicQueryInfo());
         }
 
         @Override

@@ -95,6 +95,24 @@ public class FailedDispatchQuery
     }
 
     @Override
+    public boolean isRowsHidden()
+    {
+        return false;
+    }
+
+    @Override
+    public BasicQueryInfo getVisibleBasicQueryInfo()
+    {
+        return basicQueryInfo;
+    }
+
+    @Override
+    public QueryInfo getVisibleFullQueryInfo()
+    {
+        return fullQueryInfo;
+    }
+
+    @Override
     public QueryState getState()
     {
         return fullQueryInfo.getState();

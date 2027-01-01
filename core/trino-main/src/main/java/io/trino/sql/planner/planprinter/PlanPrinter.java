@@ -154,7 +154,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
-import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
 import static com.google.common.base.CaseFormat.UPPER_UNDERSCORE;
@@ -181,13 +180,13 @@ import static io.trino.sql.ir.IrUtils.combineConjunctsWithDuplicates;
 import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.RowsPerMatch.WINDOW;
-import static io.trino.sql.planner.planprinter.HiddenRows.containsCut;
 import static io.trino.sql.planner.planprinter.HiddenRows.isCut;
 import static io.trino.sql.planner.planprinter.HiddenRows.withoutHiddenRows;
 import static io.trino.sql.planner.planprinter.PlanNodeStatsSummarizer.aggregateStageStats;
 import static io.trino.sql.planner.planprinter.TextRenderer.formatDouble;
 import static io.trino.sql.planner.planprinter.TextRenderer.formatPositions;
 import static io.trino.sql.planner.planprinter.TextRenderer.indentString;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.containsSecurityBarrier;
 import static java.lang.Math.abs;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
@@ -397,7 +396,7 @@ public class PlanPrinter
             Anonymizer anonymizer,
             NodeVersion version)
     {
-        return textDistributedPlan(stages.getSubStagesDeepTopological(stages.getOutputStageId(), true), UnaryOperator.identity(), queryStats, valuePrinter, verbose, anonymizer, version);
+        return textDistributedPlan(stages.getSubStagesDeepTopological(stages.getOutputStageId(), true), false, queryStats, valuePrinter, verbose, anonymizer, version);
     }
 
     public static String textDistributedPlan(
@@ -411,7 +410,7 @@ public class PlanPrinter
     {
         return textDistributedPlan(
                 stages,
-                HiddenRows::withoutHiddenRows,
+                true,
                 queryStats,
                 new ValuePrinter(metadata, functionManager, session),
                 verbose,
@@ -419,7 +418,7 @@ public class PlanPrinter
                 version);
     }
 
-    private static String textDistributedPlan(List<StageInfo> stages, UnaryOperator<List<PlanFragment>> redaction, QueryStats queryStats, ValuePrinter valuePrinter, boolean verbose, Anonymizer anonymizer, NodeVersion version)
+    private static String textDistributedPlan(List<StageInfo> stages, boolean hideRows, QueryStats queryStats, ValuePrinter valuePrinter, boolean verbose, Anonymizer anonymizer, NodeVersion version)
     {
         Map<PlanNodeId, TableInfo> tableInfos = stages.stream()
                 .map(StageInfo::tables)
@@ -443,10 +442,15 @@ public class PlanPrinter
                 queryStats.getExecutionTime().convertToMostSuccinctTimeUnit(),
                 queryStats.getFinishingTime().convertToMostSuccinctTimeUnit()));
 
-        List<PlanFragment> fragments = redaction.apply(stages.stream()
+        List<PlanFragment> fragments = stages.stream()
                 .map(StageInfo::plan)
                 .filter(Objects::nonNull)
-                .collect(toImmutableList()));
+                .collect(toImmutableList());
+        boolean rowsHidden = hideRows && fragments.stream().anyMatch(fragment -> containsSecurityBarrier(fragment.getRoot()));
+        if (rowsHidden) {
+            fragments = withoutHiddenRows(fragments);
+            aggregatedStats = withoutHiddenRows(aggregatedStats, fragments);
+        }
         Map<PlanFragmentId, PlanFragment> fragmentsById = Maps.uniqueIndex(fragments, PlanFragment::getId);
         for (StageInfo stageInfo : stages) {
             if (stageInfo.plan() == null || !fragmentsById.containsKey(stageInfo.plan().getId())) {
@@ -459,6 +463,7 @@ public class PlanPrinter
                     fragmentsById.get(stageInfo.plan().getId()),
                     Optional.of(stageInfo),
                     Optional.of(aggregatedStats),
+                    rowsHidden,
                     verbose,
                     anonymizer));
         }
@@ -480,6 +485,7 @@ public class PlanPrinter
                     fragment,
                     Optional.empty(),
                     Optional.empty(),
+                    false,
                     verbose,
                     new NoOpAnonymizer()));
         }
@@ -494,6 +500,7 @@ public class PlanPrinter
             PlanFragment fragment,
             Optional<StageInfo> stageInfo,
             Optional<Map<PlanNodeId, PlanNodeStats>> planNodeStats,
+            boolean rowsHidden,
             boolean verbose,
             Anonymizer anonymizer)
     {
@@ -503,10 +510,23 @@ public class PlanPrinter
                 fragment.getId(),
                 anonymizer.anonymize(fragment.getPartitioning())));
 
-        if (stageInfo.isPresent()) {
+        if (stageInfo.isPresent() && rowsHidden) {
+            // The input, the number of tasks, and measured sizes tell about the hidden rows
             StageStats stageStats = stageInfo.get().stageStats();
-            // The input has the hidden rows
-            boolean isInputHidden = containsCut(fragment.getRoot());
+            builder.append(indentString(1))
+                    .append(format(
+                            "CPU: %s, Scheduled: %s, Blocked %s (Input: %s, Output: %s), Output: %s\n",
+                            stageStats.getTotalCpuTime().convertToMostSuccinctTimeUnit(),
+                            stageStats.getTotalScheduledTime().convertToMostSuccinctTimeUnit(),
+                            stageStats.getTotalBlockedTime().convertToMostSuccinctTimeUnit(),
+                            stageStats.getInputBlockedTime().convertToMostSuccinctTimeUnit(),
+                            stageStats.getOutputBlockedTime().convertToMostSuccinctTimeUnit(),
+                            formatPositions(stageStats.getOutputPositions())));
+            builder.append(indentString(1))
+                    .append(format("Peak Memory: %s\n", stageStats.getPeakUserMemoryReservation().succinct()));
+        }
+        else if (stageInfo.isPresent()) {
+            StageStats stageStats = stageInfo.get().stageStats();
 
             List<TaskInfo> tasks = stageInfo.get().tasks();
             double avgPositionsPerTask = tasks.stream().mapToLong(task -> task.stats().processedInputPositions()).average().orElse(Double.NaN);
@@ -514,24 +534,18 @@ public class PlanPrinter
             double sdAmongTasks = Math.sqrt(squaredDifferences / tasks.size());
             DataSize maxPeakTaskMemoryUsage = tasks.stream().map(task -> task.stats().peakUserMemoryReservation()).max(DataSize::compareTo).orElse(DataSize.ofBytes(0));
 
-            String input = "";
-            if (!isInputHidden) {
-                input = format(
-                        " Input: %s (%s); per task: avg.: %s std.dev.: %s,",
-                        formatPositions(stageStats.getProcessedInputPositions()),
-                        stageStats.getProcessedInputDataSize(),
-                        formatDouble(avgPositionsPerTask),
-                        formatDouble(sdAmongTasks));
-            }
             builder.append(indentString(1))
                     .append(format(
-                            "CPU: %s, Scheduled: %s, Blocked %s (Input: %s, Output: %s),%s Output: %s (%s)\n",
+                            "CPU: %s, Scheduled: %s, Blocked %s (Input: %s, Output: %s), Input: %s (%s); per task: avg.: %s std.dev.: %s, Output: %s (%s)\n",
                             stageStats.getTotalCpuTime().convertToMostSuccinctTimeUnit(),
                             stageStats.getTotalScheduledTime().convertToMostSuccinctTimeUnit(),
                             stageStats.getTotalBlockedTime().convertToMostSuccinctTimeUnit(),
                             stageStats.getInputBlockedTime().convertToMostSuccinctTimeUnit(),
                             stageStats.getOutputBlockedTime().convertToMostSuccinctTimeUnit(),
-                            input,
+                            formatPositions(stageStats.getProcessedInputPositions()),
+                            stageStats.getProcessedInputDataSize(),
+                            formatDouble(avgPositionsPerTask),
+                            formatDouble(sdAmongTasks),
                             formatPositions(stageStats.getOutputPositions()),
                             stageStats.getOutputDataSize()));
             builder.append(indentString(1))
@@ -571,13 +585,11 @@ public class PlanPrinter
             if (verbose) {
                 builder.append(indentString(1))
                         .append(format("Task output distribution: %s\n", formatSizeDistribution(taskOutputDistribution)));
-            }
-            if (verbose && !isInputHidden) {
                 builder.append(indentString(1))
                         .append(format("Task input distribution: %s\n", formatSizeDistribution(taskInputDistribution)));
             }
 
-            if (!isInputHidden && taskInputDistribution.valueAt(0.99) > taskInputDistribution.valueAt(0.49) * 2) {
+            if (taskInputDistribution.valueAt(0.99) > taskInputDistribution.valueAt(0.49) * 2) {
                 builder.append(indentString(1))
                         .append("Amount of input data processed by the workers for this stage might be skewed\n");
             }

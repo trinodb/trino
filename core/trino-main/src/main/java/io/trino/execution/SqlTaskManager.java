@@ -503,6 +503,19 @@ public class SqlTaskManager
     }
 
     /**
+     * Whether row filters hide rows from the user of the query of a task. This is also true for a task that is no longer known.
+     */
+    public boolean isRowsHidden(TaskId taskId)
+    {
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            return v2Task.isRowsHidden();
+        }
+        SqlTask task = tasks.getIfPresent(taskId);
+        return task == null || task.isRowsHidden();
+    }
+
+    /**
      * Gets the info for the specified task.  If the task has not been created
      * yet, an uninitialized task is created and the info is returned.
      * <p>

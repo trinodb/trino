@@ -106,6 +106,7 @@ import static io.trino.operator.join.JoinUtils.hasBloomFilterJoin;
 import static io.trino.operator.join.JoinUtils.isBloomFilterJoinEnabled;
 import static io.trino.spi.StandardErrorCode.STACK_OVERFLOW;
 import static io.trino.sql.planner.sanity.PlanSanityChecker.DISTRIBUTED_PLAN_SANITY_CHECKER;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.containsSecurityBarrier;
 import static io.trino.tracing.ScopedSpan.scopedSpan;
 import static java.lang.Thread.currentThread;
 import static java.util.Objects.requireNonNull;
@@ -593,6 +594,7 @@ public class SqlQueryExecution
         checkState(analysis != null, "Query is already planned or pruned");
         Plan plan = logicalPlanner.plan(analysis);
         queryPlan.set(plan);
+        stateMachine.setRowsHidden(containsSecurityBarrier(plan.getRoot()));
 
         // fragment the plan
         SubPlan fragmentedPlan;
@@ -814,6 +816,7 @@ public class SqlQueryExecution
         // the query finishes.
         Optional<QueryScheduler> scheduler = Optional.ofNullable(queryScheduler.get());
         return stateMachine.getFinalQueryInfo()
+                .map(stateMachine::withoutHiddenRows)
                 .map(ResultQueryInfo::new)
                 .orElseGet(() -> stateMachine.updateResultQueryInfo(
                         state,

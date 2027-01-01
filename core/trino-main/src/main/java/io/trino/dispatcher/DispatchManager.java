@@ -316,7 +316,7 @@ public class DispatchManager
     public List<BasicQueryInfo> getQueries()
     {
         return queryTracker.getAllQueries().stream()
-                .map(DispatchQuery::getBasicQueryInfo)
+                .map(DispatchQuery::getVisibleBasicQueryInfo)
                 .collect(toImmutableList());
     }
 
@@ -392,12 +392,17 @@ public class DispatchManager
 
     public BasicQueryInfo getQueryInfo(QueryId queryId)
     {
-        return queryTracker.getQuery(queryId).getBasicQueryInfo();
+        return queryTracker.getQuery(queryId).getVisibleBasicQueryInfo();
     }
 
     public Optional<QueryInfo> getFullQueryInfo(QueryId queryId)
     {
-        return queryTracker.tryGetQuery(queryId).map(DispatchQuery::getFullQueryInfo);
+        return queryTracker.tryGetQuery(queryId).map(DispatchQuery::getVisibleFullQueryInfo);
+    }
+
+    public boolean isRowsHidden(QueryId queryId)
+    {
+        return queryTracker.getQuery(queryId).isRowsHidden();
     }
 
     public Optional<DispatchInfo> getDispatchInfo(QueryId queryId)

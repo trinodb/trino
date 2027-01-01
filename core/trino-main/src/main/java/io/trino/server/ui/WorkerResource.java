@@ -111,6 +111,10 @@ public class WorkerResource
         if (queryInfo.isPresent()) {
             try {
                 checkCanViewQueryOwnedBy(sessionContextFactory.extractAuthorizedIdentity(requestContext), queryInfo.get().getSession().toIdentity(), accessControl);
+                if (dispatchManager.isRowsHidden(queryId)) {
+                    // The worker has the numbers of the hidden rows
+                    throw new ForbiddenException();
+                }
                 return proxyJsonResponse(nodeId, "v1/task/" + task);
             }
             catch (AccessDeniedException e) {

@@ -119,6 +119,7 @@ import static io.trino.spi.StandardErrorCode.TRANSACTION_ALREADY_COMMITED;
 import static io.trino.spi.StandardErrorCode.USER_CANCELED;
 import static io.trino.spi.connector.StandardWarningCode.SPOOLING_NOT_SUPPORTED;
 import static io.trino.spi.resourcegroups.QueryType.SELECT;
+import static io.trino.sql.planner.planprinter.HiddenRows.containsCut;
 import static io.trino.util.Ciphers.createRandomAesEncryptionKey;
 import static io.trino.util.Ciphers.serializeAesEncryptionKey;
 import static io.trino.util.Failures.toFailure;
@@ -184,6 +185,8 @@ public class QueryStateMachine
     private final AtomicReference<String> updateType = new AtomicReference<>();
 
     private final AtomicReference<ExecutionFailureInfo> failureCause = new AtomicReference<>();
+
+    private final AtomicBoolean rowsHidden = new AtomicBoolean();
 
     private final AtomicReference<Set<Input>> inputs = new AtomicReference<>(ImmutableSet.of());
     private final AtomicReference<Optional<Output>> output = new AtomicReference<>(Optional.empty());
@@ -843,7 +846,8 @@ public class QueryStateMachine
             failedInternalNetworkInputPositions += stageStats.getFailedInternalNetworkInputPositions();
 
             PlanFragment plan = stageInfo.plan();
-            if (plan != null && plan.containsTableScanNode()) {
+            // What comes out of a security barrier is visible in place of the scan below it
+            if (plan != null && (plan.containsTableScanNode() || containsCut(plan.getRoot()))) {
                 processedInputDataSize += stageStats.getProcessedInputDataSize().toBytes();
                 failedProcessedInputDataSize += stageStats.getFailedProcessedInputDataSize().toBytes();
                 processedInputPositions += stageStats.getProcessedInputPositions();
@@ -1511,9 +1515,76 @@ public class QueryStateMachine
         if (queryInfo.finalQueryInfo()) {
             QueryInfo fullQueryInfo = getQueryInfo(stagesInfoProvider.get());
             finalQueryInfo.compareAndSet(Optional.empty(), Optional.of(fullQueryInfo));
-            return new ResultQueryInfo(fullQueryInfo);
+            return new ResultQueryInfo(withoutHiddenRows(fullQueryInfo));
+        }
+        if (isRowsHidden() && stages.isPresent()) {
+            return new ResultQueryInfo(withoutHiddenRows(getQueryInfo(stagesInfoProvider.get())));
         }
         return queryInfo;
+    }
+
+    public void setRowsHidden(boolean rowsHidden)
+    {
+        this.rowsHidden.set(rowsHidden);
+    }
+
+    /**
+     * Whether a security barrier hides rows from the user of this query.
+     */
+    public boolean isRowsHidden()
+    {
+        return rowsHidden.get();
+    }
+
+    /**
+     * Returns the info of this query for its user, without what would tell about the rows that a security barrier hides. The
+     * query reads what comes out of its barriers, as if it was stored that way.
+     */
+    public QueryInfo withoutHiddenRows(QueryInfo queryInfo)
+    {
+        // Pruning has done this already
+        if (!isRowsHidden() || queryInfo.isPruned()) {
+            return queryInfo;
+        }
+        Optional<StagesInfo> stages = queryInfo.getStages().map(VisibleStages::withoutHiddenRows);
+        return new QueryInfo(
+                queryInfo.getQueryId(),
+                queryInfo.getSession(),
+                queryInfo.getState(),
+                queryInfo.getSelf(),
+                queryInfo.getFieldNames(),
+                queryInfo.getQuery(),
+                queryInfo.getPreparedQuery(),
+                pruneQueryStats(getQueryStats(stages), DynamicFiltersStats.EMPTY),
+                queryInfo.getSetCatalog(),
+                queryInfo.getSetSchema(),
+                queryInfo.getSetPath(),
+                queryInfo.getSetAuthorizationUser(),
+                queryInfo.isResetAuthorizationUser(),
+                queryInfo.getSetOriginalRoles(),
+                queryInfo.getSetSessionProperties(),
+                queryInfo.getResetSessionProperties(),
+                queryInfo.getSetRoles(),
+                queryInfo.getAddedPreparedStatements(),
+                queryInfo.getDeallocatedPreparedStatements(),
+                queryInfo.getStartedTransactionId(),
+                queryInfo.isClearTransactionId(),
+                queryInfo.getUpdateType(),
+                stages,
+                queryInfo.getFailureInfo(),
+                queryInfo.getErrorCode(),
+                queryInfo.getWarnings(),
+                ImmutableSet.of(), // The inputs have connector information about all rows
+                queryInfo.getOutput(),
+                queryInfo.getSelectColumnsLineageInfo(),
+                ImmutableList.of(), // The referenced tables have the row filters
+                queryInfo.getRoutines(),
+                queryInfo.isFinalQueryInfo(),
+                queryInfo.getResourceGroupId(),
+                queryInfo.getQueryType(),
+                queryInfo.getRetryPolicy(),
+                queryInfo.isPruned(),
+                queryInfo.getVersion());
     }
 
     public void pruneQueryInfo()
@@ -1523,7 +1594,8 @@ public class QueryStateMachine
             return;
         }
 
-        QueryInfo prunedQueryInfo = QueryStateMachine.pruneQueryInfo(finalInfo.get(), version);
+        // Pruning removes the plan, without which the hidden rows cannot be told from the others
+        QueryInfo prunedQueryInfo = QueryStateMachine.pruneQueryInfo(withoutHiddenRows(finalInfo.get()), version);
         finalQueryInfo.compareAndSet(finalInfo, Optional.of(prunedQueryInfo));
     }
 
@@ -1537,7 +1609,7 @@ public class QueryStateMachine
                 queryInfo.getFieldNames(),
                 queryInfo.getQuery(),
                 queryInfo.getPreparedQuery(),
-                pruneQueryStats(queryInfo.getQueryStats()),
+                pruneQueryStats(queryInfo.getQueryStats(), queryInfo.getQueryStats().getDynamicFiltersStats()),
                 queryInfo.getSetCatalog(),
                 queryInfo.getSetSchema(),
                 queryInfo.getSetPath(),
@@ -1588,7 +1660,7 @@ public class QueryStateMachine
                         outputStageInfo.failureCause())));
     }
 
-    private static QueryStats pruneQueryStats(QueryStats queryStats)
+    private static QueryStats pruneQueryStats(QueryStats queryStats, DynamicFiltersStats dynamicFiltersStats)
     {
         return new QueryStats(
                 queryStats.getCreateTime(),
@@ -1661,7 +1733,7 @@ public class QueryStateMachine
                 queryStats.getPhysicalWrittenDataSize(),
                 queryStats.getFailedPhysicalWrittenDataSize(),
                 queryStats.getStageGcStatistics(),
-                queryStats.getDynamicFiltersStats(),
+                dynamicFiltersStats,
                 ImmutableMap.of(),
                 ImmutableMap.of(),
                 ImmutableList.of(), // Remove the operator summaries as OperatorInfo can hold onto a large amount of memory

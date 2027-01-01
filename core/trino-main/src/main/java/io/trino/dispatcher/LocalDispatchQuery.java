@@ -278,6 +278,27 @@ public class LocalDispatchQuery
     }
 
     @Override
+    public boolean isRowsHidden()
+    {
+        return stateMachine.isRowsHidden();
+    }
+
+    @Override
+    public BasicQueryInfo getVisibleBasicQueryInfo()
+    {
+        if (!stateMachine.isRowsHidden()) {
+            return getBasicQueryInfo();
+        }
+        return new BasicQueryInfo(getVisibleFullQueryInfo());
+    }
+
+    @Override
+    public QueryInfo getVisibleFullQueryInfo()
+    {
+        return stateMachine.withoutHiddenRows(getFullQueryInfo());
+    }
+
+    @Override
     public QueryState getState()
     {
         return stateMachine.getQueryState();

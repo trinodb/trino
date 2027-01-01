@@ -48,6 +48,7 @@ import io.trino.spi.predicate.Domain;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
+import io.trino.sql.planner.v2.V2OptimizerSessionProperties;
 import io.trino.tracing.TrinoAttributes;
 import jakarta.annotation.Nullable;
 
@@ -123,6 +124,7 @@ public final class V2WorkerTask
     private boolean started;
     // set once by start, unless the task terminated first, and cleared once the task is frozen
     private volatile V2TaskExecution execution;
+    private volatile boolean rowsHidden;
     // a status read of a task that is not frozen holds this, so no reader gets the version of the final status
     private final Object statusLock = new Object();
     // set once, under the status lock
@@ -217,6 +219,7 @@ public final class V2WorkerTask
                     .setAttribute(TrinoAttributes.STAGE_ID, taskId.stageId().toString())
                     .setAttribute(TrinoAttributes.TASK_ID, taskId.toString())
                     .startSpan());
+            rowsHidden = V2OptimizerSessionProperties.isRowsHidden(session);
             try {
                 // the task is not terminating, so the cleanup when it is done comes after this
                 onPlan.run();
@@ -271,6 +274,14 @@ public final class V2WorkerTask
     public TaskId getTaskId()
     {
         return taskId;
+    }
+
+    /**
+     * Whether row filters hide rows from the user of the query, so the user must not see how many rows this task has read.
+     */
+    public boolean isRowsHidden()
+    {
+        return rowsHidden;
     }
 
     public TaskState getTaskState()

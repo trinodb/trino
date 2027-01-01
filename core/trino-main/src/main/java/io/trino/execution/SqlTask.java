@@ -57,6 +57,7 @@ import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContributionBatch;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
+import io.trino.sql.planner.v2.V2OptimizerSessionProperties;
 import io.trino.tracing.TrinoAttributes;
 import jakarta.annotation.Nullable;
 
@@ -133,6 +134,7 @@ public class SqlTask
     private final AtomicReference<String> traceToken = new AtomicReference<>();
     private final AtomicReference<Set<CatalogHandle>> catalogs = new AtomicReference<>();
     private final AtomicBoolean catalogsLoaded = new AtomicBoolean(false);
+    private final AtomicBoolean rowsHidden = new AtomicBoolean(false);
     private final Object outputBufferCleanupLock = new Object();
     @GuardedBy("outputBufferCleanupLock")
     private boolean outputBufferCleanedUp;
@@ -368,6 +370,14 @@ public class SqlTask
         try (SetThreadName _ = new SetThreadName("Task-" + taskId)) {
             return createTaskInfo(taskHolderReference.get(), summarize);
         }
+    }
+
+    /**
+     * Whether row filters hide rows from the user of the query, so the user must not see how many rows this task has read.
+     */
+    public boolean isRowsHidden()
+    {
+        return rowsHidden.get();
     }
 
     public TaskStatus getTaskStatus()
@@ -707,6 +717,7 @@ public class SqlTask
                     .setAttribute(TrinoAttributes.TASK_ID, taskId.toString())
                     .startSpan());
 
+            rowsHidden.set(V2OptimizerSessionProperties.isRowsHidden(session));
             // onPlan never runs after onDone, and repeated calls are safe because registration is idempotent
             onPlan.accept(fragment);
             execution = sqlTaskExecutionFactory.create(
