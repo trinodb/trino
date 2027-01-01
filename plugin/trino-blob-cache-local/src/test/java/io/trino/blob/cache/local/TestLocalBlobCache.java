@@ -73,6 +73,7 @@ import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.lang.management.ManagementFactory.getPlatformMBeanServer;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -218,6 +219,83 @@ final class TestLocalBlobCache
     }
 
     @Test
+    void testShardsCreatedOnWrite()
+            throws IOException
+    {
+        TestingSource source = new TestingSource("blob", PAGE_SIZE);
+        Path data = directory.resolve("v1/data");
+        Path page;
+        try (TestingCache cache = open()) {
+            cache.awaitInitialized();
+            page = cache.path(source, 0);
+            assertThat(data).isEmptyDirectory();
+            assertThat(cache.cache.getDiskStats().getFailedScans()).isZero();
+
+            cache.assertRead(source, 0, PAGE_SIZE);
+            assertThat(data.toFile().listFiles()).containsExactly(page.getParent().toFile());
+            assertThat(page).isRegularFile();
+        }
+
+        try (TestingCache cache = open()) {
+            cache.awaitInitialized();
+            assertThat(data.toFile().listFiles()).containsExactly(page.getParent().toFile());
+            assertThat(cache.cache.getCachedBytes()).isEqualTo(CacheDirectory.charge(Files.size(page)));
+            assertThat(cache.cache.getDiskStats().getFailedScans()).isZero();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    void testConcurrentFirstWritesToSameShard()
+            throws Exception
+    {
+        int writers = 16;
+        byte[] data = new byte[PAGE_SIZE];
+        BlobMetadata metadata = new BlobMetadata(PAGE_SIZE, Instant.now().getEpochSecond(), true);
+        try (TestingCache cache = open();
+                ExecutorService executor = newVirtualThreadPerTaskExecutor()) {
+            cache.awaitInitialized();
+            CyclicBarrier barrier = new CyclicBarrier(writers);
+            List<Future<Boolean>> writes = new ArrayList<>();
+            for (int i = 0; i < writers; i++) {
+                // Distinct pages that all race to create shard 000. The high bits of the blob cancel
+                // mix(blobLow + index), so every hash is mix(0), which is zero.
+                PageId page = new PageId(PageId.mix(i), i, 0);
+                writes.add(executor.submit(() -> {
+                    barrier.await(10, SECONDS);
+                    return cache.cache.directory(page).write(page, metadata, data, 0, data.length);
+                }));
+            }
+            for (Future<Boolean> write : writes) {
+                assertThat(write.get(10, SECONDS)).isTrue();
+            }
+            assertThat(storedPages()).hasSize(writers).extracting(Path::getParent).containsOnly(directory.resolve("v1/data/000"));
+            assertThat(cache.cache.getDiskStats().getDuplicateWrites()).isZero();
+            assertThat(cache.cache.getDiskStats().getFailedWrites()).isZero();
+            assertThat(cache.cache.getCachedBytes()).isEqualTo(storedBytes());
+        }
+    }
+
+    @Test
+    void testUnscannedShardsReserveCacheLimit()
+            throws IOException
+    {
+        // Prevent the sweeper from replacing the initial estimates with measured sizes.
+        Path data = Files.createDirectories(directory.resolve("v1/data"));
+        Files.createFile(data.resolve("000"));
+        Files.createFile(data.resolve("fff"));
+        Files.createDirectory(data.resolve("other"));
+
+        try (TestingCache cache = open()) {
+            cache.awaitInitialized();
+            assertThat(cache.cache.getDiskStats().getFailedScans()).isGreaterThanOrEqualTo(2);
+            assertThat(cache.cache.getCachedBytes()).isGreaterThanOrEqualTo(cache.cache.getMaxCachedBytes());
+            cache.assertRead(new TestingSource("blob", PAGE_SIZE), 0, PAGE_SIZE);
+            assertThat(cache.cache.getDiskStats().getDeclinedWrites()).isEqualTo(1);
+        }
+    }
+
+    @Test
     void testRestart()
             throws IOException
     {
@@ -231,7 +309,7 @@ final class TestLocalBlobCache
         sources.forEach(TestingSource::takeLoads);
 
         try (TestingCache cache = open()) {
-            assertThat(directory.resolve("v1/tmp")).isEmptyDirectory();
+            assertThat(directory.resolve("v1/tmp/partial")).doesNotExist();
             cache.awaitInitialized();
             assertThat(cache.cache.getCachedBytes()).isEqualTo(storedBytes());
             sources.forEach(source -> cache.assertRead(source, 0, PAGE_SIZE));
@@ -411,7 +489,7 @@ final class TestLocalBlobCache
         try (TestingCache cache = open()) {
             for (int page = 0; page < 2; page++) {
                 // Both pages can be in the same directory
-                Files.deleteIfExists(cache.path(source, page).getParent());
+                Files.write(cache.path(source, page).getParent(), new byte[0]);
             }
             try (Blob blob = cache.get(source)) {
                 for (int position = 0; position < 2 * PAGE_SIZE; position += 1000) {
@@ -423,7 +501,14 @@ final class TestLocalBlobCache
             // Small reads do not load the page over and over again
             assertThat(source.loads).containsExactly(new Load(0, PAGE_SIZE), new Load(PAGE_SIZE, PAGE_SIZE));
             assertThat(cache.cache.getDiskStats().getFailedWrites()).isEqualTo(2);
+            assertThat(cache.cache.getDiskStats().getDuplicateWrites()).isZero();
             assertThat(cache.cache.getCachedBytes()).isEqualTo(0);
+
+            // A shard that could not be created is created by a later write
+            Files.delete(cache.path(source, 0).getParent());
+            cache.assertRead(source, 0, PAGE_SIZE);
+            assertThat(cache.path(source, 0)).isRegularFile();
+            assertThat(cache.cache.getCachedBytes()).isEqualTo(storedBytes());
         }
     }
 
@@ -747,8 +832,8 @@ final class TestLocalBlobCache
             // Only one of several writes of a page is charged
             assertThat(cache.cache.getDiskStats().getDuplicateWrites()).isGreaterThan(0);
             assertThat(cache.cache.getCachedBytes()).isEqualTo(storedBytes());
-            assertThat(directory.resolve("v1/tmp")).isEmptyDirectory();
         }
+        assertThat(directory.resolve("v1/tmp")).isEmptyDirectory();
     }
 
     @Test

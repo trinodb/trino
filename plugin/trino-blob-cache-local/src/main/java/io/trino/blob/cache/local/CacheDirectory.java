@@ -69,7 +69,8 @@ import static java.util.concurrent.TimeUnit.SECONDS;
  * v1/access.sketch       access counts, saved so that a restart does not forget which pages are popular
  * v1/catalogs/           identity of each catalog, see {@link CatalogSalt}
  * v1/tmp/                pages being written, emptied at startup
- * v1/data/000 .. fff/    one immutable file per page, see {@link PageFile}
+ * v1/data/000 .. fff/    one immutable file per page, see {@link PageFile}. Each of these shards is
+ *                        created by its first write
  * </pre>
  * The files are the only index of the cache. A read opens the file its page would have, without
  * taking a lock, and any failure to do so is a miss.
@@ -116,7 +117,7 @@ final class CacheDirectory
     private final Path temporaryDirectory;
     private final Path catalogDirectory;
     private final Path sketchFile;
-    private final List<Path> shards;
+    private final List<Shard> shards;
     private final AccessSketch sketch;
 
     // Every page is charged to its shard and to the total. The two are updated one after the other,
@@ -172,7 +173,7 @@ final class CacheDirectory
             CatalogSalt.forceDirectory(catalogDirectory);
             deleteFiles(directory, name -> name.startsWith(SKETCH_NAME) && !name.equals(sketchFile.getFileName().toString()));
             verifyHardLinks();
-            this.shards = createShards(dataDirectory);
+            this.shards = loadShards(dataDirectory);
             this.sketch = AccessSketch.load(sketchFile, maxBytes / min(pageSize, TYPICAL_PAGE_SIZE));
 
             // Pages are evicted relative to others of the same batch, so a batch must hold enough of them
@@ -234,12 +235,11 @@ final class CacheDirectory
     }
 
     /**
-     * Creates the missing shards. They are never deleted, so writes do not have to create them.
-     * <p>
-     * The size of shards from a previous run is not known until they are swept. Until then they are
-     * assumed to use up their part of the limit, so that writes can not exceed it.
+     * Finds the shards a previous run created. The others are created by their first write. The size
+     * of the existing shards is not known until they are swept. Until then they are assumed to use up
+     * the entire limit, so that writes can not exceed it.
      */
-    private List<Path> createShards(Path dataDirectory)
+    private List<Shard> loadShards(Path dataDirectory)
             throws IOException
     {
         Files.createDirectories(dataDirectory);
@@ -250,21 +250,24 @@ final class CacheDirectory
         catch (DirectoryIteratorException e) {
             throw e.getCause();
         }
-        ImmutableList.Builder<Path> shards = ImmutableList.builderWithExpectedSize(SHARD_COUNT);
+        List<Shard> shards = new ArrayList<>(SHARD_COUNT);
+        int existingShards = 0;
         for (int i = 0; i < SHARD_COUNT; i++) {
             String name = "%03x".formatted(i);
-            Path shard = dataDirectory.resolve(name);
-            if (existing.contains(name)) {
-                long assumedBytes = maxBytes / SHARD_COUNT + 1;
+            boolean created = existing.contains(name);
+            if (created) {
+                existingShards++;
+            }
+            shards.add(new Shard(dataDirectory.resolve(name), created));
+        }
+        for (int i = 0; i < SHARD_COUNT; i++) {
+            if (shards.get(i).isCreated()) {
+                long assumedBytes = maxBytes / existingShards + 1;
                 shardBytes.set(i, assumedBytes);
                 usedBytes.addAndGet(assumedBytes);
             }
-            else {
-                Files.createDirectory(shard);
-            }
-            shards.add(shard);
         }
-        return shards.build();
+        return ImmutableList.copyOf(shards);
     }
 
     /**
@@ -380,22 +383,26 @@ final class CacheDirectory
             return false;
         }
 
+        int shard = shard(page);
         boolean added = false;
         Path temporary = temporaryFile();
         try {
+            shards.get(shard).ensureCreated();
             // Keep the original lookup time without making a page reloaded after expiry immediately expire.
             boolean rememberLength = page.index() == 0 && metadata.canRememberLength() && !isExpired(SECONDS.toMillis(metadata.timestampSeconds()));
             long timestampSeconds = rememberLength ? metadata.timestampSeconds() : MILLISECONDS.toSeconds(System.currentTimeMillis());
             PageFile.write(protection, temporary, page, pageSize, metadata.length(), rememberLength, timestampSeconds, data, offset, length);
             // Unlike a move, creating a link fails when another read published the page first
-            Files.createLink(path(page), temporary);
+            try {
+                Files.createLink(path(shard, page), temporary);
+            }
+            catch (FileAlreadyExistsException _) {
+                stats.recordDuplicateWrite();
+                return true;
+            }
             added = true;
-            shardBytes.addAndGet(shard(page), charge);
+            shardBytes.addAndGet(shard, charge);
             stats.recordWrite();
-        }
-        catch (FileAlreadyExistsException _) {
-            stats.recordDuplicateWrite();
-            return true;
         }
         catch (ClosedByInterruptException _) {
             return false;
@@ -547,7 +554,9 @@ final class CacheDirectory
         List<StoredPage> pages = new ArrayList<>();
         int firstShard = nextBatch * shardsPerBatch;
         for (int shard = firstShard; shard < firstShard + shardsPerBatch && !closed; shard++) {
-            sweepShard(shard, pages);
+            if (shards.get(shard).isCreated()) {
+                sweepShard(shard, pages);
+            }
         }
         nextBatch = (nextBatch + 1) % batchCount;
         completedBatches = min(completedBatches + 1, batchCount);
@@ -584,7 +593,7 @@ final class CacheDirectory
         long actualBytes = 0;
         List<StoredPage> expired = new ArrayList<>();
         List<UnreadableFile> unreadable = new ArrayList<>();
-        try (DirectoryStream<Path> files = Files.newDirectoryStream(shards.get(shard))) {
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(shards.get(shard).path())) {
             for (Path file : files) {
                 String fileName = file.getFileName().toString();
                 Optional<PageId> page = PageId.fromFileName(fileName.substring(0, suffixStart(fileName)));
@@ -612,7 +621,7 @@ final class CacheDirectory
             }
         }
         catch (IOException | DirectoryIteratorException e) {
-            log.debug(e, "Failed to list cache directory %s", shards.get(shard));
+            log.debug(e, "Failed to list cache directory %s", shards.get(shard).path());
             failedShards++;
             stats.recordFailedScan();
             return;
@@ -648,7 +657,7 @@ final class CacheDirectory
     private void logFailedShards()
     {
         if (failedShards > 0 && !failedShardsLogged) {
-            log.warn("Failed to list %s of %s directories in %s, their pages are not evicted", failedShards, SHARD_COUNT, directory);
+            log.warn("Failed to list %s directories in %s, their pages may not be counted or evicted", failedShards, directory);
         }
         failedShardsLogged = failedShards > 0;
         failedShards = 0;
@@ -694,7 +703,12 @@ final class CacheDirectory
     @VisibleForTesting
     Path path(PageId page)
     {
-        return shards.get(shard(page)).resolve(page.fileName() + protection.fileSuffix());
+        return path(shard(page), page);
+    }
+
+    private Path path(int shard, PageId page)
+    {
+        return shards.get(shard).path().resolve(page.fileName() + protection.fileSuffix());
     }
 
     /**
@@ -771,6 +785,47 @@ final class CacheDirectory
     static long charge(long fileSize)
     {
         return max(MIN_PAGE_CHARGE, Math.ceilDiv(fileSize, (long) DISK_BLOCK_SIZE) * DISK_BLOCK_SIZE);
+    }
+
+    private static final class Shard
+    {
+        private final Path path;
+        // Shards are never removed. Publish the directory to the sweeper before linking any pages.
+        private volatile boolean created;
+
+        public Shard(Path path, boolean created)
+        {
+            this.path = path;
+            this.created = created;
+        }
+
+        public Path path()
+        {
+            return path;
+        }
+
+        public boolean isCreated()
+        {
+            return created;
+        }
+
+        public void ensureCreated()
+                throws IOException
+        {
+            if (created) {
+                return;
+            }
+            try {
+                Files.createDirectory(path);
+            }
+            catch (FileAlreadyExistsException e) {
+                // Another writer may have created the shard
+                if (!Files.isDirectory(path, NOFOLLOW_LINKS)) {
+                    throw e;
+                }
+            }
+            created = true;
+        }
     }
 
     private record StoredPage(PageId page, long charge, int accesses, long writeTimeMillis) {}
