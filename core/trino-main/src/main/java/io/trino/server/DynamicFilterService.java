@@ -315,11 +315,6 @@ public class DynamicFilterService
         getReplicatedDynamicFilters(plan.getRoot()).forEach(context::setReplicated);
     }
 
-    public void registerQueryRetry(QueryId queryId, int attemptId)
-    {
-        registerRegionRetry(queryId, ROOT_REGION_ID, attemptId);
-    }
-
     /**
      * Forgets the dynamic filters that one of the {@link CheckpointRegions} has collected, because it runs again.
      */

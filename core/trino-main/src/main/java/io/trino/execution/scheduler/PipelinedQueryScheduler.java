@@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultimap;
 import com.google.common.collect.Sets;
 import com.google.common.primitives.Ints;
+import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
@@ -52,9 +53,13 @@ import io.trino.execution.TableExecuteContextManager;
 import io.trino.execution.TaskFailureListener;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskStatus;
+import io.trino.execution.buffer.CheckpointOutputBuffers;
+import io.trino.execution.buffer.CheckpointSegment;
+import io.trino.execution.scheduler.CheckpointRegions.Region;
 import io.trino.execution.scheduler.policy.ExecutionPolicy;
 import io.trino.execution.scheduler.policy.ExecutionSchedule;
 import io.trino.execution.scheduler.policy.StagesScheduleResult;
+import io.trino.execution.v2.spill.SpillSegmentStore;
 import io.trino.metadata.Metadata;
 import io.trino.node.InternalNode;
 import io.trino.node.InternalNodeManager;
@@ -78,6 +83,7 @@ import io.trino.sql.planner.optimizations.PlanNodeSearcher;
 import io.trino.sql.planner.plan.JoinNode.DistributionType;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.plan.RemoteSourceNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.TableWriterNode;
 import io.trino.tracing.TrinoAttributes;
@@ -92,6 +98,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
@@ -106,16 +113,19 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getFirst;
 import static com.google.common.collect.Iterables.getLast;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.util.concurrent.Futures.addCallback;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.tryGetFutureValue;
 import static io.airlift.concurrent.MoreFutures.whenAnyComplete;
@@ -129,6 +139,8 @@ import static io.trino.SystemSessionProperties.getRetryMaxDelay;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
 import static io.trino.SystemSessionProperties.getWriterScalingMinDataProcessed;
 import static io.trino.execution.QueryState.STARTING;
+import static io.trino.execution.scheduler.CheckpointRegions.ROOT_REGION_ID;
+import static io.trino.execution.scheduler.CheckpointRegions.writesCheckpoint;
 import static io.trino.execution.scheduler.PipelinedStageExecution.createPipelinedStageExecution;
 import static io.trino.execution.scheduler.SourcePartitionedScheduler.newSourcePartitionedSchedulerAsStageScheduler;
 import static io.trino.execution.scheduler.StageExecution.State.ABORTED;
@@ -147,6 +159,8 @@ import static io.trino.spi.StandardErrorCode.CLUSTER_OUT_OF_MEMORY;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.NO_NODES_AVAILABLE;
 import static io.trino.spi.StandardErrorCode.REMOTE_TASK_FAILED;
+import static io.trino.spi.StandardErrorCode.USER_CANCELED;
+import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_BROADCAST_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SCALED_WRITER_HASH_DISTRIBUTION;
@@ -157,6 +171,8 @@ import static io.trino.sql.planner.plan.ExchangeNode.Type.REPLICATE;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.REPLICATED;
 import static io.trino.util.Failures.checkCondition;
 import static io.trino.util.Failures.toFailure;
+import static java.lang.Math.ceilDiv;
+import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.pow;
 import static java.lang.String.format;
@@ -193,9 +209,6 @@ public class PipelinedQueryScheduler
 
     private final RetryPolicy retryPolicy;
     private final int maxQueryRetryAttempts;
-    private final AtomicInteger currentAttempt = new AtomicInteger();
-    // the attempts that do not count, because they failed only for lack of a worker that they avoided
-    private final AtomicInteger attemptsWithoutRequiredWorker = new AtomicInteger();
     // Workers that stopped responding. Later attempts avoid them, because it takes a while until they are no longer active.
     private final Set<HostAddress> failedHosts = ConcurrentHashMap.newKeySet();
     private final Duration retryInitialDelay;
@@ -206,10 +219,12 @@ public class PipelinedQueryScheduler
     @GuardedBy("this")
     private boolean started;
 
-    @GuardedBy("this")
-    private final AtomicReference<DistributedStagesScheduler> distributedStagesScheduler = new AtomicReference<>();
-    @GuardedBy("this")
-    private Future<Void> distributedStagesSchedulingTask;
+    // All distributed stages are in one region, unless the plan has checkpoints. The first region is the one that the coordinator reads from.
+    private final List<RegionExecution> regions;
+    // Empty without checkpoints
+    private final Optional<CheckpointObjects> checkpointObjects;
+    // The partition count of a checkpoint is the same for the tasks that write it and for those that read it, whenever they start
+    private final Map<PartitioningKey, Integer> checkpointPartitionCounts = new ConcurrentHashMap<>();
 
     public PipelinedQueryScheduler(
             QueryStateMachine queryStateMachine,
@@ -232,7 +247,8 @@ public class PipelinedQueryScheduler
             TableExecuteContextManager tableExecuteContextManager,
             Metadata metadata,
             SplitSourceFactory splitSourceFactory,
-            SqlTaskManager coordinatorTaskManager)
+            SqlTaskManager coordinatorTaskManager,
+            Supplier<SpillSegmentStore> checkpointStore)
     {
         this.queryStateMachine = requireNonNull(queryStateMachine, "queryStateMachine is null");
         this.nodePartitioningManager = requireNonNull(nodePartitioningManager, "nodePartitioningManager is null");
@@ -267,17 +283,29 @@ public class PipelinedQueryScheduler
                 summarizeTaskInfo,
                 nodePartitioningManager::getBucketCount);
 
+        retryPolicy = getRetryPolicy(queryStateMachine.getSession());
+        verify(retryPolicy == NONE || retryPolicy == QUERY, "unexpected retry policy: %s", retryPolicy);
+        verify(retryPolicy == NONE || adaptiveJoinPlan.isEmpty(), "an adaptive join changes the plan, so a query retry cannot run it");
+
+        regions = CheckpointRegions.create(plan.getAllFragments()).regions().stream()
+                .map(RegionExecution::new)
+                .collect(toImmutableList());
+        if (regions.size() > 1) {
+            verify(retryPolicy == QUERY, "checkpoints are only for query retries");
+            checkpointObjects = Optional.of(new CheckpointObjects(checkpointStore.get()));
+        }
+        else {
+            checkpointObjects = Optional.empty();
+        }
+
         coordinatorStagesScheduler = CoordinatorStagesScheduler.create(
                 queryStateMachine,
                 nodeScheduler,
                 stageManager,
                 nodeManager,
-                distributedStagesScheduler,
+                rootRegion().scheduler,
                 coordinatorTaskManager);
 
-        retryPolicy = getRetryPolicy(queryStateMachine.getSession());
-        verify(retryPolicy == NONE || retryPolicy == QUERY, "unexpected retry policy: %s", retryPolicy);
-        verify(retryPolicy == NONE || adaptiveJoinPlan.isEmpty(), "an adaptive join changes the plan, so a query retry cannot run it");
         maxQueryRetryAttempts = getQueryRetryAttempts(queryStateMachine.getSession());
         retryInitialDelay = getRetryInitialDelay(queryStateMachine.getSession());
         retryMaxDelay = getRetryMaxDelay(queryStateMachine.getSession());
@@ -299,26 +327,23 @@ public class PipelinedQueryScheduler
                 return;
             }
 
-            DistributedStagesScheduler distributedStagesScheduler;
+            List<DistributedStagesScheduler> distributedStagesSchedulers;
             // synchronize to wait on distributed scheduler creation if it is currently in process
             synchronized (this) {
-                distributedStagesScheduler = this.distributedStagesScheduler.get();
+                distributedStagesSchedulers = getDistributedStagesSchedulers();
             }
 
             if (state == QueryState.FINISHED) {
                 coordinatorStagesScheduler.cancel();
-                if (distributedStagesScheduler != null) {
-                    distributedStagesScheduler.cancel();
-                }
+                distributedStagesSchedulers.forEach(DistributedStagesScheduler::cancel);
                 stageManager.finish();
             }
             else if (state == QueryState.FAILED) {
                 coordinatorStagesScheduler.abort();
-                if (distributedStagesScheduler != null) {
-                    distributedStagesScheduler.abort();
-                }
+                distributedStagesSchedulers.forEach(DistributedStagesScheduler::abort);
                 stageManager.abort();
             }
+            checkpointObjects.ifPresent(CheckpointObjects::close);
             schedulerSpan.end();
 
             queryStateMachine.updateQueryInfo(Optional.of(getStagesInfo()));
@@ -328,18 +353,75 @@ public class PipelinedQueryScheduler
             return;
         }
 
-        Optional<DistributedStagesScheduler> distributedStagesScheduler = createDistributedStagesScheduler(currentAttempt.get());
-
+        List<Runnable> startableRegions = prepareReadyRegions();
         coordinatorStagesScheduler.schedule();
-        distributedStagesScheduler.ifPresent(scheduler -> distributedStagesSchedulingTask = executor.submit(scheduler::schedule, null));
+        startableRegions.forEach(Runnable::run);
     }
 
-    private synchronized Optional<DistributedStagesScheduler> createDistributedStagesScheduler(int attempt)
+    private RegionExecution rootRegion()
     {
+        return regions.get(ROOT_REGION_ID);
+    }
+
+    private List<DistributedStagesScheduler> getDistributedStagesSchedulers()
+    {
+        return regions.stream()
+                .map(region -> region.scheduler.get())
+                .filter(Objects::nonNull)
+                .collect(toImmutableList());
+    }
+
+    private List<SqlStage> getDistributedStages(RegionExecution region)
+    {
+        List<SqlStage> stages = stageManager.getDistributedStagesInTopologicalOrder();
+        if (regions.size() == 1) {
+            // an adaptive join changes the fragments
+            return stages;
+        }
+        return stages.stream()
+                .filter(stage -> region.region.fragments().contains(stage.getFragment().getId()))
+                .collect(toImmutableList());
+    }
+
+    /**
+     * Creates the schedulers of the regions that have not started, and whose checkpoints are complete.
+     *
+     * @return what starts the schedulers
+     */
+    private synchronized List<Runnable> prepareReadyRegions()
+    {
+        ImmutableList.Builder<Runnable> result = ImmutableList.builder();
+        for (RegionExecution region : regions) {
+            if (region.scheduler.get() == null && region.region.checkpoints().values().stream().allMatch(regionId -> regions.get(regionId).checkpoint.isPresent())) {
+                createDistributedStagesScheduler(region)
+                        .ifPresent(scheduler -> result.add(() -> startScheduling(region, scheduler)));
+            }
+        }
+        return result.build();
+    }
+
+    private synchronized void startScheduling(RegionExecution region, DistributedStagesScheduler scheduler)
+    {
+        region.schedulingTask = executor.submit(scheduler::schedule, null);
+    }
+
+    private synchronized Optional<DistributedStagesScheduler> createDistributedStagesScheduler(RegionExecution region)
+    {
+        int attempt = region.currentAttempt.get();
         verify(attempt == 0 || retryPolicy == RetryPolicy.QUERY, "unexpected attempt %s for retry policy %s", attempt, retryPolicy);
         if (queryStateMachine.isDone()) {
             return Optional.empty();
         }
+        Optional<CheckpointCollector> checkpointCollector = checkpointObjects
+                .filter(_ -> region != rootRegion())
+                .map(CheckpointCollector::new);
+        RegionAttempt regionAttempt = new RegionAttempt(
+                attempt,
+                getDistributedStages(region),
+                region.region.checkpoints().entrySet().stream()
+                        .collect(toImmutableMap(Entry::getKey, entry -> regions.get(entry.getValue()).checkpoint.orElseThrow())),
+                checkpointCollector.map(TaskLifecycleListener.class::cast),
+                checkpointPartitionCounts);
         NodeScheduler nodeScheduler = this.nodeScheduler;
         NodePartitioningManager nodePartitioningManager = this.nodePartitioningManager;
         if (!failedHosts.isEmpty()) {
@@ -349,7 +431,7 @@ public class PipelinedQueryScheduler
         DistributedStagesScheduler distributedStagesScheduler = switch (retryPolicy) {
             case QUERY, NONE -> {
                 if (attempt > 0) {
-                    dynamicFilterService.registerQueryRetry(queryStateMachine.getQueryId(), attempt);
+                    dynamicFilterService.registerRegionRetry(queryStateMachine.getQueryId(), region.region.id(), attempt);
                 }
                 yield DistributedStagesScheduler.create(
                         queryStateMachine,
@@ -369,12 +451,12 @@ public class PipelinedQueryScheduler
                         adaptiveJoinPlan.map(AdaptiveJoinStages::new),
                         schedulerSpan,
                         retryPolicy,
-                        attempt);
+                        regionAttempt);
             }
             default -> throw new IllegalArgumentException("Unexpected retry policy: " + retryPolicy);
         };
 
-        this.distributedStagesScheduler.set(distributedStagesScheduler);
+        region.scheduler.set(distributedStagesScheduler);
         distributedStagesScheduler.addStateChangeListener(state -> {
             if (queryStateMachine.getQueryState() == QueryState.STARTING && (state == DistributedStagesSchedulerState.RUNNING || state.isDone())) {
                 queryStateMachine.transitionToRunning();
@@ -384,8 +466,21 @@ public class PipelinedQueryScheduler
                 stageManager.fixPlan();
             }
 
+            if (state == DistributedStagesSchedulerState.FAILED) {
+                StageFailureInfo stageFailureInfo = distributedStagesScheduler.getFailureCause()
+                        .orElseGet(() -> new StageFailureInfo(toFailure(new VerifyException("distributedStagesScheduler failed but failure cause is not present")), Optional.empty()));
+                retryOrFail(region, stageFailureInfo);
+            }
+
+            if (checkpointCollector.isPresent()) {
+                if (state == DistributedStagesSchedulerState.FINISHED) {
+                    completeCheckpoint(region, distributedStagesScheduler, checkpointCollector.orElseThrow());
+                }
+                return;
+            }
+
             if (state.isDone() && !state.isFailure()) {
-                stageManager.getDistributedStagesInTopologicalOrder().forEach(stage -> stageManager.get(stage.getStageId()).finish());
+                getDistributedStages(region).forEach(SqlStage::finish);
             }
 
             if (stageManager.getCoordinatorStagesInTopologicalOrder().isEmpty()) {
@@ -399,34 +494,75 @@ public class PipelinedQueryScheduler
                     queryStateMachine.transitionToCanceled();
                 }
             }
-
-            if (state == DistributedStagesSchedulerState.FAILED) {
-                StageFailureInfo stageFailureInfo = distributedStagesScheduler.getFailureCause()
-                        .orElseGet(() -> new StageFailureInfo(toFailure(new VerifyException("distributedStagesScheduler failed but failure cause is not present")), Optional.empty()));
-                updateFailedHosts(stageFailureInfo.getFailureInfo());
-                ErrorCode errorCode = stageFailureInfo.getFailureInfo().errorCode();
-                if (shouldRetry(errorCode)) {
-                    long delayInMillis = min(retryInitialDelay.toMillis() * ((long) pow(retryDelayScaleFactor, currentAttempt.get())), retryMaxDelay.toMillis());
-                    currentAttempt.incrementAndGet();
-                    scheduleRetryWithDelay(delayInMillis);
-                }
-                else {
-                    stageManager.getDistributedStagesInTopologicalOrder().forEach(stage -> {
-                        if (stageFailureInfo.getFailedStageId().isPresent() && stageFailureInfo.getFailedStageId().get().equals(stage.getStageId())) {
-                            stage.fail(stageFailureInfo.getFailureInfo().toException());
-                        }
-                        else {
-                            stage.abort();
-                        }
-                    });
-                    queryStateMachine.transitionToFailed(stageFailureInfo.getFailureInfo().toException());
-                }
-            }
         });
         return Optional.of(distributedStagesScheduler);
     }
 
-    private void updateFailedHosts(ExecutionFailureInfo failureInfo)
+    /**
+     * Makes the output of a region available to the regions that read it. Until now nobody knows about it, so if anything is missing,
+     * the region can still run again.
+     */
+    private void completeCheckpoint(RegionExecution region, DistributedStagesScheduler scheduler, CheckpointCollector collector)
+    {
+        if (scheduler.isCheckpointCanceled()) {
+            // Only a user cancels this stage, and it did not write everything
+            retryOrFail(region, new StageFailureInfo(toFailure(new TrinoException(USER_CANCELED, "The stage that writes a checkpoint was canceled")), Optional.empty()));
+            return;
+        }
+        addCallback(
+                collector.collect(),
+                new FutureCallback<>()
+                {
+                    @Override
+                    public void onSuccess(List<CheckpointSegment> segments)
+                    {
+                        try {
+                            synchronized (PipelinedQueryScheduler.this) {
+                                region.checkpoint = Optional.of(segments);
+                                getDistributedStages(region).forEach(SqlStage::finish);
+                                prepareReadyRegions().forEach(Runnable::run);
+                            }
+                        }
+                        catch (Throwable t) {
+                            queryStateMachine.transitionToFailed(t);
+                        }
+                    }
+
+                    @Override
+                    public void onFailure(Throwable failure)
+                    {
+                        retryOrFail(region, new StageFailureInfo(toFailure(failure), Optional.empty()));
+                    }
+                },
+                executor);
+    }
+
+    private void retryOrFail(RegionExecution region, StageFailureInfo stageFailureInfo)
+    {
+        ExecutionFailureInfo failureInfo = stageFailureInfo.getFailureInfo();
+        updateFailedHosts(region, failureInfo);
+        int attempt = region.currentAttempt.get();
+        if (retryPolicy == RetryPolicy.QUERY && attempt - region.attemptsWithoutRequiredWorker.get() < maxQueryRetryAttempts && isRetryableErrorCode(failureInfo.errorCode())) {
+            if (regions.size() > 1) {
+                log.info("Query %s runs the stages %s again after attempt %s failed: %s", queryStateMachine.getQueryId(), region.region.fragments(), attempt, failureInfo.message());
+            }
+            long delayInMillis = min(retryInitialDelay.toMillis() * ((long) pow(retryDelayScaleFactor, attempt)), retryMaxDelay.toMillis());
+            region.currentAttempt.incrementAndGet();
+            scheduleRetryWithDelay(region, delayInMillis);
+            return;
+        }
+        stageManager.getDistributedStagesInTopologicalOrder().forEach(stage -> {
+            if (stageFailureInfo.getFailedStageId().isPresent() && stageFailureInfo.getFailedStageId().get().equals(stage.getStageId())) {
+                stage.fail(failureInfo.toException());
+            }
+            else {
+                stage.abort();
+            }
+        });
+        queryStateMachine.transitionToFailed(failureInfo.toException());
+    }
+
+    private void updateFailedHosts(RegionExecution region, ExecutionFailureInfo failureInfo)
     {
         if (failureInfo.remoteHost() != null) {
             failedHosts.add(failureInfo.remoteHost());
@@ -434,13 +570,8 @@ public class PipelinedQueryScheduler
         else if (NO_NODES_AVAILABLE.toErrorCode().equals(failureInfo.errorCode()) && !failedHosts.isEmpty()) {
             // Some splits can only run on certain nodes. The worker they need may be one that is avoided and is responding again.
             failedHosts.clear();
-            attemptsWithoutRequiredWorker.incrementAndGet();
+            region.attemptsWithoutRequiredWorker.incrementAndGet();
         }
-    }
-
-    private boolean shouldRetry(ErrorCode errorCode)
-    {
-        return retryPolicy == RetryPolicy.QUERY && currentAttempt.get() - attemptsWithoutRequiredWorker.get() < maxQueryRetryAttempts && isRetryableErrorCode(errorCode);
     }
 
     private static boolean isRetryableErrorCode(ErrorCode errorCode)
@@ -457,12 +588,12 @@ public class PipelinedQueryScheduler
                 || errorCode.getCode() == CLUSTER_OUT_OF_MEMORY.toErrorCode().getCode();
     }
 
-    private void scheduleRetryWithDelay(long delayInMillis)
+    private void scheduleRetryWithDelay(RegionExecution region, long delayInMillis)
     {
         try {
             schedulerExecutor.schedule(() -> {
                 try {
-                    executor.execute(this::scheduleRetry);
+                    executor.execute(() -> scheduleRetry(region));
                 }
                 catch (Throwable t) {
                     queryStateMachine.transitionToFailed(t);
@@ -474,16 +605,15 @@ public class PipelinedQueryScheduler
         }
     }
 
-    private synchronized void scheduleRetry()
+    private synchronized void scheduleRetry(RegionExecution region)
     {
         try {
-            checkState(distributedStagesSchedulingTask != null, "schedulingTask is expected to be set");
+            checkState(region.schedulingTask != null, "schedulingTask is expected to be set");
 
             // give current scheduler some time to terminate, usually it is expected to be done right away
-            distributedStagesSchedulingTask.get(5, MINUTES);
+            region.schedulingTask.get(5, MINUTES);
 
-            Optional<DistributedStagesScheduler> distributedStagesScheduler = createDistributedStagesScheduler(currentAttempt.get());
-            distributedStagesScheduler.ifPresent(scheduler -> distributedStagesSchedulingTask = executor.submit(scheduler::schedule, null));
+            createDistributedStagesScheduler(region).ifPresent(scheduler -> startScheduling(region, scheduler));
         }
         catch (Throwable t) {
             queryStateMachine.transitionToFailed(t);
@@ -495,9 +625,13 @@ public class PipelinedQueryScheduler
     {
         try (SetThreadName _ = new SetThreadName("Query-" + queryStateMachine.getQueryId())) {
             coordinatorStagesScheduler.cancelStage(stageId);
-            DistributedStagesScheduler distributedStagesScheduler = this.distributedStagesScheduler.get();
-            if (distributedStagesScheduler != null) {
-                distributedStagesScheduler.cancelStage(stageId);
+            getDistributedStagesSchedulers().forEach(scheduler -> scheduler.cancelStage(stageId));
+            if (regions.stream()
+                    .filter(region -> !region.region.checkpoints().isEmpty() && region.scheduler.get() == null)
+                    .flatMap(region -> getDistributedStages(region).stream())
+                    .anyMatch(stage -> stage.getStageId().equals(stageId))) {
+                // The stage waits for a checkpoint, and nothing reads that one without it
+                queryStateMachine.transitionToCanceled();
             }
         }
     }
@@ -562,6 +696,55 @@ public class PipelinedQueryScheduler
     public long getOutputDataSize()
     {
         return stageManager.getOutputDataSize();
+    }
+
+    /**
+     * One of the {@link CheckpointRegions} and what has become of it.
+     */
+    private static class RegionExecution
+    {
+        private final Region region;
+        // the scheduler of the last attempt, or null before the first one
+        private final AtomicReference<DistributedStagesScheduler> scheduler = new AtomicReference<>();
+        private final AtomicInteger currentAttempt = new AtomicInteger();
+        // the attempts that do not count, because they failed only for lack of a worker that they avoided
+        private final AtomicInteger attemptsWithoutRequiredWorker = new AtomicInteger();
+        // guarded by the lock of the query scheduler, like the checkpoint
+        private Future<Void> schedulingTask;
+        // what the region has written, once all of it is stored
+        private Optional<List<CheckpointSegment>> checkpoint = Optional.empty();
+
+        private RegionExecution(Region region)
+        {
+            this.region = requireNonNull(region, "region is null");
+        }
+    }
+
+    /**
+     * @param stages the stages to run, in topological order
+     * @param checkpoints the checkpoints that they read, by the fragment that has written them
+     * @param checkpointListener learns about the tasks that write a checkpoint, or is empty if the coordinator reads the output
+     * @param checkpointPartitionCounts the partition counts that the query has used so far, which must not change
+     */
+    private record RegionAttempt(
+            int attempt,
+            List<SqlStage> stages,
+            Map<PlanFragmentId, List<CheckpointSegment>> checkpoints,
+            Optional<TaskLifecycleListener> checkpointListener,
+            Map<PartitioningKey, Integer> checkpointPartitionCounts)
+    {
+        private RegionAttempt
+        {
+            stages = ImmutableList.copyOf(stages);
+            checkpoints = ImmutableMap.copyOf(checkpoints);
+            requireNonNull(checkpointListener, "checkpointListener is null");
+            requireNonNull(checkpointPartitionCounts, "checkpointPartitionCounts is null");
+        }
+
+        private boolean queryHasCheckpoints()
+        {
+            return checkpointListener.isPresent() || !checkpoints.isEmpty();
+        }
     }
 
     private static class QueryOutputTaskLifecycleListener
@@ -959,17 +1142,23 @@ public class PipelinedQueryScheduler
                 Optional<AdaptiveJoinStages> adaptiveJoin,
                 Span schedulerSpan,
                 RetryPolicy retryPolicy,
-                int attempt)
+                RegionAttempt regionAttempt)
         {
             DistributedStagesSchedulerStateMachine stateMachine = new DistributedStagesSchedulerStateMachine(queryStateMachine.getQueryId(), queryStateMachine.getStateMachineExecutor());
 
             Map<PartitioningKey, NodePartitionMap> partitioningCacheMap = new HashMap<>();
             Function<PartitioningKey, NodePartitionMap> partitioningCache = partitioningKey ->
-                    partitioningCacheMap.computeIfAbsent(partitioningKey, partitioning -> nodePartitioningManager.getNodePartitioningMap(
-                            queryStateMachine.getSession(),
-                            // TODO: support hash distributed writer scaling (https://github.com/trinodb/trino/issues/10791)
-                            partitioning.handle.equals(SCALED_WRITER_HASH_DISTRIBUTION) ? FIXED_HASH_DISTRIBUTION : partitioning.handle,
-                            partitioning.partitionCount));
+                    partitioningCacheMap.computeIfAbsent(partitioningKey, partitioning -> {
+                        NodePartitionMap nodePartitionMap = nodePartitioningManager.getNodePartitioningMap(
+                                queryStateMachine.getSession(),
+                                // TODO: support hash distributed writer scaling (https://github.com/trinodb/trino/issues/10791)
+                                partitioning.handle.equals(SCALED_WRITER_HASH_DISTRIBUTION) ? FIXED_HASH_DISTRIBUTION : partitioning.handle,
+                                partitioning.partitionCount);
+                        if (regionAttempt.queryHasCheckpoints()) {
+                            return keepPartitionCount(partitioning, nodePartitionMap, regionAttempt.checkpointPartitionCounts());
+                        }
+                        return nodePartitionMap;
+                    });
 
             Map<PlanFragmentId, BucketToPartition> bucketToPartitionMap = createBucketToPartitionMap(
                     queryStateMachine.getSession(),
@@ -991,7 +1180,7 @@ public class PipelinedQueryScheduler
                     .orElse(plannedOutputBufferManagers);
 
             TaskLifecycleListener coordinatorTaskLifecycleListener = coordinatorStagesScheduler.getTaskLifecycleListener();
-            if (retryPolicy != RetryPolicy.NONE) {
+            if (retryPolicy != RetryPolicy.NONE && regionAttempt.checkpointListener().isEmpty()) {
                 // when retries are enabled only close exchange clients on coordinator when the query is finished
                 TaskLifecycleListenerBridge taskLifecycleListenerBridge = new TaskLifecycleListenerBridge(coordinatorTaskLifecycleListener);
                 coordinatorTaskLifecycleListener = taskLifecycleListenerBridge;
@@ -1004,12 +1193,18 @@ public class PipelinedQueryScheduler
 
             Optional<JoinSkewCoordinator> joinSkewCoordinator = JoinSkewCoordinator.create(
                     queryStateMachine.getSession(),
-                    stageManager.getDistributedStagesInTopologicalOrder().stream()
+                    regionAttempt.stages().stream()
                             .map(SqlStage::getFragment)
                             .collect(toImmutableList()),
                     fragmentId -> getRequiredBucketToPartition(bucketToPartitionMap, fragmentId).bucketToPartition(),
                     queryStateMachine.getStateMachineExecutor(),
                     executor);
+
+            Map<PlanFragmentId, StageCheckpoints> stageCheckpoints = regionAttempt.stages().stream()
+                    .map(SqlStage::getFragment)
+                    .collect(toImmutableMap(
+                            PlanFragment::getId,
+                            fragment -> createStageCheckpoints(queryStateMachine.getSession(), fragment, regionAttempt, bucketToPartitionMap, partitioningCache, nodePartitioningManager)));
 
             StageExecutionFactory stageExecutionFactory = (stage, consumerListener) -> {
                 PlanFragment fragment = stage.getFragment();
@@ -1026,6 +1221,7 @@ public class PipelinedQueryScheduler
                         outputBufferManagers,
                         // Every remote source of a replacement stage keeps the id it had in the join or probe stage
                         exchangeConsumers,
+                        stageCheckpoints.getOrDefault(fragment.getId(), StageCheckpoints.EMPTY),
                         taskLifecycleListener,
                         nodeManager,
                         queryStateMachine.getStateMachineExecutor(),
@@ -1033,7 +1229,7 @@ public class PipelinedQueryScheduler
                         bucketToPartition.bucketToPartition(),
                         skewedBucketCount,
                         joinSkewCoordinator.map(coordinator -> coordinator.isProbeSource(fragment.getId())).orElse(false),
-                        attempt);
+                        regionAttempt.attempt());
                 joinSkewCoordinator.ifPresent(coordinator -> stageExecution.addStateChangeListener(state -> {
                     if (state == FLUSHING || state.isDone()) {
                         coordinator.stageFinished(fragment.getId());
@@ -1044,10 +1240,13 @@ public class PipelinedQueryScheduler
 
             // Preserve topological ordering in stageExecutionsMap
             Map<StageId, StageExecution> stageExecutions = new LinkedHashMap<>();
-            for (SqlStage stage : stageManager.getDistributedStagesInTopologicalOrder()) {
+            for (SqlStage stage : regionAttempt.stages()) {
                 Set<SqlStage> parentStages = stageManager.getParents(stage.getStageId());
                 TaskLifecycleListener taskLifecycleListener;
-                if (parentStages.isEmpty() || parentStages.stream().anyMatch(parentStage -> parentStage.getFragment().getPartitioning().isCoordinatorOnly())) {
+                if (writesCheckpoint(stage.getFragment())) {
+                    taskLifecycleListener = regionAttempt.checkpointListener().orElseThrow();
+                }
+                else if (parentStages.isEmpty() || parentStages.stream().anyMatch(parentStage -> parentStage.getFragment().getPartitioning().isCoordinatorOnly())) {
                     // output will be consumed by coordinator
                     verify(parentStages.size() <= 1, "stage consumed by coordinator must have a single consumer: %s", stage.getStageId());
                     taskLifecycleListener = coordinatorTaskLifecycleListener;
@@ -1078,6 +1277,8 @@ public class PipelinedQueryScheduler
 
             Function<StageExecution, StageScheduler> stageSchedulerFactory = stageExecution -> {
                 List<StageExecution> children = stageManager.getChildren(stageExecution.getStageId()).stream()
+                        // the stages that have written a checkpoint are done
+                        .filter(stage -> !writesCheckpoint(stage.getFragment()))
                         .map(stage -> requireNonNull(stageExecutions.get(stage.getStageId()), () -> "stage execution not found for stage: " + stage))
                         .collect(toImmutableList());
                 Supplier<List<StageExecution>> currentChildren = () -> children;
@@ -1091,6 +1292,7 @@ public class PipelinedQueryScheduler
                         stageExecution,
                         splitSourceFactory,
                         currentChildren,
+                        stageCheckpoints.getOrDefault(stageExecution.getFragment().getId(), StageCheckpoints.EMPTY).writerCount(),
                         partitioningCache,
                         nodeScheduler,
                         nodePartitioningManager,
@@ -1125,6 +1327,107 @@ public class PipelinedQueryScheduler
                     schedulerSpan);
             distributedStagesScheduler.initialize();
             return distributedStagesScheduler;
+        }
+
+        /**
+         * Returns a map with as many partitions as the query has used for the partitioning before, also when there are fewer nodes now.
+         */
+        private static NodePartitionMap keepPartitionCount(PartitioningKey partitioning, NodePartitionMap nodePartitionMap, Map<PartitioningKey, Integer> partitionCounts)
+        {
+            if (!(partitioning.handle.getConnectorHandle() instanceof SystemPartitioningHandle)) {
+                return nodePartitionMap;
+            }
+            List<InternalNode> nodes = nodePartitionMap.getPartitionToNode();
+            int partitionCount = partitionCounts.computeIfAbsent(partitioning, _ -> nodes.size());
+            if (partitionCount == nodes.size() || nodes.isEmpty()) {
+                return nodePartitionMap;
+            }
+            return new NodePartitionMap(
+                    repeatNodes(nodes, partitionCount),
+                    _ -> {
+                        throw new UnsupportedOperationException("System distribution does not support source splits " + partitioning.handle);
+                    });
+        }
+
+        private static List<InternalNode> repeatNodes(List<InternalNode> nodes, int count)
+        {
+            return IntStream.range(0, count)
+                    .mapToObj(index -> nodes.get(index % nodes.size()))
+                    .collect(toImmutableList());
+        }
+
+        private static StageCheckpoints createStageCheckpoints(
+                Session session,
+                PlanFragment fragment,
+                RegionAttempt regionAttempt,
+                Map<PlanFragmentId, BucketToPartition> bucketToPartitionMap,
+                Function<PartitioningKey, NodePartitionMap> partitioningCache,
+                NodePartitioningManager nodePartitioningManager)
+        {
+            Optional<CheckpointOutputBuffers> output = Optional.empty();
+            if (writesCheckpoint(fragment)) {
+                PartitioningHandle partitioningHandle = fragment.getOutputPartitioningScheme().getPartitioning().getHandle();
+                // tasks do not choose a partition when all readers get a row, or when any reader can get it
+                int partitionCount = 1;
+                if (!partitioningHandle.equals(FIXED_BROADCAST_DISTRIBUTION) &&
+                        !partitioningHandle.equals(FIXED_ARBITRARY_DISTRIBUTION) &&
+                        !partitioningHandle.equals(SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION)) {
+                    partitionCount = Ints.max(getRequiredBucketToPartition(bucketToPartitionMap, fragment.getId()).bucketToPartition()) + 1;
+                }
+                output = Optional.of(new CheckpointOutputBuffers(partitionCount));
+            }
+
+            OptionalInt writerCount = getCheckpointWriterCount(session, fragment, regionAttempt, nodePartitioningManager);
+            ImmutableMap.Builder<PlanFragmentId, CheckpointInput> inputs = ImmutableMap.builder();
+            for (RemoteSourceNode source : fragment.getRemoteSourceNodes()) {
+                for (PlanFragmentId sourceFragment : source.getSourceFragmentIds()) {
+                    List<CheckpointSegment> segments = regionAttempt.checkpoints().get(sourceFragment);
+                    if (segments == null) {
+                        continue;
+                    }
+                    CheckpointInput input;
+                    if (source.getExchangeType() == REPLICATE) {
+                        input = CheckpointInput.replicated(segments);
+                    }
+                    else if (writerCount.isPresent()) {
+                        input = CheckpointInput.distributed(segments, writerCount.orElseThrow());
+                    }
+                    else if (fragment.getPartitioning().equals(FIXED_ARBITRARY_DISTRIBUTION)) {
+                        input = CheckpointInput.distributed(segments, getInputPartitionCount(fragment, session, partitioningCache).orElseThrow());
+                    }
+                    else {
+                        input = CheckpointInput.partitioned(segments, getInputPartitionCount(fragment, session, partitioningCache).orElseThrow());
+                    }
+                    inputs.put(sourceFragment, input);
+                }
+            }
+            // the fragment can read a checkpoint several times, in the same way
+            return new StageCheckpoints(output, inputs.buildKeepingLast(), writerCount);
+        }
+
+        /**
+         * Returns the number of tasks for a stage that would add writers as it sees more data, or empty if the stage does not read a
+         * checkpoint. All data is there from the start, so the number of writers it is worth is known.
+         */
+        private static OptionalInt getCheckpointWriterCount(Session session, PlanFragment fragment, RegionAttempt regionAttempt, NodePartitioningManager nodePartitioningManager)
+        {
+            if (!fragment.getPartitioning().equals(SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION)) {
+                return OptionalInt.empty();
+            }
+            List<List<CheckpointSegment>> checkpoints = fragment.getRemoteSourceNodes().stream()
+                    .flatMap(source -> source.getSourceFragmentIds().stream())
+                    .map(regionAttempt.checkpoints()::get)
+                    .filter(Objects::nonNull)
+                    .collect(toImmutableList());
+            if (checkpoints.isEmpty()) {
+                return OptionalInt.empty();
+            }
+            long bytes = checkpoints.stream()
+                    .flatMap(List::stream)
+                    .mapToLong(segment -> segment.getDescriptor().diskBytes())
+                    .sum();
+            long maxWriterCount = min(getFragmentMaxPartitionCount(session, fragment), nodePartitioningManager.getNodeCount(session));
+            return OptionalInt.of((int) max(1, min(maxWriterCount, ceilDiv(bytes, max(1, getWriterScalingMinDataProcessed(session).toBytes())))));
         }
 
         private static Map<PlanFragmentId, BucketToPartition> createBucketToPartitionMap(
@@ -1198,6 +1501,9 @@ public class PipelinedQueryScheduler
             Map<PlanFragmentId, PipelinedOutputBufferManager> result = new HashMap<>(outputBuffersForStagesConsumedByCoordinator);
             for (SqlStage parentStage : stageManager.getDistributedStagesInTopologicalOrder()) {
                 for (SqlStage childStage : stageManager.getChildren(parentStage.getStageId())) {
+                    if (writesCheckpoint(childStage.getFragment())) {
+                        continue;
+                    }
                     PlanFragmentId fragmentId = childStage.getFragment().getId();
                     int consumerCount = exchangeConsumers.getConsumerCount(fragmentId);
                     if (result.containsKey(fragmentId)) {
@@ -1237,6 +1543,7 @@ public class PipelinedQueryScheduler
                 StageExecution stageExecution,
                 SplitSourceFactory splitSourceFactory,
                 Supplier<List<StageExecution>> childStageExecutions,
+                OptionalInt checkpointWriterCount,
                 Function<PartitioningKey, NodePartitionMap> partitioningCache,
                 NodeScheduler nodeScheduler,
                 NodePartitioningManager nodePartitioningManager,
@@ -1305,6 +1612,13 @@ public class PipelinedQueryScheduler
                         dynamicFilterService,
                         tableExecuteContextManager,
                         () -> childStageExecutions.get().stream().anyMatch(StageExecution::isAnyTaskBlocked));
+            }
+
+            if (checkpointWriterCount.isPresent()) {
+                List<InternalNode> nodes = nodeScheduler.createNodeSelector(session).selectRandomNodes(checkpointWriterCount.orElseThrow());
+                checkCondition(!nodes.isEmpty(), NO_NODES_AVAILABLE, "No worker nodes available");
+                // each task has its share of the checkpoint, also when there are fewer nodes now
+                return new FixedCountScheduler(stageExecution, repeatNodes(nodes, checkpointWriterCount.orElseThrow()));
             }
 
             if (partitioningHandle.equals(SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION)) {
@@ -1450,6 +1764,10 @@ public class PipelinedQueryScheduler
         private void cancelChildrenWithStage(StageExecution stageExecution)
         {
             for (SqlStage childStage : stageManager.getChildren(stageExecution.getStageId())) {
+                if (writesCheckpoint(childStage.getFragment())) {
+                    // the stage is done
+                    continue;
+                }
                 StageExecution childStageExecution = getStageExecution(childStage);
                 List<StageExecution> consumers = stageManager.getParents(childStage.getStageId()).stream()
                         .map(this::getStageExecution)
@@ -1678,6 +1996,13 @@ public class PipelinedQueryScheduler
             // The stages that are already scheduled leave the new schedule at once
             executionSchedule = executionPolicy.createExecutionSchedule(stageExecutions.values());
             return stageExecution;
+        }
+
+        public boolean isCheckpointCanceled()
+        {
+            return stageExecutions.values().stream()
+                    .filter(stageExecution -> writesCheckpoint(stageExecution.getFragment()))
+                    .anyMatch(stageExecution -> stageExecution.getState() == CANCELED);
         }
 
         public void cancelStage(StageId stageId)

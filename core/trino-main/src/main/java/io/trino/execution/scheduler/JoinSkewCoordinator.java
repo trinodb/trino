@@ -151,6 +151,10 @@ public final class JoinSkewCoordinator
         for (PlanFragment fragment : fragments) {
             SaltableJoin.find(fragment).ifPresent(saltable -> {
                 List<PlanFragmentId> probeSources = saltable.probeSources();
+                // The tasks that have written a checkpoint are gone
+                if (!fragmentsById.keySet().containsAll(probeSources)) {
+                    return;
+                }
                 // Another consumer of a shared fragment needs every row of a key in the key's own partition
                 if (probeSources.stream().anyMatch(source -> exchangeConsumers.getConsumerCount(source) > 1)) {
                     return;

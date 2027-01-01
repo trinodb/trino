@@ -20,10 +20,13 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultimap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Multimap;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.log.Logger;
 import io.opentelemetry.api.trace.Span;
+import io.trino.exchange.CheckpointExchangeInput;
+import io.trino.exchange.CheckpointRange;
 import io.trino.exchange.DirectExchangeInput;
 import io.trino.execution.ExecutionFailureInfo;
 import io.trino.execution.RemoteTask;
@@ -114,6 +117,9 @@ public class PipelinedStageExecution
 {
     private static final Logger log = Logger.get(PipelinedStageExecution.class);
 
+    // A request can only be divided between splits, and a large checkpoint has many thousands of ranges
+    private static final int MAX_CHECKPOINT_RANGES_PER_SPLIT = 1000;
+
     private final PipelinedStageStateMachine stateMachine;
     private final SqlStage stage;
     private final Map<PlanFragmentId, PipelinedOutputBufferManager> outputBufferManagers;
@@ -126,6 +132,7 @@ public class PipelinedStageExecution
     private final boolean sampleOutputKeys;
     private final ListMultimap<PlanFragmentId, RemoteSourceNode> exchangeSources;
     private final ExchangeConsumers exchangeConsumers;
+    private final StageCheckpoints checkpoints;
     private final int attempt;
 
     private final Int2ObjectMap<RemoteTask> tasks = synchronize(new Int2ObjectOpenHashMap<>(), this);
@@ -156,13 +163,14 @@ public class PipelinedStageExecution
             boolean sampleOutputKeys,
             int attempt)
     {
-        return createPipelinedStageExecution(stage, outputBufferManagers, ExchangeConsumers.EMPTY, taskLifecycleListener, nodeManager, executor, partitionCount, bucketToPartition, skewedBucketCount, sampleOutputKeys, attempt);
+        return createPipelinedStageExecution(stage, outputBufferManagers, ExchangeConsumers.EMPTY, StageCheckpoints.EMPTY, taskLifecycleListener, nodeManager, executor, partitionCount, bucketToPartition, skewedBucketCount, sampleOutputKeys, attempt);
     }
 
     static PipelinedStageExecution createPipelinedStageExecution(
             SqlStage stage,
             Map<PlanFragmentId, PipelinedOutputBufferManager> outputBufferManagers,
             ExchangeConsumers exchangeConsumers,
+            StageCheckpoints checkpoints,
             TaskLifecycleListener taskLifecycleListener,
             InternalNodeManager nodeManager,
             Executor executor,
@@ -176,7 +184,10 @@ public class PipelinedStageExecution
         ImmutableListMultimap.Builder<PlanFragmentId, RemoteSourceNode> exchangeSources = ImmutableListMultimap.builder();
         for (RemoteSourceNode remoteSourceNode : stage.getFragment().getRemoteSourceNodes()) {
             for (PlanFragmentId planFragmentId : remoteSourceNode.getSourceFragmentIds()) {
-                exchangeSources.put(planFragmentId, remoteSourceNode);
+                // the tasks that have written a checkpoint are gone
+                if (!checkpoints.inputs().containsKey(planFragmentId)) {
+                    exchangeSources.put(planFragmentId, remoteSourceNode);
+                }
             }
         }
         PipelinedStageExecution execution = new PipelinedStageExecution(
@@ -191,6 +202,7 @@ public class PipelinedStageExecution
                 sampleOutputKeys,
                 exchangeSources.build(),
                 exchangeConsumers,
+                checkpoints,
                 attempt);
         execution.initialize();
         return execution;
@@ -208,6 +220,7 @@ public class PipelinedStageExecution
             boolean sampleOutputKeys,
             ListMultimap<PlanFragmentId, RemoteSourceNode> exchangeSources,
             ExchangeConsumers exchangeConsumers,
+            StageCheckpoints checkpoints,
             int attempt)
     {
         this.stateMachine = requireNonNull(stateMachine, "stateMachine is null");
@@ -221,7 +234,15 @@ public class PipelinedStageExecution
         this.sampleOutputKeys = sampleOutputKeys;
         this.exchangeSources = ImmutableListMultimap.copyOf(requireNonNull(exchangeSources, "exchangeSources is null"));
         this.exchangeConsumers = requireNonNull(exchangeConsumers, "exchangeConsumers is null");
+        this.checkpoints = requireNonNull(checkpoints, "checkpoints is null");
         this.attempt = attempt;
+
+        completeSourceFragments.addAll(checkpoints.inputs().keySet());
+        for (RemoteSourceNode remoteSource : stage.getFragment().getRemoteSourceNodes()) {
+            if (completeSourceFragments.containsAll(remoteSource.getSourceFragmentIds())) {
+                completeSources.add(remoteSource.getId());
+            }
+        }
     }
 
     private void initialize()
@@ -337,7 +358,9 @@ public class PipelinedStageExecution
 
         checkArgument(!tasks.containsKey(partition), "A task for partition %s already exists", partition);
 
-        OutputBuffers outputBuffers = outputBufferManagers.get(stage.getFragment().getId()).getOutputBuffers();
+        OutputBuffers outputBuffers = checkpoints.output()
+                .map(OutputBuffers.class::cast)
+                .orElseGet(() -> outputBufferManagers.get(stage.getFragment().getId()).getOutputBuffers());
 
         Optional<RemoteTask> optionalTask = stage.createTask(
                 node,
@@ -370,6 +393,17 @@ public class PipelinedStageExecution
                 }
             }
         });
+
+        for (RemoteSourceNode remoteSource : stage.getFragment().getRemoteSourceNodes()) {
+            for (PlanFragmentId sourceFragmentId : remoteSource.getSourceFragmentIds()) {
+                CheckpointInput checkpoint = checkpoints.inputs().get(sourceFragmentId);
+                if (checkpoint != null) {
+                    for (List<CheckpointRange> ranges : Lists.partition(checkpoint.ranges(partition), MAX_CHECKPOINT_RANGES_PER_SPLIT)) {
+                        exchangeSplits.put(remoteSource.getId(), new Split(REMOTE_CATALOG_HANDLE, new RemoteSplit(new CheckpointExchangeInput(task.getTaskId(), ranges))));
+                    }
+                }
+            }
+        }
 
         allTasks.add(task.getTaskId());
 
