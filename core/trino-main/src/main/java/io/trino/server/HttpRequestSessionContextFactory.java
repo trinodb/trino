@@ -55,9 +55,13 @@ import static com.google.common.base.Strings.emptyToNull;
 import static com.google.common.base.Strings.nullToEmpty;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.net.HttpHeaders.USER_AGENT;
 import static io.trino.client.ProtocolHeaders.detectProtocol;
+import static io.trino.server.InternalAuthenticationManager.TRINO_INTERNAL_BEARER;
 import static io.trino.server.ServletSecurityUtils.authenticatedIdentity;
+import static io.trino.server.ServletSecurityUtils.isForwardedRequest;
+import static io.trino.server.ha.ForwardedRequest.FORWARDED_REQUEST_HEADER;
 import static io.trino.spi.security.AccessDeniedException.denySetRole;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -91,18 +95,26 @@ public class HttpRequestSessionContextFactory
         this.encoderSelector = requireNonNull(encoderSelector, "encoderSelector is null");
     }
 
+    private ProtocolHeaders detectProtocolHeaders(MultivaluedMap<String, String> headers)
+    {
+        // A coordinator that forwards a request adds headers, which do not tell the protocol of the client
+        Set<String> clientHeaders = headers.keySet().stream()
+                .filter(name -> !name.equalsIgnoreCase(FORWARDED_REQUEST_HEADER) && !name.equalsIgnoreCase(TRINO_INTERNAL_BEARER.toString()))
+                .collect(toImmutableSet());
+        try {
+            return detectProtocol(alternateHeaderName, clientHeaders);
+        }
+        catch (ProtocolDetectionException e) {
+            throw new BadRequestException(e.getMessage());
+        }
+    }
+
     public SessionContext createSessionContext(
             MultivaluedMap<String, String> headers,
             Optional<String> remoteAddress,
             Optional<Identity> authenticatedIdentity)
     {
-        ProtocolHeaders protocolHeaders;
-        try {
-            protocolHeaders = detectProtocol(alternateHeaderName, headers.keySet());
-        }
-        catch (ProtocolDetectionException e) {
-            throw new BadRequestException(e.getMessage());
-        }
+        ProtocolHeaders protocolHeaders = detectProtocolHeaders(headers);
         Optional<String> catalog = Optional.ofNullable(trimEmptyToNull(headers.getFirst(protocolHeaders.requestCatalog()))).map(value -> value.toLowerCase(Locale.ENGLISH));
         Optional<String> schema = Optional.ofNullable(trimEmptyToNull(headers.getFirst(protocolHeaders.requestSchema()))).map(value -> value.toLowerCase(Locale.ENGLISH));
         Optional<String> path = Optional.ofNullable(trimEmptyToNull(headers.getFirst(protocolHeaders.requestPath())));
@@ -191,19 +203,17 @@ public class HttpRequestSessionContextFactory
 
     public Identity extractAuthorizedIdentity(ContainerRequestContext requestContext)
     {
-        return extractAuthorizedIdentity(authenticatedIdentity(requestContext), requestContext.getHeaders());
+        Optional<Identity> authenticatedIdentity = authenticatedIdentity(requestContext);
+        if (isForwardedRequest(requestContext) && authenticatedIdentity.isPresent()) {
+            return authenticatedIdentity.get();
+        }
+        return extractAuthorizedIdentity(authenticatedIdentity, requestContext.getHeaders());
     }
 
     private Identity extractAuthorizedIdentity(Optional<Identity> optionalAuthenticatedIdentity, MultivaluedMap<String, String> headers)
             throws AccessDeniedException
     {
-        ProtocolHeaders protocolHeaders;
-        try {
-            protocolHeaders = detectProtocol(alternateHeaderName, headers.keySet());
-        }
-        catch (ProtocolDetectionException e) {
-            throw new BadRequestException(e.getMessage());
-        }
+        ProtocolHeaders protocolHeaders = detectProtocolHeaders(headers);
 
         Identity identity = buildSessionIdentity(optionalAuthenticatedIdentity, protocolHeaders, headers);
         Identity originalIdentity = buildSessionOriginalIdentity(identity, protocolHeaders, headers);

@@ -35,6 +35,7 @@ import io.trino.server.BasicQueryInfo;
 import io.trino.server.DisableHttpCache;
 import io.trino.server.GoneException;
 import io.trino.server.HttpRequestSessionContextFactory;
+import io.trino.server.ha.ForwardToQueryOwner;
 import io.trino.server.security.ResourceSecurity;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
@@ -78,6 +79,7 @@ import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON_TYPE;
 import static java.util.Objects.requireNonNull;
 
 @Path("/ui/api/query")
+@ForwardToQueryOwner
 @ResourceSecurity(WEB_UI)
 @DisableHttpCache
 public class UiQueryResource

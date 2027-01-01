@@ -14,17 +14,27 @@
 package io.trino.server.ha;
 
 import com.google.inject.Binder;
+import com.google.inject.Scopes;
 import io.airlift.configuration.AbstractConfigurationAwareModule;
+import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.scheduler.NodeSchedulerConfig;
 import io.trino.execution.v2.control.V2ControlPlaneConfig;
+import io.trino.server.ServerConfig;
 
+import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static io.airlift.configuration.ConfigBinder.configBinder;
+import static io.airlift.jaxrs.JaxrsBinder.jaxrsBinder;
+import static io.airlift.units.DataSize.Unit.GIGABYTE;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.server.InternalCommunicationHttpClientModule.internalHttpClientModule;
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 /**
- * Settings every node needs when several coordinators share the workers.
+ * Changes the defaults of every node, and binds the services that connect the coordinators, when several
+ * coordinators share the workers.
  */
 public class CoordinatorHighAvailabilityModule
         extends AbstractConfigurationAwareModule
@@ -35,6 +45,9 @@ public class CoordinatorHighAvailabilityModule
     @Override
     protected void setup(Binder binder)
     {
+        // KillQueryProcedure is bound on every node
+        newOptionalBinder(binder, QueryForwarder.class);
+
         if (!buildConfigObject(CoordinatorHighAvailabilityConfig.class).isEnabled()) {
             return;
         }
@@ -43,5 +56,24 @@ public class CoordinatorHighAvailabilityModule
         configBinder(binder).bindConfigDefaults(V2ControlPlaneConfig.class, config -> config.setLeaseDuration(DEAD_COORDINATOR_TIMEOUT));
         // A coordinator must not lose tasks of the other coordinators when it stops
         configBinder(binder).bindConfigDefaults(NodeSchedulerConfig.class, config -> config.setIncludeCoordinator(false));
+
+        if (buildConfigObject(ServerConfig.class).isCoordinator()) {
+            install(internalHttpClientModule("peer-coordinator", ForPeerCoordinators.class)
+                    .withConfigDefaults(config -> {
+                        config.setIdleTimeout(new Duration(30, SECONDS));
+                        config.setRequestTimeout(new Duration(1, MINUTES));
+                        config.setMaxConnectionsPerServer(250);
+                        // pages of query results, and the complete information of a large query
+                        config.setMaxResponseContentLength(DataSize.of(1, GIGABYTE));
+                        // the same as the limit of the server of a coordinator
+                        config.setMaxResponseHeaderSize(DataSize.of(2, MEGABYTE));
+                        // the headers of the client, and the identity that is added to them
+                        config.setMaxRequestHeaderSize(DataSize.of(3, MEGABYTE));
+                    }).build());
+            binder.bind(PeerDiscovery.class).in(Scopes.SINGLETON);
+            binder.bind(QueryForwarder.class).in(Scopes.SINGLETON);
+            jaxrsBinder(binder).bind(ForwardedRequestFilter.class);
+            jaxrsBinder(binder).bind(QueryForwardingDynamicFeature.class);
+        }
     }
 }

@@ -21,6 +21,7 @@ import io.trino.spi.QueryId;
 
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Matcher;
@@ -49,7 +50,7 @@ public class QueryIdGenerator
         checkState(ImmutableSet.copyOf(Chars.asList(BASE_32)).size() == 32);
     }
 
-    private static final Pattern QUERY_ID_PATTERN = Pattern.compile("[0-9]{8}_[0-9]{6}_[0-9]{5}_([a-z2-9]{5})");
+    private static final Pattern QUERY_ID_PATTERN = Pattern.compile("([0-9]{8}_[0-9]{6})_[0-9]{5}_([a-z2-9]{5})");
     private static final DateTimeFormatter TIMESTAMP_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss").withZone(UTC);
     private static final long BASE_SYSTEM_TIME_MILLIS = System.currentTimeMillis();
     private static final long BASE_NANO_TIME = System.nanoTime();
@@ -87,7 +88,24 @@ public class QueryIdGenerator
         if (!matcher.matches()) {
             return Optional.empty();
         }
-        return Optional.of(matcher.group(1));
+        return Optional.of(matcher.group(2));
+    }
+
+    /**
+     * Returns when the query was created, or empty when the query ID was not created by a coordinator.
+     */
+    public static Optional<Instant> extractCreateTime(QueryId queryId)
+    {
+        Matcher matcher = QUERY_ID_PATTERN.matcher(queryId.id());
+        if (!matcher.matches()) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(TIMESTAMP_FORMAT.parse(matcher.group(1), Instant::from));
+        }
+        catch (DateTimeParseException e) {
+            return Optional.empty();
+        }
     }
 
     /**

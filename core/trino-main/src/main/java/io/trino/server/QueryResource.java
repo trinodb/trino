@@ -18,6 +18,7 @@ import io.trino.dispatcher.DispatchManager;
 import io.trino.execution.QueryInfo;
 import io.trino.execution.QueryState;
 import io.trino.security.AccessControl;
+import io.trino.server.ha.ForwardToQueryOwner;
 import io.trino.server.security.ResourceSecurity;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
@@ -59,6 +60,7 @@ import static java.util.Objects.requireNonNull;
  * Manage queries scheduled on this node
  */
 @Path("/v1/query")
+@ForwardToQueryOwner
 @ResourceSecurity(AUTHENTICATED_USER)
 public class QueryResource
 {

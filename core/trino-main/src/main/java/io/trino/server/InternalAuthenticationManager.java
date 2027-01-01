@@ -65,7 +65,7 @@ public class InternalAuthenticationManager
     // Leave a 5 minute buffer to allow for clock skew and GC pauses
     private static final Function<Instant, Instant> TOKEN_REUSE_THRESHOLD = instant -> instant.minus(5, MINUTES);
 
-    private static final HeaderName TRINO_INTERNAL_BEARER = HeaderName.of("X-Trino-Internal-Bearer");
+    static final HeaderName TRINO_INTERNAL_BEARER = HeaderName.of("X-Trino-Internal-Bearer");
     private static final String INTERNAL_USER = "<internal>";
 
     // Entries are only retained to avoid re-verifying a token that is still being sent. Only tokens
