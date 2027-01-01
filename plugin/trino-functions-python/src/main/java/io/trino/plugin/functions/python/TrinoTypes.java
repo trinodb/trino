@@ -21,6 +21,8 @@ import io.trino.json.Json;
 import io.trino.json.JsonItems;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
 import io.trino.spi.block.ValueBlock;
@@ -471,18 +473,33 @@ final class TrinoTypes
 
     private static Object rowBinaryToJava(RowType rowType, SliceInput input)
     {
-        return buildRowValue(rowType, fieldBuilders -> {
-            for (int i = 0; i < rowType.getFields().size(); i++) {
-                Type fieldType = rowType.getFields().get(i).getType();
-                Object value = binaryToJava(fieldType, input);
-                writeNativeValue(fieldType, fieldBuilders.get(i), value);
-            }
-        });
+        return buildRowValue(rowType, fields -> readRowFields(rowType, input, fields));
+    }
+
+    private static void readRowFields(RowType rowType, SliceInput input, List<BlockBuilder> fields)
+    {
+        for (int i = 0; i < fields.size(); i++) {
+            Type fieldType = rowType.getFieldTypes().get(i);
+            writeNativeValue(fieldType, fields.get(i), binaryToJava(fieldType, input));
+        }
     }
 
     private static Object binaryArrayToJava(ArrayType arrayType, SliceInput input)
     {
         int count = input.readInt();
+        if (arrayType.getElementType() instanceof RowType rowType && !rowType.getFields().isEmpty()) {
+            RowBlockBuilder rows = rowType.createBlockBuilder(null, count);
+            for (int i = 0; i < count; i++) {
+                if (input.readBoolean()) {
+                    rows.buildEntry(fields -> readRowFields(rowType, input, fields));
+                }
+                else {
+                    rows.appendNull();
+                }
+            }
+            return rows.build();
+        }
+
         return buildArrayValue(arrayType, count, builder -> {
             for (int i = 0; i < count; i++) {
                 Object element = binaryToJava(arrayType.getElementType(), input);

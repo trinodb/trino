@@ -28,10 +28,15 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
+import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.block.BlockAssertions.createRowBlock;
 import static io.trino.plugin.functions.python.TrinoTypes.binaryToJava;
+import static io.trino.plugin.functions.python.TrinoTypes.javaToBinary;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
@@ -40,6 +45,27 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class TestTrinoTypes
 {
+    @Test
+    void testArrayOfRowsResult()
+    {
+        RowType row = RowType.anonymousRow(BIGINT, VARCHAR, new ArrayType(BIGINT));
+        ArrayType array = new ArrayType(row);
+        Block rows = createRowBlock(
+                row.getFieldTypes(),
+                new Object[] {11L, "first", createLongsBlock(1L, null, 3L)},
+                null,
+                new Object[] {null, null, null},
+                new Object[] {42L, null, createLongsBlock(List.of())},
+                new Object[] {null, "last", null});
+
+        RowType resultType = RowType.anonymousRow(array, BIGINT);
+        SliceInput input = javaToBinary(resultType.getFieldTypes(), new Object[] {rows, 99L}).getInput();
+        SqlRow result = (SqlRow) binaryToJava(resultType, input);
+        assertBlockEquals(row, array.getObject(result.getRawFieldBlock(0), result.getRawIndex()), rows);
+        assertThat(BIGINT.getLong(result.getRawFieldBlock(1), result.getRawIndex())).isEqualTo(99);
+        assertThat(input.available()).isZero();
+    }
+
     @Test
     void testIntervalResultRange()
     {
