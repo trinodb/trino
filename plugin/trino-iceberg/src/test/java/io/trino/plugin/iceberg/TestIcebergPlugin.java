@@ -332,6 +332,28 @@ public class TestIcebergPlugin
     }
 
     @Test
+    void testRestCatalogWithBigLakeMetastoreVendedCredentialsAndCatalogWarehouse()
+    {
+        ConnectorFactory factory = getConnectorFactory();
+        factory.create(
+                        "test",
+                        ImmutableMap.<String, String>builder()
+                                .put("iceberg.catalog.type", "rest")
+                                .put("iceberg.rest-catalog.uri", "https://foo:1234")
+                                .put("iceberg.rest-catalog.warehouse", "bl://projects/dev/catalogs/test")
+                                .put("iceberg.rest-catalog.security", "GOOGLE")
+                                .put("iceberg.rest-catalog.google-project-id", "dev")
+                                .put("iceberg.rest-catalog.google-json-key", "{}")
+                                .put("iceberg.rest-catalog.vended-credentials-enabled", "true")
+                                .put("fs.gcs.enabled", "true")
+                                .put("gcs.auth-type", "APPLICATION_DEFAULT")
+                                .put("bootstrap.quiet", "true")
+                                .buildOrThrow(),
+                        new TestingConnectorContext())
+                .shutdown();
+    }
+
+    @Test
     public void testRestCatalogValidations()
     {
         ConnectorFactory factory = getConnectorFactory();
@@ -385,6 +407,25 @@ public class TestIcebergPlugin
                 .shutdown())
                 .isInstanceOf(ApplicationConfigurationException.class)
                 .hasMessageContaining("Vended credentials require fs.s3.enabled=true");
+    }
+
+    @Test
+    public void testRestCatalogVendedCredentialsRequiresGcsForBigLakeWarehouse()
+    {
+        ConnectorFactory factory = getConnectorFactory();
+
+        assertThatThrownBy(() -> factory.create(
+                        "test",
+                        Map.of(
+                                "iceberg.catalog.type", "rest",
+                                "iceberg.rest-catalog.uri", "https://foo:1234",
+                                "iceberg.rest-catalog.warehouse", "bl://projects/dev/catalogs/test",
+                                "iceberg.rest-catalog.vended-credentials-enabled", "true",
+                                "bootstrap.quiet", "true"),
+                        new TestingConnectorContext())
+                .shutdown())
+                .isInstanceOf(ApplicationConfigurationException.class)
+                .hasMessageContaining("Vended credentials require fs.gcs.enabled=true");
     }
 
     @Test
