@@ -1051,7 +1051,7 @@ public class TestParquetReader
                 Optional.empty(),
                 Optional.empty(),
                 Optional.empty());
-        assertThat(parquetMetadata.getPrefetchedPageIndexes()).isEmpty();
+        assertThat(parquetMetadata.getPrefetchedMetadata()).isEmpty();
         assertThat(parquetMetadata.getBlocks()).hasSize(2);
         long rowCount = parquetMetadata.getBlocks().stream()
                 .mapToLong(BlockMetadata::rowCount)

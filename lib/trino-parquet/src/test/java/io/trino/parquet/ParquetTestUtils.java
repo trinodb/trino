@@ -18,6 +18,8 @@ import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.memory.context.AggregatedMemoryContext;
+import io.trino.parquet.crypto.FileDecryptionContext;
+import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.FileMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
@@ -38,6 +40,7 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spi.variant.Header;
 import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.column.values.bloomfilter.BloomFilter;
 import org.apache.parquet.format.ColumnChunk;
 import org.apache.parquet.format.ColumnMetaData;
 import org.apache.parquet.format.CompressionCodec;
@@ -67,6 +70,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetTypeUtils.constructField;
 import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
@@ -95,6 +99,17 @@ public class ParquetTestUtils
     private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
 
     private ParquetTestUtils() {}
+
+    public static Optional<BloomFilter> readBloomFilter(ParquetDataSource source, ColumnChunkMetadata column, Optional<FileDecryptionContext> decryptionContext)
+    {
+        if (!BloomFilterReader.hasBloomFilter(column)) {
+            return Optional.empty();
+        }
+        BloomFilterReader reader = new BloomFilterReader(source, decryptionContext, Optional.empty(), newSimpleAggregatedMemoryContext(), ParquetReaderOptions.defaultOptions());
+        ImmutableList.Builder<Optional<BloomFilter>> results = ImmutableList.builder();
+        reader.readBloomFilters(ImmutableList.of(column), chunk -> chunk, (_, filter) -> results.add(filter));
+        return getOnlyElement(results.build());
+    }
 
     public static Slice rewriteFooter(Slice originalFile, Consumer<ColumnMetaData> columnMutator)
             throws IOException

@@ -21,7 +21,7 @@ import org.junit.jupiter.api.Test;
 import java.util.Random;
 
 import static io.airlift.slice.Slices.wrappedBuffer;
-import static io.trino.parquet.BloomFilterStore.hash;
+import static io.trino.parquet.BloomFilterReader.hash;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestBloomFilterHash

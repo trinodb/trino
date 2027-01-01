@@ -76,13 +76,13 @@ public class ParquetMetadata
     private final ParquetDataSourceId dataSourceId;
     private final FileMetadata fileMetadata;
     private final Optional<FileDecryptionContext> decryptionContext;
-    private final Optional<PrefetchedSlice> prefetchedPageIndexes;
+    private final Optional<PrefetchedSlice> prefetchedMetadata;
 
     public ParquetMetadata(
             FileMetaData parquetMetadata,
             ParquetDataSourceId dataSourceId,
             Optional<FileDecryptionContext> decryptionContext,
-            Optional<PrefetchedSlice> prefetchedPageIndexes)
+            Optional<PrefetchedSlice> prefetchedMetadata)
             throws ParquetCorruptionException
     {
         this.fileMetadata = new FileMetadata(
@@ -92,7 +92,7 @@ public class ParquetMetadata
         this.parquetMetadata = parquetMetadata;
         this.dataSourceId = requireNonNull(dataSourceId, "dataSourceId is null");
         this.decryptionContext = requireNonNull(decryptionContext, "decryptionContext is null");
-        this.prefetchedPageIndexes = requireNonNull(prefetchedPageIndexes, "prefetchedPageIndexes is null");
+        this.prefetchedMetadata = requireNonNull(prefetchedMetadata, "prefetchedMetadata is null");
     }
 
     public FileMetadata getFileMetaData()
@@ -105,9 +105,9 @@ public class ParquetMetadata
         return decryptionContext;
     }
 
-    public Optional<PrefetchedSlice> getPrefetchedPageIndexes()
+    public Optional<PrefetchedSlice> getPrefetchedMetadata()
     {
-        return prefetchedPageIndexes;
+        return prefetchedMetadata;
     }
 
     @Override

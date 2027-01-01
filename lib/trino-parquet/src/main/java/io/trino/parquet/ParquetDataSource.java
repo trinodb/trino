@@ -17,6 +17,7 @@ import com.google.common.collect.ListMultimap;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.memory.context.AggregatedMemoryContext;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.parquet.reader.ChunkedInputStream;
 import io.trino.spi.metrics.Metrics;
 
@@ -50,6 +51,16 @@ public interface ParquetDataSource
     }
 
     <K> Map<K, ChunkedInputStream> planRead(ListMultimap<K, DiskRange> diskRanges, AggregatedMemoryContext memoryContext, RangeMergeOptions mergeOptions);
+
+    /**
+     * Reserve a required read buffer and call {@link AggregatedMemoryContext#waitForMemory()}
+     * before the caller allocates it. A data source may release optional prefetches to make room.
+     */
+    default void reserveReadMemory(AggregatedMemoryContext context, LocalMemoryContext memory, long bytes)
+    {
+        memory.setBytes(bytes);
+        context.waitForMemory();
+    }
 
     /**
      * Returns whether the streams planned by this data source can read ahead of their use

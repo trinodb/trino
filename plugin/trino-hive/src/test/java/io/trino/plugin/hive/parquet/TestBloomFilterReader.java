@@ -16,17 +16,17 @@ package io.trino.plugin.hive.parquet;
 import com.google.common.collect.ImmutableList;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.local.LocalInputFile;
-import io.trino.parquet.BloomFilterStore;
+import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
+import io.trino.parquet.predicate.TupleDomainParquetPredicate.BloomFilterPredicates;
 import io.trino.parquet.reader.MetadataReader;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
-import io.trino.spi.predicate.SortedRangeSet;
-import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.UuidType;
 import org.apache.hadoop.hive.serde2.objectinspector.ObjectInspector;
@@ -48,13 +48,14 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.trino.parquet.ParquetTestUtils.readBloomFilter;
 import static io.trino.plugin.hive.HiveTestUtils.toNativeContainerValue;
 import static io.trino.spi.predicate.Domain.multipleValues;
 import static io.trino.spi.predicate.TupleDomain.withColumnDomains;
@@ -80,7 +81,6 @@ import static org.apache.hadoop.hive.serde2.objectinspector.primitive.PrimitiveO
 import static org.apache.parquet.column.ParquetProperties.WriterVersion.PARQUET_1_0;
 import static org.apache.parquet.hadoop.ParquetOutputFormat.BLOOM_FILTER_ENABLED;
 import static org.apache.parquet.hadoop.ParquetOutputFormat.WRITER_VERSION;
-import static org.apache.parquet.hadoop.metadata.ColumnPath.fromDotString;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FLOAT;
@@ -89,13 +89,13 @@ import static org.apache.parquet.schema.Type.Repetition.REQUIRED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.joda.time.DateTimeZone.UTC;
 
-public class TestBloomFilterStore
+public class TestBloomFilterReader
 {
     private static final String COLUMN_NAME = "test_column";
     private static final int DOMAIN_COMPACTION_THRESHOLD = 32;
 
-    // the predicate finds the bloom filter by the column name, and uses it only for the physical type of the written values, here integers
-    ColumnDescriptor columnDescriptor = createColumnDescriptor(COLUMN_NAME, INT32);
+    // Bloom lookups must hash values using the physical type stored by the writer.
+    private static final ColumnDescriptor INTEGER_COLUMN = createColumnDescriptor(COLUMN_NAME, INT32);
 
     static Stream<BloomFilterTypeTestCase> bloomFilterTypeTests()
     {
@@ -170,23 +170,16 @@ public class TestBloomFilterStore
     void testReadBloomFilter(BloomFilterTypeTestCase typeTestCase)
             throws Exception
     {
-        try (ParquetTester.TempFile tempFile = new ParquetTester.TempFile("testbloomfilter", ".parquet")) {
-            BloomFilterStore bloomFilterEnabled = generateBloomFilterStore(tempFile, true, typeTestCase.writeValues, typeTestCase.objectInspector);
-            assertThat(bloomFilterEnabled.getBloomFilter(fromDotString(COLUMN_NAME))).isPresent();
-            BloomFilter bloomFilter = bloomFilterEnabled.getBloomFilter(fromDotString(COLUMN_NAME)).get();
+        BloomFilter bloomFilter = generateBloomFilter(true, typeTestCase.writeValues, typeTestCase.objectInspector).orElseThrow();
 
-            for (Object data : typeTestCase.matchingValues) {
-                assertThat(TupleDomainParquetPredicate.checkInBloomFilter(bloomFilter, data, typeTestCase.sqlType)).isTrue();
-            }
-            for (Object data : typeTestCase.nonMatchingValues) {
-                assertThat(TupleDomainParquetPredicate.checkInBloomFilter(bloomFilter, data, typeTestCase.sqlType)).isFalse();
-            }
+        for (Object data : typeTestCase.matchingValues) {
+            assertThat(TupleDomainParquetPredicate.checkInBloomFilter(bloomFilter, data, typeTestCase.sqlType)).isTrue();
+        }
+        for (Object data : typeTestCase.nonMatchingValues) {
+            assertThat(TupleDomainParquetPredicate.checkInBloomFilter(bloomFilter, data, typeTestCase.sqlType)).isFalse();
         }
 
-        try (ParquetTester.TempFile tempFile = new ParquetTester.TempFile("testbloomfilter", ".parquet")) {
-            BloomFilterStore bloomFilterNotEnabled = generateBloomFilterStore(tempFile, false, typeTestCase.writeValues, typeTestCase.objectInspector);
-            assertThat(bloomFilterNotEnabled.getBloomFilter(fromDotString(COLUMN_NAME))).isEmpty();
-        }
+        assertThat(generateBloomFilter(false, typeTestCase.writeValues, typeTestCase.objectInspector)).isEmpty();
     }
 
     @ParameterizedTest
@@ -194,126 +187,103 @@ public class TestBloomFilterStore
     void testMatchesWithBloomFilter(BloomFilterTypeTestCase typeTestCase)
             throws Exception
     {
-        try (ParquetTester.TempFile tempFile = new ParquetTester.TempFile("testbloomfilter", ".parquet")) {
-            BloomFilterStore bloomFilterStore = generateBloomFilterStore(tempFile, true, typeTestCase.writeValues, typeTestCase.objectInspector);
-
-            ColumnDescriptor column = createColumnDescriptor(COLUMN_NAME, typeTestCase.physicalType);
-            TupleDomain<ColumnDescriptor> domain = withColumnDomains(Map.of(column, multipleValues(typeTestCase.sqlType, typeTestCase.matchingValues)));
-            TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(domain, List.of(column), UTC);
-            // bloomfilter store has the column, and values match
-            assertThat(parquetPredicate.matches(bloomFilterStore, DOMAIN_COMPACTION_THRESHOLD)).isTrue();
-
-            TupleDomain<ColumnDescriptor> domainWithoutMatch = withColumnDomains(Map.of(column, multipleValues(typeTestCase.sqlType, typeTestCase.nonMatchingValues)));
-            TupleDomainParquetPredicate parquetPredicateWithoutMatch = new TupleDomainParquetPredicate(domainWithoutMatch, List.of(column), UTC);
-            // bloomfilter store has the column, but values not match
-            assertThat(parquetPredicateWithoutMatch.matches(bloomFilterStore, DOMAIN_COMPACTION_THRESHOLD)).isFalse();
-
-            ColumnDescriptor columnDescriptor = createColumnDescriptor("non_exist_path", typeTestCase.physicalType);
-            TupleDomain<ColumnDescriptor> domainForColumnWithoutBloomFilter = withColumnDomains(Map.of(columnDescriptor, multipleValues(typeTestCase.sqlType, typeTestCase.nonMatchingValues)));
-            TupleDomainParquetPredicate predicateForColumnWithoutBloomFilter = new TupleDomainParquetPredicate(domainForColumnWithoutBloomFilter, List.of(columnDescriptor), UTC);
-            // bloomfilter store does not have the column
-            assertThat(predicateForColumnWithoutBloomFilter.matches(bloomFilterStore, DOMAIN_COMPACTION_THRESHOLD)).isTrue();
-        }
+        BloomFilter filter = generateBloomFilter(true, typeTestCase.writeValues, typeTestCase.objectInspector).orElseThrow();
+        ColumnDescriptor column = createColumnDescriptor(COLUMN_NAME, typeTestCase.physicalType);
+        assertThat(matches(filter, column, multipleValues(typeTestCase.sqlType, typeTestCase.matchingValues))).isTrue();
+        assertThat(matches(filter, column, multipleValues(typeTestCase.sqlType, typeTestCase.nonMatchingValues))).isFalse();
     }
 
     @Test
     public void testMatchesWithBloomFilterExpand()
             throws Exception
     {
-        try (ParquetTester.TempFile tempFile = new ParquetTester.TempFile("testbloomfilter", ".parquet")) {
-            BloomFilterStore bloomFilterStore = generateBloomFilterStore(tempFile, true, Arrays.asList(60, 61, 62, 63, 64, 65), javaIntObjectInspector);
-
-            // case 1, bloomfilter store has the column, and ranges expanded successfully and overlap
-            TupleDomain<ColumnDescriptor> domain = TupleDomain.withColumnDomains(Map.of(columnDescriptor, Domain.create(SortedRangeSet.copyOf(
-                    INTEGER,
-                    ImmutableList.of(Range.range(INTEGER, 60L, true, 68L, true))), false)));
-            TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(domain, ImmutableList.of(columnDescriptor), UTC);
-            assertThat(parquetPredicate.matches(bloomFilterStore, DOMAIN_COMPACTION_THRESHOLD)).isTrue();
-
-            // case 2, bloomfilter store does not have the column, but ranges exceeded DOMAIN_COMPACTION_THRESHOLD
-            domain = TupleDomain.withColumnDomains(Map.of(columnDescriptor, Domain.create(SortedRangeSet.copyOf(
-                    INTEGER,
-                    ImmutableList.of(Range.range(INTEGER, -68L, true, 0L, true))), false)));
-            parquetPredicate = new TupleDomainParquetPredicate(domain, ImmutableList.of(columnDescriptor), UTC);
-            assertThat(parquetPredicate.matches(bloomFilterStore, DOMAIN_COMPACTION_THRESHOLD)).isTrue();
-
-            // case 3, bloomfilter store has the column, and ranges expanded successfully but does not overlap
-            domain = TupleDomain.withColumnDomains(Map.of(columnDescriptor, Domain.create(SortedRangeSet.copyOf(
-                    INTEGER,
-                    ImmutableList.of(Range.range(INTEGER, -68L, true, -60L, true))), false)));
-            parquetPredicate = new TupleDomainParquetPredicate(domain, ImmutableList.of(columnDescriptor), UTC);
-            assertThat(parquetPredicate.matches(bloomFilterStore, DOMAIN_COMPACTION_THRESHOLD)).isFalse();
-        }
+        BloomFilter filter = generateBloomFilter(true, Arrays.asList(60, 61, 62, 63, 64, 65), javaIntObjectInspector).orElseThrow();
+        assertThat(matches(filter, INTEGER_COLUMN, integerRange(60, 68, false))).isTrue();
+        // The range exceeds the compaction threshold and cannot be tested with a Bloom filter.
+        assertThat(predicates(INTEGER_COLUMN, integerRange(-68, 0, false))).isEmpty();
+        assertThat(matches(filter, INTEGER_COLUMN, integerRange(-68, -60, false))).isFalse();
     }
 
     @Test
     public void testMatchesWithBloomFilterNullValues()
             throws Exception
     {
-        // null values in parquet will only update column's repetition level and definition level, bloomfilter matching will be based on non-null values
-        try (ParquetTester.TempFile tempFile = new ParquetTester.TempFile("testbloomfilter", ".parquet")) {
-            BloomFilterStore bloomFilterStore = generateBloomFilterStore(tempFile, true, Arrays.asList(null, null, 62, 63, 64, 65), javaIntObjectInspector);
-
-            TupleDomain<ColumnDescriptor> domain = TupleDomain.withColumnDomains(Map.of(columnDescriptor, Domain.create(SortedRangeSet.copyOf(
-                    INTEGER,
-                    ImmutableList.of(Range.range(INTEGER, 60L, true, 68L, true))), false)));
-            TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(domain, ImmutableList.of(columnDescriptor), UTC);
-            // bloomfilter store has the column, and ranges overlap
-            assertThat(parquetPredicate.matches(bloomFilterStore, DOMAIN_COMPACTION_THRESHOLD)).isTrue();
-
-            TupleDomain<ColumnDescriptor> domainWithoutMatch = TupleDomain.withColumnDomains(Map.of(columnDescriptor, Domain.create(SortedRangeSet.copyOf(
-                    INTEGER,
-                    ImmutableList.of(Range.range(INTEGER, -68L, true, -60L, true))), false)));
-            // bloomfilter store has the column, but ranges not overlap
-            TupleDomainParquetPredicate parquetPredicateWithoutMatch = new TupleDomainParquetPredicate(domainWithoutMatch, List.of(columnDescriptor), UTC);
-            assertThat(parquetPredicateWithoutMatch.matches(bloomFilterStore, DOMAIN_COMPACTION_THRESHOLD)).isFalse();
-        }
+        // A non-null predicate can still use the filter when the column contains nulls.
+        BloomFilter filter = generateBloomFilter(true, Arrays.asList(null, null, 62, 63, 64, 65), javaIntObjectInspector).orElseThrow();
+        assertThat(matches(filter, INTEGER_COLUMN, integerRange(60, 68, false))).isTrue();
+        assertThat(matches(filter, INTEGER_COLUMN, integerRange(-68, -60, false))).isFalse();
     }
 
     @Test
     public void testMatchesWithBloomFilterNullPredicate()
             throws Exception
     {
-        // if the predicate contains null values, bloomfilter matches will return true, since the bloom filter bitset contains only non-null values
-        try (ParquetTester.TempFile tempFile = new ParquetTester.TempFile("testbloomfilter", ".parquet")) {
-            BloomFilterStore bloomFilterStore = generateBloomFilterStore(tempFile, true, Arrays.asList(62, 63, 64, 65), javaIntObjectInspector);
-
-            TupleDomain<ColumnDescriptor> domainWithoutMatch = TupleDomain.withColumnDomains(Map.of(columnDescriptor, Domain.create(SortedRangeSet.copyOf(
-                    INTEGER,
-                    ImmutableList.of(Range.range(INTEGER, -68L, true, -60L, true))), true)));
-            TupleDomainParquetPredicate parquetPredicateWithoutMatch = new TupleDomainParquetPredicate(domainWithoutMatch, ImmutableList.of(columnDescriptor), UTC);
-            assertThat(parquetPredicateWithoutMatch.matches(bloomFilterStore, DOMAIN_COMPACTION_THRESHOLD)).isTrue();
-        }
+        // Nulls are not stored in the filter, so a null-allowing predicate cannot exclude the row group.
+        assertThat(predicates(INTEGER_COLUMN, integerRange(-68, -60, true))).isEmpty();
     }
 
-    private static BloomFilterStore generateBloomFilterStore(ParquetTester.TempFile tempFile, boolean enableBloomFilter, List<Object> testValues, ObjectInspector objectInspector)
+    @Test
+    public void testMissingFilterDoesNotPreventPruning()
             throws Exception
     {
-        List<ObjectInspector> objectInspectors = ImmutableList.of(objectInspector);
-        List<String> columnNames = ImmutableList.of(COLUMN_NAME);
+        ColumnDescriptor missing = createColumnDescriptor("missing", INT32);
+        Domain domain = integerRange(-68, -60, false);
+        var predicate = new TupleDomainParquetPredicate(withColumnDomains(Map.of(missing, domain, INTEGER_COLUMN, domain)), List.of(missing, INTEGER_COLUMN), UTC);
+        var filters = new BloomFilterPredicates(DOMAIN_COMPACTION_THRESHOLD).forRowGroup(predicate, INTEGER_COLUMN::equals);
+        assertThat(filters).containsOnlyKeys(INTEGER_COLUMN);
+        BloomFilter filter = generateBloomFilter(true, List.of(62, 63, 64, 65), javaIntObjectInspector).orElseThrow();
+        assertThat(filters.get(INTEGER_COLUMN).test(filter)).isFalse();
+    }
 
-        JobConf jobConf = new JobConf(false);
-        jobConf.setEnum(WRITER_VERSION, PARQUET_1_0);
-        jobConf.setBoolean(BLOOM_FILTER_ENABLED, enableBloomFilter);
+    private static Domain integerRange(long low, long high, boolean nullAllowed)
+    {
+        return Domain.create(ValueSet.ofRanges(Range.range(INTEGER, low, true, high, true)), nullAllowed);
+    }
 
-        ParquetTester.writeParquetColumn(
-                jobConf,
-                tempFile.getFile(),
-                CompressionCodec.SNAPPY,
-                ParquetTester.createTableProperties(columnNames, objectInspectors),
-                getStandardStructObjectInspector(columnNames, objectInspectors),
-                new Iterator<?>[] {testValues.iterator()},
-                Optional.empty(),
-                false,
-                DateTimeZone.getDefault());
+    private static boolean matches(BloomFilter filter, ColumnDescriptor column, Domain domain)
+            throws ParquetCorruptionException
+    {
+        var filters = predicates(column, domain);
+        assertThat(filters).containsOnlyKeys(column);
+        return filters.get(column).test(filter);
+    }
 
-        TrinoInputFile inputFile = new LocalInputFile(tempFile.getFile());
-        TrinoParquetDataSource dataSource = new TrinoParquetDataSource(inputFile, ParquetReaderOptions.defaultOptions(), new FileFormatDataSourceStats());
+    private static Map<ColumnDescriptor, Predicate<BloomFilter>> predicates(ColumnDescriptor column, Domain domain)
+            throws ParquetCorruptionException
+    {
+        var predicate = new TupleDomainParquetPredicate(withColumnDomains(Map.of(column, domain)), List.of(column), UTC);
+        return new BloomFilterPredicates(DOMAIN_COMPACTION_THRESHOLD).forRowGroup(predicate, _ -> true);
+    }
 
-        ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, Optional.empty());
-        ColumnChunkMetadata columnChunkMetaData = getOnlyElement(getOnlyElement(parquetMetadata.getBlocks()).columns());
+    private static Optional<BloomFilter> generateBloomFilter(boolean enableBloomFilter, List<Object> testValues, ObjectInspector objectInspector)
+            throws Exception
+    {
+        try (ParquetTester.TempFile tempFile = new ParquetTester.TempFile("testbloomfilter", ".parquet")) {
+            List<ObjectInspector> objectInspectors = ImmutableList.of(objectInspector);
+            List<String> columnNames = ImmutableList.of(COLUMN_NAME);
 
-        return new BloomFilterStore(dataSource, getOnlyElement(parquetMetadata.getBlocks()), Set.of(columnChunkMetaData.getPath()), Optional.empty());
+            JobConf jobConf = new JobConf(false);
+            jobConf.setEnum(WRITER_VERSION, PARQUET_1_0);
+            jobConf.setBoolean(BLOOM_FILTER_ENABLED, enableBloomFilter);
+
+            ParquetTester.writeParquetColumn(
+                    jobConf,
+                    tempFile.getFile(),
+                    CompressionCodec.SNAPPY,
+                    ParquetTester.createTableProperties(columnNames, objectInspectors),
+                    getStandardStructObjectInspector(columnNames, objectInspectors),
+                    new Iterator<?>[] {testValues.iterator()},
+                    Optional.empty(),
+                    false,
+                    DateTimeZone.getDefault());
+
+            TrinoInputFile inputFile = new LocalInputFile(tempFile.getFile());
+            try (TrinoParquetDataSource dataSource = new TrinoParquetDataSource(inputFile, ParquetReaderOptions.defaultOptions(), new FileFormatDataSourceStats())) {
+                ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, Optional.empty());
+                ColumnChunkMetadata column = getOnlyElement(getOnlyElement(parquetMetadata.getBlocks()).columns());
+                return readBloomFilter(dataSource, column, Optional.empty());
+            }
+        }
     }
 
     private static class BloomFilterTypeTestCase

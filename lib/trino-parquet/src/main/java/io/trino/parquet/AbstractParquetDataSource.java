@@ -108,6 +108,22 @@ public abstract class AbstractParquetDataSource
     }
 
     @Override
+    public final void reserveReadMemory(AggregatedMemoryContext context, LocalMemoryContext memory, long bytes)
+    {
+        try {
+            memory.setBytes(bytes);
+        }
+        catch (RuntimeException e) {
+            // A scan can proceed without the prefetches. Fail only if the required buffer still does not fit.
+            if (prefetcher == null || !prefetcher.releaseAll()) {
+                throw e;
+            }
+            memory.setBytes(bytes);
+        }
+        context.waitForMemory();
+    }
+
+    @Override
     public final boolean isPrefetchEnabled()
     {
         return prefetcher != null;
@@ -515,17 +531,7 @@ public abstract class AbstractParquetDataSource
                 // and let an engine that can wait grant it first
                 int length = toIntExact(range.length());
                 try {
-                    readerMemoryUsage.setBytes(length);
-                }
-                catch (RuntimeException e) {
-                    // The scan does not need the memory of the prefetches, so it only fails if the range is refused without them
-                    if (prefetcher == null || !prefetcher.releaseAll()) {
-                        throw e;
-                    }
-                    readerMemoryUsage.setBytes(length);
-                }
-                try {
-                    memoryContext.waitForMemory();
+                    reserveReadMemory(memoryContext, readerMemoryUsage, length);
                     data = readFully(range.offset(), length);
                 }
                 catch (Throwable failure) {

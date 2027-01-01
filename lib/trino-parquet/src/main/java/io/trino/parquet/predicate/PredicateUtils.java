@@ -21,7 +21,7 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.SliceInput;
 import io.airlift.slice.Slices;
 import io.trino.memory.context.AggregatedMemoryContext;
-import io.trino.parquet.BloomFilterStore;
+import io.trino.parquet.BloomFilterReader;
 import io.trino.parquet.DictionaryPage;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
@@ -37,6 +37,7 @@ import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.metadata.PrunedBlockMetadata;
+import io.trino.parquet.predicate.TupleDomainParquetPredicate.BloomFilterPredicates;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate.GuardedDomain;
 import io.trino.parquet.reader.RowGroupInfo;
 import io.trino.parquet.reader.TrinoColumnIndexStore;
@@ -48,6 +49,7 @@ import jakarta.annotation.Nullable;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.column.values.bloomfilter.BloomFilter;
 import org.apache.parquet.format.BlockCipher;
 import org.apache.parquet.format.DictionaryPageHeader;
 import org.apache.parquet.format.PageHeader;
@@ -64,16 +66,20 @@ import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
-import static io.trino.parquet.BloomFilterStore.getBloomFilterStore;
+import static io.trino.parquet.BloomFilterReader.hasBloomFilter;
 import static io.trino.parquet.ParquetCompressionUtils.decompress;
 import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
 import static io.trino.parquet.ParquetTypeUtils.getParquetEncoding;
@@ -249,27 +255,39 @@ public final class PredicateUtils
         }
 
         Optional<FileDecryptionContext> decryptionContext = parquetMetadata.getDecryptionContext();
-        Optional<PrefetchedSlice> prefetchedPageIndexes = parquetMetadata.getPrefetchedPageIndexes();
+        Optional<PrefetchedSlice> prefetchedMetadata = parquetMetadata.getPrefetchedMetadata();
 
         if (options.isUseColumnIndex()) {
-            filterByColumnIndexes(dataSource, pendingCandidates, columnsRead, options, decryptionContext, prefetchedPageIndexes, memoryContext);
+            filterByColumnIndexes(dataSource, pendingCandidates, columnsRead, options, decryptionContext, prefetchedMetadata, memoryContext);
             if (pendingCandidates.isEmpty()) {
                 return collectDecidedRowGroups(decidedRowGroups);
             }
         }
 
+        for (RowGroupCandidate candidate : pendingCandidates) {
+            for (DisjunctCandidate disjunct : candidate.disjuncts) {
+                for (ColumnDescriptor column : disjunct.candidateColumns) {
+                    if (isOnlyDictionaryEncodingPages(candidate.columnsMetadata.getColumnChunkMetaData(column))) {
+                        disjunct.pendingDictionaryColumns.add(column);
+                    }
+                }
+            }
+        }
+        if (options.useBloomFilter()) {
+            filterByBloomFilters(dataSource, pendingCandidates, domainCompactionThreshold, decryptionContext, prefetchedMetadata, memoryContext, options);
+        }
+
         // Resolve legacy dictionary locations together, before separate columns need them.
         var missingOffsets = HashMultimap.<TrinoColumnIndexStore, ColumnChunkMetadata>create();
         for (RowGroupCandidate candidate : pendingCandidates) {
-            if (candidate.columnIndexStore == null) {
+            if (candidate.columnIndexStore == null || candidate.disjuncts.stream().anyMatch(DisjunctCandidate::hasNoPendingChecks)) {
                 continue;
             }
             for (DisjunctCandidate disjunct : candidate.disjuncts) {
-                for (ColumnDescriptor descriptor : disjunct.candidateColumns) {
+                for (ColumnDescriptor descriptor : disjunct.pendingDictionaryColumns) {
                     ColumnChunkMetadata chunkMetadata = candidate.columnsMetadata.getColumnChunkMetaData(descriptor);
                     if (chunkMetadata.getStartingPos() == chunkMetadata.getFirstDataPageOffset() &&
                             chunkMetadata.getOffsetIndexReference() != null &&
-                            isOnlyDictionaryEncodingPages(chunkMetadata) &&
                             candidate.columnIndexStore.getOffsetIndex(chunkMetadata.getPath()) == null) {
                         missingOffsets.put(candidate.columnIndexStore, chunkMetadata);
                     }
@@ -277,7 +295,7 @@ public final class PredicateUtils
             }
         }
         if (!missingOffsets.isEmpty()) {
-            loadOffsetIndexes(dataSource, missingOffsets, decryptionContext, prefetchedPageIndexes, memoryContext);
+            loadOffsetIndexes(dataSource, missingOffsets, decryptionContext, prefetchedMetadata, memoryContext);
         }
 
         // Only surviving row groups share the lazy offset index read.
@@ -285,16 +303,12 @@ public final class PredicateUtils
         for (RowGroupCandidate candidate : pendingCandidates) {
             boolean matches = false;
             for (DisjunctCandidate disjunct : candidate.disjuncts) {
-                Optional<BloomFilterStore> bloomFilterStore = getBloomFilterStore(dataSource, candidate.block, disjunct.indexPredicate.getEffectivePredicate(), options, decryptionContext);
-                if (bloomFilterStore.isPresent() && !disjunct.indexPredicate.matches(bloomFilterStore.get(), domainCompactionThreshold)) {
-                    continue;
-                }
-                if (dictionaryPredicatesMatch(
+                if (disjunct.hasNoPendingChecks() || dictionaryPredicatesMatch(
                         disjunct.indexPredicate,
                         candidate.columnsMetadata,
                         dataSource,
                         descriptorsByPath,
-                        ImmutableSet.copyOf(disjunct.candidateColumns),
+                        disjunct.pendingDictionaryColumns,
                         Optional.ofNullable(candidate.columnIndexStore),
                         decryptionContext)) {
                     matches = true;
@@ -312,7 +326,7 @@ public final class PredicateUtils
                     candidate.block.fileRowCountOffset(),
                     Optional.ofNullable(candidate.columnIndexStore));
         }
-        deferOffsetIndexes(dataSource, survivingBlocks, columnsRead, decryptionContext, prefetchedPageIndexes, memoryContext);
+        deferOffsetIndexes(dataSource, survivingBlocks, columnsRead, decryptionContext, prefetchedMetadata, memoryContext);
 
         return collectDecidedRowGroups(decidedRowGroups);
     }
@@ -323,7 +337,7 @@ public final class PredicateUtils
             Set<ColumnPath> columnsRead,
             ParquetReaderOptions options,
             Optional<FileDecryptionContext> decryptionContext,
-            Optional<PrefetchedSlice> prefetchedPageIndexes,
+            Optional<PrefetchedSlice> prefetchedMetadata,
             AggregatedMemoryContext memoryContext)
             throws ParquetCorruptionException
     {
@@ -345,7 +359,7 @@ public final class PredicateUtils
                 columnsRead,
                 options,
                 decryptionContext,
-                prefetchedPageIndexes,
+                prefetchedMetadata,
                 memoryContext);
 
         for (int i = 0; i < eligibleCandidates.size(); i++) {
@@ -359,6 +373,128 @@ public final class PredicateUtils
             }
         }
         pendingCandidates.removeIf(candidate -> candidate.disjuncts.isEmpty());
+    }
+
+    private static void filterByBloomFilters(
+            ParquetDataSource dataSource,
+            List<RowGroupCandidate> pendingCandidates,
+            int domainCompactionThreshold,
+            Optional<FileDecryptionContext> decryptionContext,
+            Optional<PrefetchedSlice> prefetchedMetadata,
+            AggregatedMemoryContext memoryContext,
+            ParquetReaderOptions options)
+            throws ParquetCorruptionException
+    {
+        BloomFilterPredicates predicates = new BloomFilterPredicates(domainCompactionThreshold);
+        for (RowGroupCandidate candidate : pendingCandidates) {
+            for (DisjunctCandidate disjunct : candidate.disjuncts) {
+                disjunct.bloomPredicates = predicates.forRowGroup(disjunct.indexPredicate, column -> hasBloomFilter(candidate.columnsMetadata.getColumnChunkMetaData(column)));
+                if (disjunct.hasNoPendingChecks()) {
+                    break;
+                }
+            }
+        }
+
+        // One column per round preserves short-circuiting. Prefer prefetched filters to avoid I/O.
+        BloomFilterReader reader = new BloomFilterReader(dataSource, decryptionContext, prefetchedMetadata, memoryContext, options);
+        while (true) {
+            List<SelectedColumn> round = new ArrayList<>();
+            for (RowGroupCandidate candidate : pendingCandidates) {
+                SelectedColumn next = selectNextColumn(
+                        candidate,
+                        disjunct -> disjunct.bloomPredicates.keySet(),
+                        chunkMetadata -> {
+                            var read = reader.plan(chunkMetadata);
+                            return new ReadPriority(read.prefetched().isPresent(), read.length(), chunkMetadata.getBloomFilterOffset());
+                        });
+                if (next != null) {
+                    round.add(next);
+                }
+            }
+            if (round.isEmpty()) {
+                break;
+            }
+            reader.readBloomFilters(round, SelectedColumn::metadata, PredicateUtils::applyBloomFilterResult);
+        }
+    }
+
+    private static void applyBloomFilterResult(SelectedColumn column, Optional<BloomFilter> bloomFilter)
+    {
+        RowGroupCandidate candidate = column.candidate();
+        ColumnDescriptor descriptor = column.descriptor();
+        Iterator<DisjunctCandidate> iterator = candidate.disjuncts.iterator();
+        while (iterator.hasNext()) {
+            DisjunctCandidate disjunct = iterator.next();
+            if (disjunct.bloomPredicates.isEmpty()) {
+                continue;
+            }
+            Predicate<BloomFilter> columnPredicate = disjunct.bloomPredicates.remove(descriptor);
+            if (columnPredicate == null) {
+                continue;
+            }
+            if (bloomFilter.isPresent() && !columnPredicate.test(bloomFilter.get())) {
+                iterator.remove();
+            }
+        }
+    }
+
+    @Nullable
+    private static SelectedColumn selectNextColumn(
+            RowGroupCandidate candidate,
+            Function<DisjunctCandidate, Set<ColumnDescriptor>> pendingColumns,
+            Function<ColumnChunkMetadata, ReadPriority> priority)
+            throws ParquetCorruptionException
+    {
+        if (candidate.disjuncts.isEmpty()) {
+            return null;
+        }
+        Map<ColumnDescriptor, Integer> counts = null;
+        Iterable<ColumnDescriptor> descriptors;
+        if (candidate.disjuncts.size() == 1) {
+            descriptors = pendingColumns.apply(candidate.disjuncts.getFirst());
+        }
+        else {
+            counts = new HashMap<>();
+            for (DisjunctCandidate disjunct : candidate.disjuncts) {
+                if (disjunct.hasNoPendingChecks()) {
+                    return null;
+                }
+                for (ColumnDescriptor descriptor : pendingColumns.apply(disjunct)) {
+                    counts.merge(descriptor, 1, Integer::sum);
+                }
+            }
+            descriptors = counts.keySet();
+        }
+
+        SelectedColumn best = null;
+        ReadPriority bestPriority = null;
+        int bestCount = 0;
+        for (ColumnDescriptor descriptor : descriptors) {
+            int count = counts == null ? 1 : counts.get(descriptor);
+            ColumnChunkMetadata chunkMetadata = candidate.columnsMetadata.getColumnChunkMetaData(descriptor);
+            ReadPriority current = priority.apply(chunkMetadata);
+            if (bestPriority == null || current.preferredTo(bestPriority, count, bestCount)) {
+                best = new SelectedColumn(candidate, descriptor, chunkMetadata);
+                bestPriority = current;
+                bestCount = count;
+            }
+        }
+        return best;
+    }
+
+    private record ReadPriority(boolean prefetched, long size, long offset)
+    {
+        // Prefer free reads, then the column shared by the most disjuncts, then the cheapest read.
+        public boolean preferredTo(ReadPriority other, int count, int otherCount)
+        {
+            if (prefetched != other.prefetched) {
+                return prefetched;
+            }
+            if (count != otherCount) {
+                return count > otherCount;
+            }
+            return size < other.size || (size == other.size && offset < other.offset);
+        }
     }
 
     private static List<RowGroupInfo> collectDecidedRowGroups(RowGroupInfo[] decidedRowGroups)
@@ -386,7 +522,8 @@ public final class PredicateUtils
     {
         ImmutableMap.Builder<ColumnDescriptor, Statistics<?>> statistics = ImmutableMap.builderWithExpectedSize(descriptorsByPath.size());
         for (ColumnDescriptor descriptor : descriptorsByPath.values()) {
-            Statistics<?> columnStatistics = columnsMetadata.getColumnChunkMetaData(descriptor).getStatistics();
+            ColumnChunkMetadata chunkMetadata = columnsMetadata.getColumnChunkMetaData(descriptor);
+            Statistics<?> columnStatistics = chunkMetadata.getStatistics();
             if (columnStatistics != null) {
                 statistics.put(descriptor, columnStatistics);
             }
@@ -399,7 +536,8 @@ public final class PredicateUtils
     {
         ImmutableMap.Builder<ColumnDescriptor, Long> columnValueCounts = ImmutableMap.builderWithExpectedSize(descriptorsByPath.size());
         for (ColumnDescriptor descriptor : descriptorsByPath.values()) {
-            columnValueCounts.put(descriptor, columnsMetadata.getColumnChunkMetaData(descriptor).getValueCount());
+            ColumnChunkMetadata chunkMetadata = columnsMetadata.getColumnChunkMetaData(descriptor);
+            columnValueCounts.put(descriptor, chunkMetadata.getValueCount());
         }
         return columnValueCounts.buildOrThrow();
     }
@@ -548,7 +686,27 @@ public final class PredicateUtils
         }
     }
 
-    private record DisjunctCandidate(TupleDomainParquetPredicate indexPredicate, List<ColumnDescriptor> candidateColumns) {}
+    private record SelectedColumn(RowGroupCandidate candidate, ColumnDescriptor descriptor, ColumnChunkMetadata metadata) {}
+
+    private static final class DisjunctCandidate
+    {
+        public final TupleDomainParquetPredicate indexPredicate;
+        public final List<ColumnDescriptor> candidateColumns;
+        public Map<ColumnDescriptor, Predicate<BloomFilter>> bloomPredicates = ImmutableMap.of();
+        public final Set<ColumnDescriptor> pendingDictionaryColumns = new HashSet<>();
+
+        public DisjunctCandidate(TupleDomainParquetPredicate indexPredicate, List<ColumnDescriptor> candidateColumns)
+        {
+            this.indexPredicate = requireNonNull(indexPredicate, "indexPredicate is null");
+            this.candidateColumns = requireNonNull(candidateColumns, "candidateColumns is null");
+        }
+
+        // Both the Bloom filter predicates and the dictionary columns must be exhausted.
+        public boolean hasNoPendingChecks()
+        {
+            return bloomPredicates.isEmpty() && pendingDictionaryColumns.isEmpty();
+        }
+    }
 
     private static final class RowGroupCandidate
     {
