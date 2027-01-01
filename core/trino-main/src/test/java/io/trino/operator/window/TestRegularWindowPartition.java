@@ -15,6 +15,7 @@ package io.trino.operator.window;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.operator.PagesIndex;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
@@ -28,12 +29,15 @@ import io.trino.sql.planner.plan.FrameExclusion;
 import io.trino.sql.planner.plan.WindowFrameType;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
@@ -45,6 +49,8 @@ import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
 import static io.trino.sql.planner.plan.WindowFrameType.GROUPS;
 import static io.trino.sql.planner.plan.WindowFrameType.RANGE;
 import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
+import static java.lang.Math.max;
+import static java.lang.Math.min;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestRegularWindowPartition
@@ -102,6 +108,61 @@ public class TestRegularWindowPartition
         assertSums(ORDERED, frame(ROWS, FOLLOWING, UNBOUNDED_FOLLOWING, FrameExclusion.CURRENT_ROW), sum(1, 9), sum(2, 9), sum(3, 9), sum(4, 9), sum(5, 9), sum(6, 9), sum(7, 9), sum(8, 9), sum(9, 9), null);
     }
 
+    @Test
+    public void testVaryingGroupsOffsetMemory()
+    {
+        int rowCount = 100;
+        List<Long> values = new ArrayList<>();
+        List<Long> offsets = new ArrayList<>();
+        for (int i = 0; i < rowCount; i++) {
+            values.add(i + 1L);
+            offsets.add(i % 5L);
+        }
+        PagesIndex pagesIndex = new PagesIndex.TestingFactory(false).newPagesIndex(ImmutableList.of(BIGINT, BIGINT, BIGINT), rowCount);
+        pagesIndex.addPage(new Page(createLongSequenceBlock(0, rowCount), createLongsBlock(values), createLongsBlock(offsets)));
+        MappedWindowFunction sum = new MappedWindowFunction(
+                new AggregateWindowFunction(() -> new CountingSumAccumulator(BIGINT, true, new AtomicInteger()), true, BIGINT),
+                ImmutableList.of(1));
+        MappedWindowFunction otherSum = new MappedWindowFunction(
+                new AggregateWindowFunction(() -> new CountingSumAccumulator(BIGINT, true, new AtomicInteger()), true, BIGINT),
+                ImmutableList.of(1));
+
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        WindowPartition partition = new RegularWindowPartition(
+                pagesIndex,
+                0,
+                rowCount,
+                new int[] {0},
+                ImmutableList.of(sum, otherSum),
+                ImmutableList.of(frame(GROUPS, PRECEDING, CURRENT_ROW, NO_OTHERS), frame(GROUPS, CURRENT_ROW, FOLLOWING, NO_OTHERS)),
+                pagesIndex.createPagesHashStrategy(ORDERED),
+                ImmutableMap.of(),
+                memoryContext);
+        assertThat(memoryContext.getBytes()).isZero();
+
+        PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(BIGINT, BIGINT, BIGINT));
+        partition.processNextRows(pageBuilder, 90);
+        assertThat(partition.hasNext()).isTrue();
+        assertThat(memoryContext.getBytes()).isPositive();
+        while (partition.hasNext()) {
+            partition.processNextRows(pageBuilder, 10);
+        }
+        assertThat(memoryContext.getBytes()).isZero();
+
+        Page page = pageBuilder.build();
+        assertThat(page.getPositionCount()).isEqualTo(rowCount);
+        for (int i = 0; i < rowCount; i++) {
+            int offset = i % 5;
+            assertThat(BIGINT.getLong(page.getBlock(1), i)).as("preceding sum at row %s", i).isEqualTo(sumOfRange(max(0, i - offset) + 1, i + 1));
+            assertThat(BIGINT.getLong(page.getBlock(2), i)).as("following sum at row %s", i).isEqualTo(sumOfRange(i + 1, min(rowCount - 1, i + offset) + 1));
+        }
+    }
+
+    private static long sumOfRange(long first, long last)
+    {
+        return (first + last) * (last - first + 1) / 2;
+    }
+
     private static void assertSums(List<Integer> sortChannels, FrameInfo frame, Long... expected)
     {
         assertSums(sortChannels, frame, ROW_COUNT, OptionalInt.empty(), expected);
@@ -137,7 +198,8 @@ public class TestRegularWindowPartition
                     ImmutableList.of(function),
                     ImmutableList.of(frame),
                     pagesIndex.createPagesHashStrategy(sortChannels),
-                    ImmutableMap.of());
+                    ImmutableMap.of(),
+                    newSimpleAggregatedMemoryContext());
 
             outputCalls.set(0);
             PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(BIGINT, outputType));

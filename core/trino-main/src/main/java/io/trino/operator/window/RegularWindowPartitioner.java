@@ -37,6 +37,6 @@ public class RegularWindowPartitioner
             Map<FrameBoundKey, PagesIndexComparator> frameBoundComparators,
             AggregatedMemoryContext memoryContext)
     {
-        return new RegularWindowPartition(pagesIndex, partitionStart, partitionEnd, outputChannels, windowFunctions, frames, peerGroupHashStrategy, frameBoundComparators);
+        return new RegularWindowPartition(pagesIndex, partitionStart, partitionEnd, outputChannels, windowFunctions, frames, peerGroupHashStrategy, frameBoundComparators, memoryContext);
     }
 }

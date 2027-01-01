@@ -345,7 +345,8 @@ public final class WindowOperator
         inputCopy = layout.preGroupedPartitions().isEmpty() ? null : memory.allocate("Window input");
         partitionerMemory = context.newAggregatedMemoryContext();
         partitioner = partitionerSupplier.get(partitionerMemory);
-        scopedPartitionMemory = !(partitionerSupplier instanceof RegularPartitionerSupplier);
+        // A regular partition only holds memory for frames that are an offset of peer groups away
+        scopedPartitionMemory = !(partitionerSupplier instanceof RegularPartitionerSupplier) || layout.frames().stream().anyMatch(FrameInfo::hasGroupsOffset);
         this.layout = layout;
         this.indexFactory = indexFactory;
         this.rowPreGroupedStrategy = layout.preGroupedPartitions().isEmpty()
