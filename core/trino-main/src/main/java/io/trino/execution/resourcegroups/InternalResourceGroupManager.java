@@ -109,9 +109,24 @@ public final class InternalResourceGroupManager<C>
     @Override
     public void submit(ManagedQueryExecution queryExecution, SelectionContext<C> selectionContext, Executor executor)
     {
+        submit((ResourceGroupQuery) queryExecution, selectionContext, executor);
+    }
+
+    public void submit(ResourceGroupQuery query, SelectionContext<C> selectionContext, Executor executor)
+    {
         checkState(configurationManager.get() != null, "configurationManager not set");
         createGroupIfNecessary(selectionContext, executor);
-        groups.get(selectionContext.getResourceGroupId()).run(queryExecution);
+        groups.get(selectionContext.getResourceGroupId()).run(query);
+    }
+
+    /**
+     * Adds a query that was started before this manager knew it.
+     */
+    public void addRunning(ResourceGroupQuery query, SelectionContext<C> selectionContext, Executor executor)
+    {
+        checkState(configurationManager.get() != null, "configurationManager not set");
+        createGroupIfNecessary(selectionContext, executor);
+        groups.get(selectionContext.getResourceGroupId()).addRunning(query);
     }
 
     @Override

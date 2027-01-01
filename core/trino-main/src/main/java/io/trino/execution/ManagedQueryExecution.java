@@ -14,34 +14,24 @@
 package io.trino.execution;
 
 import io.airlift.units.DataSize;
-import io.airlift.units.Duration;
 import io.trino.Session;
-import io.trino.execution.StateMachine.StateChangeListener;
+import io.trino.SystemSessionProperties;
+import io.trino.execution.resourcegroups.ResourceGroupQuery;
 import io.trino.server.BasicQueryInfo;
+import io.trino.server.QueryStateInfo;
 import io.trino.spi.ErrorCode;
+import io.trino.spi.resourcegroups.ResourceGroupId;
 
 import java.util.Optional;
 
+import static io.trino.server.QueryStateInfo.createQueryStateInfo;
+
 public interface ManagedQueryExecution
+        extends ResourceGroupQuery
 {
-    void startWaitingForResources();
-
-    void fail(Throwable cause);
-
-    /**
-     * Listener is always notified asynchronously using a dedicated notification thread pool so, care should
-     * be taken to avoid leaking {@code this} when adding a listener in a constructor. Additionally, it is
-     * possible notifications are observed out of order due to the asynchronous execution.
-     */
-    void addStateChangeListener(StateChangeListener<QueryState> stateChangeListener);
-
     Session getSession();
 
     DataSize getUserMemoryReservation();
-
-    DataSize getTotalMemoryReservation();
-
-    Duration getTotalCpuTime();
 
     BasicQueryInfo getBasicQueryInfo();
 
@@ -55,4 +45,22 @@ public interface ManagedQueryExecution
      * @return Returns non-empty value iff error has occurred and query failed state is visible.
      */
     Optional<ErrorCode> getErrorCode();
+
+    @Override
+    default int getQueryPriority()
+    {
+        return SystemSessionProperties.getQueryPriority(getSession());
+    }
+
+    @Override
+    default DataSize getPhysicalInputDataSize()
+    {
+        return getBasicQueryInfo().getQueryStats().getPhysicalInputDataSize();
+    }
+
+    @Override
+    default QueryStateInfo getQueryStateInfo(ResourceGroupId resourceGroupId)
+    {
+        return createQueryStateInfo(getBasicQueryInfo(), Optional.of(resourceGroupId));
+    }
 }
