@@ -456,13 +456,21 @@ public final class DistributedQueryRunner
             throws Exception
     {
         checkState(servers.remove(server), "Server not found: %s", server);
+        stopWorkerCommunication(server);
+        server.close();
+    }
+
+    /**
+     * Prevent any HTTP communication with the worker, as if the worker process was killed.
+     */
+    public void stopWorkerCommunication(TestingTrinoServer server)
+            throws Exception
+    {
         HttpServer workerHttpServer = server.getInstance(Key.get(HttpServer.class));
-        // Prevent any HTTP communication with the worker, as if the worker process was killed.
         Field serverField = HttpServer.class.getDeclaredField("server");
         serverField.setAccessible(true);
         Connector httpConnector = getOnlyElement(asList(((Server) serverField.get(workerHttpServer)).getConnectors()));
         httpConnector.stop();
-        server.close();
     }
 
     public TestingTrinoClient getClient()
