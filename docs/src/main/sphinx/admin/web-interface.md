@@ -39,6 +39,19 @@ username that will be used for all Web UI access by setting the authentication t
 If there is a system access control installed, this user must have permission to view
 (and possibly to kill) queries.
 
+If `web-ui.query-editor.enabled` is set to `true`, this user must also have
+permission to execute queries and access the queried data. This requires
+setting `web-ui.query-editor.insecure-authentication.enabled` to `true`.
+Anyone who can access the Web UI can then run SQL with the permissions of this
+user.
+
+Grant this user only the access that the query editor needs. Without a system
+access control, this user can read, modify, and drop any data that the
+configured catalogs expose. Fixed user authentication bypasses
+`http-server.authentication.type`, so the query editor accepts queries without
+authentication. Submissions over HTTP are still rejected when
+`http-server.authentication.allow-insecure-over-http` is `false`.
+
 ### Other authentication types
 
 The following Web UI authentication types are also supported:

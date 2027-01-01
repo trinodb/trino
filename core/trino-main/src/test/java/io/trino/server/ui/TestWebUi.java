@@ -22,6 +22,7 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.inject.Inject;
 import com.google.inject.Key;
 import io.airlift.http.server.HttpServerInfo;
+import io.airlift.json.JsonMapperProvider;
 import io.airlift.node.NodeInfo;
 import io.airlift.security.pem.PemReader;
 import io.jsonwebtoken.Claims;
@@ -51,6 +52,7 @@ import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.UriBuilder;
 import okhttp3.FormBody;
 import okhttp3.JavaNetCookieJar;
+import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
@@ -59,6 +61,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 import javax.crypto.SecretKey;
 
@@ -78,6 +82,7 @@ import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.util.Base64;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
@@ -108,6 +113,9 @@ import static io.trino.server.ui.OAuthIdTokenCookie.ID_TOKEN_COOKIE;
 import static io.trino.server.ui.OAuthWebUiCookie.OAUTH2_COOKIE;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static jakarta.ws.rs.core.Response.Status.TEMPORARY_REDIRECT;
+import static java.net.HttpURLConnection.HTTP_BAD_METHOD;
+import static java.net.HttpURLConnection.HTTP_BAD_REQUEST;
+import static java.net.HttpURLConnection.HTTP_FORBIDDEN;
 import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
 import static java.net.HttpURLConnection.HTTP_OK;
 import static java.net.HttpURLConnection.HTTP_SEE_OTHER;
@@ -148,6 +156,7 @@ public class TestWebUi
             .put("http-server.authentication.oauth2.client-secret", "client-secret")
             .put("http-server.authentication.oauth2.oidc.discovery", "false")
             .buildOrThrow();
+    private static final JsonMapper JSON_MAPPER = new JsonMapperProvider().get();
     private static final String TEST_USER = "test-user";
     private static final String AUTHENTICATED_USER = TEST_USER + "@allowed";
     private static final String FORM_LOGIN_USER = "form-login-user";
@@ -226,6 +235,234 @@ public class TestWebUi
             server.getInstance(Key.get(PasswordAuthenticatorManager.class)).setAuthenticators(TestWebUi::authenticate);
             HttpServerInfo httpServerInfo = server.getInstance(Key.get(HttpServerInfo.class));
             testFormAuthentication(server, httpServerInfo, AUTHENTICATED_USER, TEST_PASSWORD, true);
+        }
+    }
+
+    @Test
+    public void testStatementWithFormAuthentication()
+            throws Exception
+    {
+        try (TestingTrinoServer server = TestingTrinoServer.builder()
+                .setProperties(ImmutableMap.<String, String>builder()
+                        .putAll(SECURE_PROPERTIES)
+                        .put("web-ui.query-editor.enabled", "true")
+                        .put("http-server.authentication.type", "PASSWORD")
+                        .put("password-authenticator.config-files", passwordConfigDummy.toString())
+                        .buildOrThrow())
+                .build()) {
+            server.getInstance(Key.get(PasswordAuthenticatorManager.class)).setAuthenticators((user, password) -> {
+                if (!TEST_PASSWORD.equals(password)) {
+                    throw new AccessDeniedException("Invalid credentials");
+                }
+                return new BasicPrincipal(user);
+            });
+            URI baseUri = server.getInstance(Key.get(HttpServerInfo.class)).getHttpsUri();
+            OkHttpClient alice = client.newBuilder().cookieJar(new JavaNetCookieJar(new CookieManager())).build();
+            logIn(baseUri, alice, "alice", TEST_PASSWORD, true);
+
+            Request submission = new Request.Builder()
+                    .url(baseUri.resolve("/ui/api/statement").toString())
+                    .header("X-Trino-UI-Request", "true")
+                    .post(RequestBody.create("SELECT current_user", MediaType.get("text/plain")))
+                    .build();
+            assertResponseCode(client, submission, HTTP_UNAUTHORIZED);
+            assertResponseCode(alice, submission.newBuilder().removeHeader("X-Trino-UI-Request").build(), HTTP_FORBIDDEN);
+            assertResponseCode(alice, submission.newBuilder().header("X-Trino-UI-Request", "false").build(), HTTP_FORBIDDEN);
+            assertResponseCode(alice, submission.newBuilder().addHeader("X-Trino-UI-Request", "true").build(), HTTP_FORBIDDEN);
+            assertResponseCode(alice, submission.newBuilder().header("X-Trino-User", "bob").build(), HTTP_FORBIDDEN);
+            assertResponseCode(alice, submission.newBuilder().header("X-Trino-Original-User", "bob").build(), HTTP_FORBIDDEN);
+            // A Web UI cookie does not authenticate the standard client endpoint.
+            assertResponseCode(alice, submission.newBuilder().url(baseUri.resolve("/v1/statement").toString()).build(), HTTP_UNAUTHORIZED);
+
+            assertStatementResults(alice, submission, "alice");
+        }
+    }
+
+    @Test
+    public void testStatementDisabledByDefault()
+            throws Exception
+    {
+        try (TestingTrinoServer server = TestingTrinoServer.builder()
+                .setProperties(ImmutableMap.<String, String>builder()
+                        .putAll(SECURE_PROPERTIES)
+                        .put("web-ui.authentication.type", "fixed")
+                        .put("web-ui.user", "test-user")
+                        .buildOrThrow())
+                .build()) {
+            URI baseUri = server.getInstance(Key.get(HttpServerInfo.class)).getHttpsUri();
+            assertOk(client, getValidApiLocation(baseUri));
+            Request submission = new Request.Builder()
+                    .url(baseUri.resolve("/ui/api/statement").toString())
+                    .header("X-Trino-UI-Request", "true")
+                    .post(RequestBody.create("SELECT 1", MediaType.get("text/plain")))
+                    .build();
+            assertResponseCode(client, submission, HTTP_BAD_METHOD);
+        }
+    }
+
+    @Test
+    public void testStatementWithFormAuthenticationUserHeaders()
+            throws Exception
+    {
+        try (TestingTrinoServer server = formAuthenticationQueryEditorServer(ImmutableMap.of())) {
+            URI baseUri = server.getInstance(Key.get(HttpServerInfo.class)).getHttpsUri();
+            OkHttpClient alice = client.newBuilder().cookieJar(new JavaNetCookieJar(new CookieManager())).build();
+            logIn(baseUri, alice, "alice", TEST_PASSWORD, true);
+            Request submission = statementSubmission(baseUri, "SELECT current_user");
+
+            // a matching user header is accepted
+            assertStatementResults(alice, submission.newBuilder().header("X-Trino-User", "alice").build(), "alice");
+            assertStatementResults(alice, submission.newBuilder().header("X-Trino-User", "alice").header("X-Trino-Original-User", "alice").build(), "alice");
+            // a repeated user header with any other value is rejected
+            assertResponseCode(alice, submission.newBuilder().header("X-Trino-User", "alice").addHeader("X-Trino-User", "bob").build(), HTTP_FORBIDDEN);
+            assertResponseCode(alice, submission.newBuilder().header("X-Trino-Original-User", "alice").addHeader("X-Trino-Original-User", "bob").build(), HTTP_FORBIDDEN);
+        }
+    }
+
+    @Test
+    public void testStatementRejectsAlternateProtocolHeaders()
+            throws Exception
+    {
+        try (TestingTrinoServer server = formAuthenticationQueryEditorServer(ImmutableMap.of("protocol.v1.alternate-header-name", "Presto"))) {
+            URI baseUri = server.getInstance(Key.get(HttpServerInfo.class)).getHttpsUri();
+            OkHttpClient alice = client.newBuilder().cookieJar(new JavaNetCookieJar(new CookieManager())).build();
+            logIn(baseUri, alice, "alice", TEST_PASSWORD, true);
+            Request submission = statementSubmission(baseUri, "SELECT current_user");
+
+            // X-Trino-UI-Request is an X-Trino- header, so a request that also uses the alternate protocol headers is ambiguous
+            assertResponseCode(alice, submission.newBuilder().header("X-Presto-User", "bob").build(), HTTP_BAD_REQUEST);
+            assertResponseCode(alice, submission.newBuilder().header("X-Presto-Original-User", "bob").build(), HTTP_BAD_REQUEST);
+        }
+    }
+
+    @Test
+    public void testStatementWithFixedAuthentication()
+            throws Exception
+    {
+        try (TestingTrinoServer server = fixedAuthenticationServer(true, ImmutableMap.of())) {
+            URI baseUri = server.getInstance(Key.get(HttpServerInfo.class)).getHttpsUri();
+            // no cookie or credentials are needed with fixed authentication
+            assertStatementResults(client, statementSubmission(baseUri, "SELECT current_user"), TEST_USER);
+            assertResponseCode(client, statementSubmission(baseUri, "SELECT 1").newBuilder().header("X-Trino-User", "bob").build(), HTTP_FORBIDDEN);
+        }
+    }
+
+    @Test
+    public void testStatementWithFixedAuthenticationRequiresOptIn()
+    {
+        assertThatThrownBy(() -> fixedAuthenticationServer(false, ImmutableMap.of()))
+                .hasStackTraceContaining("web-ui.query-editor.insecure-authentication.enabled=true");
+        assertThatThrownBy(() -> TestingTrinoServer.builder()
+                .setProperties(ImmutableMap.<String, String>builder()
+                        .putAll(SECURE_PROPERTIES)
+                        .put("web-ui.authentication.type", "insecure")
+                        .put("web-ui.query-editor.enabled", "true")
+                        .buildOrThrow())
+                .build())
+                .hasStackTraceContaining("web-ui.query-editor.insecure-authentication.enabled=true");
+    }
+
+    @Test
+    public void testStatementRejectedOverHttpWhenInsecureAuthenticationNotAllowed()
+            throws Exception
+    {
+        try (TestingTrinoServer server = fixedAuthenticationServer(true, ImmutableMap.of("http-server.authentication.allow-insecure-over-http", "false"))) {
+            HttpServerInfo httpServerInfo = server.getInstance(Key.get(HttpServerInfo.class));
+            assertResponseCode(client, statementSubmission(httpServerInfo.getHttpUri(), "SELECT 1"), HTTP_FORBIDDEN);
+            assertStatementResults(client, statementSubmission(httpServerInfo.getHttpsUri(), "SELECT current_user"), TEST_USER);
+        }
+    }
+
+    private TestingTrinoServer formAuthenticationQueryEditorServer(Map<String, String> additionalProperties)
+    {
+        TestingTrinoServer server = TestingTrinoServer.builder()
+                .setProperties(ImmutableMap.<String, String>builder()
+                        .putAll(SECURE_PROPERTIES)
+                        .put("web-ui.query-editor.enabled", "true")
+                        .put("http-server.authentication.type", "PASSWORD")
+                        .put("password-authenticator.config-files", passwordConfigDummy.toString())
+                        .putAll(additionalProperties)
+                        .buildOrThrow())
+                .build();
+        server.getInstance(Key.get(PasswordAuthenticatorManager.class)).setAuthenticators((user, password) -> {
+            if (!TEST_PASSWORD.equals(password)) {
+                throw new AccessDeniedException("Invalid credentials");
+            }
+            return new BasicPrincipal(user);
+        });
+        return server;
+    }
+
+    private static TestingTrinoServer fixedAuthenticationServer(boolean insecureAuthenticationEnabled, Map<String, String> overrides)
+    {
+        Map<String, String> properties = new HashMap<>(SECURE_PROPERTIES);
+        properties.put("web-ui.authentication.type", "fixed");
+        properties.put("web-ui.user", TEST_USER);
+        properties.put("web-ui.query-editor.enabled", "true");
+        properties.put("web-ui.query-editor.insecure-authentication.enabled", String.valueOf(insecureAuthenticationEnabled));
+        properties.putAll(overrides);
+        return TestingTrinoServer.builder()
+                .setProperties(properties)
+                .build();
+    }
+
+    private static Request statementSubmission(URI baseUri, String sql)
+    {
+        return new Request.Builder()
+                .url(baseUri.resolve("/ui/api/statement").toString())
+                .header("X-Trino-UI-Request", "true")
+                .post(RequestBody.create(sql, MediaType.get("text/plain")))
+                .build();
+    }
+
+    @Test
+    public void testStatementRequiresWebUi()
+    {
+        assertThatThrownBy(() -> TestingTrinoServer.builder()
+                .setProperties(ImmutableMap.<String, String>builder()
+                        .putAll(SECURE_PROPERTIES)
+                        .put("web-ui.enabled", "false")
+                        .put("web-ui.query-editor.enabled", "true")
+                        .buildOrThrow())
+                .build())
+                .hasStackTraceContaining("web-ui.query-editor.enabled requires web-ui.enabled to be true");
+    }
+
+    private void assertStatementResults(OkHttpClient submitter, Request submission, String expectedUser)
+            throws IOException
+    {
+        JsonNode results = statementResults(submitter, submission);
+        assertThat(results.path("nextUri").asText()).contains("/v1/statement/queued/");
+        boolean sawExecuting = false;
+        boolean sawUser = false;
+        for (int page = 0; page < 100 && results.hasNonNull("nextUri"); page++) {
+            URI nextUri = URI.create(results.get("nextUri").asText());
+            assertThat(nextUri.getPath()).startsWith("/v1/statement/");
+            sawExecuting |= nextUri.getPath().startsWith("/v1/statement/executing/");
+            Request next = new Request.Builder()
+                    .url(nextUri.toString())
+                    .build();
+            assertResponseCode(client, next.newBuilder()
+                    .url(next.url().newBuilder().setPathSegment(4, "invalid-slug").build())
+                    .build(), HTTP_NOT_FOUND);
+            results = statementResults(client, next);
+            assertThat(results.hasNonNull("error")).as(results.toString()).isFalse();
+            if (results.hasNonNull("data")) {
+                assertThat(results.get("data").get(0).get(0).asText()).isEqualTo(expectedUser);
+                sawUser = true;
+            }
+        }
+        assertThat(results.hasNonNull("nextUri")).isFalse();
+        assertThat(sawExecuting).isTrue();
+        assertThat(sawUser).isTrue();
+    }
+
+    private static JsonNode statementResults(OkHttpClient client, Request request)
+            throws IOException
+    {
+        try (Response response = client.newCall(request).execute()) {
+            assertThat(response.code()).isEqualTo(200);
+            return JSON_MAPPER.readTree(response.body().string());
         }
     }
 
@@ -1166,6 +1403,16 @@ public class TestWebUi
                         .defaultPort()
                         .toString());
             }
+        }
+    }
+
+    private static void assertResponseCode(OkHttpClient client, Request request, int expectedCode)
+            throws IOException
+    {
+        try (Response response = client.newCall(request).execute()) {
+            assertThat(response.code())
+                    .describedAs(request.url().toString())
+                    .isEqualTo(expectedCode);
         }
     }
 

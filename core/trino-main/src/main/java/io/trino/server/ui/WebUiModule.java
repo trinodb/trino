@@ -13,16 +13,23 @@
  */
 package io.trino.server.ui;
 
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.Binder;
 import com.google.inject.Scopes;
 import io.airlift.configuration.AbstractConfigurationAwareModule;
 
+import java.util.Set;
+
+import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.configuration.ConfigBinder.configBinder;
 import static io.airlift.jaxrs.JaxrsBinder.jaxrsBinder;
+import static java.util.Locale.ENGLISH;
 
 public class WebUiModule
         extends AbstractConfigurationAwareModule
 {
+    private static final Set<String> INSECURE_AUTHENTICATION_TYPES = ImmutableSet.of("fixed", "insecure");
+
     @Override
     protected void setup(Binder binder)
     {
@@ -31,12 +38,24 @@ public class WebUiModule
 
         configBinder(binder).bindConfig(WebUiConfig.class);
 
-        if (buildConfigObject(WebUiConfig.class).isEnabled()) {
+        WebUiConfig webUiConfig = buildConfigObject(WebUiConfig.class);
+        if (webUiConfig.isEnabled() && webUiConfig.isQueryEditorEnabled() && !webUiConfig.isQueryEditorInsecureAuthenticationEnabled()) {
+            // These types let anyone who can reach the Web UI run SQL, so they need an explicit opt-in
+            String authentication = buildConfigObject(WebUiAuthenticationConfig.class).getAuthentication();
+            checkArgument(
+                    authentication == null || !INSECURE_AUTHENTICATION_TYPES.contains(authentication.toLowerCase(ENGLISH)),
+                    "web-ui.query-editor.enabled with web-ui.authentication.type=%s requires web-ui.query-editor.insecure-authentication.enabled=true",
+                    authentication);
+        }
+        if (webUiConfig.isEnabled()) {
             install(new WebUiFrontendModule());
             install(new WebUiLegacyAuthenticationModule());
             jaxrsBinder(binder).bind(ClusterResource.class);
             jaxrsBinder(binder).bind(ClusterStatsResource.class);
             jaxrsBinder(binder).bind(UiQueryResource.class);
+            if (webUiConfig.isQueryEditorEnabled()) {
+                jaxrsBinder(binder).bind(UiStatementResource.class);
+            }
         }
         else {
             binder.bind(WebUiAuthenticationFilter.class).to(DisabledWebUiAuthenticationFilter.class).in(Scopes.SINGLETON);
