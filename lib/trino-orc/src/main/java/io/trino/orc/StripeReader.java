@@ -86,6 +86,8 @@ public class StripeReader
     private final Set<OrcColumnId> includedOrcColumnIds;
     private final OptionalInt rowsInRowGroup;
     private final OrcPredicate predicate;
+    private final boolean canPruneRowGroups;
+    private final Set<OrcColumnId> predicateColumnIds;
     private final Set<OrcColumnId> bloomFilterColumnIds;
     private final MetadataReader metadataReader;
     private final Optional<OrcWriteValidation> writeValidation;
@@ -113,16 +115,24 @@ public class StripeReader
         this.metadataReader = requireNonNull(metadataReader, "metadataReader is null");
         this.writeValidation = requireNonNull(writeValidation, "writeValidation is null");
 
+        Set<OrcColumnId> predicateColumnIds;
         Set<OrcColumnId> bloomFilterColumnIds;
         if (predicate == OrcPredicate.TRUE) {
+            this.canPruneRowGroups = false;
+            predicateColumnIds = ImmutableSet.of();
             bloomFilterColumnIds = ImmutableSet.of();
         }
         else if (predicate instanceof TupleDomainOrcPredicate tupleDomainPredicate) {
+            predicateColumnIds = tupleDomainPredicate.getPredicateColumns();
+            this.canPruneRowGroups = !predicateColumnIds.isEmpty();
             bloomFilterColumnIds = tupleDomainPredicate.getBloomFilterColumns();
         }
         else {
+            this.canPruneRowGroups = true;
+            predicateColumnIds = includedOrcColumnIds;
             bloomFilterColumnIds = includedOrcColumnIds;
         }
+        this.predicateColumnIds = writeValidation.isPresent() ? includedOrcColumnIds : predicateColumnIds;
         this.bloomFilterColumnIds = writeValidation.isPresent() ? includedOrcColumnIds : bloomFilterColumnIds;
     }
 
@@ -161,19 +171,17 @@ public class StripeReader
         // Write validation must report inconsistent indexes instead of falling back to sequential reads.
         if (multiRowGroup && (writeValidation.isPresent() || hasCompleteRowIndexes(streams, columnEncodings))) {
             int groupsInStripe = ceil(stripe.getNumberOfRows(), rowsInRowGroup.orElseThrow());
+            // TODO Consider a single read for small deferred ranges when the extra request costs more than the bytes saved.
+            if (canPruneRowGroups) {
+                return readFilteredStripe(stripe, stripeFooter, streams, ranges, groupsInStripe, memoryUsage);
+            }
+
             Map<StreamId, OrcChunkLoader> loaders = readDiskRanges(stripe.getOffset(), ranges, memoryUsage);
             ColumnIndexes indexes = readColumnIndexes(loaders, true, groupsInStripe);
             if (writeValidation.isPresent()) {
                 writeValidation.get().validateRowGroupStatistics(orcDataSource.getId(), stripe.getOffset(), indexes.columns());
             }
-            Set<Integer> selected = ImmutableSet.of();
-            if (indexes.valid()) {
-                selected = selectRowGroups(stripe, indexes.columns());
-                if (selected.isEmpty()) {
-                    memoryUsage.close();
-                    return null;
-                }
-            }
+            Set<Integer> selected = indexes.valid() ? selectAllRowGroups(groupsInStripe) : ImmutableSet.of();
             return createStripe(stripe, stripeFooter, streams, loaders, indexes.columns(), selected);
         }
 
@@ -187,6 +195,66 @@ public class StripeReader
             }
         }
         return createStripe(stripe, stripeFooter, streams, loaders, columnIndexes, ImmutableSet.of());
+    }
+
+    private Stripe readFilteredStripe(
+            StripeInformation stripe,
+            StripeFooter stripeFooter,
+            Map<StreamId, Stream> streams,
+            Map<StreamId, DiskRange> ranges,
+            int groupsInStripe,
+            AggregatedMemoryContext memoryUsage)
+            throws IOException
+    {
+        // Read predicate indexes first so fully pruned stripes request no data streams.
+        ImmutableMap.Builder<StreamId, DiskRange> predicateIndexRanges = ImmutableMap.builder();
+        ImmutableMap.Builder<StreamId, DiskRange> remainingRanges = ImmutableMap.builder();
+        for (Entry<StreamId, DiskRange> entry : ranges.entrySet()) {
+            StreamId id = entry.getKey();
+            if (isIndexStream(streams.get(id)) && predicateColumnIds.contains(id.getColumnId())) {
+                predicateIndexRanges.put(entry);
+            }
+            else {
+                remainingRanges.put(entry);
+            }
+        }
+
+        ColumnIndexes predicateIndexes = readPredicateIndexes(stripe.getOffset(), predicateIndexRanges.buildOrThrow(), groupsInStripe, memoryUsage);
+        if (writeValidation.isPresent()) {
+            writeValidation.get().validateRowGroupStatistics(orcDataSource.getId(), stripe.getOffset(), predicateIndexes.columns());
+        }
+        Set<Integer> selected = ImmutableSet.of();
+        if (predicateIndexes.valid()) {
+            if (predicateIndexes.columns().isEmpty() && predicate instanceof TupleDomainOrcPredicate) {
+                selected = selectAllRowGroups(groupsInStripe);
+            }
+            else {
+                selected = selectRowGroups(stripe, predicateIndexes.columns());
+            }
+            if (selected.isEmpty()) {
+                memoryUsage.close();
+                return null;
+            }
+        }
+
+        Map<StreamId, OrcChunkLoader> remainingStreamLoaders = readDiskRanges(stripe.getOffset(), remainingRanges.buildOrThrow(), memoryUsage);
+        ColumnIndexes remainingIndexes = readColumnIndexes(remainingStreamLoaders, false, groupsInStripe);
+        return createStripe(stripe, stripeFooter, streams, remainingStreamLoaders, predicateIndexes.merge(remainingIndexes), remainingIndexes.valid() ? selected : ImmutableSet.of());
+    }
+
+    private ColumnIndexes readPredicateIndexes(long offset, Map<StreamId, DiskRange> ranges, int groupsInStripe, AggregatedMemoryContext memoryUsage)
+            throws IOException
+    {
+        if (ranges.isEmpty()) {
+            return new ColumnIndexes(ImmutableMap.of(), true);
+        }
+        AggregatedMemoryContext indexMemoryUsage = memoryUsage.newAggregatedMemoryContext();
+        try {
+            return readColumnIndexes(readDiskRanges(offset, ranges, indexMemoryUsage), true, groupsInStripe);
+        }
+        finally {
+            indexMemoryUsage.close();
+        }
     }
 
     private Stripe createStripe(
@@ -232,6 +300,15 @@ public class StripeReader
             }
         }
         return true;
+    }
+
+    private static Set<Integer> selectAllRowGroups(int groupsInStripe)
+    {
+        ImmutableSet.Builder<Integer> selectedRowGroups = ImmutableSet.builderWithExpectedSize(groupsInStripe);
+        for (int rowGroup = 0; rowGroup < groupsInStripe; ++rowGroup) {
+            selectedRowGroups.add(rowGroup);
+        }
+        return selectedRowGroups.build();
     }
 
     private static Stripe createSingleRowGroupStripe(
@@ -445,7 +522,22 @@ public class StripeReader
         return ImmutableMap.copyOf(bloomFilters);
     }
 
-    private record ColumnIndexes(Map<StreamId, List<RowGroupIndex>> columns, boolean valid) {}
+    private record ColumnIndexes(Map<StreamId, List<RowGroupIndex>> columns, boolean valid)
+    {
+        Map<StreamId, List<RowGroupIndex>> merge(ColumnIndexes other)
+        {
+            if (columns.isEmpty()) {
+                return other.columns();
+            }
+            if (other.columns().isEmpty()) {
+                return columns;
+            }
+            return ImmutableMap.<StreamId, List<RowGroupIndex>>builderWithExpectedSize(columns.size() + other.columns().size())
+                    .putAll(columns)
+                    .putAll(other.columns())
+                    .buildOrThrow();
+        }
+    }
 
     private ColumnIndexes readColumnIndexes(Map<StreamId, OrcChunkLoader> streamsData, boolean readBloomFilters, int expectedRowGroups)
             throws IOException

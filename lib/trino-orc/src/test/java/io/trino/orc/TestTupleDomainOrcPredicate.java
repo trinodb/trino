@@ -82,7 +82,7 @@ public class TestTupleDomainOrcPredicate
     private static final Type CHAR = createCharType(10);
 
     @Test
-    public void testBloomFilterColumns()
+    public void testPredicateAndBloomFilterColumns()
     {
         OrcColumnId col1 = new OrcColumnId(1);
         OrcColumnId col2 = new OrcColumnId(2);
@@ -92,6 +92,7 @@ public class TestTupleDomainOrcPredicate
         TupleDomainOrcPredicate emptyPredicate = TupleDomainOrcPredicate.builder()
                 .setBloomFiltersEnabled(true)
                 .build();
+        assertThat(emptyPredicate.getPredicateColumns()).isEmpty();
         assertThat(emptyPredicate.getBloomFilterColumns()).isEmpty();
 
         TupleDomainOrcPredicate allDomainPredicate = TupleDomainOrcPredicate.builder()
@@ -100,6 +101,7 @@ public class TestTupleDomainOrcPredicate
                 .addColumn(col1, all(BIGINT))
                 .addColumn(col2, all(TINYINT))
                 .build();
+        assertThat(allDomainPredicate.getPredicateColumns()).isEmpty();
         assertThat(allDomainPredicate.getBloomFilterColumns()).isEmpty();
 
         // Domain.all(TINYINT) paired with another constrained column must not expand to 256 bloom filter values
@@ -109,6 +111,7 @@ public class TestTupleDomainOrcPredicate
                 .addColumn(col1, all(TINYINT))
                 .addColumn(col2, singleValue(BIGINT, 5L))
                 .build();
+        assertThat(allTinyintWithFilterPredicate.getPredicateColumns()).containsExactly(col2);
         assertThat(allTinyintWithFilterPredicate.getBloomFilterColumns()).containsExactly(col2);
 
         // IS NULL and NONE predicates need row indexes for pruning, never bloom filters
@@ -117,6 +120,7 @@ public class TestTupleDomainOrcPredicate
                     .setBloomFiltersEnabled(true)
                     .addColumn(col1, domain)
                     .build();
+            assertThat(predicate.getPredicateColumns()).containsExactly(col1);
             assertThat(predicate.getBloomFilterColumns()).isEmpty();
         }
 
@@ -125,6 +129,7 @@ public class TestTupleDomainOrcPredicate
                 .setBloomFiltersEnabled(true)
                 .addColumn(col1, create(ValueSet.of(BIGINT, 5L), true))
                 .build();
+        assertThat(nullableDiscretePredicate.getPredicateColumns()).containsExactly(col1);
         assertThat(nullableDiscretePredicate.getBloomFilterColumns()).containsExactly(col1);
 
         // Disabled bloom filters return no bloom filter columns
@@ -132,6 +137,7 @@ public class TestTupleDomainOrcPredicate
                 .setBloomFiltersEnabled(false)
                 .addColumn(col1, singleValue(BIGINT, 5L))
                 .build();
+        assertThat(disabledBloomPredicate.getPredicateColumns()).containsExactly(col1);
         assertThat(disabledBloomPredicate.getBloomFilterColumns()).isEmpty();
 
         // Non-discrete range obeys domainCompactionThreshold
@@ -141,6 +147,7 @@ public class TestTupleDomainOrcPredicate
                 .setDomainCompactionThreshold(2)
                 .addColumn(col1, create(ValueSet.ofRanges(bigintRange), false))
                 .build();
+        assertThat(unexpandedRangePredicate.getPredicateColumns()).containsExactly(col1);
         assertThat(unexpandedRangePredicate.getBloomFilterColumns()).isEmpty();
 
         TupleDomainOrcPredicate expandedRangePredicate = TupleDomainOrcPredicate.builder()
@@ -157,6 +164,7 @@ public class TestTupleDomainOrcPredicate
                 .addColumn(col2, singleValue(DOUBLE, 1.0))
                 .addColumn(col3, create(ValueSet.copyOf(REAL, ImmutableList.of((long) floatToRawIntBits(1.0f), (long) floatToRawIntBits(Float.NaN))), false))
                 .build();
+        assertThat(floatingPointPredicate.getPredicateColumns()).containsExactlyInAnyOrder(col1, col2, col3);
         assertThat(floatingPointPredicate.getBloomFilterColumns()).containsExactly(col2);
 
         // Unsupported bloom filter SQL types (DECIMAL, CHAR, BOOLEAN) skip bloom filters; supported types keep them
@@ -186,6 +194,7 @@ public class TestTupleDomainOrcPredicate
                 .addColumn(col1, singleValue(BIGINT, 5L))
                 .addColumn(col2, all(BIGINT))
                 .build();
+        assertThat(duplicateIdPredicate.getPredicateColumns()).containsExactly(col1);
         assertThat(duplicateIdPredicate.getBloomFilterColumns()).containsExactly(col1);
     }
 
