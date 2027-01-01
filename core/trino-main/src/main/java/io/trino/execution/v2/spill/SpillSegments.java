@@ -17,16 +17,19 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.ImmutableLongArray;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
+import io.airlift.concurrent.MoreFutures;
 import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
 import io.trino.execution.TaskId;
 import io.trino.execution.v2.spill.SpillFrameCodec.Framer;
 import io.trino.execution.v2.spill.SpillSegmentStore.SpilledSegment;
+import io.trino.operator.SpillContext;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.TrinoException;
 
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Callable;
@@ -34,16 +37,19 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.nonCancellationPropagating;
+import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPageUncompressedSizeInBytes;
 import static io.trino.execution.v2.spill.DiskTier.MULTI_CONSUMER_BUFFER;
 import static io.trino.execution.v2.spill.LocalSpillStorage.MAX_BUFFER_BYTES;
 import static io.trino.execution.v2.spill.SpillRunHints.ReadPattern.MULTI_READ;
+import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static io.trino.spi.StandardErrorCode.SERVER_SHUTTING_DOWN;
 import static io.trino.util.Ciphers.createRandomAesEncryptionKey;
 import static java.lang.Math.max;
@@ -86,6 +92,28 @@ final class SpillSegments
         }
         offsets.add(offset);
         return new SpilledSegment(new SpillRunHandle(identity.runId(), rowCount, uncompressedBytes, offset, maxFrameBytes), offsets.build());
+    }
+
+    /// Writes the segment to a new local file, which the caller owns. Waits for
+    /// disk space, so this must not run on `ioExecutor`, which only writes the file.
+    static LocalSpillFile createLocalFile(RunIdentity identity, SpilledSegment segment, Supplier<List<Slice>> pages, SpillDisks disks, SpillContext spillContext, ListeningExecutorService ioExecutor)
+    {
+        Path path = disks.nextPath();
+        LocalRunSpace space = new LocalRunSpace(disks.openAccount(path), spillContext);
+        LocalSpillFile file = disks.createFile(path, identity.queryId(), space);
+        try {
+            space.reserveOrThrow(segment.handle().diskBytes(), MoreFutures::getFutureValue);
+            getFutureValue(submit(ioExecutor, () -> {
+                writeLocalFile(identity, segment, pages.get(), file, space::addWrittenBytes);
+                return null;
+            }));
+            space.releaseUnused();
+            return file;
+        }
+        catch (Throwable failure) {
+            closeAllSuppress(failure, file::delete);
+            throw failure;
+        }
     }
 
     /// Hands the frames of the pages to `writer` in chunks. A chunk has an array,

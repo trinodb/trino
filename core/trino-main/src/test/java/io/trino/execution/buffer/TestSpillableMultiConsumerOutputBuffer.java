@@ -98,6 +98,7 @@ import static io.trino.execution.v2.memory.ReclaimPriority.EVACUATION;
 import static io.trino.execution.v2.memory.ReclaimPriority.ROUTINE;
 import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
+import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.lang.Math.toIntExact;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -902,6 +903,8 @@ final class TestSpillableMultiConsumerOutputBuffer
             }
             budgetChanges.get(60, SECONDS);
 
+            // The storage starts each write on a thread of its own, and the buffer finishes it in the pool
+            assertEventually(() -> assertThat(budget.hasOutstandingReclaim()).isFalse());
             assertThat(pool.awaitQuiescence(60, SECONDS)).isTrue();
             assertThat(buffer.getState()).isEqualTo(end);
             if (type == BROADCAST && endAfterPages > allConsumersAfterPages) {

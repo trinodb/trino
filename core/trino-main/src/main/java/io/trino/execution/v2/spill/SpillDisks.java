@@ -44,18 +44,23 @@ import java.util.Map;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.math.LongMath.saturatedAdd;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.nio.file.Files.getFileStore;
 import static java.util.Objects.requireNonNull;
 
-/// The spill paths of the tiered storage, and how much more the node's
+/// The spill paths of a V2 spill storage, and how much more the node's
 /// [DiskSpaceManager] lets spill and the block cache write to them.
 @ThreadSafe
 final class SpillDisks
         implements UncheckedCloseable
 {
     private static final Logger log = Logger.get(SpillDisks.class);
+
+    // Room for at least a shared output segment of the default size
+    private static final long USEFUL_BYTES = DataSize.of(16, MEGABYTE).toBytes();
 
     private final SpillPathSelector spillPaths;
     private final DiskSpaceManager diskSpaceManager;
@@ -87,7 +92,7 @@ final class SpillDisks
         this.maxSpillBytes = maxSpillPerNode.toBytes();
         requireNonNull(deviceResolver, "deviceResolver is null");
         // creates the spill paths, which the accounts need
-        this.spillPaths = new SpillPathSelector(spillPaths, maxUsedSpaceThreshold, log);
+        this.spillPaths = new SpillPathSelector(spillPaths, log);
         Map<Object, Disk> disksByDevice = new LinkedHashMap<>();
         ImmutableMap.Builder<Path, Disk> disksByPath = ImmutableMap.builder();
         for (Path path : ImmutableSet.copyOf(spillPaths)) {
@@ -136,6 +141,8 @@ final class SpillDisks
         long enoughBytes = max(min(roomiestBytes, maxSpillBytes) / 2, 1);
         return spillPaths.nextSpillPath(
                 path -> hasAvailableBytes(path, enoughBytes),
+                // The roomiest disk may be unhealthy, and no other disk may have half as much room
+                path -> hasAvailableBytes(path, USEFUL_BYTES),
                 path -> hasAvailableBytes(path, 1));
     }
 
@@ -170,13 +177,19 @@ final class SpillDisks
 
     private DiskSpaceReservationAccount createAccount(Path directory)
     {
-        return diskSpaceManager.createReservationAccount("tiered-spill", directory, maxUsedSpaceThreshold);
+        return diskSpaceManager.createReservationAccount("v2-spill", directory, maxUsedSpaceThreshold);
     }
 
-    /// Create an empty file in `directory`, which closes `spillContext` when it is deleted.
+    /// Create an empty file in `directory`. The file owns `spillContext`, which is closed here if there is no file.
     LocalSpillFile createFile(Path directory, QueryId queryId, SpillContext spillContext)
     {
-        return LocalSpillFile.create(spillPaths, directory, queryId, spillContext);
+        try {
+            return LocalSpillFile.create(spillPaths, directory, queryId, spillContext);
+        }
+        catch (Throwable failure) {
+            closeAllSuppress(failure, spillContext);
+            throw failure;
+        }
     }
 
     @PreDestroy

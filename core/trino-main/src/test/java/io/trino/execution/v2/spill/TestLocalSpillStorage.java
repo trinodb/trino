@@ -15,13 +15,18 @@ package io.trino.execution.v2.spill;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.airlift.stats.TestingGcMonitor;
+import io.airlift.testing.TestingTicker;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.trino.disk.LocalDiskSpaceManager;
+import io.trino.disk.TestingDiskDevice;
+import io.trino.disk.TestingReclaimableDiskCache;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskStateMachine;
@@ -72,6 +77,7 @@ import java.util.Random;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -102,8 +108,10 @@ import static io.trino.execution.v2.V2DriverHarness.source;
 import static io.trino.execution.v2.V2DriverHarness.syncControl;
 import static io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode.FAIL_AT_BUDGET;
 import static io.trino.execution.v2.spill.AbstractTestTieredSpill.assertSegmentPages;
+import static io.trino.execution.v2.spill.AbstractTestTieredSpill.fileBytes;
 import static io.trino.execution.v2.spill.AbstractTestTieredSpill.readSegment;
 import static io.trino.execution.v2.spill.AbstractTestTieredSpill.segmentPages;
+import static io.trino.execution.v2.spill.AbstractTestTieredSpill.spillContext;
 import static io.trino.execution.v2.spill.AbstractTestTieredSpill.writeSegment;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.operator.PageAssertions.assertPagesEqual;
@@ -433,6 +441,60 @@ final class TestLocalSpillStorage
             ioReleased.countDown();
             io.shutdownNow();
         }
+    }
+
+    @Test
+    void testSpillTakesDiskSpaceBackFromCache()
+            throws Exception
+    {
+        long diskBytes = DataSize.of(10, MEGABYTE).toBytes();
+        TestingDiskDevice disk = new TestingDiskDevice(diskBytes);
+        disk.track(() -> fileBytes(spillPath));
+        LocalDiskSpaceManager diskSpaceManager = new LocalDiskSpaceManager(_ -> disk, new TestingTicker());
+        LocalSpillStorage storage = new LocalSpillStorage(listeningDecorator(executor), TESTING_BLOCK_ENCODING_SERDE, spillerStats, diskSpaceManager, ImmutableList.of(spillPath), 0.9, NONE, false);
+        // The cache has filled the disk past the threshold that spill may use.
+        TestingReclaimableDiskCache cache = new TestingReclaimableDiskCache(disk, diskBytes);
+        diskSpaceManager.createCacheAccount("test-cache", spillPath, diskBytes, cache);
+        ExecutorService driver = newSingleThreadExecutor(daemonThreadsNamed("test-spill-driver-%s"));
+        try {
+            TaskContext task = task(QUERY_ID, DataSize.of(1, GIGABYTE));
+            ExecutionContext context = AbstractTestTieredSpill.context(task);
+            List<Type> types = ImmutableList.of(BIGINT);
+            Page page = new Page(new LongArrayBlock(1000, Optional.empty(), new long[1000]));
+            Future<SpillRunHandle> spilling = driver.submit(() -> {
+                try (SpillRunWriter writer = storage.createRun(types, SMALL_BUFFERS, context)) {
+                    writer.append(page);
+                    return writer.seal();
+                }
+            });
+            assertEventually(() -> assertThat(cache.pendingReclaims()).isEqualTo(1));
+            assertThat(spilling).isNotDone();
+            completeReclaimsUntilDone(cache, spilling);
+            SpillRunHandle run = spilling.get(10, SECONDS);
+            assertPagesEqual(types, readAll(storage, run, types, SMALL_BUFFERS, context), ImmutableList.of(page));
+
+            List<Slice> pages = segmentPages(1, 2_000_000);
+            ListenableFuture<SpilledSegment> segment = storage.writeSegment(task.getTaskId(), spillContext(task), () -> pages);
+            assertEventually(() -> assertThat(cache.pendingReclaims()).isEqualTo(1));
+            completeReclaimsUntilDone(cache, segment);
+            assertSegmentPages(storage, segment.get(10, SECONDS), pages);
+
+            storage.deleteTaskRuns(task.getTaskId());
+            assertNoSpill();
+        }
+        finally {
+            driver.shutdownNow();
+            storage.destroy();
+        }
+    }
+
+    /// The cache is asked for what it holds over the threshold, and for the spill after that.
+    private static void completeReclaimsUntilDone(TestingReclaimableDiskCache cache, Future<?> spilling)
+    {
+        assertEventually(() -> {
+            cache.completeReclaims();
+            assertThat(spilling).isDone();
+        });
     }
 
     @ParameterizedTest
@@ -797,8 +859,13 @@ final class TestLocalSpillStorage
 
     static List<Page> readAll(SpillStorage storage, SpillRunHandle run, long bufferBytes, ExecutionContext context)
     {
+        return readAll(storage, run, TYPES, bufferBytes, context);
+    }
+
+    private static List<Page> readAll(SpillStorage storage, SpillRunHandle run, List<Type> types, long bufferBytes, ExecutionContext context)
+    {
         ImmutableList.Builder<Page> pages = ImmutableList.builder();
-        try (SpillRunReader reader = storage.openRun(run, TYPES, bufferBytes, context)) {
+        try (SpillRunReader reader = storage.openRun(run, types, bufferBytes, context)) {
             for (Page page = reader.nextPage(); page != null; page = reader.nextPage()) {
                 pages.add(page);
             }
