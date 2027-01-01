@@ -293,13 +293,19 @@ public class IcebergSplitSource
 
             // Avoids blocking the calling (scheduler) thread when producing splits, allowing other split sources to
             // start loading splits in parallel to each other
-            nextBatchFuture = executor.submit(() -> getNextBatchInternal(maxSize, dynamicFilterSnapshot));
+            nextBatchFuture = executor.submit(() -> {
+                try {
+                    return getNextBatchInternal(maxSize, dynamicFilterSnapshot);
+                }
+                catch (Throwable t) {
+                    // Translate here because CompletableFuture wraps exceptions thrown by a stage in CompletionException
+                    throw translateMetadataException(t, tableHandle.getSchemaTableName().toString());
+                }
+            });
             currentBatchFuture = nextBatchFuture;
         }
 
-        return toCompletableFuture(nextBatchFuture).exceptionally(t -> {
-            throw translateMetadataException(t, tableHandle.getSchemaTableName().toString());
-        });
+        return toCompletableFuture(nextBatchFuture);
     }
 
     private synchronized List<ConnectorSplit> getNextBatchInternal(int maxSize, DynamicFilterSnapshot dynamicFilterSnapshot)
