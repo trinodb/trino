@@ -17,7 +17,6 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
 import com.google.errorprone.annotations.CheckReturnValue;
 import com.google.errorprone.annotations.FormatMethod;
@@ -325,7 +324,7 @@ public class ParquetReader
             long rowGroupRowCount = blockMetadata.getRowCount();
             // Reads the offset indexes of the large column chunks together when the first of them is needed
             List<ColumnChunkMetadata> largeChunks = new ArrayList<>();
-            ColumnIndexStore largeChunkOffsetIndexes = new TrinoColumnIndexStore(dataSource, new BlockMetadata(0, rowGroupRowCount, largeChunks), readPaths, ImmutableSet.of(), Optional.empty(), Optional.empty());
+            ColumnIndexStore largeChunkOffsetIndexes = TrinoColumnIndexStore.forOffsetIndexes(dataSource, new BlockMetadata(0, rowGroupRowCount, largeChunks), readPaths, memoryContext);
             for (PhysicalColumn field : physicalColumns) {
                 int columnId = field.id();
                 ColumnChunkMetadata chunkMetadata = blockMetadata.getColumnChunkMetaData(field.descriptor());
@@ -374,7 +373,7 @@ public class ParquetReader
                                 .map(store -> store.getOffsetIndex(columnPath))
                                 .orElse(null);
                         if (columnIndexStoreOffsetIndex != null) {
-                            // Already read for pruning pages by the column index
+                            // The lookup above can also trigger the deferred read for surviving row groups
                             offsetIndexLoaders.put(chunkKey, () -> usableOffsetIndex(columnIndexStoreOffsetIndex, chunkMetadata, rowGroupRowCount));
                         }
                         else if (largerThanBuffer) {

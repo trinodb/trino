@@ -530,7 +530,8 @@ public final class TestParquetEncryption
                     ImmutableMap.of(ImmutableList.of("age"), age),
                     UTC,
                     200,
-                    ParquetReaderOptions.builder().build());
+                    ParquetReaderOptions.builder().build(),
+                    newSimpleAggregatedMemoryContext());
 
             // No row-groups should pass after dictionary pruning
             assertThat(groupsAge).isEmpty();
@@ -550,7 +551,8 @@ public final class TestParquetEncryption
                     ImmutableMap.of(ImmutableList.of("id"), id),
                     UTC,
                     200,
-                    ParquetReaderOptions.builder().build()))
+                    ParquetReaderOptions.builder().build(),
+                    newSimpleAggregatedMemoryContext()))
                     // keep this broad; different layers may surface different messages
                     .hasMessageMatching("(?s).*access.*column.*id.*|.*decrypt.*id.*|.*key.*id.*");
         }
@@ -607,7 +609,8 @@ public final class TestParquetEncryption
                     ImmutableMap.of(ImmutableList.of("age"), age),
                     UTC,
                     200,
-                    ParquetReaderOptions.builder().build());
+                    ParquetReaderOptions.builder().build(),
+                    newSimpleAggregatedMemoryContext());
 
             assertThat(groupsAge).isEmpty(); // pruned by encrypted Bloom filter
 
@@ -625,7 +628,8 @@ public final class TestParquetEncryption
                     ImmutableMap.of(ImmutableList.of("age"), age),
                     UTC,
                     200,
-                    ParquetReaderOptions.builder().build());
+                    ParquetReaderOptions.builder().build(),
+                    newSimpleAggregatedMemoryContext());
             assertThat(groupsAgePresent).isNotEmpty();
 
             // --- Predicate on inaccessible column (id == missingId) → should fail (no column key)
@@ -643,7 +647,8 @@ public final class TestParquetEncryption
                     ImmutableMap.of(ImmutableList.of("id"), id),
                     UTC,
                     200,
-                    ParquetReaderOptions.builder().build()))
+                    ParquetReaderOptions.builder().build(),
+                    newSimpleAggregatedMemoryContext()))
                     .hasMessageMatching("(?s).*access.*column.*id.*|.*decrypt.*id.*|.*key.*id.*");
         }
     }
@@ -830,13 +835,15 @@ public final class TestParquetEncryption
                 ImmutableMap.of(ImmutableList.of("age"), ageDescriptor),
                 UTC,
                 200,
-                options);
+                options,
+                newSimpleAggregatedMemoryContext());
         assertThat(gapRowGroups).isEmpty();
         assertThat(source.getRangeReads()).isEmpty();
 
         // Predicate matching page 0: encrypted ColumnIndex and OffsetIndex are served from the prefetched tail without extra range reads
         TupleDomain<ColumnDescriptor> domain = TupleDomain.withColumnDomains(ImmutableMap.of(ageDescriptor, singleValue(INTEGER, 0L)));
         TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(domain, ImmutableList.of(ageDescriptor), UTC);
+        var memoryContext = newSimpleAggregatedMemoryContext();
         List<RowGroupInfo> rowGroups = getFilteredRowGroups(
                 0,
                 source.getEstimatedSize(),
@@ -847,7 +854,8 @@ public final class TestParquetEncryption
                 ImmutableMap.of(ImmutableList.of("age"), ageDescriptor),
                 UTC,
                 200,
-                options);
+                options,
+                memoryContext);
 
         assertThat(rowGroups).hasSize(1);
         assertThat(source.getRangeReads()).isEmpty();
@@ -860,7 +868,7 @@ public final class TestParquetEncryption
                 rowGroups,
                 source,
                 UTC,
-                newSimpleAggregatedMemoryContext(),
+                memoryContext,
                 options,
                 RuntimeException::new,
                 List.of(predicate),
@@ -1163,6 +1171,7 @@ public final class TestParquetEncryption
         TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(
                 domain, ImmutableList.of(descriptor), UTC);
 
+        var memoryContext = newSimpleAggregatedMemoryContext();
         List<RowGroupInfo> groups = getFilteredRowGroups(
                 0,
                 source.getEstimatedSize(),
@@ -1173,7 +1182,8 @@ public final class TestParquetEncryption
                 byPath,
                 UTC,
                 200,
-                ParquetReaderOptions.builder().build());
+                ParquetReaderOptions.builder().build(),
+                memoryContext);
 
         PrimitiveField field = new PrimitiveField(INTEGER, true, descriptor, 0);
         Column column = new Column("age", field);
@@ -1185,7 +1195,7 @@ public final class TestParquetEncryption
                 groups,
                 source,
                 UTC,
-                newSimpleAggregatedMemoryContext(),
+                memoryContext,
                 ParquetReaderOptions.builder().build(),
                 RuntimeException::new,
                 ImmutableList.of(predicate),
@@ -1242,6 +1252,7 @@ public final class TestParquetEncryption
         TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(
                 TupleDomain.all(), ImmutableList.of(ageDescriptor, idDescriptor), UTC);
 
+        var memoryContext = newSimpleAggregatedMemoryContext();
         List<RowGroupInfo> groups = getFilteredRowGroups(
                 0,
                 source.getEstimatedSize(),
@@ -1252,7 +1263,8 @@ public final class TestParquetEncryption
                 byPath,
                 UTC,
                 200,
-                ParquetReaderOptions.builder().build());
+                ParquetReaderOptions.builder().build(),
+                memoryContext);
 
         PrimitiveField ageField = new PrimitiveField(INTEGER, true, ageDescriptor, 0);
         PrimitiveField idField = new PrimitiveField(INTEGER, true, idDescriptor, 1);
@@ -1268,7 +1280,7 @@ public final class TestParquetEncryption
                 groups,
                 source,
                 UTC,
-                newSimpleAggregatedMemoryContext(),
+                memoryContext,
                 ParquetReaderOptions.builder().build(),
                 RuntimeException::new,
                 ImmutableList.of(predicate),

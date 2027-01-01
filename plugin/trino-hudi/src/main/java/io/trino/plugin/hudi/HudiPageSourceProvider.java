@@ -262,7 +262,8 @@ public class HudiPageSourceProvider
                     descriptorsByPath,
                     timeZone,
                     DOMAIN_COMPACTION_THRESHOLD,
-                    options);
+                    options,
+                    aggregatedMemoryContext);
 
             ParquetDataSourceId dataSourceId = dataSource.getId();
             ParquetDataSource finalDataSource = dataSource;

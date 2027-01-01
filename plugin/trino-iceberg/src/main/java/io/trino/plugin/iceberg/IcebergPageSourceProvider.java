@@ -1368,7 +1368,8 @@ public class IcebergPageSourceProvider
                     descriptorsByPath,
                     UTC,
                     domainCompactionThreshold,
-                    options);
+                    options,
+                    memoryContext);
 
             ParquetReader parquetReader = new ParquetReader(
                     Optional.ofNullable(fileMetaData.getCreatedBy()),
