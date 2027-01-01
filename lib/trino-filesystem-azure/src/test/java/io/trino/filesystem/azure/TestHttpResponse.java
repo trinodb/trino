@@ -24,7 +24,7 @@ import java.nio.charset.Charset;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
-final class TestHttpResponse
+class TestHttpResponse
         extends HttpResponse
 {
     private final int statusCode;

@@ -28,6 +28,7 @@ import io.trino.filesystem.AbstractTestTrinoFileSystem;
 import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
+import io.trino.filesystem.TrinoFileSystemException;
 import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.TrinoOutputStream;
@@ -40,6 +41,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.util.Optional;
@@ -232,6 +234,31 @@ public abstract class AbstractTestAzureFileSystem
     {
         // Azure file paths are always hierarchical
         testPathHierarchical();
+    }
+
+    @Test
+    public void testReadPastEndOfFile()
+            throws IOException
+    {
+        try (TempBlob tempBlob = randomBlobLocation("readPastEnd")) {
+            tempBlob.outputFile().createOrOverwrite(new byte[0]);
+            try (TrinoInput input = tempBlob.inputFile().newInput()) {
+                assertThatThrownBy(() -> input.readFully(0, 1))
+                        .isInstanceOf(EOFException.class);
+            }
+
+            tempBlob.outputFile().createOrOverwrite(new byte[10]);
+            try (TrinoInput input = tempBlob.inputFile().newInput()) {
+                assertThatThrownBy(() -> input.readFully(10, 1))
+                        .isInstanceOf(EOFException.class);
+            }
+
+            // A tail read with a wrong known length must not look like the end of the file
+            try (TrinoInput input = getFileSystem().newInputFile(tempBlob.location(), 20).newInput()) {
+                assertThatThrownBy(() -> input.readTail(5))
+                        .isInstanceOf(TrinoFileSystemException.class);
+            }
+        }
     }
 
     @Test
