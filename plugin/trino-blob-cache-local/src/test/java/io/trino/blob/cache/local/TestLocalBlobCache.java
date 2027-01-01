@@ -19,6 +19,7 @@ import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Tracer;
+import io.trino.blob.cache.local.LocalBlob.AccessedPages;
 import io.trino.blob.cache.local.PageFile.BlobMetadata;
 import io.trino.spi.cache.Blob;
 import io.trino.spi.cache.BlobCache;
@@ -83,6 +84,54 @@ final class TestLocalBlobCache
 
     @TempDir
     private Path directory;
+
+    @Test
+    void testAccessedPagesCountEachPageOnce()
+    {
+        AccessedPages pages = new AccessedPages();
+        long[] indexes = {1L << 32, 0, 63, 64, 2047, 2048, 2049, (1L << 32) + 1, Long.MAX_VALUE};
+        for (long index : indexes) {
+            assertThat(pages.add(index)).isTrue();
+            assertThat(pages.add(index)).isFalse();
+        }
+        for (long index : indexes) {
+            assertThat(pages.add(index)).isFalse();
+        }
+    }
+
+    @Test
+    void testReadHugeBlobTail()
+            throws IOException
+    {
+        long lastPageStart = Long.MAX_VALUE - Long.MAX_VALUE % PAGE_SIZE;
+        TestingSource source = new TestingSource("huge", 0)
+        {
+            @Override
+            public long length()
+            {
+                return Long.MAX_VALUE;
+            }
+
+            @Override
+            public void readFully(long position, byte[] buffer, int offset, int length)
+            {
+                assertThat(position).isEqualTo(lastPageStart);
+                assertThat(length).isEqualTo(Long.MAX_VALUE - lastPageStart);
+                buffer[offset + length - 1] = 42;
+            }
+        };
+
+        try (TestingCache cache = open();
+                Blob blob = cache.get(source)) {
+            byte[] buffer = new byte[2];
+            blob.read(Long.MAX_VALUE - 1, buffer, 0, 1);
+            assertThat(storedPages()).containsExactly(cache.path(source, lastPageStart / PAGE_SIZE));
+            blob.read(Long.MAX_VALUE - 1, buffer, 1, 1);
+            assertThat(buffer).containsExactly(42, 42);
+            assertThat(blob.loadedSize()).isEqualTo(Long.MAX_VALUE - lastPageStart);
+            assertThat(blob.cachedSize()).isEqualTo(1);
+        }
+    }
 
     @Test
     void testReads()
