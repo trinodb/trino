@@ -419,7 +419,12 @@ public final class ParquetMetadataConverter
                 boolean isSet = statistics.isSetMax() && statistics.isSetMin();
                 boolean maxEqualsMin = isSet && minMaxStatsAreExactSingleValue(type, statistics.getMin(), statistics.getMax());
                 boolean sortOrdersMatch = SortOrder.SIGNED == sortOrder(type);
-                if (isSet && !shouldIgnoreStatistics(createdBy, type.getPrimitiveTypeName()) && (sortOrdersMatch || maxEqualsMin)) {
+                PrimitiveTypeName statisticsType = type.getPrimitiveTypeName();
+                // parquet-mr used BinaryStatistics for INT96, so PARQUET-251 can corrupt even equal bounds.
+                if (statisticsType == PrimitiveTypeName.INT96 && createdBy != null && (createdBy.equals("parquet-mr") || createdBy.startsWith("parquet-mr "))) {
+                    statisticsType = PrimitiveTypeName.BINARY;
+                }
+                if (isSet && !shouldIgnoreStatistics(createdBy, statisticsType) && (sortOrdersMatch || maxEqualsMin)) {
                     statsBuilder.withMin(statistics.min.array());
                     statsBuilder.withMax(statistics.max.array());
                 }
