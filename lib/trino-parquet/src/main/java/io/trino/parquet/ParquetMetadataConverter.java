@@ -161,6 +161,7 @@ public final class ParquetMetadataConverter
                 yield intType(integer.bitWidth, integer.isSigned);
             }
             case UNKNOWN -> null;
+            case null -> null;
             case TIMESTAMP -> {
                 TimestampType timestamp = type.getTIMESTAMP();
                 yield timestampType(timestamp.isAdjustedToUTC, convertTimeUnit(timestamp.unit));
