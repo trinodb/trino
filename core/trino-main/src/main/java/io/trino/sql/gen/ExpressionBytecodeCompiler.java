@@ -113,7 +113,8 @@ public final class ExpressionBytecodeCompiler
     // calls or CASE/Logical branches) fail fast with QUERY_EXCEEDED_COMPILER_LIMIT instead of
     // spending tens of seconds sharding hundreds of helper methods across auxiliary classes.
     // Row/Array constructors, References, and IN-list constants are not counted, so wide
-    // multi-action MERGE projections and wide ROW/ARRAY constructors are unaffected.
+    // multi-action MERGE projections and wide ROW/ARRAY constructors are unaffected. A simple CASE
+    // that MatchGenerator compiles to a lookup of constant results counts as one unit.
     private static final int MAX_EXPRESSION_COMPLEXITY = 16_384;
 
     private static final int LOGICAL_DEFAULT = 0;
@@ -133,6 +134,7 @@ public final class ExpressionBytecodeCompiler
     private final Map<Lambda, MethodDefinition> compiledLambdas;
     private final Variable thisVariable;
     private final BytecodeExpression session;
+    private final boolean methodHasRawJumps;
     private final Visitor visitor = new Visitor();
     private int nextVariableId;
     private int expressionComplexity;
@@ -150,6 +152,37 @@ public final class ExpressionBytecodeCompiler
             Variable thisVariable,
             BytecodeExpression session)
     {
+        this(classDefinition,
+                cachedInstanceBinder,
+                referenceCompiler,
+                functionManager,
+                metadata,
+                typeManager,
+                charVarcharCoercion,
+                templateBindings,
+                compiledLambdas,
+                thisVariable,
+                session,
+                false);
+    }
+
+    /**
+     * @param methodHasRawJumps whether the method containing the compiled expressions binds labels or jumps to them
+     */
+    public ExpressionBytecodeCompiler(
+            ClassDefinition classDefinition,
+            CachedInstanceBinder cachedInstanceBinder,
+            BiFunction<Reference, Variable, BytecodeExpression> referenceCompiler,
+            FunctionManager functionManager,
+            Metadata metadata,
+            TypeManager typeManager,
+            CharVarcharCoercion charVarcharCoercion,
+            @Nullable ClassTemplateCache.Bindings templateBindings,
+            Map<Lambda, MethodDefinition> compiledLambdas,
+            Variable thisVariable,
+            BytecodeExpression session,
+            boolean methodHasRawJumps)
+    {
         this.classDefinition = requireNonNull(classDefinition, "classDefinition is null");
         this.cachedInstanceBinder = requireNonNull(cachedInstanceBinder, "cachedInstanceBinder is null");
         this.referenceCompiler = requireNonNull(referenceCompiler, "referenceCompiler is null");
@@ -161,11 +194,12 @@ public final class ExpressionBytecodeCompiler
         this.compiledLambdas = requireNonNull(compiledLambdas, "compiledLambdas is null");
         this.thisVariable = requireNonNull(thisVariable, "thisVariable is null");
         this.session = requireNonNull(session, "session is null");
+        this.methodHasRawJumps = methodHasRawJumps;
     }
 
     public BytecodeExpression compile(Expression expression, CodeBlock.Builder block, Variable wasNull)
     {
-        return compileInto(expression, block, wasNull, Optional.empty(), ImmutableMap.of());
+        return compileInto(expression, block, wasNull, Optional.empty(), ImmutableMap.of(), 0);
     }
 
     BytecodeExpression compileInto(
@@ -173,9 +207,10 @@ public final class ExpressionBytecodeCompiler
             CodeBlock.Builder block,
             Variable wasNull,
             Optional<Class<?>> lambdaInterface,
-            Map<String, LetBinding> lets)
+            Map<String, LetBinding> lets,
+            int treeNestingDepth)
     {
-        return visitor.process(expression, new Context(block, wasNull, lambdaInterface, lets));
+        return visitor.process(expression, new Context(block, wasNull, lambdaInterface, lets, treeNestingDepth));
     }
 
     Optional<BytecodeExpression> tryNonNullConstant(Expression expression)
@@ -198,6 +233,11 @@ public final class ExpressionBytecodeCompiler
     ClassTemplateCache.Bindings templateBindings()
     {
         return templateBindings;
+    }
+
+    boolean methodHasRawJumps()
+    {
+        return methodHasRawJumps;
     }
 
     String uniqueName(String prefix)
@@ -293,6 +333,7 @@ public final class ExpressionBytecodeCompiler
                 context.wasNull(),
                 classDefinition,
                 context.lets(),
+                context.treeNestingDepth(),
                 null);
     }
 
@@ -545,6 +586,17 @@ public final class ExpressionBytecodeCompiler
         @Override
         protected BytecodeExpression visitMatch(Match node, Context context)
         {
+            Optional<BytecodeExpression> lookup = MatchGenerator.tryGenerateMatch(
+                    node,
+                    generatorContext(context),
+                    functionManager,
+                    metadata,
+                    typeOperators,
+                    charVarcharCoercion);
+            if (lookup.isPresent()) {
+                return lookup.get();
+            }
+
             // Rewrite Match into Let(operand, Case(whenClauses, defaultValue)):
             // single evaluation of operand, proper SQL three-valued logic on null predicates,
             // and collision-free operand naming across nested Match expressions.
@@ -721,7 +773,8 @@ public final class ExpressionBytecodeCompiler
             CodeBlock.Builder block,
             Variable wasNull,
             Optional<Class<?>> lambdaInterface,
-            Map<String, LetBinding> lets)
+            Map<String, LetBinding> lets,
+            int treeNestingDepth)
     {
         private Context
         {
@@ -733,17 +786,17 @@ public final class ExpressionBytecodeCompiler
 
         private Context withBlock(CodeBlock.Builder newBlock)
         {
-            return new Context(newBlock, wasNull, lambdaInterface, lets);
+            return new Context(newBlock, wasNull, lambdaInterface, lets, treeNestingDepth);
         }
 
         private Context withWasNull(Variable newWasNull)
         {
-            return new Context(block, newWasNull, lambdaInterface, lets);
+            return new Context(block, newWasNull, lambdaInterface, lets, treeNestingDepth);
         }
 
         private Context withLets(Map<String, LetBinding> newLets)
         {
-            return new Context(block, wasNull, lambdaInterface, newLets);
+            return new Context(block, wasNull, lambdaInterface, newLets, treeNestingDepth);
         }
     }
 }

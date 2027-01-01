@@ -70,6 +70,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -246,7 +247,8 @@ public final class SqlRoutineCompiler
                 method.thisVariable(),
                 parameters.getFirst(),
                 wasNull,
-                charVarcharCoercion);
+                charVarcharCoercion,
+                hasRawJumps(routine));
         body.append(visitor.process(routine, body));
     }
 
@@ -300,7 +302,8 @@ public final class SqlRoutineCompiler
                 Variable thisVariable,
                 Parameter session,
                 Variable wasNull,
-                CharVarcharCoercion charVarcharCoercion)
+                CharVarcharCoercion charVarcharCoercion,
+                boolean methodHasRawJumps)
         {
             this.variables = ImmutableMap.copyOf(requireNonNull(variables, "variables is null"));
             this.referenceVariables = variables.entrySet().stream()
@@ -324,7 +327,8 @@ public final class SqlRoutineCompiler
                     null,
                     compiledLambdaMap,
                     thisVariable,
-                    session);
+                    session,
+                    methodHasRawJumps);
         }
 
         @Override
@@ -541,6 +545,35 @@ public final class SqlRoutineCompiler
             Variable result = value instanceof Variable variable ? variable : block.declare("condition", value);
             return wasNull.not().and(result);
         }
+    }
+
+    /**
+     * Whether {@link BytecodeVisitor#bindBlockLabels} binds any labels. Other loops use structured jumps.
+     */
+    private static boolean hasRawJumps(IrRoutine routine)
+    {
+        AtomicBoolean result = new AtomicBoolean();
+        routine.accept(new DefaultIrNodeVisitor()
+        {
+            @Override
+            public Void visitBlock(IrBlock node, Void context)
+            {
+                if (node.label().isPresent()) {
+                    result.set(true);
+                }
+                return super.visitBlock(node, context);
+            }
+
+            @Override
+            public Void visitRepeat(IrRepeat node, Void context)
+            {
+                if (node.label().isPresent()) {
+                    result.set(true);
+                }
+                return super.visitRepeat(node, context);
+            }
+        }, null);
+        return result.get();
     }
 
     private static List<Lambda> extractLambda(IrNode node)
