@@ -238,4 +238,43 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!-- Builds a standalone native executable, target/trino. Requires GRAALVM_HOME to point to GraalVM 25 or later. -->
+        <profile>
+            <id>native</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.graalvm.buildtools</groupId>
+                        <artifactId>native-maven-plugin</artifactId>
+                        <version>1.1.21</version>
+                        <configuration>
+                            <imageName>trino</imageName>
+                            <mainClass>${main-class}</mainClass>
+                            <buildArgs>
+                                <!-- JLine calls the C library through the foreign function API -->
+                                <buildArg>--enable-native-access=ALL-UNNAMED</buildArg>
+                                <!-- Kerberos finds its mechanism by asking every security provider, so the image builder does not see that SunJGSS is used -->
+                                <buildArg>-H:+UnlockExperimentalVMOptions</buildArg>
+                                <buildArg>-H:AdditionalSecurityProviders=sun.security.jgss.SunProvider</buildArg>
+                                <buildArg>-H:-UnlockExperimentalVMOptions</buildArg>
+                                <!-- the same heap limit as the executable JAR -->
+                                <buildArg>-R:MaxHeapSize=1g</buildArg>
+                            </buildArgs>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <id>build-native</id>
+                                <goals>
+                                    <goal>compile-no-fork</goal>
+                                </goals>
+                                <phase>package</phase>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

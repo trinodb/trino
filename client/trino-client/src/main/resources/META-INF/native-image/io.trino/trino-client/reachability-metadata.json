@@ -1,0 +1,144 @@
+{
+  "reflection": [
+    {
+      "type": "com.sun.jndi.url.dns.dnsURLContextFactory",
+      "methods": [
+        {
+          "name": "<init>",
+          "parameterTypes": []
+        }
+      ]
+    },
+    {
+      "type": "io.trino.client.ClientSelectedRole",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.ClientTypeSignature",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.ClientTypeSignatureParameter",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.ClientTypeSignatureParameter$ClientTypeSignatureParameterDeserializer",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.ClientTypeSignatureParameter$ParameterKind",
+      "allDeclaredMethods": true
+    },
+    {
+      "type": "io.trino.client.Column",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.ErrorInfo",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.ErrorLocation",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.FailureInfo",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.NamedClientTypeSignature",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.NodeVersion",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.QueryError",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.QueryResults",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.RowFieldName",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.ServerInfo",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.StageStats",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.StatementStats",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.Warning",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.Warning$Code",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.auth.external.ClientCredentialsAuthenticator$TokenResponse",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.auth.external.HttpTokenPoller$TokenPollRepresentation",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.spooling.DataAttributes",
+      "allDeclaredMethods": true
+    },
+    {
+      "type": "io.trino.client.spooling.EncodedQueryData",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.spooling.InlineSegment",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.client.spooling.SpooledSegment",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "sun.security.jgss.GSSContextImpl",
+      "allDeclaredFields": true
+    },
+    {
+      "type": "sun.security.jgss.krb5.Krb5MechFactory",
+      "methods": [
+        {
+          "name": "<init>",
+          "parameterTypes": [
+            "sun.security.jgss.GSSCaller"
+          ]
+        }
+      ]
+    },
+    {
+      "type": "sun.security.jgss.spnego.SpNegoMechFactory",
+      "methods": [
+        {
+          "name": "<init>",
+          "parameterTypes": [
+            "sun.security.jgss.GSSCaller"
+          ]
+        }
+      ]
+    }
+  ],
+  "resources": [
+    {
+      "bundle": "sun.security.util.resources.security"
+    }
+  ]
+}

@@ -279,6 +279,17 @@ touch <changed .java files>
 mvnd -o test-compile -Dair.check.skip-all=true -P errorprone-compiler -pl <changed modules>
 ```
 
+The `native` profile builds the CLI as a standalone native executable,
+`client/trino-cli/target/trino`. It needs GraalVM 25 or later, a C compiler, and the zlib
+headers. Maven itself still runs on the usual JDK:
+
+```bash
+GRAALVM_HOME=<GraalVM directory> ./mvnw package -DskipTests -P native -pl client/trino-cli -am
+```
+
+The JDK's Kerberos debug logging does not work in the executable, so use the executable JAR to
+troubleshoot Kerberos.
+
 ## Running benchmarks
 
 Benchmarks use JMH. Compile them with annotation processing turned on. Without it, JMH
