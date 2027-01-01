@@ -20,6 +20,7 @@ import io.trino.sql.planner.plan.PlanNode;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Predicates.alwaysFalse;
@@ -45,18 +46,26 @@ public class PlanNodeSearcher
      */
     public static PlanNodeSearcher searchFrom(PlanNode node, Lookup lookup)
     {
-        return new PlanNodeSearcher(node, lookup);
+        return new PlanNodeSearcher(node, lookup::resolve);
+    }
+
+    /**
+     * @param resolver replaces a node of the plan that only refers to another one
+     */
+    public static PlanNodeSearcher searchFrom(PlanNode node, UnaryOperator<PlanNode> resolver)
+    {
+        return new PlanNodeSearcher(node, resolver);
     }
 
     private final PlanNode node;
-    private final Lookup lookup;
+    private final UnaryOperator<PlanNode> resolver;
     private Predicate<PlanNode> where = alwaysTrue();
     private Predicate<PlanNode> recurseOnlyWhen = alwaysTrue();
 
-    private PlanNodeSearcher(PlanNode node, Lookup lookup)
+    private PlanNodeSearcher(PlanNode node, UnaryOperator<PlanNode> resolver)
     {
         this.node = requireNonNull(node, "node is null");
-        this.lookup = requireNonNull(lookup, "lookup is null");
+        this.resolver = requireNonNull(resolver, "resolver is null");
     }
 
     @SafeVarargs
@@ -93,7 +102,7 @@ public class PlanNodeSearcher
 
     private Optional<PlanNode> findFirstRecursive(PlanNode node)
     {
-        node = lookup.resolve(node);
+        node = resolver.apply(node);
 
         if (where.test(node)) {
             return Optional.of(node);
@@ -126,7 +135,7 @@ public class PlanNodeSearcher
 
     private void findAllRecursive(PlanNode node, ImmutableList.Builder<PlanNode> nodes)
     {
-        node = lookup.resolve(node);
+        node = resolver.apply(node);
 
         if (where.test(node)) {
             nodes.add(node);
@@ -145,7 +154,7 @@ public class PlanNodeSearcher
 
     private PlanNode removeAllRecursive(PlanNode node)
     {
-        node = lookup.resolve(node);
+        node = resolver.apply(node);
 
         if (where.test(node)) {
             checkArgument(
@@ -169,7 +178,7 @@ public class PlanNodeSearcher
 
     private PlanNode removeFirstRecursive(PlanNode node)
     {
-        node = lookup.resolve(node);
+        node = resolver.apply(node);
 
         if (where.test(node)) {
             checkArgument(
@@ -197,7 +206,7 @@ public class PlanNodeSearcher
 
     private PlanNode replaceAllRecursive(PlanNode node, PlanNode nodeToReplace)
     {
-        node = lookup.resolve(node);
+        node = resolver.apply(node);
 
         if (where.test(node)) {
             return nodeToReplace;

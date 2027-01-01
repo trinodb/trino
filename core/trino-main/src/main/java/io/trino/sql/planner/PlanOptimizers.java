@@ -17,6 +17,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
+import io.trino.Session;
 import io.trino.SystemSessionProperties;
 import io.trino.cost.CostCalculator;
 import io.trino.cost.CostCalculator.EstimatedExchanges;
@@ -26,6 +27,7 @@ import io.trino.cost.StatsCalculator;
 import io.trino.cost.TaskCountEstimator;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.metadata.Metadata;
+import io.trino.spi.TrinoException;
 import io.trino.split.PageSourceManager;
 import io.trino.split.SplitManager;
 import io.trino.sql.PlannerContext;
@@ -274,17 +276,22 @@ import io.trino.sql.planner.optimizations.StatsRecordingPlanOptimizer;
 import io.trino.sql.planner.optimizations.TransformQuantifiedComparisonApplyToCorrelatedJoin;
 import io.trino.sql.planner.optimizations.UnaliasSymbolReferences;
 import io.trino.sql.planner.optimizations.WindowFilterPushDown;
+import io.trino.sql.planner.v2.V2OptimizerFactory;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
+import static io.trino.sql.planner.v2.V2OptimizerSessionProperties.isV2OptimizerEnabled;
 import static java.util.Objects.requireNonNull;
 
 public class PlanOptimizers
         implements PlanOptimizersFactory
 {
     private final List<PlanOptimizer> optimizers;
+    private final Optional<List<PlanOptimizer>> v2Optimizers;
     private final List<AdaptivePlanOptimizer> adaptivePlanOptimizers;
     private final RuleStatsRecorder ruleStats;
     private final OptimizerStatsRecorder optimizerStats = new OptimizerStatsRecorder();
@@ -302,7 +309,8 @@ public class PlanOptimizers
             CostComparator costComparator,
             TaskCountEstimator taskCountEstimator,
             NodePartitioningManager nodePartitioningManager,
-            RuleStatsRecorder ruleStats)
+            RuleStatsRecorder ruleStats,
+            Optional<V2OptimizerFactory> v2OptimizerFactory)
     {
         this(plannerContext,
                 taskManagerConfig,
@@ -316,7 +324,8 @@ public class PlanOptimizers
                 costComparator,
                 taskCountEstimator,
                 nodePartitioningManager,
-                ruleStats);
+                ruleStats,
+                v2OptimizerFactory);
     }
 
     public PlanOptimizers(
@@ -332,7 +341,8 @@ public class PlanOptimizers
             CostComparator costComparator,
             TaskCountEstimator taskCountEstimator,
             NodePartitioningManager nodePartitioningManager,
-            RuleStatsRecorder ruleStats)
+            RuleStatsRecorder ruleStats,
+            Optional<V2OptimizerFactory> v2OptimizerFactory)
     {
         CostCalculator costCalculator = costCalculatorWithEstimatedExchanges;
 
@@ -1083,6 +1093,7 @@ public class PlanOptimizers
         // TODO: figure out how to improve the set flattening optimizer so that it can run at any point
 
         this.optimizers = builder.build();
+        this.v2Optimizers = v2OptimizerFactory.map(factory -> ImmutableList.copyOf(factory.createOptimizers(optimizers)));
 
         // Adaptive optimization rules for FTE
         ImmutableList.Builder<AdaptivePlanOptimizer> adaptivePlanOptimizers = ImmutableList.builder();
@@ -1157,6 +1168,15 @@ public class PlanOptimizers
     @Override
     public List<PlanOptimizer> getPlanOptimizers()
     {
+        return optimizers;
+    }
+
+    @Override
+    public List<PlanOptimizer> getPlanOptimizers(Session session)
+    {
+        if (isV2OptimizerEnabled(session)) {
+            return v2Optimizers.orElseThrow(() -> new TrinoException(NOT_SUPPORTED, "This server does not have the V2 optimizer"));
+        }
         return optimizers;
     }
 

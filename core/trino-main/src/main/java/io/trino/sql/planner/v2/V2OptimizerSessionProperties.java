@@ -1,0 +1,106 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.sql.planner.v2;
+
+import com.google.common.collect.ImmutableList;
+import com.google.inject.Inject;
+import io.trino.Session;
+import io.trino.SystemSessionPropertiesProvider;
+import io.trino.spi.session.PropertyMetadata;
+
+import java.util.List;
+
+import static io.trino.spi.session.PropertyMetadata.booleanProperty;
+
+/**
+ * Session properties of the V2 optimizer. Only a cluster that enables V2 has them.
+ */
+public final class V2OptimizerSessionProperties
+        implements SystemSessionPropertiesProvider
+{
+    public static final String V2_OPTIMIZER_ENABLED = "v2_optimizer_enabled";
+    public static final String REMOVE_DERIVED_GROUPING_KEYS = "remove_derived_grouping_keys";
+    public static final String LIMIT_AGGREGATION_INPUT = "limit_aggregation_input";
+    public static final String CORRELATED_AGGREGATION_WINDOWS_ENABLED = "correlated_aggregation_windows_enabled";
+    public static final String TOPN_LATE_MATERIALIZATION_ENABLED = "topn_late_materialization_enabled";
+
+    private final List<PropertyMetadata<?>> sessionProperties;
+
+    @Inject
+    public V2OptimizerSessionProperties(V2OptimizerConfig config)
+    {
+        sessionProperties = ImmutableList.of(
+                booleanProperty(
+                        V2_OPTIMIZER_ENABLED,
+                        "Plan joins, aggregations and exchanges together with the cost-based V2 optimizer",
+                        config.isEnabled(),
+                        true),
+                booleanProperty(
+                        REMOVE_DERIVED_GROUPING_KEYS,
+                        "Compute grouping keys that are determined by other grouping keys after the aggregation",
+                        config.isRemoveDerivedGroupingKeys(),
+                        true),
+                booleanProperty(
+                        LIMIT_AGGREGATION_INPUT,
+                        "Skip input rows of an aggregation when a limit on its groups drops their group",
+                        config.isLimitAggregationInput(),
+                        true),
+                booleanProperty(
+                        CORRELATED_AGGREGATION_WINDOWS_ENABLED,
+                        "Compute a correlated subquery that aggregates the rows of the outer query with a window function, instead of reading the tables again",
+                        config.isCorrelatedAggregationWindowsEnabled(),
+                        true),
+                booleanProperty(
+                        TOPN_LATE_MATERIALIZATION_ENABLED,
+                        "Find the rows of a TopN query first, then read the remaining columns of only those rows",
+                        config.isTopNLateMaterializationEnabled(),
+                        true));
+    }
+
+    /**
+     * Returns whether the V2 optimizer plans a query. This is the only property that can be read in a cluster without V2,
+     * where the default optimizer plans all queries.
+     */
+    public static boolean isV2OptimizerEnabled(Session session)
+    {
+        return session.getSessionPropertyManager().getSystemSessionPropertyMetadata(V2_OPTIMIZER_ENABLED).isPresent() &&
+                session.getSystemProperty(V2_OPTIMIZER_ENABLED, Boolean.class);
+    }
+
+    public static boolean isRemoveDerivedGroupingKeys(Session session)
+    {
+        return session.getSystemProperty(REMOVE_DERIVED_GROUPING_KEYS, Boolean.class);
+    }
+
+    public static boolean isLimitAggregationInput(Session session)
+    {
+        return session.getSystemProperty(LIMIT_AGGREGATION_INPUT, Boolean.class);
+    }
+
+    public static boolean isCorrelatedAggregationWindowsEnabled(Session session)
+    {
+        return session.getSystemProperty(CORRELATED_AGGREGATION_WINDOWS_ENABLED, Boolean.class);
+    }
+
+    public static boolean isTopNLateMaterializationEnabled(Session session)
+    {
+        return session.getSystemProperty(TOPN_LATE_MATERIALIZATION_ENABLED, Boolean.class);
+    }
+
+    @Override
+    public List<PropertyMetadata<?>> getSessionProperties()
+    {
+        return sessionProperties;
+    }
+}

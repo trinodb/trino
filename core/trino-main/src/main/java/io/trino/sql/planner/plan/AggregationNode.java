@@ -24,6 +24,7 @@ import io.trino.Session;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedAggregationFunctionMetadata;
 import io.trino.metadata.ResolvedFunction;
+import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.FunctionType;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Lambda;
@@ -39,6 +40,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static java.util.Objects.requireNonNull;
 
@@ -58,6 +60,7 @@ public class AggregationNode
      * as an auxiliary step when making a decision to push down partial aggregation more aggressively.
      */
     private final Optional<Boolean> isInputReducingAggregation;
+    private final Optional<InputLimit> inputLimit;
 
     public static AggregationNode singleAggregation(
             PlanNodeId id,
@@ -80,6 +83,22 @@ public class AggregationNode
         this(id, source, aggregations, groupingSets, preGroupedSymbols, step, groupIdSymbol, Optional.empty());
     }
 
+    /**
+     * Creates an aggregation that has no input limit. To rebuild an aggregation, use {@link #builderFrom}.
+     */
+    public AggregationNode(
+            PlanNodeId id,
+            PlanNode source,
+            Map<Symbol, Aggregation> aggregations,
+            GroupingSetDescriptor groupingSets,
+            List<Symbol> preGroupedSymbols,
+            Step step,
+            Optional<Symbol> groupIdSymbol,
+            Optional<Boolean> isInputReducingAggregation)
+    {
+        this(id, source, aggregations, groupingSets, preGroupedSymbols, step, groupIdSymbol, isInputReducingAggregation, Optional.empty());
+    }
+
     @JsonCreator
     public AggregationNode(
             @JsonProperty("id") PlanNodeId id,
@@ -89,7 +108,8 @@ public class AggregationNode
             @JsonProperty("preGroupedSymbols") List<Symbol> preGroupedSymbols,
             @JsonProperty("step") Step step,
             @JsonProperty("groupIdSymbol") Optional<Symbol> groupIdSymbol,
-            @JsonProperty("isInputReducingAggregation") Optional<Boolean> isInputReducingAggregation)
+            @JsonProperty("isInputReducingAggregation") Optional<Boolean> isInputReducingAggregation,
+            @JsonProperty("inputLimit") Optional<InputLimit> inputLimit)
     {
         super(id);
 
@@ -120,6 +140,11 @@ public class AggregationNode
 
         this.outputs = outputs.build();
         this.isInputReducingAggregation = requireNonNull(isInputReducingAggregation, "exchangeInputAggregation is null");
+        this.inputLimit = requireNonNull(inputLimit, "inputLimit is null");
+        inputLimit.ifPresent(limit -> {
+            checkArgument(step == SINGLE || step == PARTIAL, "Only an aggregation of raw input can have an input limit");
+            checkArgument(groupingSets.getGroupingSetCount() == 1 && groupingSets.getGroupingKeys().contains(limit.key()), "Input limit must be on a key of the only grouping set");
+        });
     }
 
     public List<Symbol> getGroupingKeys()
@@ -223,6 +248,12 @@ public class AggregationNode
         return isInputReducingAggregation.orElse(false);
     }
 
+    @JsonProperty("inputLimit")
+    public Optional<InputLimit> getInputLimit()
+    {
+        return inputLimit;
+    }
+
     public boolean hasOrderings()
     {
         return aggregations.values().stream()
@@ -254,14 +285,19 @@ public class AggregationNode
 
     public boolean isDecomposable(Session session, Metadata metadata)
     {
-        boolean hasOrderBy = getAggregations().values().stream()
+        return isDecomposable(getAggregations().values(), session, metadata);
+    }
+
+    public static boolean isDecomposable(Collection<Aggregation> aggregations, Session session, Metadata metadata)
+    {
+        boolean hasOrderBy = aggregations.stream()
                 .map(Aggregation::getOrderingScheme)
                 .anyMatch(Optional::isPresent);
 
-        boolean hasDistinct = getAggregations().values().stream()
+        boolean hasDistinct = aggregations.stream()
                 .anyMatch(Aggregation::isDistinct);
 
-        boolean decomposableFunctions = getAggregations().values().stream()
+        boolean decomposableFunctions = aggregations.stream()
                 .map(Aggregation::getResolvedFunction)
                 .map(resolvedFunction -> metadata.getAggregationFunctionMetadata(session, resolvedFunction))
                 .allMatch(ResolvedAggregationFunctionMetadata::isDecomposable);
@@ -520,6 +556,22 @@ public class AggregationNode
         return new Builder(node);
     }
 
+    /**
+     * Allows, but does not require, the aggregation to skip input rows. Once {@code count} distinct values of the
+     * grouping key {@code key} have been seen, a row whose value is strictly after all of them in {@code sortOrder}
+     * need not be aggregated. The consumer must return only groups among the first {@code count} by the same key and
+     * order, since the results of other groups can be missing rows.
+     */
+    public record InputLimit(Symbol key, SortOrder sortOrder, int count)
+    {
+        public InputLimit
+        {
+            requireNonNull(key, "key is null");
+            requireNonNull(sortOrder, "sortOrder is null");
+            checkArgument(count > 0, "count must be positive");
+        }
+    }
+
     public static class Builder
     {
         private PlanNodeId id;
@@ -530,6 +582,7 @@ public class AggregationNode
         private Step step;
         private Optional<Symbol> groupIdSymbol;
         private Optional<Boolean> isInputReducingAggregation;
+        private Optional<InputLimit> inputLimit;
 
         public Builder(AggregationNode node)
         {
@@ -542,6 +595,7 @@ public class AggregationNode
             this.step = node.getStep();
             this.groupIdSymbol = node.getGroupIdSymbol();
             this.isInputReducingAggregation = node.isInputReducingAggregation;
+            this.inputLimit = node.inputLimit;
         }
 
         public Builder setId(PlanNodeId id)
@@ -592,6 +646,12 @@ public class AggregationNode
             return this;
         }
 
+        public Builder setInputLimit(Optional<InputLimit> inputLimit)
+        {
+            this.inputLimit = requireNonNull(inputLimit, "inputLimit is null");
+            return this;
+        }
+
         public AggregationNode build()
         {
             return new AggregationNode(
@@ -602,7 +662,8 @@ public class AggregationNode
                     preGroupedSymbols,
                     step,
                     groupIdSymbol,
-                    isInputReducingAggregation);
+                    isInputReducingAggregation,
+                    inputLimit);
         }
     }
 }

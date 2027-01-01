@@ -16,6 +16,7 @@ package io.trino.sql.planner.plan;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableMap;
+import com.google.errorprone.annotations.Immutable;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
@@ -34,6 +35,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Arrays.asList;
 import static java.util.Objects.requireNonNull;
 
+@Immutable
 public record Assignments(@JsonProperty("assignments") Map<Symbol, Expression> assignments)
 {
     public static Builder builder()
@@ -90,9 +92,15 @@ public record Assignments(@JsonProperty("assignments") Map<Symbol, Expression> a
 
     public Assignments rewrite(Function<Expression, Expression> rewrite)
     {
+        boolean changed = false;
         ImmutableMap.Builder<Symbol, Expression> builder = ImmutableMap.builderWithExpectedSize(assignments.size());
         for (Entry<Symbol, Expression> entry : assignments.entrySet()) {
-            builder.put(entry.getKey(), rewrite.apply(entry.getValue()));
+            Expression rewritten = rewrite.apply(entry.getValue());
+            builder.put(entry.getKey(), rewritten);
+            changed |= rewritten != entry.getValue();
+        }
+        if (!changed) {
+            return this;
         }
         return new Assignments(builder.buildOrThrow());
     }

@@ -28,6 +28,7 @@ import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Aggregation;
+import io.trino.sql.planner.plan.AggregationNode.InputLimit;
 import io.trino.sql.planner.plan.ApplyNode;
 import io.trino.sql.planner.plan.DataOrganizationSpecification;
 import io.trino.sql.planner.plan.DistinctLimitNode;
@@ -68,6 +69,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -81,20 +83,29 @@ import static java.util.Objects.requireNonNull;
 public class SymbolMapper
 {
     private final Function<Symbol, Symbol> mappingFunction;
+    // True only while the mapping function is known to return every symbol unchanged
+    private final BooleanSupplier identity;
 
     public SymbolMapper(Function<Symbol, Symbol> mappingFunction)
     {
+        this(mappingFunction, () -> false);
+    }
+
+    private SymbolMapper(Function<Symbol, Symbol> mappingFunction, BooleanSupplier identity)
+    {
         this.mappingFunction = requireNonNull(mappingFunction, "mappingFunction is null");
+        this.identity = requireNonNull(identity, "identity is null");
     }
 
     public static SymbolMapper symbolMapper(Map<Symbol, Symbol> mapping)
     {
+        requireNonNull(mapping, "mapping is null");
         return new SymbolMapper(symbol -> {
             while (mapping.containsKey(symbol) && !mapping.get(symbol).equals(symbol)) {
                 symbol = mapping.get(symbol);
             }
             return symbol;
-        });
+        }, mapping::isEmpty); // callers may add mappings later
     }
 
     public static SymbolMapper symbolReallocator(Map<Symbol, Symbol> mapping, SymbolAllocator symbolAllocator)
@@ -152,12 +163,19 @@ public class SymbolMapper
 
     public Expression map(Expression expression)
     {
+        if (identity.getAsBoolean()) {
+            return expression;
+        }
         return ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<>()
         {
             @Override
             public Expression rewriteReference(Reference node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
             {
-                Symbol canonical = map(Symbol.from(node));
+                Symbol symbol = Symbol.from(node);
+                Symbol canonical = map(symbol);
+                if (canonical.equals(symbol)) {
+                    return node;
+                }
                 return canonical.toSymbolReference();
             }
 
@@ -214,6 +232,7 @@ public class SymbolMapper
                         node.getGlobalGroupingSets()))
                 .setPreGroupedSymbols(mapAndDistinct(node.getPreGroupedSymbols()))
                 .setGroupIdSymbol(node.getGroupIdSymbol().map(this::map))
+                .setInputLimit(node.getInputLimit().map(limit -> new InputLimit(map(limit.key()), limit.sortOrder(), limit.count())))
                 .build();
     }
 

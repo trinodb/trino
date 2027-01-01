@@ -591,10 +591,10 @@ public final class PropertyDerivations
                             .unordered(unordered)
                             .build();
                 }
-                case LEFT -> ActualProperties.builderFrom(probeProperties.translate(column -> filterIfMissing(node.getOutputSymbols(), column)))
+                case LEFT, LEFT_SEMI, LEFT_ANTI, LEFT_MARK -> ActualProperties.builderFrom(probeProperties.translate(column -> filterIfMissing(node.getOutputSymbols(), column)))
                         .unordered(unordered)
                         .build();
-                case RIGHT -> ActualProperties.builderFrom(buildProperties.translate(column -> filterIfMissing(node.getOutputSymbols(), column)))
+                case RIGHT, RIGHT_SEMI, RIGHT_ANTI, RIGHT_MARK -> ActualProperties.builderFrom(buildProperties.translate(column -> filterIfMissing(node.getOutputSymbols(), column)))
                         .local(ImmutableList.of())
                         .unordered(true)
                         .build();
@@ -876,6 +876,7 @@ public final class PropertyDerivations
                 case RIGHT, FULL -> ActualProperties.builderFrom(translatedProperties)
                         .local(ImmutableList.of())
                         .build();
+                case LEFT_SEMI, LEFT_ANTI, RIGHT_SEMI, RIGHT_ANTI, LEFT_MARK, RIGHT_MARK -> throw new IllegalArgumentException("Unsupported unnest join type: " + node.getJoinType());
             };
         }
 
@@ -955,10 +956,10 @@ public final class PropertyDerivations
             return false;
         }
         return switch (joinType) {
-            case INNER, LEFT -> true;
+            case INNER, LEFT, LEFT_SEMI, LEFT_ANTI, LEFT_MARK -> true;
             // Even though join might not have "spillable" property set yet
             // it might still be set as spillable later on by AddLocalExchanges.
-            case RIGHT, FULL -> false; // Currently there is no spill support for outer on the build side.
+            case RIGHT, FULL, RIGHT_SEMI, RIGHT_ANTI, RIGHT_MARK -> false; // Currently there is no spill support for joins that track matches on the build side.
         };
     }
 

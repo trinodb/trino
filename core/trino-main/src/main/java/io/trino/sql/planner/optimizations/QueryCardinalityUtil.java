@@ -82,19 +82,35 @@ public final class QueryCardinalityUtil
         return extractCardinality(node, noLookup());
     }
 
+    /**
+     * Returns the bounds of the number of rows. A partial limit counts like any other limit here, although it only bounds
+     * the rows of each driver, and all drivers together can return more. Use this to find out whether the rows are limited
+     * already, and {@link #extractTotalCardinality} to rely on how many rows there are.
+     */
     public static Cardinality extractCardinality(PlanNode node, Lookup lookup)
     {
-        return new Cardinality(node.accept(new CardinalityExtractorPlanVisitor(lookup), null));
+        return new Cardinality(node.accept(new CardinalityExtractorPlanVisitor(lookup, false), null));
+    }
+
+    /**
+     * Returns the bounds of the number of rows that all drivers return together. A partial limit has no upper bound
+     * of its own here.
+     */
+    public static Cardinality extractTotalCardinality(PlanNode node)
+    {
+        return new Cardinality(node.accept(new CardinalityExtractorPlanVisitor(noLookup(), true), null));
     }
 
     private static final class CardinalityExtractorPlanVisitor
             extends PlanVisitor<Range<Long>, Void>
     {
         private final Lookup lookup;
+        private final boolean ofAllDrivers;
 
-        public CardinalityExtractorPlanVisitor(Lookup lookup)
+        public CardinalityExtractorPlanVisitor(Lookup lookup, boolean ofAllDrivers)
         {
             this.lookup = requireNonNull(lookup, "lookup is null");
+            this.ofAllDrivers = ofAllDrivers;
         }
 
         @Override
@@ -188,13 +204,8 @@ public final class QueryCardinalityUtil
         @Override
         public Range<Long> visitLimit(LimitNode node, Void context)
         {
-            if (node.isWithTies()) {
-                Range<Long> sourceCardinalityRange = node.getSource().accept(this, null);
-                long lower = min(node.getCount(), sourceCardinalityRange.lowerEndpoint());
-                if (sourceCardinalityRange.hasUpperBound()) {
-                    return Range.closed(lower, sourceCardinalityRange.upperEndpoint());
-                }
-                return Range.atLeast(lower);
+            if (node.isWithTies() || (ofAllDrivers && node.isPartial())) {
+                return applyLowerBoundOfLimit(node.getSource(), node.getCount());
             }
 
             return applyLimit(node.getSource(), node.getCount());
@@ -251,6 +262,10 @@ public final class QueryCardinalityUtil
         @Override
         public Range<Long> visitTopN(TopNNode node, Void context)
         {
+            if (ofAllDrivers && node.getStep() == TopNNode.Step.PARTIAL) {
+                return applyLowerBoundOfLimit(node.getSource(), node.getCount());
+            }
+
             return applyLimit(node.getSource(), node.getCount());
         }
 
@@ -258,6 +273,19 @@ public final class QueryCardinalityUtil
         public Range<Long> visitWindow(WindowNode node, Void context)
         {
             return node.getSource().accept(this, null);
+        }
+
+        /**
+         * Returns the bounds of a limit that keeps at least the given number of rows if there are that many, but can keep more.
+         */
+        private Range<Long> applyLowerBoundOfLimit(PlanNode source, long limit)
+        {
+            Range<Long> sourceCardinalityRange = source.accept(this, null);
+            long lower = min(limit, sourceCardinalityRange.lowerEndpoint());
+            if (sourceCardinalityRange.hasUpperBound()) {
+                return Range.closed(lower, sourceCardinalityRange.upperEndpoint());
+            }
+            return Range.atLeast(lower);
         }
 
         private Range<Long> applyLimit(PlanNode source, long limit)

@@ -32,8 +32,10 @@ import org.junit.jupiter.api.Test;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCALE_FACTOR;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
@@ -89,6 +91,23 @@ public class TestPruneCountAggregationOverScalar
                                 .globalGrouping()
                                 .source(p.values(ImmutableList.of(p.symbol("orderkey")), ImmutableList.of(ImmutableList.of(new Constant(INTEGER, 1L)))))))
                 .matches(values(ImmutableMap.of("count_1", 0)));
+    }
+
+    @Test
+    public void testDoesNotFireOnFilteredCount()
+    {
+        tester().assertThat(new PruneCountAggregationOverScalar(tester().getMetadata()))
+                .on(p ->
+                        p.aggregation(a -> a
+                                .addAggregation(
+                                        p.symbol("count_1", BigintType.BIGINT),
+                                        PlanBuilder.aggregation("count", ImmutableList.of()),
+                                        ImmutableList.of(),
+                                        p.symbol("mask", BOOLEAN))
+                                .step(AggregationNode.Step.SINGLE)
+                                .globalGrouping()
+                                .source(p.values(ImmutableList.of(p.symbol("mask", BOOLEAN)), ImmutableList.of(ImmutableList.of(FALSE))))))
+                .doesNotFire();
     }
 
     @Test

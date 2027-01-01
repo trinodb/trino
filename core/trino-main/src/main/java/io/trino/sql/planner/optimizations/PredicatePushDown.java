@@ -446,6 +446,7 @@ public class PredicatePushDown
                 case LEFT -> joinSplitter.splitOuterJoin(inheritedPredicate, leftEffectivePredicate, rightEffectivePredicate, joinPredicate, leftSymbols, rightSymbols);
                 case RIGHT -> joinSplitter.splitOuterJoin(inheritedPredicate, rightEffectivePredicate, leftEffectivePredicate, joinPredicate, rightSymbols, leftSymbols).swapSides();
                 case FULL -> new JoinPredicates(TRUE, TRUE, joinPredicate, inheritedPredicate);
+                case LEFT_SEMI, LEFT_ANTI, RIGHT_SEMI, RIGHT_ANTI, LEFT_MARK, RIGHT_MARK -> throw new IllegalArgumentException("Unsupported join type: " + node.getType());
             };
             Expression postJoinPredicate = predicates.postJoin();
 

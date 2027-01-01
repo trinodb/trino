@@ -68,7 +68,8 @@ public final class UnusedOuterJoinRows
                 }
                 yield rejectsRightNulls ? withType(join, RIGHT) : join;
             }
-            case INNER -> join;
+            // A mark join outputs one match of each row, so it does not become an inner join that outputs all of them
+            case INNER, LEFT_SEMI, LEFT_ANTI, RIGHT_SEMI, RIGHT_ANTI, LEFT_MARK, RIGHT_MARK -> join;
         };
     }
 

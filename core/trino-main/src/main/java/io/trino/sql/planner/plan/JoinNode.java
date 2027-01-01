@@ -18,7 +18,6 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Sets;
 import com.google.errorprone.annotations.Immutable;
 import io.trino.cost.PlanNodeStatsAndCostSummary;
 import io.trino.metadata.Metadata;
@@ -27,6 +26,7 @@ import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolsExtractor;
 import io.trino.type.CharVarcharCoercion;
+import jakarta.annotation.Nullable;
 
 import java.util.List;
 import java.util.Map;
@@ -35,13 +35,18 @@ import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.REPLICATED;
 import static io.trino.sql.planner.plan.JoinType.FULL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
+import static io.trino.sql.planner.plan.JoinType.LEFT_ANTI;
+import static io.trino.sql.planner.plan.JoinType.LEFT_MARK;
+import static io.trino.sql.planner.plan.JoinType.LEFT_SEMI;
 import static io.trino.sql.planner.plan.JoinType.RIGHT;
+import static io.trino.sql.planner.plan.JoinType.RIGHT_ANTI;
+import static io.trino.sql.planner.plan.JoinType.RIGHT_MARK;
+import static io.trino.sql.planner.plan.JoinType.RIGHT_SEMI;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
@@ -90,17 +95,17 @@ public class JoinNode
             @JsonProperty("dynamicFilters") Map<DynamicFilterId, Symbol> dynamicFilters,
             @JsonProperty("reorderJoinStatsAndCost") Optional<PlanNodeStatsAndCostSummary> reorderJoinStatsAndCost)
     {
-        this(id, type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, dynamicFilters, reorderJoinStatsAndCost, true);
+        this(id, type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, dynamicFilters, reorderJoinStatsAndCost, null);
     }
 
     /**
-     * Builds a join without checking that its output symbols line up with its sources. Nothing
-     * compares a join's output symbols against its sources except this constructor, so building a
-     * bad join otherwise fails only when the plan runs. The check therefore runs for every join a
-     * rule newly builds, but is skipped by the copy methods below, which only vary a node that has
-     * already passed it: during join enumeration those copies make up all but one of the join
-     * nodes each candidate builds, and ValidateDependenciesChecker re-checks the plan that is
-     * finally produced.
+     * Builds a join, as a variation of {@code validated} if that is not null. Nothing compares a
+     * join's output symbols against its sources except this constructor, so building a bad join
+     * otherwise fails only when the plan runs. The check therefore runs for every join a rule newly
+     * builds, but is skipped by the copy methods below, which only vary a node that has already
+     * passed it: during join enumeration those copies make up all but one of the join nodes each
+     * candidate builds, and ValidateDependenciesChecker re-checks the plan that is finally
+     * produced. A copy that keeps both lists of output symbols also shares their concatenation.
      */
     private JoinNode(
             PlanNodeId id,
@@ -116,7 +121,7 @@ public class JoinNode
             Optional<Boolean> spillable,
             Map<DynamicFilterId, Symbol> dynamicFilters,
             Optional<PlanNodeStatsAndCostSummary> reorderJoinStatsAndCost,
-            boolean validateSymbols)
+            @Nullable JoinNode validated)
     {
         super(id);
         requireNonNull(type, "type is null");
@@ -141,19 +146,34 @@ public class JoinNode
         this.spillable = spillable;
         this.dynamicFilters = ImmutableMap.copyOf(requireNonNull(dynamicFilters, "dynamicFilters is null"));
         this.reorderJoinStatsAndCost = requireNonNull(reorderJoinStatsAndCost, "reorderJoinStatsAndCost is null");
-        this.outputSymbols = ImmutableList.<Symbol>builder()
-                .addAll(this.leftOutputSymbols)
-                .addAll(this.rightOutputSymbols)
-                .build();
+        if (validated != null && validated.leftOutputSymbols == this.leftOutputSymbols && validated.rightOutputSymbols == this.rightOutputSymbols) {
+            this.outputSymbols = validated.outputSymbols;
+        }
+        else {
+            this.outputSymbols = ImmutableList.<Symbol>builder()
+                    .addAll(this.leftOutputSymbols)
+                    .addAll(this.rightOutputSymbols)
+                    .build();
+        }
 
-        if (validateSymbols) {
+        if (validated == null) {
             validateSymbols(left, right, criteria, leftOutputSymbols, rightOutputSymbols, filter);
         }
 
-        if (distributionType.isPresent()) {
-            // The implementation of full outer join only works if the data is hash partitioned.
+        if (type.isSemiOrAnti() || type.isMark()) {
+            checkArgument(!criteria.isEmpty(), "%s join has no equi criteria", type);
+        }
+        if (type.isSemiOrAnti()) {
             checkArgument(
-                    !(distributionType.get() == REPLICATED && (type == RIGHT || type == FULL)),
+                    type.outputsOnlyLeft() ? rightOutputSymbols.isEmpty() : leftOutputSymbols.isEmpty(),
+                    "%s join outputs symbols of the side it only matches against",
+                    type);
+        }
+
+        if (distributionType.isPresent()) {
+            // The implementation of joins that track matches on the right side only works if the data is hash partitioned.
+            checkArgument(
+                    !(distributionType.get() == REPLICATED && type.tracksRightMatches()),
                     "%s join do not work with %s distribution type",
                     type,
                     distributionType.get());
@@ -183,7 +203,7 @@ public class JoinNode
                 spillable,
                 ImmutableMap.of(), // dynamicFilters are invalid after flipping children
                 reorderJoinStatsAndCost,
-                false);
+                this);
     }
 
     private static void validateSymbols(
@@ -194,15 +214,16 @@ public class JoinNode
             List<Symbol> rightOutputSymbols,
             Optional<Expression> filter)
     {
-        Set<Symbol> leftSymbols = ImmutableSet.copyOf(left.getOutputSymbols());
-        Set<Symbol> rightSymbols = ImmutableSet.copyOf(right.getOutputSymbols());
+        List<Symbol> leftSymbols = left.getOutputSymbols();
+        List<Symbol> rightSymbols = right.getOutputSymbols();
 
-        checkArgument(leftSymbols.containsAll(leftOutputSymbols), "Left source inputs do not contain all left output symbols");
-        checkArgument(rightSymbols.containsAll(rightOutputSymbols), "Right source inputs do not contain all right output symbols");
+        checkArgument(containsAll(leftSymbols, leftOutputSymbols), "Left source inputs do not contain all left output symbols");
+        checkArgument(containsAll(rightSymbols, rightOutputSymbols), "Right source inputs do not contain all right output symbols");
 
         filter.ifPresent(expression -> {
+            Set<Symbol> inputs = ImmutableSet.<Symbol>builder().addAll(leftSymbols).addAll(rightSymbols).build();
             checkArgument(
-                    Sets.union(leftSymbols, rightSymbols).containsAll(SymbolsExtractor.extractAll(expression)),
+                    inputs.containsAll(SymbolsExtractor.extractAll(expression)),
                     "Some filter inputs missing from left/right: %s, left = %s, right = %s",
                     expression,
                     leftSymbols,
@@ -217,6 +238,26 @@ public class JoinNode
                         equiJoinClause));
     }
 
+    /**
+     * Whether {@code symbols} has every one of {@code required}. Output symbols are nearly always
+     * picked from the source's in order, which two cursors confirm without hashing either list.
+     */
+    private static boolean containsAll(List<Symbol> symbols, List<Symbol> required)
+    {
+        int position = 0;
+        for (Symbol symbol : required) {
+            while (position < symbols.size() && !symbols.get(position).equals(symbol)) {
+                position++;
+            }
+            if (position == symbols.size()) {
+                // not picked in order, so look each one up
+                return ImmutableSet.copyOf(symbols).containsAll(required);
+            }
+            position++;
+        }
+        return true;
+    }
+
     private static JoinType flipType(JoinType type)
     {
         return switch (type) {
@@ -224,14 +265,23 @@ public class JoinNode
             case FULL -> FULL;
             case LEFT -> RIGHT;
             case RIGHT -> LEFT;
+            case LEFT_SEMI -> RIGHT_SEMI;
+            case LEFT_ANTI -> RIGHT_ANTI;
+            case RIGHT_SEMI -> LEFT_SEMI;
+            case RIGHT_ANTI -> LEFT_ANTI;
+            case LEFT_MARK -> RIGHT_MARK;
+            case RIGHT_MARK -> LEFT_MARK;
         };
     }
 
     private static List<EquiJoinClause> flipJoinCriteria(List<EquiJoinClause> joinCriteria)
     {
-        return joinCriteria.stream()
-                .map(EquiJoinClause::flip)
-                .collect(toImmutableList());
+        // without a stream: the join enumerator flips every candidate join
+        ImmutableList.Builder<EquiJoinClause> flipped = ImmutableList.builderWithExpectedSize(joinCriteria.size());
+        for (EquiJoinClause clause : joinCriteria) {
+            flipped.add(clause.flip());
+        }
+        return flipped.build();
     }
 
     @JsonProperty("type")
@@ -333,7 +383,7 @@ public class JoinNode
 
     public JoinNode withDistributionType(DistributionType distributionType)
     {
-        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, Optional.of(distributionType), spillable, dynamicFilters, reorderJoinStatsAndCost, false);
+        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, Optional.of(distributionType), spillable, dynamicFilters, reorderJoinStatsAndCost, this);
     }
 
     public JoinNode withSpillable(boolean spillable)
@@ -348,7 +398,7 @@ public class JoinNode
 
     public JoinNode withReorderJoinStatsAndCost(PlanNodeStatsAndCostSummary statsAndCost)
     {
-        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, dynamicFilters, Optional.of(statsAndCost), false);
+        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, dynamicFilters, Optional.of(statsAndCost), this);
     }
 
     public JoinNode withoutDynamicFilters()

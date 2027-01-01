@@ -68,7 +68,8 @@ public class PruneCountAggregationOverScalar
             AggregationNode.Aggregation aggregation = entry.getValue();
             requireNonNull(aggregation, "aggregation is null");
             ResolvedFunction resolvedFunction = aggregation.getResolvedFunction();
-            if (!countFunctionId.equals(resolvedFunction.functionId())) {
+            // A filter can exclude the only row
+            if (!countFunctionId.equals(resolvedFunction.functionId()) || aggregation.getFilter().isPresent() || aggregation.getMask().isPresent()) {
                 return Result.empty();
             }
         }

@@ -34,6 +34,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -44,6 +45,7 @@ import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
+import static io.trino.sql.ir.IrUtils.filterConjuncts;
 import static io.trino.sql.ir.IrUtils.filterDeterministicConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
@@ -83,6 +85,14 @@ public final class JoinPredicateSplitter
     }
 
     /**
+     * Whether evaluating the expression for more rows than the query asks for could fail a query that should succeed
+     */
+    public boolean isUnsafeToPushDown(Expression expression)
+    {
+        return !allowUnsafePushdown && mayFail(expression);
+    }
+
+    /**
      * Whether the comparison has one side of the join on each of its sides
      */
     public static boolean comparesJoinSides(Comparison comparison, Collection<Symbol> leftSymbols, Collection<Symbol> rightSymbols)
@@ -106,6 +116,30 @@ public final class JoinPredicateSplitter
             Expression joinPredicate,
             Collection<Symbol> leftSymbols,
             Collection<Symbol> rightSymbols)
+    {
+        return splitInnerJoin(
+                inheritedPredicate,
+                leftEffectivePredicate,
+                rightEffectivePredicate,
+                joinPredicate,
+                leftSymbols,
+                rightSymbols,
+                (_, rewritten) -> new StraddlingConjunct(ImmutableList.of(), ImmutableList.of(), ImmutableList.of(rewritten)));
+    }
+
+    /**
+     * Splits the predicates of an inner join.
+     *
+     * @param straddlingSplitter splits a conjunct that neither side can evaluate alone
+     */
+    public JoinPredicates splitInnerJoin(
+            Expression inheritedPredicate,
+            Expression leftEffectivePredicate,
+            Expression rightEffectivePredicate,
+            Expression joinPredicate,
+            Collection<Symbol> leftSymbols,
+            Collection<Symbol> rightSymbols,
+            StraddlingConjunctSplitter straddlingSplitter)
     {
         checkArgument(leftSymbols.containsAll(extractUnique(leftEffectivePredicate)), "leftEffectivePredicate must only contain symbols from leftSymbols");
         checkArgument(rightSymbols.containsAll(extractUnique(rightEffectivePredicate)), "rightEffectivePredicate must only contain symbols from rightSymbols");
@@ -187,7 +221,10 @@ public final class JoinPredicateSplitter
             }
             // The join only has to evaluate what neither side can
             if (left == null && right == null) {
-                joinConjuncts.add(allInference.rewrite(conjunct, joinScope));
+                StraddlingConjunct split = straddlingSplitter.split(conjunct, allInference.rewrite(conjunct, joinScope));
+                leftConjuncts.addAll(split.left());
+                rightConjuncts.addAll(split.right());
+                joinConjuncts.addAll(split.join());
             }
         }
 
@@ -229,6 +266,23 @@ public final class JoinPredicateSplitter
             Expression joinPredicate,
             Collection<Symbol> outerSymbols,
             Collection<Symbol> innerSymbols)
+    {
+        return splitOuterJoin(inheritedPredicate, outerEffectivePredicate, innerEffectivePredicate, joinPredicate, outerSymbols, innerSymbols, _ -> ImmutableList.of());
+    }
+
+    /**
+     * Splits the predicates of a join that returns all rows of its outer side, which is the left side of the result.
+     *
+     * @param innerConditions returns what a conjunct that stays in the join requires from the rows of the inner side
+     */
+    public JoinPredicates splitOuterJoin(
+            Expression inheritedPredicate,
+            Expression outerEffectivePredicate,
+            Expression innerEffectivePredicate,
+            Expression joinPredicate,
+            Collection<Symbol> outerSymbols,
+            Collection<Symbol> innerSymbols,
+            Function<Expression, List<Expression>> innerConditions)
     {
         checkArgument(outerSymbols.containsAll(extractUnique(outerEffectivePredicate)), "outerEffectivePredicate must only contain symbols from outerSymbols");
         checkArgument(innerSymbols.containsAll(extractUnique(innerEffectivePredicate)), "innerEffectivePredicate must only contain symbols from innerSymbols");
@@ -296,6 +350,7 @@ public final class JoinPredicateSplitter
             }
             else {
                 joinConjuncts.add(conjunct);
+                innerConjuncts.addAll(innerConditions.apply(conjunct));
             }
         });
 
@@ -304,6 +359,55 @@ public final class JoinPredicateSplitter
                 combineConjuncts(innerConjuncts.build()),
                 combineConjuncts(joinConjuncts.build()),
                 combineConjuncts(postJoinConjuncts.build()));
+    }
+
+    /**
+     * Splits the predicates of a semi or anti join that only returns columns of its outer side.
+     */
+    public JoinPredicates splitSemiOrAntiJoin(
+            Expression inheritedPredicate,
+            Expression outerEffectivePredicate,
+            Expression innerEffectivePredicate,
+            Expression joinPredicate,
+            Collection<Symbol> outerSymbols,
+            Collection<Symbol> innerSymbols)
+    {
+        return splitSemiOrAntiJoin(inheritedPredicate, outerEffectivePredicate, innerEffectivePredicate, joinPredicate, outerSymbols, innerSymbols, _ -> ImmutableList.of());
+    }
+
+    /**
+     * Splits the predicates of a semi or anti join like the ones of an outer join, except for conjuncts that may fail. They
+     * stay where they are, so that they are evaluated for the same rows as before.
+     *
+     * @param innerConditions returns what a conjunct that stays in the join requires from the rows of the inner side
+     */
+    public JoinPredicates splitSemiOrAntiJoin(
+            Expression inheritedPredicate,
+            Expression outerEffectivePredicate,
+            Expression innerEffectivePredicate,
+            Expression joinPredicate,
+            Collection<Symbol> outerSymbols,
+            Collection<Symbol> innerSymbols,
+            Function<Expression, List<Expression>> innerConditions)
+    {
+        JoinPredicates split = splitOuterJoin(
+                safeConjuncts(inheritedPredicate),
+                safeConjuncts(outerEffectivePredicate),
+                safeConjuncts(innerEffectivePredicate),
+                safeConjuncts(joinPredicate),
+                outerSymbols,
+                innerSymbols,
+                innerConditions);
+        return new JoinPredicates(
+                split.left(),
+                split.right(),
+                combineConjuncts(split.join(), filterConjuncts(joinPredicate, this::isUnsafeToPushDown)),
+                combineConjuncts(split.postJoin(), filterConjuncts(inheritedPredicate, this::isUnsafeToPushDown)));
+    }
+
+    private Expression safeConjuncts(Expression predicate)
+    {
+        return filterConjuncts(predicate, conjunct -> !isUnsafeToPushDown(conjunct));
     }
 
     /**
@@ -367,14 +471,6 @@ public final class JoinPredicateSplitter
                 combineConjuncts(postJoinConjuncts.build()));
     }
 
-    /**
-     * Whether evaluating the expression for more rows than the query asks for could fail a query that should succeed
-     */
-    private boolean isUnsafeToPushDown(Expression expression)
-    {
-        return !allowUnsafePushdown && mayFail(expression);
-    }
-
     private void classifyEffectivePredicate(Expression predicate, List<Expression> candidates, List<Expression> residuals)
     {
         for (Expression conjunct : extractConjuncts(predicate)) {
@@ -423,6 +519,33 @@ public final class JoinPredicateSplitter
     private boolean mayFail(Expression expression)
     {
         return IrExpressions.mayFail(plannerContext, charVarcharCoercion, expression);
+    }
+
+    /**
+     * Splits a conjunct of an inner join that uses columns of both sides
+     */
+    @FunctionalInterface
+    public interface StraddlingConjunctSplitter
+    {
+        /**
+         * @param rewritten the conjunct in the columns that the equalities of the join prefer
+         */
+        StraddlingConjunct split(Expression conjunct, Expression rewritten);
+    }
+
+    /**
+     * @param left what the conjunct requires from the rows of the left side
+     * @param right what the conjunct requires from the rows of the right side
+     * @param join what the join has to evaluate
+     */
+    public record StraddlingConjunct(List<Expression> left, List<Expression> right, List<Expression> join)
+    {
+        public StraddlingConjunct
+        {
+            left = ImmutableList.copyOf(left);
+            right = ImmutableList.copyOf(right);
+            join = ImmutableList.copyOf(join);
+        }
     }
 
     /**

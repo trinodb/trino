@@ -173,7 +173,7 @@ public class IndexJoinOptimizer
                             return createIndexJoinWithExpectedOutputs(node.getOutputSymbols(), IndexJoinNode.Type.SOURCE_OUTER, rightRewritten, leftIndexCandidate.get(), createEquiJoinClause(rightJoinSymbols, leftJoinSymbols), idAllocator);
                         }
                     }
-                    case FULL -> {}
+                    case FULL, LEFT_SEMI, LEFT_ANTI, RIGHT_SEMI, RIGHT_ANTI, LEFT_MARK, RIGHT_MARK -> {}
                     default -> throw new IllegalArgumentException("Unknown type: " + node.getType());
                 }
             }
