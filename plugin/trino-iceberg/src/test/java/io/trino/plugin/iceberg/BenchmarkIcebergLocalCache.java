@@ -16,6 +16,7 @@ package io.trino.plugin.iceberg;
 import com.google.common.io.MoreFiles;
 import com.google.common.io.RecursiveDeleteOption;
 import io.airlift.log.Logger;
+import io.trino.Session;
 import io.trino.blob.cache.local.TestingLocalBlobCachePlugin;
 import io.trino.testing.DistributedQueryRunner;
 import org.openjdk.jmh.annotations.Benchmark;
@@ -46,7 +47,8 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 /**
  * Time a single query from submission through fetching the result on a single-node Trino server.
- * Both queries read every partition. Only the wider scan needs the Parquet comment column.
+ * The default Parquet reader loads these small files in full even for a narrow projection.
+ * The range scan disables this optimization so it only reads the ranges needed for the keys.
  */
 @State(Scope.Benchmark)
 @BenchmarkMode(Mode.SingleShotTime)
@@ -65,10 +67,12 @@ public class BenchmarkIcebergLocalCache
 
     private Path directory;
     private DistributedQueryRunner runner;
+    private Session rangeSession;
     private Object narrowResult;
     private Object wideResult;
     private long writtenPages;
     private long mappedReads;
+    private long pageMappings;
 
     @Setup
     public void setup()
@@ -95,10 +99,14 @@ public class BenchmarkIcebergLocalCache
                     SELECT orderkey, custkey, comment, custkey % 32 AS part
                     FROM tpch.sf1.orders
                     """);
+            rangeSession = Session.builder(runner.getDefaultSession())
+                    .setCatalogSessionProperty("iceberg", "parquet_small_file_threshold", "0B")
+                    .build();
             wideResult = runner.execute(WIDE_SCAN).getOnlyValue();
             narrowResult = runner.execute(NARROW_SCAN).getOnlyValue();
             writtenPages = cacheCounter("WrittenPages");
             mappedReads = cacheCounter("MappedReads");
+            pageMappings = cacheCounter("PageMappings");
             verify(writtenPages > 0, "Cache was not populated");
         }
         catch (Throwable e) {
@@ -111,6 +119,12 @@ public class BenchmarkIcebergLocalCache
     public void narrowScan()
     {
         verify(narrowResult.equals(runner.execute(NARROW_SCAN).getOnlyValue()), "Unexpected narrow scan result");
+    }
+
+    @Benchmark
+    public void narrowRangeScan()
+    {
+        verify(narrowResult.equals(runner.execute(rangeSession, NARROW_SCAN).getOnlyValue()), "Unexpected narrow range scan result");
     }
 
     @Benchmark
@@ -133,7 +147,7 @@ public class BenchmarkIcebergLocalCache
             verify(cacheCounter("WrittenPages") == writtenPages, "Unexpected cache fill");
             long reads = cacheCounter("MappedReads") - mappedReads;
             verify((reads > 0) == (maxMappedPages > 0), "Unexpected mapping usage");
-            log.info("Cached %s pages, served %s mapped reads", writtenPages, reads);
+            log.info("Cached %s pages, served %s mapped reads, created %s additional mappings", writtenPages, reads, cacheCounter("PageMappings") - pageMappings);
         }
         finally {
             MoreFiles.deleteRecursively(directory, RecursiveDeleteOption.ALLOW_INSECURE);
