@@ -18,7 +18,8 @@ import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
-import io.trino.client.StatementClient;
+import com.google.common.util.concurrent.UncheckedExecutionException;
+import io.trino.jdbc.TrinoConnection;
 import org.gaul.modernizer_maven_annotations.SuppressModernizer;
 import org.jline.reader.Candidate;
 import org.jline.reader.Completer;
@@ -26,12 +27,20 @@ import org.jline.reader.LineReader;
 import org.jline.reader.ParsedLine;
 
 import java.io.Closeable;
+import java.sql.DatabaseMetaData;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
+import java.sql.Statement;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 
 import static com.google.common.cache.CacheLoader.asyncReloading;
-import static java.lang.String.format;
+import static io.trino.cli.JdbcUtils.unwrap;
 import static java.time.Duration.ofMinutes;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
@@ -45,8 +54,10 @@ public class TableNameCompleter
             new ThreadFactoryBuilder().setNameFormat("completer-%s").setDaemon(true).build());
 
     private final QueryRunner queryRunner;
-    private final LoadingCache<String, List<String>> tableCache;
-    private final LoadingCache<String, List<String>> functionCache;
+    private final LoadingCache<CatalogSchema, List<String>> tableCache;
+    private final LoadingCache<CatalogSchema, List<String>> functionCache;
+    private final Set<CatalogSchema> loading = ConcurrentHashMap.newKeySet();
+    private volatile Optional<CatalogSchema> populatedCatalogSchema = Optional.empty();
 
     public TableNameCompleter(QueryRunner queryRunner)
     {
@@ -69,37 +80,111 @@ public class TableNameCompleter
         return cacheBuilder.build(cacheLoader);
     }
 
-    private List<String> listTables(String schemaName)
+    private List<String> listTables(CatalogSchema catalogSchema)
     {
-        return queryMetadata(format("SELECT table_name FROM information_schema.tables WHERE table_schema = '%s'", schemaName));
+        return queryMetadata(connection -> {
+            DatabaseMetaData metadata = connection.getMetaData();
+            try (ResultSet tables = metadata.getTables(catalogSchema.catalog.orElse(null), escapeLikePattern(catalogSchema.schema, metadata.getSearchStringEscape()), null, null)) {
+                return readColumn(tables, "TABLE_NAME");
+            }
+        });
     }
 
-    @SuppressWarnings("unused")
-    private List<String> listFunctions(String schemaName)
+    private List<String> listFunctions(CatalogSchema catalogSchema)
     {
-        return queryMetadata("SHOW FUNCTIONS");
-    }
-
-    private List<String> queryMetadata(String query)
-    {
-        ImmutableList.Builder<String> cache = ImmutableList.builder();
-        try (StatementClient client = queryRunner.startInternalQuery(query)) {
-            while (client.isRunning() && !Thread.currentThread().isInterrupted()) {
-                for (List<Object> row : client.currentRows()) {
-                    cache.add((String) row.get(0));
+        return queryMetadata(connection -> {
+            if (unwrap(connection, TrinoConnection.class).isPresent()) {
+                // the Trino driver does not implement DatabaseMetaData.getFunctions()
+                try (Statement statement = connection.createStatement();
+                        ResultSet functions = statement.executeQuery("SHOW FUNCTIONS")) {
+                    return readColumn(functions, 1);
                 }
-                client.advance();
+            }
+            DatabaseMetaData metadata = connection.getMetaData();
+            try (ResultSet functions = metadata.getFunctions(catalogSchema.catalog.orElse(null), escapeLikePattern(catalogSchema.schema, metadata.getSearchStringEscape()), null)) {
+                return readColumn(functions, "FUNCTION_NAME");
+            }
+        });
+    }
+
+    private List<String> queryMetadata(QueryRunner.MetadataAction<List<String>> action)
+    {
+        try {
+            return queryRunner.withMetadataConnection(action);
+        }
+        catch (SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError e) {
+            // auto-completion is best effort, and not all drivers support every metadata call
+            return ImmutableList.of();
+        }
+        catch (SQLException e) {
+            throw new UncheckedExecutionException(e);
+        }
+    }
+
+    private static List<String> readColumn(ResultSet resultSet, String columnLabel)
+            throws SQLException
+    {
+        return readColumn(resultSet, resultSet.findColumn(columnLabel));
+    }
+
+    private static List<String> readColumn(ResultSet resultSet, int column)
+            throws SQLException
+    {
+        ImmutableList.Builder<String> values = ImmutableList.builder();
+        while (resultSet.next() && !Thread.currentThread().isInterrupted()) {
+            String value = resultSet.getString(column);
+            if (value != null) {
+                values.add(value);
             }
         }
-        return cache.build();
+        return values.build();
     }
 
-    public void populateCache()
+    private static String escapeLikePattern(String name, String escape)
     {
-        queryRunner.getSession().getSchema().ifPresent(schemaName -> executor.execute(() -> {
-            functionCache.refresh(schemaName);
-            tableCache.refresh(schemaName);
-        }));
+        if (escape == null || escape.isEmpty()) {
+            return name;
+        }
+        return name.replace(escape, escape + escape)
+                .replace("_", escape + "_")
+                .replace("%", escape + "%");
+    }
+
+    public Optional<String> populateCache()
+    {
+        Optional<String> schema = queryRunner.getSchema();
+        populatedCatalogSchema = schema.map(name -> new CatalogSchema(queryRunner.getCatalog(), name));
+        populatedCatalogSchema.ifPresent(this::loadMissingEntries);
+        return schema;
+    }
+
+    private void loadMissingEntries(CatalogSchema key)
+    {
+        if (functionCache.getIfPresent(key) != null && tableCache.getIfPresent(key) != null) {
+            return;
+        }
+        if (!loading.add(key)) {
+            return;
+        }
+        executor.execute(() -> {
+            try {
+                load(functionCache, key);
+                load(tableCache, key);
+            }
+            finally {
+                loading.remove(key);
+            }
+        });
+    }
+
+    private static void load(LoadingCache<CatalogSchema, List<String>> cache, CatalogSchema key)
+    {
+        try {
+            cache.getUnchecked(key);
+        }
+        catch (UncheckedExecutionException ignored) {
+            // Retry missing entries on the next prompt. A failed refresh retains the last successful value.
+        }
     }
 
     @Override
@@ -108,13 +193,13 @@ public class TableNameCompleter
         String buffer = line.word().substring(0, line.wordCursor());
         int blankPos = findLastBlank(buffer);
         String prefix = buffer.substring(blankPos + 1);
-        Optional<String> schemaName = queryRunner.getSession().getSchema();
+        Optional<CatalogSchema> catalogSchema = populatedCatalogSchema;
 
-        if (schemaName.isEmpty()) {
+        if (catalogSchema.isEmpty()) {
             return;
         }
-        List<String> functionNames = functionCache.getIfPresent(schemaName.get());
-        List<String> tableNames = tableCache.getIfPresent(schemaName.get());
+        List<String> functionNames = functionCache.getIfPresent(catalogSchema.get());
+        List<String> tableNames = tableCache.getIfPresent(catalogSchema.get());
 
         if (functionNames != null) {
             for (String name : filterResults(functionNames, prefix)) {
@@ -153,5 +238,36 @@ public class TableNameCompleter
     public void close()
     {
         executor.shutdownNow();
+    }
+
+    private static final class CatalogSchema
+    {
+        private final Optional<String> catalog;
+        private final String schema;
+
+        public CatalogSchema(Optional<String> catalog, String schema)
+        {
+            this.catalog = requireNonNull(catalog, "catalog is null");
+            this.schema = requireNonNull(schema, "schema is null");
+        }
+
+        @Override
+        public boolean equals(Object o)
+        {
+            if (this == o) {
+                return true;
+            }
+            if (o == null || getClass() != o.getClass()) {
+                return false;
+            }
+            CatalogSchema other = (CatalogSchema) o;
+            return catalog.equals(other.catalog) && schema.equals(other.schema);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return Objects.hash(catalog, schema);
+        }
     }
 }

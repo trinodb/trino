@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.Immutable;
 import jakarta.annotation.Nullable;
 
+import java.io.Serializable;
 import java.util.List;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
@@ -26,7 +27,10 @@ import static java.util.Objects.requireNonNull;
 
 @Immutable
 public class FailureInfo
+        implements Serializable
 {
+    private static final long serialVersionUID = 1L;
+
     private final String type;
     private final String message;
     private final FailureInfo cause;

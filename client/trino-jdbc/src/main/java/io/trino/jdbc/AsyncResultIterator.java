@@ -17,7 +17,6 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.AbstractIterator;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import io.trino.client.CloseableIterator;
-import io.trino.client.QueryStatusInfo;
 import io.trino.client.StatementClient;
 
 import java.sql.SQLException;
@@ -35,9 +34,6 @@ import java.util.concurrent.Semaphore;
 import java.util.function.Consumer;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
-import static com.google.common.base.Verify.verify;
-import static io.trino.jdbc.ResultUtils.resultsException;
-import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 
 public class AsyncResultIterator
@@ -49,7 +45,7 @@ public class AsyncResultIterator
     private static final ExecutorService executorService = newCachedThreadPool(
             new ThreadFactoryBuilder().setNameFormat("Trino JDBC worker-%s").setDaemon(true).build());
 
-    private final StatementClient client;
+    private final ResultRowsIterator rows;
     private final BlockingQueue<List<Object>> rowQueue;
     // Semaphore to indicate that some data is ready.
     // Each permit represents a row of data (or that the underlying iterator is exhausted).
@@ -65,40 +61,19 @@ public class AsyncResultIterator
 
     AsyncResultIterator(StatementClient client, Consumer<QueryStats> progressCallback, WarningsManager warningsManager, Optional<BlockingQueue<List<Object>>> queue)
     {
-        requireNonNull(progressCallback, "progressCallback is null");
-        requireNonNull(warningsManager, "warningsManager is null");
-
-        this.client = client;
+        this.rows = new ResultRowsIterator(client, progressCallback, warningsManager);
         this.rowQueue = queue.orElseGet(() -> new ArrayBlockingQueue<>(MAX_QUEUED_ROWS));
         this.cancelled = false;
         this.finished = false;
         this.future = executorService.submit(() -> {
             int rowsProcessed = 0;
             try {
-                do {
-                    QueryStatusInfo results = client.currentStatusInfo();
-                    progressCallback.accept(QueryStats.create(results.getId(), results.getStats()));
-                    warningsManager.addWarnings(results.getWarnings());
-                    for (List<Object> row : client.currentRows()) {
-                        rowQueue.put(row);
-                        if (++rowsProcessed == BATCH_SIZE) {
-                            semaphore.release(rowsProcessed);
-                            rowsProcessed = 0;
-                        }
+                while (!cancelled && rows.hasNext()) {
+                    rowQueue.put(rows.next());
+                    if (++rowsProcessed == BATCH_SIZE) {
+                        semaphore.release(rowsProcessed);
+                        rowsProcessed = 0;
                     }
-                }
-                while (!cancelled && client.advance());
-                if (rowsProcessed > 0) {
-                    semaphore.release(rowsProcessed);
-                    rowsProcessed = 0;
-                }
-
-                verify(client.isFinished());
-                QueryStatusInfo results = client.finalStatusInfo();
-                progressCallback.accept(QueryStats.create(results.getId(), results.getStats()));
-                warningsManager.addWarnings(results.getWarnings());
-                if (results.getError() != null) {
-                    throw new RuntimeException(resultsException(results));
                 }
             }
             catch (CancellationException | InterruptedException e) {
@@ -133,7 +108,7 @@ public class AsyncResultIterator
         // When thread interruption is mis-handled by underlying implementation of `client`, the thread which
         // is working for `future` may be blocked by `rowQueue.put` (`rowQueue` is full) and will never finish
         // its work. It is necessary to close `client` and drain `rowQueue` to avoid such leaks.
-        client.close();
+        rows.close();
         rowQueue.clear();
     }
 

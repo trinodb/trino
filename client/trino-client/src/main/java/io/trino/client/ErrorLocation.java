@@ -17,12 +17,17 @@ import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.errorprone.annotations.Immutable;
 
+import java.io.Serializable;
+
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 
 @Immutable
 public class ErrorLocation
+        implements Serializable
 {
+    private static final long serialVersionUID = 1L;
+
     private final int lineNumber;
     private final int columnNumber;
 

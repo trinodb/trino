@@ -13,22 +13,15 @@
  */
 package io.trino.cli;
 
-import com.google.common.collect.ImmutableList;
-import io.trino.client.ClientTypeSignature;
-import io.trino.client.Column;
-import io.trino.client.QueryResults;
-import io.trino.client.StatementStats;
-import io.trino.client.TypedQueryData;
+import io.trino.jdbc.QueryStats;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
-import java.net.URI;
+import java.util.Optional;
 import java.util.OptionalDouble;
-import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import static io.trino.client.ClientStandardTypes.BIGINT;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -64,7 +57,7 @@ public class TestAgentProgressPrinter
         try (AgentProgressPrinter printer = new AgentProgressPrinter(
                 () -> {
                     calls.incrementAndGet();
-                    return status("RUNNING", OptionalDouble.of(10), 1000, calls.get(), 0);
+                    return Optional.of(status("RUNNING", OptionalDouble.of(10), 1000, calls.get(), 0));
                 },
                 new PrintStream(bytes, true, UTF_8),
                 10)) {
@@ -95,7 +88,7 @@ public class TestAgentProgressPrinter
                     if (calls.incrementAndGet() == 1) {
                         throw new IllegalStateException("not available yet");
                     }
-                    return status("RUNNING", OptionalDouble.empty(), 0, 0, 0);
+                    return Optional.of(status("RUNNING", OptionalDouble.empty(), 0, 0, 0));
                 },
                 new PrintStream(bytes, true, UTF_8),
                 10)) {
@@ -108,26 +101,57 @@ public class TestAgentProgressPrinter
         assertThat(bytes.toString(UTF_8)).startsWith("progress: query_id=q1 state=RUNNING");
     }
 
-    private static QueryResults status(String state, OptionalDouble progress, long elapsedMillis, long rows, long bytes)
+    @Test
+    public void testNothingIsPrintedWithoutStatus()
+            throws Exception
     {
-        return new QueryResults(
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        AtomicInteger calls = new AtomicInteger();
+        try (AgentProgressPrinter printer = new AgentProgressPrinter(
+                () -> {
+                    calls.incrementAndGet();
+                    return Optional.empty();
+                },
+                new PrintStream(bytes, true, UTF_8),
+                10)) {
+            long deadline = System.nanoTime() + 10_000_000_000L;
+            while (calls.get() < 3 && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+        }
+
+        // drivers other than Trino do not report progress
+        assertThat(calls.get()).isGreaterThanOrEqualTo(3);
+        assertThat(bytes.toString(UTF_8)).isEmpty();
+    }
+
+    private static QueryStats status(String state, OptionalDouble progress, long elapsedMillis, long rows, long bytes)
+    {
+        return new QueryStats(
                 "q1",
-                URI.create("http://localhost/query.html?q1"),
-                null,
-                null,
-                ImmutableList.of(new Column("_col0", BIGINT, new ClientTypeSignature(BIGINT))),
-                TypedQueryData.of(ImmutableList.of()),
-                StatementStats.builder()
-                        .setState(state)
-                        .setProgressPercentage(progress)
-                        .setRunningPercentage(OptionalDouble.empty())
-                        .setElapsedTimeMillis(elapsedMillis)
-                        .setProcessedRows(rows)
-                        .setProcessedBytes(bytes)
-                        .build(),
-                null,
-                ImmutableList.of(),
-                null,
-                OptionalLong.empty());
+                state,
+                false,
+                true,
+                progress,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                elapsedMillis,
+                0,
+                0,
+                rows,
+                bytes,
+                0,
+                0,
+                0,
+                0,
+                Optional.empty());
     }
 }

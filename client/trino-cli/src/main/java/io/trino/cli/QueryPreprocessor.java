@@ -34,6 +34,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Strings.emptyToNull;
 import static com.google.common.base.Strings.nullToEmpty;
@@ -56,13 +57,13 @@ public final class QueryPreprocessor
 
     private QueryPreprocessor() {}
 
-    public static String preprocessQuery(Terminal terminal, Optional<String> catalog, Optional<String> schema, String query)
+    public static String preprocessQuery(Terminal terminal, Supplier<Optional<String>> catalog, Supplier<Optional<String>> schema, String query)
             throws QueryPreprocessorException
     {
         return preprocessQuery(terminal, catalog, schema, query, System::getenv);
     }
 
-    static String preprocessQuery(Terminal terminal, Optional<String> catalog, Optional<String> schema, String query, Function<String, String> env)
+    static String preprocessQuery(Terminal terminal, Supplier<Optional<String>> catalog, Supplier<Optional<String>> schema, String query, Function<String, String> env)
             throws QueryPreprocessorException
     {
         Duration timeout = DEFAULT_PREPROCESSOR_TIMEOUT;
@@ -75,7 +76,8 @@ public final class QueryPreprocessor
         if (emptyToNull(preprocessorCommand) == null) {
             return query;
         }
-        return preprocessQuery(terminal, catalog, schema, query, ImmutableList.of("/bin/sh", "-c", preprocessorCommand), timeout);
+        // the current catalog and schema can be expensive to get from some drivers, so only fetch them when needed
+        return preprocessQuery(terminal, catalog.get(), schema.get(), query, ImmutableList.of("/bin/sh", "-c", preprocessorCommand), timeout);
     }
 
     public static String preprocessQuery(Terminal terminal, Optional<String> catalog, Optional<String> schema, String query, List<String> preprocessorCommand, Duration timeout)
