@@ -39,6 +39,10 @@ import static java.util.Objects.requireNonNull;
 final class GcsInput
         implements TrinoInput
 {
+    // The client can allocate a spare buffer of the chunk size for each read. The size does not affect requests,
+    // but zero would skip the client's checksum check when a read asks for more than the whole object.
+    private static final int MAX_CHUNK_SIZE = 16 * 1024;
+
     private final GcsLocation location;
     private final Storage storage;
     private final Optional<EncryptionKey> key;
@@ -100,11 +104,11 @@ final class GcsInput
     {
         if (length.isPresent() && position < length.orElseThrow()) {
             OptionalLong limit = readLimit(position, bufferLength, length.orElseThrow());
-            return getReadChannel(storage, BlobId.of(location.bucket(), location.path()), position, bufferLength, limit, key);
+            return getReadChannel(storage, BlobId.of(location.bucket(), location.path()), position, min(bufferLength, MAX_CHUNK_SIZE), limit, key);
         }
         Blob blob = fetchBlob();
         OptionalLong limit = readLimit(position, bufferLength, length.orElseThrow());
-        return getReadChannel(blob, location, position, bufferLength, limit, key);
+        return getReadChannel(blob, location, position, min(bufferLength, MAX_CHUNK_SIZE), limit, key);
     }
 
     private ReadChannel openTailReadChannel(int bufferLength)
@@ -115,7 +119,7 @@ final class GcsInput
         }
         Blob blob = fetchBlob();
         long offset = max(0, length.orElseThrow() - bufferLength);
-        return getReadChannel(blob, location, offset, bufferLength, readLimit(offset, bufferLength, blob.getSize()), key);
+        return getReadChannel(blob, location, offset, min(bufferLength, MAX_CHUNK_SIZE), readLimit(offset, bufferLength, blob.getSize()), key);
     }
 
     private Blob fetchBlob()
