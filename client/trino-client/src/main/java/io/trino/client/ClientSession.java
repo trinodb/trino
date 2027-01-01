@@ -61,6 +61,7 @@ public class ClientSession
     private final boolean compressionDisabled;
     private final Optional<String> encoding;
     private final Duration heartbeatInterval;
+    private final Duration waitForResults;
 
     public static Builder builder()
     {
@@ -104,7 +105,8 @@ public class ClientSession
             Duration clientRequestTimeout,
             boolean compressionDisabled,
             Optional<String> encoding,
-            Duration heartbeatInterval)
+            Duration heartbeatInterval,
+            Duration waitForResults)
     {
         this.server = requireNonNull(server, "server is null");
         this.user = requireNonNull(user, "user is null");
@@ -131,6 +133,7 @@ public class ClientSession
         this.compressionDisabled = compressionDisabled;
         this.encoding = requireNonNull(encoding, "encoding is null");
         this.heartbeatInterval = requireNonNull(heartbeatInterval, "heartbeatInterval is null");
+        this.waitForResults = requireNonNull(waitForResults, "waitForResults is null");
 
         for (String clientTag : clientTags) {
             checkArgument(!clientTag.contains(","), "client tag cannot contain ','");
@@ -294,6 +297,17 @@ public class ClientSession
         return heartbeatInterval;
     }
 
+    /**
+     * How long the server may hold the request that submits the query, waiting for its results,
+     * so a short query completes in a single round trip. The wait counts in whole milliseconds,
+     * and less than a millisecond submits without waiting. A request that waits runs the statement,
+     * so it is not sent again after a failure.
+     */
+    public Duration getWaitForResults()
+    {
+        return waitForResults;
+    }
+
     @Override
     public String toString()
     {
@@ -319,6 +333,7 @@ public class ClientSession
                 .add("compressionDisabled", compressionDisabled)
                 .add("encoding", encoding)
                 .add("heartbeatInterval", heartbeatInterval)
+                .add("waitForResults", waitForResults)
                 .omitNullValues()
                 .toString();
     }
@@ -350,6 +365,7 @@ public class ClientSession
         private boolean compressionDisabled;
         private Optional<String> encoding = Optional.empty();
         private Duration heartbeatInterval = new Duration(30, SECONDS);
+        private Duration waitForResults = new Duration(0, SECONDS);
 
         private Builder() {}
 
@@ -380,6 +396,7 @@ public class ClientSession
             clientRequestTimeout = clientSession.getClientRequestTimeout();
             compressionDisabled = clientSession.isCompressionDisabled();
             encoding = clientSession.getEncoding();
+            waitForResults = clientSession.getWaitForResults();
         }
 
         public Builder server(URI server)
@@ -532,6 +549,12 @@ public class ClientSession
             return this;
         }
 
+        public Builder waitForResults(Duration waitForResults)
+        {
+            this.waitForResults = waitForResults;
+            return this;
+        }
+
         public ClientSession build()
         {
             return new ClientSession(
@@ -559,7 +582,8 @@ public class ClientSession
                     clientRequestTimeout,
                     compressionDisabled,
                     encoding,
-                    heartbeatInterval);
+                    heartbeatInterval,
+                    waitForResults);
         }
     }
 }

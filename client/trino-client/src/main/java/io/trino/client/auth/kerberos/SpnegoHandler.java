@@ -71,12 +71,15 @@ public class SpnegoHandler
             return chain.proceed(chain.request());
         }
         // eagerly send authentication if possible
+        Request request;
         try {
-            return chain.proceed(authenticate(chain.request()));
+            request = authenticate(chain.request());
         }
         catch (ClientException ignored) {
-            return chain.proceed(chain.request());
+            request = chain.request();
         }
+        // a failure after the request was sent must not send it again
+        return chain.proceed(request);
     }
 
     @Override

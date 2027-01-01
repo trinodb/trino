@@ -19,6 +19,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.inject.Inject;
+import io.airlift.concurrent.BoundedExecutor;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.Span;
@@ -32,10 +33,12 @@ import io.trino.execution.ExecutionFailureInfo;
 import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.QueryState;
 import io.trino.server.ExternalUriInfo;
+import io.trino.server.ForStatementResource;
 import io.trino.server.GoneException;
 import io.trino.server.HttpRequestSessionContextFactory;
 import io.trino.server.ServerConfig;
 import io.trino.server.SessionContext;
+import io.trino.server.protocol.ExecutingStatementResource;
 import io.trino.server.protocol.QueryInfoUrlFactory;
 import io.trino.server.protocol.Slug;
 import io.trino.server.security.InternalPrincipal;
@@ -80,6 +83,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Strings.isNullOrEmpty;
+import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.Futures.nonCancellationPropagating;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
@@ -100,6 +104,9 @@ import static io.trino.server.security.ResourceSecurity.AccessType.AUTHENTICATED
 import static io.trino.server.security.ResourceSecurity.AccessType.PUBLIC;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
+import static java.lang.Math.max;
+import static java.lang.Math.min;
+import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
@@ -116,11 +123,13 @@ public class QueuedStatementResource
 
     private final HttpRequestSessionContextFactory sessionContextFactory;
     private final DispatchManager dispatchManager;
+    private final ExecutingStatementResource executingStatementResource;
     private final Tracer tracer;
 
     private final QueryInfoUrlFactory queryInfoUrlFactory;
 
     private final Executor responseExecutor;
+    private final BoundedExecutor resultsResponseExecutor;
     private final ScheduledExecutorService timeoutExecutor;
 
     private final boolean compressionEnabled;
@@ -130,16 +139,21 @@ public class QueuedStatementResource
     public QueuedStatementResource(
             HttpRequestSessionContextFactory sessionContextFactory,
             DispatchManager dispatchManager,
+            ExecutingStatementResource executingStatementResource,
             Tracer tracer,
             DispatchExecutor executor,
+            @ForStatementResource BoundedExecutor resultsResponseExecutor,
             QueryInfoUrlFactory queryInfoUrlTemplate,
             ServerConfig serverConfig,
             QueryManagerConfig queryManagerConfig)
     {
         this.sessionContextFactory = requireNonNull(sessionContextFactory, "sessionContextFactory is null");
         this.dispatchManager = requireNonNull(dispatchManager, "dispatchManager is null");
+        this.executingStatementResource = requireNonNull(executingStatementResource, "executingStatementResource is null");
         this.tracer = requireNonNull(tracer, "tracer is null");
         this.responseExecutor = executor.getExecutor();
+        // responses that carry rows are written on the bounded executor of the executing statement resource
+        this.resultsResponseExecutor = requireNonNull(resultsResponseExecutor, "resultsResponseExecutor is null");
         this.timeoutExecutor = executor.getScheduledExecutor();
         this.queryInfoUrlFactory = requireNonNull(queryInfoUrlTemplate, "queryInfoUrlTemplate is null");
         this.compressionEnabled = serverConfig.isQueryResultsCompressionEnabled();
@@ -169,11 +183,12 @@ public class QueuedStatementResource
     @ResourceSecurity(AUTHENTICATED_USER)
     @POST
     @Produces(APPLICATION_JSON)
-    public Response postStatement(
+    public void postStatement(
             String statement,
             @Context HttpServletRequest servletRequest,
             @Context ContainerRequestContext requestContext,
-            @BeanParam ExternalUriInfo externalUriInfo)
+            @BeanParam ExternalUriInfo externalUriInfo,
+            @Suspended AsyncResponse asyncResponse)
     {
         if (isNullOrEmpty(statement)) {
             throw new BadRequestException("SQL statement is empty");
@@ -181,7 +196,52 @@ public class QueuedStatementResource
 
         Optional<String> remoteAddress = Optional.ofNullable(servletRequest.getRemoteAddr());
         Query query = registerQuery(statement, remoteAddress, requestContext);
-        return createQueryResultsResponse(query.getQueryResults(query.getLastToken(), externalUriInfo), query.sessionContext.getQueryDataEncoding());
+        if (query.waitForResults.toMillis() == 0) {
+            asyncResponse.resume(createQueryResultsResponse(query.getQueryResults(query.getLastToken(), externalUriInfo), query.sessionContext.getQueryDataEncoding()));
+            return;
+        }
+        bindAsyncResponse(asyncResponse, waitForResults(query, externalUriInfo), resultsResponseExecutor);
+    }
+
+    /**
+     * Submits the query and answers with its results when it completes within the wait the client asked for,
+     * so a short query takes a single round trip. A query still queued or running when the wait runs out is
+     * answered the same way as without the wait, with a next URI to follow.
+     */
+    private ListenableFuture<Response> waitForResults(Query query, ExternalUriInfo externalUriInfo)
+    {
+        long deadline = System.nanoTime() + query.waitForResults.roundTo(NANOSECONDS);
+        return FluentFuture.from(query.waitForDispatched())
+                // the first wait covers the query creation, the second the dispatch
+                .transformAsync(_ -> query.waitForDispatched(), directExecutor())
+                .withTimeout(query.waitForResults.toMillis(), MILLISECONDS, timeoutExecutor)
+                .catching(TimeoutException.class, _ -> null, directExecutor())
+                .transformAsync(_ -> {
+                    // Take the dispatch state before looking up the execution, so a query that starts executing in
+                    // between is answered by the execution rather than by a stale dispatch state
+                    Optional<QueryResults> queuedResults;
+                    try {
+                        queuedResults = Optional.of(query.getQueryResults(query.getLastToken(), externalUriInfo));
+                    }
+                    catch (NotFoundException _) {
+                        // the dispatch manager no longer tracks the query, but the execution may still know it
+                        queuedResults = Optional.empty();
+                    }
+                    if (query.isCreated()) {
+                        // Once the query executes, failed or not, its response carries the session changes the statement made,
+                        // such as the cleared transaction of a COMMIT that failed. With no wait left, it answers at once.
+                        Duration remainingWait = new Duration(max(deadline - System.nanoTime(), 0), NANOSECONDS);
+                        try {
+                            return executingStatementResource.waitForCompletedResults(query.getQueryId(), query.getSlug(), externalUriInfo, remainingWait);
+                        }
+                        catch (NotFoundException _) {
+                            // the query has not started executing, because it is still queued or failed before it started,
+                            // or the execution no longer tracks it, so answer with its dispatch state if there is one
+                        }
+                    }
+                    // a query neither the dispatch manager nor the execution tracks is not found
+                    return immediateFuture(createQueryResultsResponse(queuedResults.orElseThrow(NotFoundException::new), query.sessionContext.getQueryDataEncoding()));
+                }, resultsResponseExecutor);
     }
 
     private Query registerQuery(String statement, Optional<String> remoteAddress, ContainerRequestContext requestContext)
@@ -194,13 +254,32 @@ public class QueuedStatementResource
         MultivaluedMap<String, String> headers = requestContext.getHeaders();
 
         SessionContext sessionContext = sessionContextFactory.createSessionContext(headers, remoteAddress, identity);
-        Query query = new Query(statement, sessionContext, dispatchManager, queryInfoUrlFactory, tracer);
+        Duration waitForResults = parseWaitForResults(headers.getFirst(sessionContext.getProtocolHeaders().requestWaitForResults()));
+        Query query = new Query(statement, sessionContext, waitForResults, dispatchManager, queryInfoUrlFactory, tracer);
         queryManager.registerQuery(query);
 
         // the query now owns the identity, so the response filter must not destroy it
         clearAuthenticatedIdentity(requestContext);
 
         return query;
+    }
+
+    private static Duration parseWaitForResults(@Nullable String value)
+    {
+        if (isNullOrEmpty(value)) {
+            return NO_DURATION;
+        }
+        Duration waitForResults;
+        try {
+            waitForResults = Duration.valueOf(value);
+        }
+        catch (IllegalArgumentException e) {
+            throw new BadRequestException(format("Invalid wait for results '%s': %s", value, e.getMessage()));
+        }
+        // the wait counts in whole milliseconds, so a wait under a millisecond is no wait, and a submitting
+        // request is held no longer than a request polling for results
+        long waitMillis = min((long) waitForResults.getValue(MILLISECONDS), MAX_WAIT_TIME.toMillis());
+        return new Duration(waitMillis, MILLISECONDS);
     }
 
     @ResourceSecurity(PUBLIC)
@@ -316,6 +395,7 @@ public class QueuedStatementResource
     {
         private final String query;
         private final SessionContext sessionContext;
+        private final Duration waitForResults;
         private final DispatchManager dispatchManager;
         private final QueryId queryId;
         private final Optional<URI> queryInfoUrl;
@@ -327,10 +407,11 @@ public class QueuedStatementResource
         private final AtomicReference<SubmissionState> submissionGate = new AtomicReference<>(NOT_SUBMITTED);
         private final SettableFuture<Void> creationFuture = SettableFuture.create();
 
-        public Query(String query, SessionContext sessionContext, DispatchManager dispatchManager, QueryInfoUrlFactory queryInfoUrlFactory, Tracer tracer)
+        public Query(String query, SessionContext sessionContext, Duration waitForResults, DispatchManager dispatchManager, QueryInfoUrlFactory queryInfoUrlFactory, Tracer tracer)
         {
             this.query = requireNonNull(query, "query is null");
             this.sessionContext = requireNonNull(sessionContext, "sessionContext is null");
+            this.waitForResults = requireNonNull(waitForResults, "waitForResults is null");
             this.dispatchManager = requireNonNull(dispatchManager, "dispatchManager is null");
             this.queryId = dispatchManager.createQueryId();
             requireNonNull(queryInfoUrlFactory, "queryInfoUrlFactory is null");

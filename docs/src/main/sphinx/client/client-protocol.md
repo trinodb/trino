@@ -10,6 +10,9 @@ The protocol is a sequence of REST API calls to the
 1. Client submits SQL query text to the coordinator of the Trino cluster.
 2. The coordinator starts processing the query.
 3. The coordinator returns a result set and a URI `nextUri` on the coordinator.
+   A client that asks the coordinator to wait for results instead receives the
+   final result or failure without a `nextUri` when the query finishes within
+   the wait and its result fits in one response.
 4. The client receives the result set and initiates another request for more
    data from the URI `nextUri`.
 5. The coordinator continues processing the query and returns further data with

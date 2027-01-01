@@ -31,6 +31,7 @@ import okhttp3.MediaType;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import okio.BufferedSink;
 
 import java.io.IOException;
 import java.io.InterruptedIOException;
@@ -158,8 +159,15 @@ class StatementClientV1
         }
         url = url.newBuilder().encodedPath("/v1/statement").build();
 
+        // whole milliseconds, as the server counts them, so a wait under a millisecond is no wait
+        long waitForResultsMillis = (long) session.getWaitForResults().getValue(MILLISECONDS);
+        RequestBody body = RequestBody.create(query, MEDIA_TYPE_TEXT);
+        if (waitForResultsMillis > 0) {
+            // a request that waits for results runs the statement, so sending it again could run the statement twice
+            body = oneShot(body);
+        }
         Request.Builder builder = prepareRequest(url)
-                .post(RequestBody.create(query, MEDIA_TYPE_TEXT));
+                .post(body);
 
         if (session.getSource() != null) {
             builder.addHeader(TRINO_HEADERS.requestSource(), session.getSource());
@@ -218,7 +226,47 @@ class StatementClientV1
 
         requestedEncoding.ifPresent(encoding -> builder.addHeader(TRINO_HEADERS.requestQueryDataEncoding(), encoding));
 
+        if (waitForResultsMillis > 0) {
+            builder.addHeader(TRINO_HEADERS.requestWaitForResults(), waitForResultsMillis + "ms");
+        }
+
         return builder.build();
+    }
+
+    /**
+     * Marks the body as one the request may not send again, so neither the HTTP client nor
+     * {@link #executeRequest} retries the request on its own.
+     */
+    private static RequestBody oneShot(RequestBody body)
+    {
+        return new RequestBody()
+        {
+            @Override
+            public MediaType contentType()
+            {
+                return body.contentType();
+            }
+
+            @Override
+            public long contentLength()
+                    throws IOException
+            {
+                return body.contentLength();
+            }
+
+            @Override
+            public void writeTo(BufferedSink sink)
+                    throws IOException
+            {
+                body.writeTo(sink);
+            }
+
+            @Override
+            public boolean isOneShot()
+            {
+                return true;
+            }
+        };
     }
 
     @Override
@@ -470,6 +518,7 @@ class StatementClientV1
 
     private boolean executeRequest(Request request, String taskName, Function<Exception, Boolean> isRetryable)
     {
+        boolean oneShot = request.body() != null && request.body().isOneShot();
         Exception cause = null;
         long start = System.nanoTime();
         long attempts = 0;
@@ -506,21 +555,27 @@ class StatementClientV1
             JsonResponse<QueryResults> response;
             try {
                 response = JsonResponse.execute(queryResultsCodec, httpCallFactory, request);
+                // The server rejects a request it cannot authenticate before running anything, and the HTTP client,
+                // which does not send a one-shot request again, has already given the authenticator the challenge.
+                // A challenge to a request sent in its place, such as after a redirect, says nothing about this one.
+                if (oneShot && response.getStatusCode() == HTTP_UNAUTHORIZED && !response.isFollowUp()) {
+                    response = JsonResponse.execute(queryResultsCodec, httpCallFactory, request);
+                }
                 nextHeartbeat.set(System.nanoTime() + heartbeatInterval);
             }
             catch (RuntimeException e) {
-                if (!isRetryable.apply(e)) {
+                if (oneShot || !isRetryable.apply(e)) {
                     throw e;
                 }
                 cause = e;
                 continue;
             }
-            if (isTransient(response.getException())) {
+            if (!oneShot && isTransient(response.getException())) {
                 cause = response.getException();
                 continue;
             }
             if (response.getStatusCode() != HTTP_OK || !response.hasValue()) {
-                if (!shouldRetry(response.getStatusCode())) {
+                if (oneShot || !shouldRetry(response.getStatusCode())) {
                     state.compareAndSet(State.RUNNING, State.CLIENT_ERROR);
                     throw requestFailedException(taskName, request, response);
                 }
