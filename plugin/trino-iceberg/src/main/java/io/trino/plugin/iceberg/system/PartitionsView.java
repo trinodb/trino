@@ -21,6 +21,7 @@ import io.trino.spi.connector.ConnectorViewDefinition.ViewColumn;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
+import org.apache.iceberg.FileContent;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.types.Types.NestedField;
@@ -78,12 +79,17 @@ public final class PartitionsView
 
         Optional<RowType> dataColumnType = getMetricsColumnType(typeManager, nonPartitionPrimitiveColumns);
 
+        // Aggregations are restricted to data files, matching Iceberg's PartitionsTable, but the scan
+        // is not filtered so partitions whose current files are only delete files still produce a row
+        // with zero data counts.
+        String dataFileContent = "content = %d".formatted(FileContent.DATA.id());
+
         boolean hasDataColumn;
         String dataAggregationSql;
         if (dataColumnType.isPresent()) {
             hasDataColumn = true;
             viewColumns.add(ViewColumn.fromType("data", dataColumnType.get(), Optional.empty()));
-            dataAggregationSql = buildDataAggregation(typeManager, nonPartitionPrimitiveColumns);
+            dataAggregationSql = buildDataAggregation(typeManager, nonPartitionPrimitiveColumns, dataFileContent);
         }
         else {
             hasDataColumn = false;
@@ -92,11 +98,14 @@ public final class PartitionsView
 
         String viewSql =
                 """
-                SELECT %s SUM(record_count) AS record_count, COUNT(*) AS file_count, SUM(file_size_in_bytes) AS total_size%s
+                SELECT %s COALESCE(SUM(CASE WHEN %s THEN record_count END), 0) AS record_count, SUM(CASE WHEN %s THEN 1 ELSE 0 END) AS file_count, COALESCE(SUM(CASE WHEN %s THEN file_size_in_bytes END), 0) AS total_size%s
                 FROM %s.%s.%s
                 %s
                 """.formatted(
                         hasPartitionColumn ? "partition," : "",
+                        dataFileContent,
+                        dataFileContent,
+                        dataFileContent,
                         hasDataColumn ? ", " + dataAggregationSql : "",
                         quoted(catalogName),
                         quoted(schemaName),
@@ -114,26 +123,26 @@ public final class PartitionsView
                 ImmutableList.of());
     }
 
-    private static String buildDataAggregation(TypeManager typeManager, List<NestedField> nonPartitionColumns)
+    private static String buildDataAggregation(TypeManager typeManager, List<NestedField> nonPartitionColumns, String dataFileContent)
     {
         ImmutableList.Builder<String> rowValues = ImmutableList.builder();
         ImmutableList.Builder<String> rowTypes = ImmutableList.builder();
 
         for (NestedField column : nonPartitionColumns) {
             String trinoTypeDisplayName = toTrinoType(column.type(), typeManager).getDisplayName();
-            rowValues.add(buildColumnAggregation(column.fieldId()));
+            rowValues.add(buildColumnAggregation(column.fieldId(), dataFileContent));
             rowTypes.add(buildColumnRowType(column.name(), trinoTypeDisplayName));
         }
 
         return "CAST(ROW(%s) AS ROW(%s)) AS data".formatted(COMMA_JOINER.join(rowValues.build()), COMMA_JOINER.join(rowTypes.build()));
     }
 
-    private static String buildColumnAggregation(int fieldId)
+    private static String buildColumnAggregation(int fieldId, String dataFileContent)
     {
-        String min = "MIN(lower_bounds.\"%1$d\")".formatted(fieldId);
-        String max = "MAX(upper_bounds.\"%1$d\")".formatted(fieldId);
-        String nullCount = "SUM(element_at(null_value_counts, %d))".formatted(fieldId);
-        String nanCount = "SUM(element_at(nan_value_counts, %d))".formatted(fieldId);
+        String min = "MIN(CASE WHEN %s THEN lower_bounds.\"%2$d\" END)".formatted(dataFileContent, fieldId);
+        String max = "MAX(CASE WHEN %s THEN upper_bounds.\"%2$d\" END)".formatted(dataFileContent, fieldId);
+        String nullCount = "SUM(CASE WHEN %s THEN element_at(null_value_counts, %2$d) END)".formatted(dataFileContent, fieldId);
+        String nanCount = "SUM(CASE WHEN %s THEN element_at(nan_value_counts, %2$d) END)".formatted(dataFileContent, fieldId);
 
         // we need this case to ensure that it is compatible with the current $partitions implementation
         return """
