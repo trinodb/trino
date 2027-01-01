@@ -13,7 +13,9 @@
  */
 package io.trino.util;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.execution.ExecutionFailureInfo;
+import io.trino.spi.HostAddress;
 import io.trino.spi.TrinoException;
 import org.junit.jupiter.api.Test;
 
@@ -69,5 +71,24 @@ public class TestFailures
         assertThat(failure.cause().message()).isEqualTo("fake exception 1");
         assertThat(failure.suppressed()).isEmpty();
         assertThat(failure.errorCode()).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode());
+    }
+
+    @Test
+    public void testToFailurePreservesRemoteHost()
+    {
+        HostAddress remoteHost = HostAddress.fromParts("worker1.example.com", 8080);
+        ExecutionFailureInfo original = new ExecutionFailureInfo(
+                "io.trino.spi.TrinoException",
+                "transport failure",
+                null,
+                ImmutableList.of(),
+                ImmutableList.of(),
+                null,
+                GENERIC_INTERNAL_ERROR.toErrorCode(),
+                remoteHost);
+
+        ExecutionFailureInfo rebuilt = toFailure(original.toException());
+
+        assertThat(rebuilt.remoteHost()).isEqualTo(remoteHost);
     }
 }

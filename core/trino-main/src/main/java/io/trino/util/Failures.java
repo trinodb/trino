@@ -184,6 +184,7 @@ public final class Failures
         HostAddress remoteHost = null;
         if (throwable instanceof Failure failure) {
             type = failure.getFailureInfo().type();
+            remoteHost = failure.getFailureInfo().remoteHost();
         }
         else {
             Class<?> clazz = throwable.getClass();
