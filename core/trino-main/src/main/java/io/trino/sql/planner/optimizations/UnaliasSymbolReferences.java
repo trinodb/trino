@@ -133,7 +133,7 @@ public class UnaliasSymbolReferences
     {
         requireNonNull(plan, "plan is null");
 
-        Visitor visitor = new Visitor(SymbolMapper::symbolMapper);
+        Visitor visitor = new Visitor(SymbolMapper::symbolMapper, false);
         PlanAndMappings result = plan.accept(visitor, UnaliasContext.empty());
         return updateDynamicFilterIds(result.getRoot(), visitor.getDynamicFilterIdMap());
     }
@@ -150,7 +150,7 @@ public class UnaliasSymbolReferences
         requireNonNull(fields, "fields is null");
         requireNonNull(symbolAllocator, "symbolAllocator is null");
 
-        Visitor visitor = new Visitor(mapping -> symbolReallocator(mapping, symbolAllocator));
+        Visitor visitor = new Visitor(mapping -> symbolReallocator(mapping, symbolAllocator), true);
         PlanAndMappings result = plan.accept(visitor, UnaliasContext.empty());
         return new NodeAndMappings(updateDynamicFilterIds(result.getRoot(), visitor.getDynamicFilterIdMap()), symbolMapper(result.getMappings()).map(fields));
     }
@@ -167,13 +167,15 @@ public class UnaliasSymbolReferences
             extends PlanVisitor<PlanAndMappings, UnaliasContext>
     {
         private final Function<Map<Symbol, Symbol>, SymbolMapper> mapperProvider;
+        private final boolean reallocating;
         private final Map<DynamicFilterId, DynamicFilterId> dynamicFilterIdMap = new HashMap<>();
         // right key to left key of earlier inner joins that kept both keys
         private final Map<Symbol, Symbol> equalKeys = new HashMap<>();
 
-        public Visitor(Function<Map<Symbol, Symbol>, SymbolMapper> mapperProvider)
+        public Visitor(Function<Map<Symbol, Symbol>, SymbolMapper> mapperProvider, boolean reallocating)
         {
             this.mapperProvider = requireNonNull(mapperProvider, "mapperProvider is null");
+            this.reallocating = reallocating;
         }
 
         private SymbolMapper symbolMapper(Map<Symbol, Symbol> mappings)
@@ -584,13 +586,21 @@ public class UnaliasSymbolReferences
         @Override
         public PlanAndMappings visitValues(ValuesNode node, UnaliasContext context)
         {
-            Map<Symbol, Symbol> mapping = new HashMap<>(context.getCorrelationMapping());
-            SymbolMapper mapper = symbolMapper(mapping);
+            Map<Symbol, Symbol> correlationMapping = context.getCorrelationMapping();
 
             // nothing to map: no output symbols and no expressions
             if (node.getRows().isEmpty()) {
-                return new PlanAndMappings(node, mapping);
+                return new PlanAndMappings(node, correlationMapping);
             }
+
+            if (!reallocating
+                    && (correlationMapping.isEmpty() || node.isAllConstantRows())
+                    && canSkipValuesRewrite(node.getOutputSymbols(), correlationMapping)) {
+                return new PlanAndMappings(node, correlationMapping);
+            }
+
+            Map<Symbol, Symbol> mapping = new HashMap<>(correlationMapping);
+            SymbolMapper mapper = symbolMapper(mapping);
 
             // if any of ValuesNode's rows is specified by expression other than Row, we cannot reason about individual fields
             if (node.getRows().get().stream().anyMatch(row -> !(row instanceof Row))) {
@@ -645,6 +655,32 @@ public class UnaliasSymbolReferences
                                     .map(Row::new)
                                     .collect(toImmutableList())),
                     mapping);
+        }
+
+        private static boolean canSkipValuesRewrite(List<Symbol> outputSymbols, Map<Symbol, Symbol> mapping)
+        {
+            if (outputSymbols.size() <= 1) {
+                if (outputSymbols.isEmpty() || mapping.isEmpty()) {
+                    return true;
+                }
+                Symbol output = outputSymbols.getFirst();
+                Symbol mapped = mapping.get(output);
+                return mapped == null || mapped.equals(output);
+            }
+
+            Set<Symbol> seen = HashSet.newHashSet(outputSymbols.size());
+            for (Symbol output : outputSymbols) {
+                if (!mapping.isEmpty()) {
+                    Symbol mapped = mapping.get(output);
+                    if (mapped != null && !mapped.equals(output)) {
+                        return false;
+                    }
+                }
+                if (!seen.add(output)) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         @Override

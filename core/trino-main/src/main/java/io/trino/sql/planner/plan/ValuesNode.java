@@ -17,6 +17,7 @@ import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.Immutable;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Row;
 import io.trino.sql.planner.Symbol;
@@ -26,8 +27,6 @@ import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
-import static com.google.common.collect.ImmutableList.toImmutableList;
-import static com.google.common.collect.Iterables.getOnlyElement;
 import static java.util.Objects.requireNonNull;
 
 @Immutable
@@ -41,6 +40,7 @@ public class ValuesNode
     // In case when output symbols are present but ValuesNode does not have any rows, `rows` is an Optional with empty list.
     // If ValuesNode does not produce any output symbols, `rows` is Optional.empty().
     private final Optional<List<Expression>> rows;
+    private final boolean allConstantRows;
 
     /**
      * Constructor of ValuesNode with non-empty output symbols list
@@ -78,21 +78,41 @@ public class ValuesNode
         this.rowCount = rowCount;
 
         requireNonNull(rows, "rows is null");
+        boolean allConstantRows = true;
         if (rows.isPresent()) {
-            checkArgument(rowCount == rows.get().size(), "declared and actual row counts don't match: %s vs %s", rowCount, rows.get().size());
+            List<Expression> rowList = rows.get();
+            checkArgument(rowCount == rowList.size(), "declared and actual row counts don't match: %s vs %s", rowCount, rowList.size());
 
             // check row size consistency (only for rows specified as Row)
-            List<Integer> rowSizes = rows.get().stream()
-                    .map(row -> requireNonNull(row, "row is null"))
-                    .filter(expression -> expression instanceof Row)
-                    .map(expression -> ((Row) expression).items().size())
-                    .distinct()
-                    .collect(toImmutableList());
-            checkState(rowSizes.size() <= 1, "mismatched rows. All rows must be the same size");
+            int expectedRowSize = -1;
+            for (Expression row : rowList) {
+                requireNonNull(row, "row is null");
+                if (row instanceof Row rowExpression) {
+                    List<Expression> items = rowExpression.items();
+                    int size = items.size();
+                    if (expectedRowSize == -1) {
+                        expectedRowSize = size;
+                    }
+                    else {
+                        checkState(size == expectedRowSize, "mismatched rows. All rows must be the same size");
+                    }
+                    if (allConstantRows) {
+                        for (int i = 0; i < size; i++) {
+                            if (!(items.get(i) instanceof Constant)) {
+                                allConstantRows = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                else if (!(row instanceof Constant)) {
+                    allConstantRows = false;
+                }
+            }
 
             // check if row size matches the number of output symbols (only for rows specified as Row)
-            if (rowSizes.size() == 1) {
-                checkState(getOnlyElement(rowSizes).equals(outputSymbols.size()), "row size doesn't match the number of output symbols: %s vs %s", getOnlyElement(rowSizes), outputSymbols.size());
+            if (expectedRowSize != -1) {
+                checkState(expectedRowSize == this.outputSymbols.size(), "row size doesn't match the number of output symbols: %s vs %s", expectedRowSize, this.outputSymbols.size());
             }
         }
         else {
@@ -101,9 +121,11 @@ public class ValuesNode
 
         if (outputSymbols.isEmpty()) {
             this.rows = Optional.empty();
+            this.allConstantRows = true;
         }
         else {
             this.rows = rows.map(ImmutableList::copyOf);
+            this.allConstantRows = allConstantRows;
         }
     }
 
@@ -124,6 +146,11 @@ public class ValuesNode
     public Optional<List<Expression>> getRows()
     {
         return rows;
+    }
+
+    public boolean isAllConstantRows()
+    {
+        return allConstantRows;
     }
 
     @Override

@@ -23,6 +23,6 @@ public class CanonicalizeExpressions
 {
     public CanonicalizeExpressions(PlannerContext plannerContext)
     {
-        super((expression, context) -> rewrite(expression, plannerContext, getCharVarcharCoercion(context.getSession())));
+        super(ExpressionRewriter.skipConstants((expression, context) -> rewrite(expression, plannerContext, getCharVarcharCoercion(context.getSession()))));
     }
 }

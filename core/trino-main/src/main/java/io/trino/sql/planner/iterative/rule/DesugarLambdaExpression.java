@@ -21,7 +21,7 @@ public class DesugarLambdaExpression
 {
     public DesugarLambdaExpression()
     {
-        super(DesugarLambdaExpression::rewrite);
+        super(ExpressionRewriter.skipConstants(DesugarLambdaExpression::rewrite));
     }
 
     private static Expression rewrite(Expression expression, Rule.Context context)

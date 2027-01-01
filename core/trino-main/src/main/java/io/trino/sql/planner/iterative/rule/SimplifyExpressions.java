@@ -48,7 +48,7 @@ public class SimplifyExpressions
 
     public SimplifyExpressions(PlannerContext plannerContext)
     {
-        super(createRewrite(plannerContext));
+        super(ExpressionRewriter.skipConstants(createRewrite(plannerContext)));
     }
 
     @Override

@@ -52,7 +52,7 @@ public class UnwrapRowSubscript
 {
     public UnwrapRowSubscript(PlannerContext context)
     {
-        super((expression, ruleContext) -> ExpressionTreeRewriter.rewriteWith(new Rewriter(context.getMetadata(), context.getTypeManager(), ruleContext.getSession()), expression));
+        super(ExpressionRewriter.skipConstants((expression, ruleContext) -> ExpressionTreeRewriter.rewriteWith(new Rewriter(context.getMetadata(), context.getTypeManager(), ruleContext.getSession()), expression)));
     }
 
     private static class Rewriter

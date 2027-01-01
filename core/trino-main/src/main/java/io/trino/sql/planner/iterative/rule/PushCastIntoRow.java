@@ -51,7 +51,7 @@ public class PushCastIntoRow
 {
     public PushCastIntoRow(PlannerContext plannerContext)
     {
-        super((expression, context) -> ExpressionTreeRewriter.rewriteWith(new Rewriter(plannerContext.getTypeManager(), context.getSession()), expression, null));
+        super(ExpressionRewriter.skipConstants((expression, context) -> ExpressionTreeRewriter.rewriteWith(new Rewriter(plannerContext.getTypeManager(), context.getSession()), expression, null)));
     }
 
     private static class Rewriter

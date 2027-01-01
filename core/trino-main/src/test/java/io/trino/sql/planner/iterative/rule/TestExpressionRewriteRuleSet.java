@@ -16,6 +16,8 @@ package io.trino.sql.planner.iterative.rule;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.spi.type.BigintType;
+import io.trino.spi.type.RowType;
+import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.ExpressionRewriter;
@@ -29,7 +31,11 @@ import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.Assignments;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.ir.Booleans.TRUE;
@@ -37,6 +43,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.patternRecognition;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.rowpattern.Patterns.label;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestExpressionRewriteRuleSet
         extends BaseRuleTest
@@ -122,6 +129,72 @@ public class TestExpressionRewriteRuleSet
                         ImmutableList.<Symbol>of(p.symbol("a")),
                         ImmutableList.of(ImmutableList.of(new Constant(INTEGER, 0L)))))
                 .doesNotFire();
+    }
+
+    @Test
+    public void testSkipConstantsValuesExpressionRewrite()
+    {
+        AtomicInteger invocations = new AtomicInteger();
+        ExpressionRewriteRuleSet constantSkippingRewriter = new ExpressionRewriteRuleSet(
+                ExpressionRewriteRuleSet.ExpressionRewriter.skipConstants((expression, _) -> {
+                    invocations.incrementAndGet();
+                    assertThat(expression).isNotInstanceOf(Constant.class);
+                    return new Constant(INTEGER, 0L);
+                }));
+
+        // All-constant Row ValuesNode is skipped without invoking the underlying rewriter
+        tester().assertThat(constantSkippingRewriter.valuesExpressionRewrite())
+                .on(p -> p.values(
+                        ImmutableList.of(p.symbol("a", INTEGER), p.symbol("b", INTEGER)),
+                        ImmutableList.of(
+                                ImmutableList.of(new Constant(INTEGER, 1L), new Constant(INTEGER, 2L)),
+                                ImmutableList.of(new Constant(INTEGER, 3L), new Constant(INTEGER, 4L)))))
+                .doesNotFire();
+        assertThat(invocations.get()).isEqualTo(0);
+
+        // All-constant RowType ValuesNode is also skipped without invoking the underlying rewriter
+        tester().assertThat(constantSkippingRewriter.valuesExpressionRewrite())
+                .on(p -> p.valuesOfExpressions(
+                        ImmutableList.of(p.symbol("a", INTEGER)),
+                        ImmutableList.of(new Constant(RowType.anonymous(ImmutableList.of(INTEGER)), null))))
+                .doesNotFire();
+        assertThat(invocations.get()).isEqualTo(0);
+
+        // Mixed ValuesNode only invokes the underlying rewriter for non-constant cells
+        tester().assertThat(constantSkippingRewriter.valuesExpressionRewrite())
+                .on(p -> p.values(
+                        ImmutableList.of(p.symbol("a", INTEGER), p.symbol("b", INTEGER)),
+                        ImmutableList.of(
+                                ImmutableList.of(new Constant(INTEGER, 1L), new Constant(INTEGER, 2L)),
+                                ImmutableList.of(new Constant(INTEGER, 3L), new Reference(INTEGER, "x")))))
+                .matches(
+                        values(
+                                ImmutableList.of("a", "b"),
+                                ImmutableList.of(
+                                        ImmutableList.of(new Constant(INTEGER, 1L), new Constant(INTEGER, 2L)),
+                                        ImmutableList.of(new Constant(INTEGER, 3L), new Constant(INTEGER, 0L)))));
+        assertThat(invocations.get()).isEqualTo(1);
+    }
+
+    @Test
+    public void testBuiltInSimplifyExpressionsValuesRewrite()
+    {
+        SimplifyExpressions simplifyExpressions = new SimplifyExpressions(tester().getPlannerContext());
+
+        tester().assertThat(simplifyExpressions.valuesExpressionRewrite())
+                .on(p -> p.values(
+                        ImmutableList.of(p.symbol("a", INTEGER)),
+                        ImmutableList.of(ImmutableList.of(new Constant(INTEGER, 1L)))))
+                .doesNotFire();
+
+        tester().assertThat(simplifyExpressions.valuesExpressionRewrite())
+                .on(p -> p.values(
+                        ImmutableList.of(p.symbol("a", INTEGER)),
+                        ImmutableList.of(ImmutableList.of(new Call(
+                                tester().getMetadata().resolveOperator(getCharVarcharCoercion(tester().getSession()), ADD, ImmutableList.of(INTEGER, INTEGER)),
+                                ImmutableList.of(new Constant(INTEGER, 1L), new Constant(INTEGER, 2L)))))))
+                .matches(
+                        values(ImmutableList.of("a"), ImmutableList.of(ImmutableList.of(new Constant(INTEGER, 3L)))));
     }
 
     @Test
