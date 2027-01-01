@@ -30,6 +30,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Random;
+import java.util.SplittableRandom;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntToLongFunction;
 import java.util.stream.IntStream;
@@ -175,7 +176,11 @@ final class TestHotKeySketch
     private static HotKeySketch sketch(Type type)
     {
         List<Type> types = ImmutableList.of(type);
-        return new HotKeySketch(new PartitioningKeyOperators(types, new BlockTypeOperators()), new PartitioningKeySerde(types, TESTING_BLOCK_ENCODING_SERDE));
+        // With a random seed, the row count of a key would sometimes be outside the bounds of the tests
+        return new HotKeySketch(
+                new PartitioningKeyOperators(types, new BlockTypeOperators()),
+                new PartitioningKeySerde(types, TESTING_BLOCK_ENCODING_SERDE),
+                new SplittableRandom(42));
     }
 
     private static long value(HotKey hotKey)

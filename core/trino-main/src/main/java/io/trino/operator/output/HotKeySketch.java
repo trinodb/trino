@@ -13,6 +13,7 @@
  */
 package io.trino.operator.output;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
 import io.trino.annotation.NotThreadSafe;
@@ -42,7 +43,7 @@ final class HotKeySketch
 
     private final PartitioningKeyOperators operators;
     private final PartitioningKeySerde serde;
-    private final SplittableRandom random = new SplittableRandom(ThreadLocalRandom.current().nextLong());
+    private final SplittableRandom random;
 
     private final long[] hashes = new long[CAPACITY];
     private final int[] homePartitions = new int[CAPACITY];
@@ -59,8 +60,16 @@ final class HotKeySketch
 
     HotKeySketch(PartitioningKeyOperators operators, PartitioningKeySerde serde)
     {
+        this(operators, serde, new SplittableRandom(ThreadLocalRandom.current().nextLong()));
+    }
+
+    // Lets tests fix the sample
+    @VisibleForTesting
+    HotKeySketch(PartitioningKeyOperators operators, PartitioningKeySerde serde, SplittableRandom random)
+    {
         this.operators = requireNonNull(operators, "operators is null");
         this.serde = requireNonNull(serde, "serde is null");
+        this.random = requireNonNull(random, "random is null");
         this.rowsBeforeNextSample = nextDistance() - 1;
     }
 
