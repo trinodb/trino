@@ -20,6 +20,7 @@ import io.airlift.slice.Slices;
 import io.trino.Session;
 import io.trino.cache.CacheUtils;
 import io.trino.metadata.ResolvedFunction;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.TimeType;
@@ -52,6 +53,7 @@ import java.util.function.Function;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.type.DateTimes.parseTime;
 import static io.trino.type.DateTimes.parseTimeWithTimeZone;
@@ -63,6 +65,7 @@ import static io.trino.type.IntervalCasts.roundToShortInterval;
 import static io.trino.type.JsonType.JSON;
 import static io.trino.util.DateTimeUtils.parseDayTimeIntervalToPicos;
 import static io.trino.util.DateTimeUtils.parseYearMonthInterval;
+import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
 public final class LiteralInterpreter
@@ -164,7 +167,13 @@ public final class LiteralInterpreter
                 case IntervalYearMonthType _ -> {
                     long value = sign * parseYearMonthInterval(node.getValue(), start, end);
                     checkLeadingFieldPrecision(value, type);
-                    return value;
+                    // Negating the minimum value does not fit the type
+                    try {
+                        return (long) toIntExact(value);
+                    }
+                    catch (ArithmeticException e) {
+                        throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Value out of range for an interval: " + value, e);
+                    }
                 }
                 default -> throw new UnsupportedOperationException("Unhandled interval type: " + type);
             }
