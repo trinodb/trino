@@ -199,9 +199,9 @@ The `local` cache manager uses the same properties and default values as the
   4kB and with a minimum of 16kB for each page. Trino removes the least frequently
   read files when 95 percent of the maximum size is in use, or when the disk is
   full.
-* The cache does not give space back to spilling, and is not limited by
-  [`spiller-max-used-space-threshold`](/admin/properties-spilling). Use a
-  different disk than the spill directories.
+* The cache keeps 5 percent of its maximum size for the most frequently read
+  files when it gives space back to spilling on the same disk. After the spilled
+  data is deleted, the cache grows back to its maximum size over 10 minutes.
 * The additional property `fs.cache.page-protection` selects how cached data is
   protected on the disks:
   * `NONE`, the default, detects most, but not all, data that was lost in a power
@@ -324,8 +324,8 @@ attach one or more dedicated storage devices for the cache on each node. Storage
 should be local, dedicated on each node, and not shared with other
 applications.
 
-A cache directory of the `alluxio` cache manager can use the same disk as the
-[spill](/admin/spill) directories of the node. The cache then gives space back
+A cache directory can use the same disk as the [spill](/admin/spill)
+directories of the node. The cache then gives space back
 when spilling needs it, and the cache and spill together are limited by
 [`spiller-max-used-space-threshold`](/admin/properties-spilling) of that disk.
 The threshold is enforced by reclaiming cache space and can be exceeded until a

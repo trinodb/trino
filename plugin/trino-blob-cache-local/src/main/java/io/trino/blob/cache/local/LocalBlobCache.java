@@ -14,6 +14,7 @@
 package io.trino.blob.cache.local;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
@@ -25,6 +26,7 @@ import io.trino.spi.cache.Blob;
 import io.trino.spi.cache.BlobSource;
 import io.trino.spi.cache.CacheKey;
 import io.trino.spi.catalog.CatalogName;
+import io.trino.spi.disk.DiskSpaceManager;
 import jakarta.annotation.PreDestroy;
 import org.weakref.jmx.Flatten;
 import org.weakref.jmx.Managed;
@@ -65,7 +67,17 @@ public final class LocalBlobCache
     private final Set<Path> undeletedSaltFiles = ConcurrentHashMap.newKeySet();
 
     @Inject
-    public LocalBlobCache(Tracer tracer, LocalBlobCacheConfig config)
+    public LocalBlobCache(Tracer tracer, LocalBlobCacheConfig config, DiskSpaceManager diskSpaceManager)
+            throws IOException
+    {
+        this(tracer, config, diskSpaceManager, Ticker.systemTicker());
+    }
+
+    /**
+     * @param ticker times how fast the cache grows back after it gave space to spill
+     */
+    @VisibleForTesting
+    LocalBlobCache(Tracer tracer, LocalBlobCacheConfig config, DiskSpaceManager diskSpaceManager, Ticker ticker)
             throws IOException
     {
         this.tracer = requireNonNull(tracer, "tracer is null");
@@ -79,7 +91,7 @@ public final class LocalBlobCache
                     .orElseGet(EncryptionProtection::withRandomKey);
         };
         List<Long> maxSizes = maxSizes(config);
-        this.directories = openDirectories(config.getCacheDirectories(), maxSizes, pageSize, config.getCacheTtl(), protection, diskStats);
+        this.directories = openDirectories(config.getCacheDirectories(), maxSizes, pageSize, config.getCacheTtl(), protection, diskStats, diskSpaceManager, ticker);
         this.maxBytes = directories.stream().mapToLong(CacheDirectory::maxBytes).sum();
     }
 
@@ -102,13 +114,13 @@ public final class LocalBlobCache
         return sizes.build();
     }
 
-    private static List<CacheDirectory> openDirectories(List<String> paths, List<Long> maxSizes, int pageSize, Duration ttl, PageProtection protection, DiskStats stats)
+    private static List<CacheDirectory> openDirectories(List<String> paths, List<Long> maxSizes, int pageSize, Duration ttl, PageProtection protection, DiskStats stats, DiskSpaceManager diskSpaceManager, Ticker ticker)
             throws IOException
     {
         List<CacheDirectory> directories = new ArrayList<>();
         try {
             for (int i = 0; i < paths.size(); i++) {
-                directories.add(new CacheDirectory(Path.of(paths.get(i)), maxSizes.get(i), pageSize, ttl, protection, stats));
+                directories.add(new CacheDirectory(Path.of(paths.get(i)), maxSizes.get(i), pageSize, ttl, protection, stats, diskSpaceManager, ticker));
             }
         }
         catch (Throwable e) {
@@ -221,6 +233,15 @@ public final class LocalBlobCache
     public long getMaxCachedBytes()
     {
         return maxBytes;
+    }
+
+    /**
+     * Disk space the cache may use now. It is less than the maximum while spill uses the disk, and grows back slowly afterwards.
+     */
+    @Managed
+    public long getAllowedCachedBytes()
+    {
+        return directories.stream().mapToLong(CacheDirectory::limitBytes).sum();
     }
 
     /**

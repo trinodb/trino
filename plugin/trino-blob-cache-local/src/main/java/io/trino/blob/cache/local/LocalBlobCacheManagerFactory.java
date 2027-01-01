@@ -23,6 +23,7 @@ import io.trino.plugin.base.jmx.MBeanServerModule;
 import io.trino.spi.cache.BlobCacheManager;
 import io.trino.spi.cache.BlobCacheManagerFactory;
 import io.trino.spi.cache.CacheManagerContext;
+import io.trino.spi.disk.DiskSpaceManager;
 import org.weakref.jmx.guice.MBeanModule;
 
 import java.util.Map;
@@ -44,6 +45,7 @@ public class LocalBlobCacheManagerFactory
     {
         Module module = (Binder binder) -> {
             binder.bind(Tracer.class).toInstance(context.getTracer());
+            binder.bind(DiskSpaceManager.class).toInstance(context.getDiskSpaceManager());
             configBinder(binder).bindConfig(LocalBlobCacheConfig.class);
             binder.bind(LocalBlobCache.class).in(Scopes.SINGLETON);
             binder.bind(LocalBlobCacheManager.class).in(Scopes.SINGLETON);

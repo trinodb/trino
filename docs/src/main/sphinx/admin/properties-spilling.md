@@ -44,7 +44,7 @@ whose disk has no room left under the threshold is not used for new spills, and
 a spill that needs more room than the disk has left under it fails, unless it can
 continue in [object storage](spill-object-storage).
 
-The `alluxio` [file system cache](/object-storage/file-system-cache), the [cached
+The [file system cache](/object-storage/file-system-cache), the [cached
 copies of spilled data](prop-spill-tier-read-cache-enabled), and the temporary
 files of sorted writes on the same disk stay within the threshold too. The caches
 give space back when spilling needs it, so a disk that is full of cached data
