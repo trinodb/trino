@@ -25,6 +25,7 @@ import io.trino.plugin.deltalake.DeltaLakeMetadata;
 import io.trino.plugin.deltalake.DeltaLakeOutputTableHandle;
 import io.trino.plugin.deltalake.DeltaLakePartitioningHandle;
 import io.trino.plugin.deltalake.DeltaLakeTableHandle;
+import io.trino.plugin.deltalake.DeltaLakeUpdateHandle;
 import io.trino.plugin.deltalake.procedure.DeltaLakeTableExecuteHandle;
 import io.trino.plugin.hive.HiveInsertTableHandle;
 import io.trino.plugin.hive.HiveMergeTableHandle;
@@ -251,7 +252,11 @@ public class LakehouseMetadata
     @Override
     public Optional<ConnectorTableHandle> applyPartitioning(ConnectorSession session, ConnectorTableHandle tableHandle, Optional<ConnectorPartitioningHandle> partitioningHandle, List<ColumnHandle> columns)
     {
-        return forHandle(tableHandle).applyPartitioning(session, tableHandle, partitioningHandle, columns);
+        ConnectorMetadata metadata = forHandle(tableHandle);
+        if (partitioningHandle.isPresent() && forHandle(partitioningHandle.get()) != metadata) {
+            return Optional.empty();
+        }
+        return metadata.applyPartitioning(session, tableHandle, partitioningHandle, columns);
     }
 
     @Override
@@ -1077,7 +1082,7 @@ public class LakehouseMetadata
         return switch (handle) {
             case HivePartitioningHandle _ -> hiveMetadata;
             case IcebergPartitioningHandle _ -> icebergMetadata;
-            case DeltaLakePartitioningHandle _ -> deltaMetadata;
+            case DeltaLakePartitioningHandle _, DeltaLakeUpdateHandle _ -> deltaMetadata;
             default -> throw new IllegalArgumentException("Unsupported partitioning handle: " + handle.getClass().getName());
         };
     }

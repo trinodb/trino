@@ -38,6 +38,8 @@ import java.util.OptionalInt;
 import java.util.regex.Pattern;
 
 import static io.trino.SystemSessionProperties.ITERATIVE_OPTIMIZER_TIMEOUT;
+import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
+import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.MaterializedResult.resultBuilder;
@@ -427,6 +429,24 @@ public class TestLakehouseConnectorTest
                    location = \\E's3://test-bucket-.*/tpch/orders-.*'\\Q,
                    type = 'ICEBERG'
                 )\\E""");
+    }
+
+    @Test
+    public void testPartitioningAcrossTableFormats()
+    {
+        try (TestTable hive = newTrinoTable(
+                "test_bucketed_hive",
+                "(a) WITH (type = 'HIVE', bucketed_by = ARRAY['a'], bucket_count = 13) AS VALUES 1, 2");
+                TestTable iceberg = newTrinoTable(
+                        "test_bucketed_iceberg",
+                        "(a) WITH (type = 'ICEBERG', partitioning = ARRAY['bucket(a, 13)']) AS VALUES 2, 3")) {
+            Session session = Session.builder(getSession())
+                    .setSystemProperty(JOIN_DISTRIBUTION_TYPE, "PARTITIONED")
+                    .setSystemProperty(JOIN_REORDERING_STRATEGY, "NONE")
+                    .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "bucket_execution_enabled", "true")
+                    .build();
+            assertQuery(session, "SELECT a FROM " + iceberg.getName() + " JOIN " + hive.getName() + " USING (a)", "VALUES 2");
+        }
     }
 
     @Test
