@@ -19,6 +19,7 @@ import io.trino.client.QueryDataDecoder.Factory;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
@@ -28,10 +29,16 @@ import static java.util.stream.Collectors.joining;
 
 public class QueryDataDecoders
 {
-    private static final List<Factory> decoders = ImmutableList.of(
+    private static final List<Factory> preferredDecoders = ImmutableList.of(
             new JsonQueryDataDecoder.ZstdFactory(),
             new JsonQueryDataDecoder.Lz4Factory(),
             new JsonQueryDataDecoder.Factory());
+
+    // Used only when a client asks for them by name
+    private static final List<Factory> optionalDecoders = ImmutableList.of(
+            new ColumnarQueryDataDecoder.ZstdFactory(),
+            new ColumnarQueryDataDecoder.Lz4Factory(),
+            new ColumnarQueryDataDecoder.Factory());
 
     private static final Map<String, Factory> encodingMap = factoriesMap();
 
@@ -60,14 +67,14 @@ public class QueryDataDecoders
 
     public static String getPreferredEncodings()
     {
-        return decoders.stream()
+        return preferredDecoders.stream()
                 .map(Factory::encoding)
                 .collect(joining(","));
     }
 
     private static Map<String, Factory> factoriesMap()
     {
-        return decoders.stream()
+        return Stream.concat(preferredDecoders.stream(), optionalDecoders.stream())
                 .collect(toImmutableMap(Factory::encoding, identity()));
     }
 }

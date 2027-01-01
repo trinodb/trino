@@ -141,6 +141,16 @@ public class TestJsonEncodingUtils
         return new JsonQueryDataEncoder.Factory(SERVER_MAPPER).create(session, columns);
     }
 
+    protected QueryDataDecoder createDecoder(List<Column> columns, boolean supportsVariantBinary)
+    {
+        return new JsonQueryDataDecoder.Factory().create(columns, DataAttributes.empty(), supportsVariantBinary);
+    }
+
+    protected void assertEncoded(byte[] encoded, String expectedJson)
+    {
+        assertThat(new String(encoded, UTF_8)).isEqualTo(expectedJson);
+    }
+
     @Test
     public void testInvalidSpecializedValues()
             throws IOException
@@ -317,9 +327,10 @@ public class TestJsonEncodingUtils
                 finally {
                     encoder.close();
                 }
-                assertThat(output.toString(UTF_8))
+                assertEncoded(output.toByteArray(), SERVER_MAPPER.writeValueAsString(expected));
+                assertThat(parseJson(List.of(typed("value", type)), output.toByteArray()))
                         .describedAs("%s, parametric=%s, block=%s", type, parametric, input.getClass().getSimpleName())
-                        .isEqualTo(SERVER_MAPPER.writeValueAsString(expected));
+                        .isEqualTo(expected);
             }
         }
     }
@@ -1037,7 +1048,7 @@ public class TestJsonEncodingUtils
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         encoder.encodeTo(output, List.of(page));
 
-        assertThat(output.toString(UTF_8)).isEqualTo(expectedJson);
+        assertEncoded(output.toByteArray(), expectedJson);
 
         return ImmutableList.copyOf(parseJson(columns, output.toByteArray()));
     }
@@ -1055,7 +1066,7 @@ public class TestJsonEncodingUtils
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         encoder.encodeTo(output, List.of(page));
 
-        assertThat(output.toString(UTF_8)).isEqualTo(expectedJson);
+        assertEncoded(output.toByteArray(), expectedJson);
 
         return ImmutableList.copyOf(parseJson(columns, supportsVariant, supportsVariantBinary, output.toByteArray()));
     }
@@ -1104,7 +1115,7 @@ public class TestJsonEncodingUtils
         }
     }
 
-    private QueryDataEncoder newEncoder(Session session, List<TypedColumn> types)
+    protected final QueryDataEncoder newEncoder(Session session, List<TypedColumn> types)
     {
         ImmutableList.Builder<OutputColumn> columns = ImmutableList.builderWithExpectedSize(types.size());
         for (int i = 0; i < types.size(); i++) {
@@ -1114,13 +1125,13 @@ public class TestJsonEncodingUtils
         return createEncoder(session, columns.build());
     }
 
-    private QueryDataDecoder newDecoder(List<TypedColumn> types, boolean supportsVariant, boolean supportsVariantBinary)
+    protected final QueryDataDecoder newDecoder(List<TypedColumn> types, boolean supportsVariant, boolean supportsVariantBinary)
     {
         ImmutableList.Builder<Column> columns = ImmutableList.builderWithExpectedSize(types.size());
         for (TypedColumn typedColumn : types) {
             columns.add(createColumn(typedColumn.name(), typedColumn.type(), true, true, supportsVariant, supportsVariantBinary, true));
         }
-        return new JsonQueryDataDecoder.Factory().create(columns.build(), DataAttributes.empty(), supportsVariantBinary);
+        return createDecoder(columns.build(), supportsVariantBinary);
     }
 
     private static Session sessionWithoutCapability(ClientCapabilities capability)
@@ -1279,7 +1290,7 @@ public class TestJsonEncodingUtils
     {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         newEncoder(session, columns).encodeTo(output, List.of(page));
-        assertThat(output.toString(UTF_8)).isEqualTo(expectedJson);
+        assertEncoded(output.toByteArray(), expectedJson);
     }
 
     private static void writeStructuralIntervalKey(BlockBuilder builder, Type intervalType, LongInterval value)
@@ -1468,8 +1479,9 @@ public class TestJsonEncodingUtils
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         newEncoder(TEST_SESSION, List.of(typed("col0", VARCHAR))).encodeTo(out, List.of(page1, page2));
-        assertThat(out.toString(UTF_8))
-                .isEqualTo("[[\"page1-a\"],[\"page1-b\"],[\"page1-a\"],[\"page1-b\"],[\"page1-a\"],[\"page1-b\"],[\"page1-a\"],[\"page1-b\"],"
+        assertEncoded(
+                out.toByteArray(),
+                "[[\"page1-a\"],[\"page1-b\"],[\"page1-a\"],[\"page1-b\"],[\"page1-a\"],[\"page1-b\"],[\"page1-a\"],[\"page1-b\"],"
                         + "[\"page2-x\"],[\"page2-y\"],[\"page2-x\"],[\"page2-y\"],[\"page2-x\"],[\"page2-y\"],[\"page2-x\"],[\"page2-y\"]]");
     }
 

@@ -110,7 +110,7 @@ public final class JsonDecodingUtils
                 throws IOException;
     }
 
-    private static TypeDecoder createTypeDecoder(ClientTypeSignature signature, boolean supportsVariantBinary)
+    public static TypeDecoder createTypeDecoder(ClientTypeSignature signature, boolean supportsVariantBinary)
     {
         switch (signature.getRawType()) {
             case BIGINT:

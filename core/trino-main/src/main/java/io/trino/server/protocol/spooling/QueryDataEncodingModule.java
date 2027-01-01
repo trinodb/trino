@@ -17,6 +17,7 @@ import com.google.inject.Binder;
 import com.google.inject.Scopes;
 import com.google.inject.multibindings.Multibinder;
 import io.airlift.configuration.AbstractConfigurationAwareModule;
+import io.trino.server.protocol.spooling.encoding.ColumnarQueryDataEncoder;
 import io.trino.server.protocol.spooling.encoding.JsonQueryDataEncoder;
 
 import static com.google.inject.multibindings.Multibinder.newSetBinder;
@@ -40,6 +41,12 @@ public class QueryDataEncodingModule
         if (config.isJsonLz4Enabled()) {
             encoderFactories.addBinding().to(JsonQueryDataEncoder.Lz4Factory.class).in(Scopes.SINGLETON);
         }
+
+        // columnar + compressed variants, used only when a client asks for them
+        encoderFactories.addBinding().to(ColumnarQueryDataEncoder.Factory.class).in(Scopes.SINGLETON);
+        encoderFactories.addBinding().to(ColumnarQueryDataEncoder.ZstdFactory.class).in(Scopes.SINGLETON);
+        encoderFactories.addBinding().to(ColumnarQueryDataEncoder.Lz4Factory.class).in(Scopes.SINGLETON);
+
         binder.bind(QueryDataEncoders.class).in(Scopes.SINGLETON);
     }
 }

@@ -152,7 +152,7 @@ public final class JsonIterators
     }
 
     @SuppressModernizer // There is no JsonFactory in the client module
-    static JsonFactory createJsonFactory()
+    public static JsonFactory createJsonFactory()
     {
         return JsonFactory.builder()
                 .enable(USE_FAST_DOUBLE_PARSER)
