@@ -124,6 +124,7 @@ import static io.trino.spi.type.StandardTypes.VARCHAR;
 import static java.lang.Double.isInfinite;
 import static java.lang.Double.isNaN;
 import static java.lang.Math.PI;
+import static java.lang.Math.abs;
 import static java.lang.Math.atan2;
 import static java.lang.Math.cos;
 import static java.lang.Math.sin;
@@ -149,6 +150,8 @@ public final class GeoFunctions
 
     // A block holds less than 2^31 bytes, and a serialized point takes up to 33 bytes (3D with SRID)
     private static final int MAX_INTERPOLATED_POINTS = 65_000_000;
+
+    private static final double MAX_JTS_SCALED_ORDINATE = 0x1p63;
 
     private static final int HADOOP_SHAPE_SIZE_WKID = 4;
     private static final int HADOOP_SHAPE_SIZE_TYPE = 1;
@@ -1549,9 +1552,48 @@ public final class GeoFunctions
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "gridSize must be positive");
         }
 
-        Geometry result = GeometryPrecisionReducer.reduce(geometry, new PrecisionModel(1.0 / gridSize));
+        double scale = 1.0 / gridSize;
+        boolean hasLargeOrdinate = Arrays.stream(geometry.getCoordinates())
+                .anyMatch(coordinate -> isLargeOrdinate(coordinate.getX(), scale) || isLargeOrdinate(coordinate.getY(), scale));
+        Geometry result;
+        try {
+            if (hasLargeOrdinate) {
+                result = reduceLargeOrdinatesPrecision(geometry, scale);
+            }
+            else {
+                result = GeometryPrecisionReducer.reduce(geometry, new PrecisionModel(scale));
+            }
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Cannot reduce geometry precision with gridSize " + gridSize, e);
+        }
         result.setSRID(geometry.getSRID());
         return result;
+    }
+
+    /// JTS rounds with [Math#round(double)], which saturates when the scaled ordinate does not fit in a `long`.
+    /// The grid is then finer than the spacing of doubles around that ordinate, so the ordinate is left unchanged.
+    private static Geometry reduceLargeOrdinatesPrecision(Geometry geometry, double scale)
+    {
+        PrecisionModel precisionModel = new PrecisionModel(scale)
+        {
+            @Override
+            public double makePrecise(double ordinate)
+            {
+                if (isLargeOrdinate(ordinate, scale)) {
+                    return ordinate;
+                }
+                return super.makePrecise(ordinate);
+            }
+        };
+        Geometry rounded = GeometryPrecisionReducer.reducePointwise(geometry, precisionModel);
+        // Snap-rounding of polygons also saturates, so clean up the rounded geometry with the floating precision model
+        return GeometryPrecisionReducer.reduce(rounded, new PrecisionModel());
+    }
+
+    private static boolean isLargeOrdinate(double ordinate, double scale)
+    {
+        return abs(ordinate * scale) > MAX_JTS_SCALED_ORDINATE;
     }
 
     @SqlNullable
