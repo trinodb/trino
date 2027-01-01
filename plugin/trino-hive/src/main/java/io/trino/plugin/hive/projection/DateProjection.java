@@ -143,6 +143,9 @@ final class DateProjection
         this.rightBound = adjustBoundToDateFormat(rightBound);
 
         interval = getProjectionPropertyValue(columnProperties, COLUMN_PROJECTION_INTERVAL, Integer.class::cast).orElse(1);
+        if (interval <= 0) {
+            throw new InvalidProjectionException(columnName, format("Property: '%s' value '%s' is invalid. It must be positive", COLUMN_PROJECTION_INTERVAL, interval));
+        }
         intervalUnit = getProjectionPropertyValue(columnProperties, COLUMN_PROJECTION_INTERVAL_UNIT, ChronoUnit.class::cast)
                 .orElseGet(() -> resolveDefaultChronoUnit(columnName, dateFormatPattern));
 
