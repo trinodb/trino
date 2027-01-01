@@ -25,7 +25,7 @@ system support:
 * - `azure.auth-type`
   - Authentication type to use for Azure Storage access. Defaults to `DEFAULT` which
     loads from environment variables if configured or [](azure-user-assigned-managed-identity-authentication). 
-    Use `ACCESS_KEY` for [](azure-access-key-authentication) or and `OAUTH` 
+    Use `ACCESS_KEY` for [](azure-access-key-authentication) and `OAUTH` 
     for [](azure-oauth-authentication).
 * - `azure.endpoint`
   - Hostname suffix of the Azure storage endpoint.
@@ -45,12 +45,19 @@ system support:
 * - `azure.max-write-concurrency`
   - Maximum number of concurrent write operations. Defaults to 8.
 * - `azure.max-single-upload-size`
-  - [Data size](prop-type-data-size) Defaults to `4MB`.
+  - [Data size](prop-type-data-size) of the largest file uploaded in a single
+    request. Larger files are uploaded in blocks of `azure.write-block-size`.
+    Defaults to `4MB`. Not used when `azure.multipart-write-enabled` is `true`.
 * - `azure.max-http-requests`
   - Maximum [integer](prop-type-integer) number of concurrent HTTP requests to
     Azure from every node. Defaults to double the number of processors on the
     node. Minimum `1`. Use this property to reduce the number of requests when
     you encounter rate limiting issues.
+* - `azure.max-http-connections`
+  - Maximum [integer](prop-type-integer) number of pooled HTTP connections to
+    Azure on every node. Defaults to double the number of processors on the
+    node, with a minimum default of `16`. Allowed values are between `16` and
+    `1024`.
 * - `azure.connection-pool-max-idle-time`
   - [Duration](prop-type-duration) that a connection can remain idle in the
     connection pool before it is closed. Defaults to `5m`.
@@ -104,7 +111,7 @@ Storage:
   - Must be set to `ACCESS_KEY`.
 * - `azure.access-key`
   - The decrypted access key for the Azure Storage account. Requires
-    authentication type `ACCESSS_KEY`.
+    authentication type `ACCESS_KEY`.
 :::
 
 (azure-oauth-authentication)=
@@ -191,9 +198,6 @@ make the following edits to your catalog configuration:
      -
    * - `hive.azure.abfs.oauth.secret`
      - `azure.oauth.secret`
-     -
-   * - `hive.azure.abfs.oauth2.passthrough`
-     - `azure.use-oauth-passthrough-token`
      -
   :::
 
