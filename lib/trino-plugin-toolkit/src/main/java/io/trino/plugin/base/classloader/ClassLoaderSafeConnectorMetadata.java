@@ -1158,6 +1158,21 @@ public class ClassLoaderSafeConnectorMetadata
     }
 
     @Override
+    public Optional<ConnectorTableHandle> applyTopNRanking(
+            ConnectorSession session,
+            ConnectorTableHandle table,
+            List<String> partitionBy,
+            List<SortItem> sortItems,
+            int maxRowsPerPartition,
+            Map<String, ColumnHandle> assignments,
+            String rankingColumnName)
+    {
+        try (ThreadContextClassLoader _ = new ThreadContextClassLoader(classLoader)) {
+            return delegate.applyTopNRanking(session, table, partitionBy, sortItems, maxRowsPerPartition, assignments, rankingColumnName);
+        }
+    }
+
+    @Override
     public Optional<TopNApplicationResult<ConnectorTableHandle>> applyTopN(
             ConnectorSession session,
             ConnectorTableHandle table,

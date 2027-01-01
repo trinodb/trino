@@ -1087,6 +1087,22 @@ public class TracingMetadata
     }
 
     @Override
+    public Optional<TableHandle> applyTopNRanking(
+            Session session,
+            TableHandle table,
+            List<String> partitionBy,
+            List<SortItem> sortItems,
+            int maxRowsPerPartition,
+            Map<String, ColumnHandle> assignments,
+            String rankingColumnName)
+    {
+        Span span = startSpan("applyTopNRanking", table);
+        try (var _ = scopedSpan(span)) {
+            return delegate.applyTopNRanking(session, table, partitionBy, sortItems, maxRowsPerPartition, assignments, rankingColumnName);
+        }
+    }
+
+    @Override
     public Optional<TopNApplicationResult<TableHandle>> applyTopN(Session session, TableHandle handle, long topNCount, List<SortItem> sortItems, Map<String, ColumnHandle> assignments)
     {
         Span span = startSpan("applyTopN", handle);

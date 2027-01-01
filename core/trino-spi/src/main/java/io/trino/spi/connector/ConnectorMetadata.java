@@ -1670,6 +1670,24 @@ public interface ConnectorMetadata
     }
 
     /**
+     * Apply ROW_NUMBER over the specified partition and ordering, keeping at most the given
+     * number of rows in each partition. On success, the resulting table must expose the
+     * original column handles and a BIGINT column named rankingColumnName via getColumnHandles.
+     * The ranking column contains the one-based row number within its partition.
+     */
+    default Optional<ConnectorTableHandle> applyTopNRanking(
+            ConnectorSession session,
+            ConnectorTableHandle table,
+            List<String> partitionBy,
+            List<SortItem> sortItems,
+            int maxRowsPerPartition,
+            Map<String, ColumnHandle> assignments,
+            String rankingColumnName)
+    {
+        return Optional.empty();
+    }
+
+    /**
      * Attempt to push down the TopN into the table scan.
      * <p>
      * Connectors can indicate whether they don't support topN pushdown or that the action had no effect

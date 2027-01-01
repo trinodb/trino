@@ -2220,6 +2220,28 @@ public final class MetadataManager
     }
 
     @Override
+    public Optional<TableHandle> applyTopNRanking(
+            Session session,
+            TableHandle table,
+            List<String> partitionBy,
+            List<SortItem> sortItems,
+            int maxRowsPerPartition,
+            Map<String, ColumnHandle> assignments,
+            String rankingColumnName)
+    {
+        CatalogHandle catalogHandle = table.catalogHandle();
+        return getMetadata(session, catalogHandle).applyTopNRanking(
+                        session.toConnectorSession(catalogHandle),
+                        table.connectorHandle(),
+                        partitionBy,
+                        sortItems,
+                        maxRowsPerPartition,
+                        assignments,
+                        rankingColumnName)
+                .map(table::withConnectorHandle);
+    }
+
+    @Override
     public Optional<TopNApplicationResult<TableHandle>> applyTopN(
             Session session,
             TableHandle table,

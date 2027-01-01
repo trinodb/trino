@@ -1338,6 +1338,22 @@ public class TracingConnectorMetadata
     }
 
     @Override
+    public Optional<ConnectorTableHandle> applyTopNRanking(
+            ConnectorSession session,
+            ConnectorTableHandle table,
+            List<String> partitionBy,
+            List<SortItem> sortItems,
+            int maxRowsPerPartition,
+            Map<String, ColumnHandle> assignments,
+            String rankingColumnName)
+    {
+        Span span = startSpan("applyTopNRanking", table);
+        try (var _ = scopedSpan(span)) {
+            return delegate.applyTopNRanking(session, table, partitionBy, sortItems, maxRowsPerPartition, assignments, rankingColumnName);
+        }
+    }
+
+    @Override
     public Optional<TopNApplicationResult<ConnectorTableHandle>> applyTopN(ConnectorSession session, ConnectorTableHandle handle, long topNCount, List<SortItem> sortItems, Map<String, ColumnHandle> assignments)
     {
         Span span = startSpan("applyTopN", handle);

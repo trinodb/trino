@@ -185,6 +185,7 @@ import io.trino.sql.planner.iterative.rule.PushRemoteExchangeThroughAssignUnique
 import io.trino.sql.planner.iterative.rule.PushSampleIntoTableScan;
 import io.trino.sql.planner.iterative.rule.PushTableWriteThroughUnion;
 import io.trino.sql.planner.iterative.rule.PushTopNIntoTableScan;
+import io.trino.sql.planner.iterative.rule.PushTopNRankingIntoTableScan;
 import io.trino.sql.planner.iterative.rule.PushTopNThroughOuterJoin;
 import io.trino.sql.planner.iterative.rule.PushTopNThroughProject;
 import io.trino.sql.planner.iterative.rule.PushTopNThroughUnion;
@@ -655,6 +656,7 @@ public class PlanOptimizers
                 .add(new PushAggregationIntoTableScan(plannerContext))
                 .add(new PushDistinctLimitIntoTableScan(plannerContext))
                 .add(new PushTopNIntoTableScan(metadata))
+                .add(new PushTopNRankingIntoTableScan(metadata))
                 .add(new RewriteTableFunctionToTableScan(plannerContext)) // must run after ImplementTableFunctionSource
                 .add(new RewriteExcludeColumnsFunctionToProjection()) // must run after ImplementTableFunctionSource
                 .build();
@@ -774,6 +776,9 @@ public class PlanOptimizers
                                 .addAll(MergePatternRecognitionNodes.rules())
                                 .add(new PushPredicateThroughProjectIntoRowNumber(plannerContext))
                                 .add(new PushPredicateThroughProjectIntoWindow(plannerContext))
+                                // Push ranking and its enclosing Top-N before CreatePartialTopN splits the latter.
+                                .add(new PushTopNRankingIntoTableScan(metadata))
+                                .add(new PushTopNIntoTableScan(metadata))
                                 .add(new PushDownProjectionsFromPatternRecognition())
                                 .build()),
                 new MetadataQueryOptimizer(plannerContext),
@@ -843,6 +848,7 @@ public class PlanOptimizers
                         .add(new PushTopNThroughOuterJoin())
                         .add(new PushTopNThroughUnion())
                         .add(new PushTopNIntoTableScan(metadata))
+                        .add(new PushTopNRankingIntoTableScan(metadata))
                         .add(new RemoveRedundantIdentityProjections())
                         .addAll(new ExtractSpatialJoins(plannerContext, splitManager, pageSourceManager).rules())
                         .add(new InlineProjections())
