@@ -35,9 +35,19 @@ public interface ReclaimableDiskCache
     long getUsedBytes();
 
     /**
+     * Returns the bytes the cache never gives back, so reservations do not count on them.
+     * They are not set aside for a cache that holds less.
+     * The manager reads this once, when it opens the account.
+     */
+    default long getMinimumBytes()
+    {
+        return 0;
+    }
+
+    /**
      * Asks the cache to free bytes.
      * The call must not wait for the space. It returns right away and the cache frees the space in the returned future,
-     * which completes once the cache has freed what it can.
+     * which completes once the cache has freed what it can without going below its minimum.
      * The manager calls this on its own threads until it shuts down, and on any thread after that.
      */
     CompletableFuture<Void> reclaim(long bytes);

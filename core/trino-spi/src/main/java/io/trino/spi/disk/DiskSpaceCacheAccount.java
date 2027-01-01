@@ -30,7 +30,7 @@ public interface DiskSpaceCacheAccount
     /**
      * Returns the bytes the cache may hold now, between 0 and its maximum.
      * The value moves with the other users of the device, so the cache reads it before it grows and stays within it.
-     * A cache is allowed at least an equal share of the space that reservations leave,
+     * A cache is allowed at least what it holds of its minimum, plus an equal share of the space that reservations and those minimums leave,
      * so the caches of a device together can hold more than that space until the larger ones give space back.
      * The manager asks for space through {@link ReclaimableDiskCache#reclaim} when they together hold more than reservations leave.
      * The call returns 0 on a closed account.

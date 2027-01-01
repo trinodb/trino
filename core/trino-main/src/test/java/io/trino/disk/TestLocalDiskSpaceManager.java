@@ -416,6 +416,37 @@ final class TestLocalDiskSpaceManager
     }
 
     @Test
+    void testReservationLeavesCacheItsMinimum()
+    {
+        TestingDiskDevice device = new TestingDiskDevice(1000, 0);
+        LocalDiskSpaceManager manager = manager(device);
+        FreeingReclaimer keptReclaimer = new FreeingReclaimer();
+        TestingCache kept = new TestingCache(manager, device, "kept", 1000, keptReclaimer, 600, 500);
+        keptReclaimer.setCache(kept);
+        FreeingReclaimer otherReclaimer = new FreeingReclaimer();
+        TestingCache other = new TestingCache(manager, device, "other", 1000, otherReclaimer, 300, 0);
+        otherReclaimer.setCache(other);
+        DiskSpaceReservationAccount spill = manager.createReservationAccount("spill", DISK_A, 1.0);
+
+        assertThat(spill.getAvailableBytes()).isEqualTo(500);
+        assertThat(spill.reserve(501)).isCompletedWithValue(false);
+        assertThat(keptReclaimer.requests).isEmpty();
+        // every cache is asked only for what it can give back
+        assertThat(spill.reserve(500)).isCompletedWithValue(true);
+        assertThat(keptReclaimer.requests).containsExactly(100L);
+        assertThat(otherReclaimer.requests).containsExactly(300L);
+        assertThat(kept.getAllowedBytes()).isEqualTo(500);
+        // the other cache must not grow into space that the minimum never makes room for
+        assertThat(other.getAllowedBytes()).isZero();
+        assertThat(spill.getAvailableBytes()).isZero();
+        assertThat(spill.reserve(1)).isCompletedWithValue(false);
+
+        // the minimum is not set aside for a cache that holds less
+        kept.setUsedBytes(0);
+        assertThat(spill.reserve(500)).isCompletedWithValue(true);
+    }
+
+    @Test
     void testReserveReadsCacheGrowthSinceLastRead()
     {
         TestingDiskDevice device = new TestingDiskDevice(1000, 0);
@@ -1665,6 +1696,7 @@ final class TestLocalDiskSpaceManager
     {
         private final Reclaimer reclaimer;
         private final DiskSpaceCacheAccount account;
+        private final long minimumBytes;
         private volatile long usedBytes;
         private volatile boolean unreadable;
 
@@ -1675,6 +1707,12 @@ final class TestLocalDiskSpaceManager
 
         public TestingCache(LocalDiskSpaceManager manager, TestingDiskDevice device, String name, long maxBytes, Reclaimer reclaimer, long usedBytes)
         {
+            this(manager, device, name, maxBytes, reclaimer, usedBytes, 0);
+        }
+
+        public TestingCache(LocalDiskSpaceManager manager, TestingDiskDevice device, String name, long maxBytes, Reclaimer reclaimer, long usedBytes, long minimumBytes)
+        {
+            this.minimumBytes = minimumBytes;
             this.reclaimer = reclaimer;
             this.usedBytes = usedBytes;
             device.track(() -> this.usedBytes);
@@ -1688,6 +1726,12 @@ final class TestLocalDiskSpaceManager
                 throw new IllegalStateException("Unreadable cache");
             }
             return usedBytes;
+        }
+
+        @Override
+        public long getMinimumBytes()
+        {
+            return minimumBytes;
         }
 
         @Override
