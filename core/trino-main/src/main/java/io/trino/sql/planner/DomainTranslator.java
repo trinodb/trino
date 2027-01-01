@@ -77,7 +77,8 @@ import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.slice.SliceUtf8.countCodePoints;
-import static io.airlift.slice.SliceUtf8.getCodePointAt;
+import static io.airlift.slice.SliceUtf8.getCodePointBefore;
+import static io.airlift.slice.SliceUtf8.isUtf8;
 import static io.airlift.slice.SliceUtf8.lengthOfCodePoint;
 import static io.airlift.slice.SliceUtf8.setCodePointAt;
 import static io.airlift.slice.Slices.utf8Slice;
@@ -117,6 +118,9 @@ import static io.trino.sql.ir.IrUtils.combineDisjunctsWithDefault;
 import static io.trino.sql.ir.IrUtils.or;
 import static io.trino.type.BooleanOperators.NOT_FUNCTION_NAME;
 import static io.trino.type.LikeFunctions.LIKE_FUNCTION_NAME;
+import static java.lang.Character.MAX_CODE_POINT;
+import static java.lang.Character.MAX_SURROGATE;
+import static java.lang.Character.MIN_SURROGATE;
 import static java.util.Objects.requireNonNull;
 
 public final class DomainTranslator
@@ -1248,26 +1252,32 @@ public final class DomainTranslator
 
         private Optional<Domain> createRangeDomain(Type type, Slice constantPrefix)
         {
-            int lastIncrementable = -1;
-            for (int position = 0; position < constantPrefix.length(); position += lengthOfCodePoint(constantPrefix, position)) {
-                // Get last ASCII character to increment, so that character length in bytes does not change.
-                // Also prefer not to produce non-ASCII if input is all-ASCII, to be on the safe side with connectors.
-                // TODO remove those limitations
-                if (getCodePointAt(constantPrefix, position) < 127) {
-                    lastIncrementable = position;
-                }
-            }
-
-            if (lastIncrementable == -1) {
+            if (constantPrefix.length() == 0 || !isUtf8(constantPrefix)) {
                 return Optional.empty();
             }
 
-            Slice lowerBound = constantPrefix;
-            Slice upperBound = constantPrefix.slice(0, lastIncrementable + lengthOfCodePoint(constantPrefix, lastIncrementable)).copy();
-            setCodePointAt(getCodePointAt(constantPrefix, lastIncrementable) + 1, upperBound, lastIncrementable);
+            int position = constantPrefix.length();
+            while (position > 0) {
+                int codePoint = getCodePointBefore(constantPrefix, position);
+                position -= lengthOfCodePoint(codePoint);
 
-            Domain domain = Domain.create(ValueSet.ofRanges(Range.range(type, lowerBound, true, upperBound, false)), false);
-            return Optional.of(domain);
+                if (codePoint == MAX_CODE_POINT) {
+                    continue;
+                }
+
+                int nextCodePoint = codePoint + 1;
+                if (nextCodePoint == MIN_SURROGATE) {
+                    nextCodePoint = MAX_SURROGATE + 1;
+                }
+
+                Slice upperBound = Slices.allocate(position + lengthOfCodePoint(nextCodePoint));
+                upperBound.setBytes(0, constantPrefix, 0, position);
+                setCodePointAt(nextCodePoint, upperBound, position);
+
+                return Optional.of(Domain.create(ValueSet.ofRanges(Range.range(type, constantPrefix, true, upperBound, false)), false));
+            }
+
+            return Optional.of(Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(type, constantPrefix)), false));
         }
 
         @Override
