@@ -38,6 +38,7 @@ import io.trino.server.NodeStateManager.CurrentNodeState;
 import io.trino.server.ServerConfig;
 import io.trino.server.SessionContext;
 import io.trino.server.ha.ForwardToQueryOwner;
+import io.trino.server.ha.RouteByCohort;
 import io.trino.server.protocol.QueryInfoUrlFactory;
 import io.trino.server.protocol.Slug;
 import io.trino.server.security.InternalPrincipal;
@@ -96,6 +97,7 @@ import static io.trino.execution.QueryState.FAILED;
 import static io.trino.execution.QueryState.QUEUED;
 import static io.trino.server.ServletSecurityUtils.authenticatedIdentity;
 import static io.trino.server.ServletSecurityUtils.clearAuthenticatedIdentity;
+import static io.trino.server.ServletSecurityUtils.forwardedClientAddress;
 import static io.trino.server.protocol.QueryInfoUrlFactory.getQueryInfoUri;
 import static io.trino.server.protocol.Slug.Context.EXECUTING_QUERY;
 import static io.trino.server.protocol.Slug.Context.QUEUED_QUERY;
@@ -176,6 +178,7 @@ public class QueuedStatementResource
     @ResourceSecurity(AUTHENTICATED_USER)
     @POST
     @Produces(APPLICATION_JSON)
+    @RouteByCohort
     public Response postStatement(
             String statement,
             @Context HttpServletRequest servletRequest,
@@ -193,11 +196,12 @@ public class QueuedStatementResource
             case DRAINED, INACTIVE, INVALID, GONE -> false;
         };
         if (!acceptsStatement) {
-            // clients try again, and the load balancer sends them to another coordinator
+            // no other coordinator took the query, and clients try again
             throw new ServiceUnavailableException("Coordinator does not accept new queries");
         }
 
-        Optional<String> remoteAddress = Optional.ofNullable(servletRequest.getRemoteAddr());
+        Optional<String> remoteAddress = forwardedClientAddress(requestContext)
+                .or(() -> Optional.ofNullable(servletRequest.getRemoteAddr()));
         Query query = registerQuery(statement, remoteAddress, requestContext);
         return createQueryResultsResponse(query.getQueryResults(query.getLastToken(), externalUriInfo), query.sessionContext.getQueryDataEncoding());
     }

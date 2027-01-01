@@ -186,13 +186,13 @@ public class QueryForwardingDynamicFeature
         };
     }
 
-    private static String rawPathAndQuery(ContainerRequestContext request)
+    static String rawPathAndQuery(ContainerRequestContext request)
     {
         URI requestUri = request.getUriInfo().getRequestUri();
         return requestUri.getRawPath() + Optional.ofNullable(requestUri.getRawQuery()).map(query -> "?" + query).orElse("");
     }
 
-    private static ListMultimap<String, String> headers(ContainerRequestContext request)
+    static ListMultimap<String, String> headers(ContainerRequestContext request)
     {
         ImmutableListMultimap.Builder<String, String> headers = ImmutableListMultimap.builder();
         request.getHeaders().forEach(headers::putAll);
@@ -204,7 +204,8 @@ public class QueryForwardingDynamicFeature
         return new ForwardedRequest(
                 request.getUriInfo().getBaseUri(),
                 Optional.ofNullable(request.getHeaderString(X_FORWARDED_PREFIX)),
-                authorizedIdentity(request, sessionContextFactory));
+                authorizedIdentity(request, sessionContextFactory),
+                Optional.empty());
     }
 
     private static Optional<ForwardedIdentity> authorizedIdentity(ContainerRequestContext request, HttpRequestSessionContextFactory sessionContextFactory)
@@ -220,7 +221,7 @@ public class QueryForwardingDynamicFeature
         }
     }
 
-    private static Response toResponse(ForwardedResponse response)
+    static Response toResponse(ForwardedResponse response)
     {
         ResponseBuilder builder = Response.status(response.statusCode());
         response.headers().forEach(builder::header);

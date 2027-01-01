@@ -90,6 +90,9 @@ public class CoordinatorHighAvailabilityModule
             newOptionalBinder(binder, ResourceGroupManager.class).setBinding().to(ClusterResourceGroupManager.class);
             jaxrsBinder(binder).bind(AdmissionResource.class);
 
+            binder.bind(CohortTraffic.class).in(Scopes.SINGLETON);
+            jaxrsBinder(binder).bind(StatementRoutingFilter.class);
+
             binder.bind(PeerCoordinatorClient.class).in(Scopes.SINGLETON);
             jaxrsBinder(binder).bind(PeerQueryResource.class);
             jsonCodecBinder(binder).bindListJsonCodec(BasicQueryInfo.class);

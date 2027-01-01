@@ -33,6 +33,7 @@ public final class ServletSecurityUtils
 {
     private static final String AUTHENTICATED_IDENTITY = "trino.authenticated-identity";
     private static final String FORWARDED_REQUEST = "trino.forwarded-request";
+    private static final String FORWARDED_CLIENT_ADDRESS = "trino.forwarded-client-address";
 
     private ServletSecurityUtils() {}
 
@@ -84,8 +85,17 @@ public final class ServletSecurityUtils
         return request.getProperty(FORWARDED_REQUEST) != null;
     }
 
-    public static void setForwardedRequest(ContainerRequestContext request, Optional<Identity> authorizedIdentity)
+    /**
+     * Returns the address of the client that sent the request to the other coordinator.
+     */
+    public static Optional<String> forwardedClientAddress(ContainerRequestContext request)
     {
+        return Optional.ofNullable((String) request.getProperty(FORWARDED_CLIENT_ADDRESS));
+    }
+
+    public static void setForwardedRequest(ContainerRequestContext request, Optional<Identity> authorizedIdentity, Optional<String> clientAddress)
+    {
+        clientAddress.ifPresent(address -> request.setProperty(FORWARDED_CLIENT_ADDRESS, address));
         request.setProperty(FORWARDED_REQUEST, true);
         clearAuthenticatedIdentity(request);
         authorizedIdentity.ifPresent(identity -> setAuthenticatedIdentity(request, identity));

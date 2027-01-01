@@ -375,10 +375,10 @@ class TestMultiCoordinatorHa
             assertThat(get(cluster.first, "/v1/info/coordinator").getStatusCode()).isEqualTo(200);
             cluster.first.getNodeStateManager().transitionState(SHUTTING_DOWN);
 
-            // the load balancer stops sending queries, and a query that still arrives is not admitted
+            // the load balancer stops sending queries, and the other coordinator runs a query that still arrives
             assertThat(get(cluster.first, "/v1/info/coordinator").getStatusCode()).isEqualTo(503);
-            assertThat(execute(postStatement(cluster.first, "SELECT 1")).getStatusCode()).isEqualTo(503);
-            runToCompletion(cluster.second, cluster.second, "SELECT 1");
+            String lateQuery = runToCompletion(cluster.first, cluster.first, "SELECT 1");
+            assertThat(coordinatorId(new QueryId(lateQuery))).isEqualTo(cluster.coordinatorId(cluster.second));
             // only this coordinator can finish its transaction
             Statement commit = finish(cluster.first, readStatement(inTransaction(postStatement(cluster.first, "COMMIT"), transactionId)));
             assertThat(commit.error()).isEmpty();
@@ -396,6 +396,22 @@ class TestMultiCoordinatorHa
             TestShutdownAction shutdownAction = (TestShutdownAction) cluster.first.getShutdownAction();
             shutdownAction.waitForShutdownComplete(30_000);
             assertThat(shutdownAction.isWorkerShutdown()).isTrue();
+        }
+    }
+
+    @Test
+    void testNewCoordinatorWaitsForOthers()
+            throws Exception
+    {
+        int port;
+        try (ServerSocket socket = new ServerSocket(0)) {
+            port = socket.getLocalPort();
+        }
+        try (TestingTrinoServer coordinator = Cluster.startCoordinator(ImmutableMap.of("coordinator.high-availability.enabled", "true"), port)) {
+            // it cannot know whether the other coordinators only need more time to announce themselves
+            assertThat(get(coordinator, "/v1/info/coordinator").getStatusCode()).isEqualTo(503);
+            assertThat(execute(postStatement(coordinator, "SELECT 1")).getStatusCode()).isEqualTo(503);
+            assertThat(get(coordinator, "/v1/query/20200101_000000_00000_other").getStatusCode()).isEqualTo(503);
         }
     }
 

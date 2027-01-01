@@ -33,9 +33,10 @@ import static java.util.Objects.requireNonNull;
  *
  * @param externalBaseUri address the client used, which the owner puts in the links of its response
  * @param externalPathPrefix path prefix added by a reverse proxy
- * @param identity the user the first coordinator authenticated and authorized, or empty for resources that authorize with a slug
+ * @param identity the user the first coordinator authenticated and authorized, or empty for resources that authorize with a slug. For a new query, the owner authorizes the user.
+ * @param clientAddress address of the client, for a new query
  */
-public record ForwardedRequest(URI externalBaseUri, Optional<String> externalPathPrefix, Optional<ForwardedIdentity> identity)
+public record ForwardedRequest(URI externalBaseUri, Optional<String> externalPathPrefix, Optional<ForwardedIdentity> identity, Optional<String> clientAddress)
 {
     public static final String FORWARDED_REQUEST_HEADER = "X-Trino-Forwarded-Request";
 
@@ -46,6 +47,7 @@ public record ForwardedRequest(URI externalBaseUri, Optional<String> externalPat
         requireNonNull(externalBaseUri, "externalBaseUri is null");
         requireNonNull(externalPathPrefix, "externalPathPrefix is null");
         requireNonNull(identity, "identity is null");
+        requireNonNull(clientAddress, "clientAddress is null");
     }
 
     String toHeaderValue()

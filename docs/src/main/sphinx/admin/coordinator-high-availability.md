@@ -92,7 +92,7 @@ count against the limits of the [resource groups](/admin/resource-groups).
 
 ## How requests find a query
 
-Each query runs on the coordinator that accepted it. The last part of a query ID
+Each query runs on one coordinator. The last part of a query ID
 identifies this coordinator. A coordinator that receives a request for a query
 of another coordinator forwards the request, and returns the response to the
 client. This includes reading results, query details in the Web UI, and
@@ -107,7 +107,7 @@ and the `system.runtime.queries` table cover the queries of all coordinators.
 The limits of [resource groups](/admin/resource-groups) apply to the queries of
 all coordinators together. One coordinator, the active one with the lowest
 `node.id`, decides for all of them which queries run and which wait. Every query
-still runs on the coordinator that accepted it.
+still runs on its own coordinator.
 
 When the deciding coordinator fails or shuts down, or a coordinator with a lower
 `node.id` starts, another one takes over within some seconds. Running and
@@ -130,8 +130,9 @@ workers free the resources of the lost queries after `task.client.timeout`.
 ## Shutting down a coordinator
 
 Use the [graceful shutdown](/admin/graceful-shutdown) API on a coordinator to
-stop it without losing queries. The coordinator rejects new queries with the
-HTTP status `503`, finishes the queries it runs, and then stops.
+stop it without losing queries. The coordinator sends new queries to another
+coordinator, finishes the queries it runs, and then stops. Only if no other
+coordinator accepts queries, it rejects them with the HTTP status `503`.
 
 Configure the health check of the load balancer to request
 `/v1/info/coordinator`, which returns `200` only while a coordinator accepts new
