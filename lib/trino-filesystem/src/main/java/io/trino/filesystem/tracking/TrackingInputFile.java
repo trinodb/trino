@@ -17,10 +17,12 @@ import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.TrinoInputStream;
+import io.trino.filesystem.VersionedContent;
 
 import java.io.IOException;
 import java.lang.ref.Cleaner;
 import java.time.Instant;
+import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
 
@@ -69,6 +71,13 @@ public class TrackingInputFile
             throws IOException
     {
         return delegate.exists();
+    }
+
+    @Override
+    public VersionedContent readIfChanged(Optional<String> knownVersion)
+            throws IOException
+    {
+        return delegate.readIfChanged(knownVersion);
     }
 
     @Override

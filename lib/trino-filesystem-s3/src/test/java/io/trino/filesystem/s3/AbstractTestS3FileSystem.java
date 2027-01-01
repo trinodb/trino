@@ -103,6 +103,12 @@ public abstract class AbstractTestS3FileSystem
     }
 
     @Override
+    protected final boolean supportsContentVersion()
+    {
+        return true;
+    }
+
+    @Override
     protected final boolean supportsRenameFile()
     {
         return false;

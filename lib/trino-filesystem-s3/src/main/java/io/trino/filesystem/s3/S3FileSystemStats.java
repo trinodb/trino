@@ -25,6 +25,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
+import static java.net.HttpURLConnection.HTTP_NOT_MODIFIED;
 import static java.util.Objects.requireNonNull;
 import static software.amazon.awssdk.core.internal.metrics.SdkErrorType.SERVER_ERROR;
 import static software.amazon.awssdk.core.internal.metrics.SdkErrorType.THROTTLING;
@@ -36,6 +37,7 @@ import static software.amazon.awssdk.core.metrics.CoreMetric.RETRY_COUNT;
 import static software.amazon.awssdk.core.metrics.CoreMetric.SERVICE_ID;
 import static software.amazon.awssdk.http.HttpMetric.AVAILABLE_CONCURRENCY;
 import static software.amazon.awssdk.http.HttpMetric.CONCURRENCY_ACQUIRE_DURATION;
+import static software.amazon.awssdk.http.HttpMetric.HTTP_STATUS_CODE;
 import static software.amazon.awssdk.http.HttpMetric.LEASED_CONCURRENCY;
 import static software.amazon.awssdk.http.HttpMetric.PENDING_CONCURRENCY_ACQUIRES;
 
@@ -202,7 +204,7 @@ public class S3FileSystemStats
                             stats.total.updateCalls();
                             apiCallStats.updateCalls();
 
-                            if (value.equals(Boolean.FALSE)) {
+                            if (value.equals(Boolean.FALSE) && !isNotModified(metricCollection)) {
                                 stats.total.updateFailures();
                                 apiCallStats.updateFailures();
                             }
@@ -219,7 +221,7 @@ public class S3FileSystemStats
                             stats.total.updateLatency(value);
                             apiCallStats.updateLatency(value);
                         }
-                        else if (metricRecord.metric().equals(ERROR_TYPE)) {
+                        else if (metricRecord.metric().equals(ERROR_TYPE) && !isNotModified(metricCollection)) {
                             String value = (String) metricRecord.value();
 
                             if (value.equals(THROTTLING.toString())) {
@@ -242,6 +244,13 @@ public class S3FileSystemStats
                     });
 
             metricCollection.children().forEach(child -> publishMetrics(child, apiCallStats, httpClientStats));
+        }
+
+        // The SDK reports the answer to a conditional request for an unchanged object as a failure
+        private static boolean isNotModified(MetricCollection metrics)
+        {
+            return metrics.metricValues(HTTP_STATUS_CODE).contains(HTTP_NOT_MODIFIED) ||
+                    metrics.children().stream().anyMatch(JmxMetricPublisher::isNotModified);
         }
 
         @Override

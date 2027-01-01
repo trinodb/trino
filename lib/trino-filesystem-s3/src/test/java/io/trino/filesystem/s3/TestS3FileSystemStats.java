@@ -13,6 +13,7 @@
  */
 package io.trino.filesystem.s3;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.weakref.jmx.MBeanExporter;
@@ -22,10 +23,14 @@ import software.amazon.awssdk.metrics.MetricCollector;
 import javax.management.MBeanServer;
 import javax.management.ObjectName;
 
+import static java.net.HttpURLConnection.HTTP_NOT_MODIFIED;
 import static org.assertj.core.api.Assertions.assertThat;
+import static software.amazon.awssdk.core.internal.metrics.SdkErrorType.SERVER_ERROR;
 import static software.amazon.awssdk.core.metrics.CoreMetric.API_CALL_SUCCESSFUL;
+import static software.amazon.awssdk.core.metrics.CoreMetric.ERROR_TYPE;
 import static software.amazon.awssdk.core.metrics.CoreMetric.OPERATION_NAME;
 import static software.amazon.awssdk.core.metrics.CoreMetric.SERVICE_ID;
+import static software.amazon.awssdk.http.HttpMetric.HTTP_STATUS_CODE;
 
 final class TestS3FileSystemStats
 {
@@ -56,5 +61,26 @@ final class TestS3FileSystemStats
         stats.newMetricPublisher().publish(collector.collect());
 
         assertThat(mbeanServer.getAttribute(new ObjectName("test:name=stats"), operation + ".Calls.TotalCount")).isEqualTo(1L);
+    }
+
+    @Test
+    void testUnchangedObjectIsNotFailure()
+    {
+        S3FileSystemStats stats = new S3FileSystemStats();
+
+        MetricCollector collector = MetricCollector.create("ApiCall");
+        collector.reportMetric(SERVICE_ID, "S3");
+        collector.reportMetric(OPERATION_NAME, "GetObject");
+        collector.reportMetric(API_CALL_SUCCESSFUL, false);
+        MetricCollector attempt = collector.createChild("ApiCallAttempt");
+        attempt.reportMetric(HTTP_STATUS_CODE, HTTP_NOT_MODIFIED);
+        attempt.reportMetric(ERROR_TYPE, SERVER_ERROR.toString());
+        stats.newMetricPublisher().publish(collector.collect());
+
+        assertThat(stats.getGetObject().getCalls().getTotalCount()).isEqualTo(1);
+        assertThat(stats.getGetObject().getFailures().getTotalCount()).isEqualTo(0);
+        assertThat(stats.getGetObject().getServerErrors().getTotalCount()).isEqualTo(0);
+        assertThat(stats.getTotal().getFailures().getTotalCount()).isEqualTo(0);
+        assertThat(stats.getTotal().getServerErrors().getTotalCount()).isEqualTo(0);
     }
 }

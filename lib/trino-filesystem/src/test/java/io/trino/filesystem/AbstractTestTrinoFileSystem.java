@@ -121,6 +121,15 @@ public abstract class AbstractTestTrinoFileSystem
         return true;
     }
 
+    /**
+     * Specifies whether {@link TrinoInputFile#readIfChanged} identifies content by version, and so skips reading
+     * unchanged files.
+     */
+    protected boolean supportsContentVersion()
+    {
+        return false;
+    }
+
     protected boolean supportsRenameFile()
     {
         return true;
@@ -587,6 +596,34 @@ public abstract class AbstractTestTrinoFileSystem
             try (TrinoInputStream inputStream = tempBlob.inputFile().newStream()) {
                 assertThat(inputStream.read()).isLessThan(0);
             }
+        }
+    }
+
+    @Test
+    void testReadIfChanged()
+            throws IOException
+    {
+        try (TempBlob tempBlob = randomBlobLocation("readIfChanged")) {
+            assertThatThrownBy(() -> tempBlob.inputFile().readIfChanged(Optional.empty()))
+                    .isInstanceOf(FileNotFoundException.class);
+
+            tempBlob.createOrOverwrite("first");
+            VersionedContent first = tempBlob.inputFile().readIfChanged(Optional.empty());
+            assertThat(first.data()).hasValue("first".getBytes(UTF_8));
+            assertThat(first.version().isPresent()).isEqualTo(supportsContentVersion());
+
+            VersionedContent unchanged = tempBlob.inputFile().readIfChanged(first.version());
+            assertThat(unchanged.version()).isEqualTo(first.version());
+            assertThat(unchanged.data().isEmpty()).isEqualTo(supportsContentVersion());
+
+            // Same length, and likely the same modification time
+            tempBlob.createOrOverwrite("other");
+            VersionedContent changed = tempBlob.inputFile().readIfChanged(first.version());
+            assertThat(changed.data()).hasValue("other".getBytes(UTF_8));
+
+            getFileSystem().deleteFile(tempBlob.location());
+            assertThatThrownBy(() -> tempBlob.inputFile().readIfChanged(changed.version()))
+                    .isInstanceOf(FileNotFoundException.class);
         }
     }
 

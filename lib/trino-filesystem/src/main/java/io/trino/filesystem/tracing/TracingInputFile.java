@@ -19,6 +19,7 @@ import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.TrinoInputStream;
+import io.trino.filesystem.VersionedContent;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -108,6 +109,16 @@ final class TracingInputFile
                 .setAttribute(FileSystemAttributes.FILE_LOCATION, location().toString())
                 .startSpan();
         return withTracing(span, delegate::exists);
+    }
+
+    @Override
+    public VersionedContent readIfChanged(Optional<String> knownVersion)
+            throws IOException
+    {
+        Span span = tracer.spanBuilder("InputFile.readIfChanged")
+                .setAttribute(FileSystemAttributes.FILE_LOCATION, location().toString())
+                .startSpan();
+        return withTracing(span, () -> delegate.readIfChanged(knownVersion));
     }
 
     @Override

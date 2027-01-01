@@ -17,6 +17,7 @@ import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.TrinoInputStream;
+import io.trino.filesystem.VersionedContent;
 import io.trino.spi.cache.Blob;
 import io.trino.spi.cache.BlobCache;
 import io.trino.spi.cache.CacheKey;
@@ -133,6 +134,14 @@ public final class CacheInputFile
             throws IOException
     {
         return delegate.exists();
+    }
+
+    @Override
+    public VersionedContent readIfChanged(Optional<String> knownVersion)
+            throws IOException
+    {
+        // The caller needs the current content, which only storage knows
+        return delegate.readIfChanged(knownVersion);
     }
 
     @Override
