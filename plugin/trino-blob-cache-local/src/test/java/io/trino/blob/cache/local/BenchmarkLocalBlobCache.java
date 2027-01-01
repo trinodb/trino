@@ -119,6 +119,9 @@ public class BenchmarkLocalBlobCache
         @Param({"0", "4", "1024"})
         public int maxMappedPages;
 
+        @Param("0")
+        public int maxIdleFileChannels;
+
         @Param({"NONE", "CHECKSUM", "ENCRYPTED"})
         public PageProtectionMode protection;
 
@@ -138,6 +141,7 @@ public class BenchmarkLocalBlobCache
                     .setMaxCacheSizes(ImmutableList.of(DataSize.ofBytes(2L * pages * PAGE_SIZE)))
                     .setCachePageSize(DataSize.ofBytes(PAGE_SIZE))
                     .setMaxMappedPages(maxMappedPages)
+                    .setMaxIdleFileChannels(maxIdleFileChannels)
                     .setPageProtection(protection));
             salt = cache.catalogSalt(new CatalogName("benchmark"));
             new Random(42).nextBytes(data);

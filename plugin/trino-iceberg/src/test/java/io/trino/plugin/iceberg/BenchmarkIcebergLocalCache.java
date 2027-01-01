@@ -65,6 +65,9 @@ public class BenchmarkIcebergLocalCache
     @Param({"0", "4", "1024"})
     public int maxMappedPages;
 
+    @Param("0")
+    public int maxIdleFileChannels;
+
     private Path directory;
     private DistributedQueryRunner runner;
     private Session rangeSession;
@@ -73,6 +76,7 @@ public class BenchmarkIcebergLocalCache
     private long writtenPages;
     private long mappedReads;
     private long pageMappings;
+    private long reusedChannels;
 
     @Setup
     public void setup()
@@ -91,7 +95,8 @@ public class BenchmarkIcebergLocalCache
                     .withBlobCache("local", Map.of(
                             "fs.cache.directories", directory.resolve("cache").toString(),
                             "fs.cache.max-sizes", "512MB",
-                            "fs.cache.max-mapped-pages", Integer.toString(maxMappedPages)))
+                            "fs.cache.max-mapped-pages", Integer.toString(maxMappedPages),
+                            "fs.cache.max-idle-file-channels", Integer.toString(maxIdleFileChannels)))
                     .build();
             runner.execute(
                     """
@@ -107,6 +112,7 @@ public class BenchmarkIcebergLocalCache
             writtenPages = cacheCounter("WrittenPages");
             mappedReads = cacheCounter("MappedReads");
             pageMappings = cacheCounter("PageMappings");
+            reusedChannels = cacheCounter("ReusedFileChannels");
             verify(writtenPages > 0, "Cache was not populated");
         }
         catch (Throwable e) {
@@ -147,7 +153,11 @@ public class BenchmarkIcebergLocalCache
             verify(cacheCounter("WrittenPages") == writtenPages, "Unexpected cache fill");
             long reads = cacheCounter("MappedReads") - mappedReads;
             verify((reads > 0) == (maxMappedPages > 0), "Unexpected mapping usage");
-            log.info("Cached %s pages, served %s mapped reads, created %s additional mappings", writtenPages, reads, cacheCounter("PageMappings") - pageMappings);
+            log.info("Cached %s pages, served %s mapped reads, created %s additional mappings, reused %s file channels",
+                    writtenPages,
+                    reads,
+                    cacheCounter("PageMappings") - pageMappings,
+                    cacheCounter("ReusedFileChannels") - reusedChannels);
         }
         finally {
             MoreFiles.deleteRecursively(directory, RecursiveDeleteOption.ALLOW_INSECURE);
