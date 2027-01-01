@@ -14,6 +14,7 @@
 package io.trino.parquet;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.memory.context.AggregatedMemoryContext;
@@ -37,7 +38,12 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spi.variant.Header;
 import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.format.ColumnChunk;
+import org.apache.parquet.format.ColumnMetaData;
 import org.apache.parquet.format.CompressionCodec;
+import org.apache.parquet.format.FileMetaData;
+import org.apache.parquet.format.RowGroup;
+import org.apache.parquet.format.Util;
 import org.apache.parquet.io.MessageColumnIO;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.MessageType;
@@ -54,6 +60,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -88,6 +95,28 @@ public class ParquetTestUtils
     private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
 
     private ParquetTestUtils() {}
+
+    public static Slice rewriteFooter(Slice originalFile, Consumer<ColumnMetaData> columnMutator)
+            throws IOException
+    {
+        int originalFooterLength = originalFile.getInt(originalFile.length() - 8);
+        int footerStart = originalFile.length() - 8 - originalFooterLength;
+        FileMetaData fileMetaData = Util.readFileMetaData(originalFile.slice(footerStart, originalFooterLength).getInput());
+        for (RowGroup rowGroup : fileMetaData.getRow_groups()) {
+            for (ColumnChunk column : rowGroup.getColumns()) {
+                if (column.getMeta_data() != null) {
+                    columnMutator.accept(column.getMeta_data());
+                }
+            }
+        }
+        DynamicSliceOutput rewritten = new DynamicSliceOutput(originalFile.length());
+        rewritten.writeBytes(originalFile.slice(0, footerStart));
+        int newFooterStart = rewritten.size();
+        Util.writeFileMetaData(fileMetaData, rewritten);
+        rewritten.writeInt(rewritten.size() - newFooterStart);
+        rewritten.writeBytes(originalFile.slice(originalFile.length() - 4, 4));
+        return rewritten.slice();
+    }
 
     public static Slice writeParquetFile(ParquetWriterOptions writerOptions, List<Type> types, List<String> columnNames, List<Page> inputPages)
             throws IOException
@@ -290,7 +319,8 @@ public class ParquetTestUtils
                 descriptorsByPath,
                 timeZone,
                 1000,
-                options);
+                options,
+                memoryContext);
         return new ParquetReader(
                 Optional.ofNullable(fileMetaData.getCreatedBy()),
                 columnFields.build(),

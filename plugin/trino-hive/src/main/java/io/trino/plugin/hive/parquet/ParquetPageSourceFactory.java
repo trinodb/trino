@@ -315,7 +315,8 @@ public class ParquetPageSourceFactory
                     descriptorsByPath,
                     timeZone,
                     domainCompactionThreshold,
-                    options);
+                    options,
+                    memoryContext);
 
             ParquetDataSourceId dataSourceId = dataSource.getId();
             ParquetDataSource finalDataSource = dataSource;

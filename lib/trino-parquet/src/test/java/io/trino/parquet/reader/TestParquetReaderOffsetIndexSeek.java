@@ -454,7 +454,7 @@ class TestParquetReaderOffsetIndexSeek
     void testOffsetIndexFromColumnIndexStore()
             throws IOException
     {
-        // The column chunks are smaller than the buffer, so the offset indexes are not read separately
+        // Small chunks use the row group column index store instead of the large chunk offset loader
         ParquetReaderOptions options = ParquetReaderOptions.builder()
                 .withMaxReadBlockRowCount(50)
                 .build();

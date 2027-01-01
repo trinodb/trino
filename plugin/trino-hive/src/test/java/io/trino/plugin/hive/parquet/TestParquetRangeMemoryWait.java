@@ -102,6 +102,8 @@ import static io.trino.plugin.hive.StagedHiveScan.createScanTask;
 import static io.trino.plugin.hive.StagedHiveScan.inCall;
 import static io.trino.plugin.hive.StagedHiveScan.operatorMemoryFuture;
 import static io.trino.plugin.hive.StagedHiveScan.v2ScanSource;
+import static io.trino.spi.predicate.Domain.singleValue;
+import static io.trino.spi.predicate.TupleDomain.withColumnDomains;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
 import static io.trino.testing.TestingHandles.TEST_TABLE_HANDLE;
@@ -167,6 +169,33 @@ final class TestParquetRangeMemoryWait
         executor.shutdownNow();
         assertThat(task.getMemoryReservation().toBytes()).isZero();
         assertThat(pool.getReservedBytes()).isZero();
+    }
+
+    @Test
+    void testPruningBooksQueryMemoryBeforeReading(@TempDir Path directory)
+            throws Exception
+    {
+        File file = writeFile(directory);
+        ScanReads reads = new ScanReads(task.getQueryContext(), file);
+        List<Read> openingReads = new ArrayList<>();
+        PageSourceProviderFactory provider = (_, _) -> (_, _, _, _, _, _, memoryContext) -> {
+            // Keep the index outside the footer read and record only the reads made before scanning the first page.
+            var options = ParquetReaderOptions.builder(OPTIONS).withFooterReadSize(DataSize.ofBytes(8)).build();
+            var predicate = withColumnDomains(Map.of(COLUMN, singleValue(BIGINT, VALUES.getFirst())));
+            ConnectorPageSource source = openParquet(file, reads, memoryContext, options, predicate);
+            openingReads.addAll(reads.reads());
+            return source;
+        };
+        TableScanOperatorFactory factory = new TableScanOperatorFactory(0, SCAN_ID, SCAN_ID, provider, TEST_TABLE_HANDLE, Optional.empty(), COLUMNS, TYPES, newSimpleAggregatedMemoryContext());
+        try (SourceOperator operator = factory.createOperator(newDriver(task))) {
+            operator.addSplit(split());
+            operator.getOutput();
+            assertThat(openingReads).filteredOn(Read::viaRangeReader).isNotEmpty().allSatisfy(read -> {
+                assertThat(read.position()).isGreaterThan(4);
+                assertThat(read.booked()).isGreaterThanOrEqualTo(read.length());
+            });
+        }
+        assertThat(reads.booking()).isZero();
     }
 
     /**
@@ -574,21 +603,21 @@ final class TestParquetRangeMemoryWait
     // the engine passes the split's memory context to the Hive factory
     private static PageSourceProviderFactory provider(File file, ScanReads reads)
     {
-        return (_, _) -> (_, _, _, _, _, _, memoryContext) -> openParquet(file, reads, memoryContext);
+        return (_, _) -> (_, _, _, _, _, _, memoryContext) -> openParquet(file, reads, memoryContext, OPTIONS, TupleDomain.all());
     }
 
-    private static ConnectorPageSource openParquet(File file, ScanReads reads, MemoryContext memoryContext)
+    private static ConnectorPageSource openParquet(File file, ScanReads reads, MemoryContext memoryContext, ParquetReaderOptions options, TupleDomain<HiveColumnHandle> predicate)
     {
         return ParquetPageSourceFactory.createPageSource(
                 new RecordingInputFile(file, reads),
                 0,
                 file.length(),
                 List.of(COLUMN),
-                List.of(TupleDomain.all()),
+                List.of(predicate),
                 true,
                 DateTimeZone.UTC,
                 new FileFormatDataSourceStats(),
-                OPTIONS,
+                options,
                 Optional.empty(),
                 Optional.empty(),
                 new HiveConfig().getDomainCompactionThreshold(),

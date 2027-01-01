@@ -15,7 +15,6 @@ package io.trino.parquet.reader;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
@@ -41,11 +40,6 @@ import org.apache.hadoop.fs.Path;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
-import org.apache.parquet.format.ColumnChunk;
-import org.apache.parquet.format.ColumnMetaData;
-import org.apache.parquet.format.FileMetaData;
-import org.apache.parquet.format.RowGroup;
-import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.io.MessageColumnIO;
@@ -61,9 +55,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.LongStream;
 
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.parquet.ParquetTestUtils.rewriteFooter;
 import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
 import static io.trino.parquet.ParquetTypeUtils.constructField;
 import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
@@ -294,37 +290,21 @@ public class TestPrefetchedPageIndexes
         // Rewrite a parquet-java file to drop bloom_filter_length (as parquet-java 1.12 and 1.13 write),
         // keeping the Bloom filter bytes between the page indexes and the footer.
         Slice originalFile = writeParquetJavaFileWithBloomFilters(tempDir.resolve("bloom-no-length.parquet"));
-        int originalFooterLength = originalFile.getInt(originalFile.length() - 8);
-        int footerStart = originalFile.length() - 8 - originalFooterLength;
-        FileMetaData fileMetaData = Util.readFileMetaData(originalFile.slice(footerStart, originalFooterLength).getInput());
-
-        long bloomFilterBytes = 0;
-        for (RowGroup rowGroup : fileMetaData.getRow_groups()) {
-            for (ColumnChunk column : rowGroup.getColumns()) {
-                ColumnMetaData metaData = column.getMeta_data();
-                if (metaData != null && metaData.isSetBloom_filter_offset() && metaData.isSetBloom_filter_length()) {
-                    bloomFilterBytes += metaData.getBloom_filter_length();
-                    metaData.unsetBloom_filter_length();
-                }
+        AtomicLong bloomFilterBytes = new AtomicLong();
+        Slice rewrittenFile = rewriteFooter(originalFile, metadata -> {
+            if (metadata.isSetBloom_filter_offset() && metadata.isSetBloom_filter_length()) {
+                bloomFilterBytes.addAndGet(metadata.getBloom_filter_length());
+                metadata.unsetBloom_filter_length();
             }
-        }
-        assertThat(bloomFilterBytes).isGreaterThan(0);
-
-        DynamicSliceOutput rewritten = new DynamicSliceOutput(originalFile.length());
-        rewritten.writeBytes(originalFile.slice(0, footerStart));
-        int newFooterStart = rewritten.size();
-        Util.writeFileMetaData(fileMetaData, rewritten);
-        int newFooterLength = rewritten.size() - newFooterStart;
-        rewritten.writeInt(newFooterLength);
-        rewritten.writeBytes(originalFile.slice(originalFile.length() - 4, 4));
-        Slice rewrittenFile = rewritten.slice();
+        });
+        assertThat(bloomFilterBytes.get()).isPositive();
 
         ParquetReaderOptions options = ParquetReaderOptions.builder()
                 .withBloomFilter(false)
                 .build();
         // When estimatedFileSize is short by the Bloom filter's length, metadataIndex equals the end of page indexes
         // while readTail returns the real tail shifted by bloomFilterBytes. Without a length, we must fall back to planRead.
-        long shortEstimatedSize = rewrittenFile.length() - bloomFilterBytes;
+        long shortEstimatedSize = rewrittenFile.length() - bloomFilterBytes.get();
         TrackingParquetDataSource dataSource = new TrackingParquetDataSource(rewrittenFile, shortEstimatedSize, options);
 
         ParquetMetadata metadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty());
@@ -412,6 +392,7 @@ public class TestPrefetchedPageIndexes
         TupleDomain<ColumnDescriptor> tupleDomain = TupleDomain.withColumnDomains(ImmutableMap.of(keyDescriptor, Domain.singleValue(BIGINT, targetKey)));
         TupleDomainParquetPredicate predicate = buildPredicate(fileSchema, tupleDomain, descriptorsByPath, UTC);
 
+        var memoryContext = newSimpleAggregatedMemoryContext();
         List<RowGroupInfo> rowGroups = getFilteredRowGroups(
                 0,
                 dataSource.getEstimatedSize(),
@@ -422,7 +403,8 @@ public class TestPrefetchedPageIndexes
                 descriptorsByPath,
                 UTC,
                 1000,
-                options);
+                options,
+                memoryContext);
 
         MessageColumnIO columnIO = getColumnIO(fileSchema, fileSchema);
         Field keyField = constructField(dataSource.getId(), BIGINT, columnIO.getChild("key")).orElseThrow();
@@ -437,7 +419,7 @@ public class TestPrefetchedPageIndexes
                 rowGroups,
                 dataSource,
                 UTC,
-                newSimpleAggregatedMemoryContext(),
+                memoryContext,
                 options,
                 RuntimeException::new,
                 ImmutableList.of(predicate),

@@ -18,13 +18,17 @@ import io.airlift.slice.Slice;
 import io.trino.parquet.AbstractParquetDataSource;
 import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.ParquetPrefetchLimiter;
 import io.trino.parquet.ParquetReaderOptions;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
+import static java.util.Collections.synchronizedList;
 import static java.util.Objects.requireNonNull;
 
 public class TrackingParquetDataSource
@@ -32,7 +36,7 @@ public class TrackingParquetDataSource
 {
     private final Slice input;
     private final List<Integer> tailReads = new ArrayList<>();
-    private final List<DiskRange> rangeReads = new ArrayList<>();
+    private final List<DiskRange> rangeReads = synchronizedList(new ArrayList<>());
 
     public TrackingParquetDataSource(Slice input, ParquetReaderOptions options)
     {
@@ -41,7 +45,12 @@ public class TrackingParquetDataSource
 
     public TrackingParquetDataSource(Slice input, long estimatedSize, ParquetReaderOptions options)
     {
-        super(new ParquetDataSourceId("tracking"), estimatedSize, options);
+        this(input, estimatedSize, options, Optional.empty());
+    }
+
+    protected TrackingParquetDataSource(Slice input, long estimatedSize, ParquetReaderOptions options, Optional<ParquetPrefetchLimiter> limiter)
+    {
+        super(new ParquetDataSourceId("tracking"), estimatedSize, options, limiter);
         this.input = requireNonNull(input, "input is null");
     }
 
@@ -65,6 +74,7 @@ public class TrackingParquetDataSource
 
     @Override
     protected void readInternal(long position, byte[] buffer, int bufferOffset, int bufferLength)
+            throws IOException
     {
         rangeReads.add(new DiskRange(position, bufferLength));
         input.getBytes(toIntExact(position), buffer, bufferOffset, bufferLength);

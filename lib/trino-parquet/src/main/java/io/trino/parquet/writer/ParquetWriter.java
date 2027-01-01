@@ -15,7 +15,6 @@ package io.trino.parquet.writer;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.OutputStreamSliceOutput;
 import io.airlift.slice.Slice;
@@ -352,13 +351,14 @@ public class ParquetWriter
         Set<ColumnPath> columnsRead = descriptorsByPath.values().stream()
                 .map(descriptor -> ColumnPath.get(descriptor.getPath()))
                 .collect(toImmutableSet());
+        var memoryContext = newSimpleAggregatedMemoryContext();
         long nextStart = 0;
         ImmutableList.Builder<RowGroupInfo> rowGroupInfoBuilder = ImmutableList.builder();
         for (BlockMetadata block : parquetMetadata.getBlocks()) {
             rowGroupInfoBuilder.add(new RowGroupInfo(
                     createPrunedColumnsMetadata(block, input.getId(), descriptorsByPath),
                     nextStart,
-                    Optional.of(new TrinoColumnIndexStore(input, block, columnsRead, ImmutableSet.of(), Optional.empty(), Optional.empty()))));
+                    Optional.of(TrinoColumnIndexStore.forOffsetIndexes(input, block, columnsRead, memoryContext))));
             nextStart += block.rowCount();
         }
         return new ParquetReader(
@@ -368,7 +368,7 @@ public class ParquetWriter
                 rowGroupInfoBuilder.build(),
                 input,
                 parquetTimeZone.orElseThrow(),
-                newSimpleAggregatedMemoryContext(),
+                memoryContext,
                 ParquetReaderOptions.defaultOptions(),
                 exception -> {
                     if (exception instanceof IOException ioException) {

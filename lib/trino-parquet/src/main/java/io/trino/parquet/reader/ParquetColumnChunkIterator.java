@@ -13,7 +13,6 @@
  */
 package io.trino.parquet.reader;
 
-import com.google.common.base.Suppliers;
 import io.trino.parquet.DataPageV1;
 import io.trino.parquet.DataPageV2;
 import io.trino.parquet.DictionaryPage;
@@ -60,7 +59,7 @@ public final class ParquetColumnChunkIterator
     private final OffsetIndex offsetIndex;
     // The offset index of the pages to read from the column chunk, which are all of them unless row ranges filter them, used to find the pages to skip. Null disables skipping
     @Nullable
-    private final Supplier<OffsetIndex> columnChunkOffsetIndexLoader;
+    private Supplier<OffsetIndex> columnChunkOffsetIndexLoader;
     // Set once the offset index is loaded, the data pages read after that are checked against it
     @Nullable
     private OffsetIndex loadedColumnChunkOffsetIndex;
@@ -98,7 +97,7 @@ public final class ParquetColumnChunkIterator
         this.metadata = requireNonNull(metadata, "metadata is null");
         this.input = requireNonNull(input, "input is null");
         this.offsetIndex = offsetIndex;
-        this.columnChunkOffsetIndexLoader = columnChunkOffsetIndexLoader == null ? null : Suppliers.memoize(columnChunkOffsetIndexLoader::get);
+        this.columnChunkOffsetIndexLoader = columnChunkOffsetIndexLoader;
         this.rowGroupRowCount = rowGroupRowCount;
         this.decryptionContext = requireNonNull(decryptionContext, "decryptionContext is null");
         checkArgument(maxPageReadSizeInBytes > 0, "maxPageReadSizeInBytes must be positive");
@@ -220,10 +219,11 @@ public final class ParquetColumnChunkIterator
     @Nullable
     public OffsetIndex getColumnChunkOffsetIndex()
     {
-        if (columnChunkOffsetIndexLoader == null) {
-            return null;
+        // Only the driver accesses this iterator. Loading an index can wait for memory, so do not hold a lock.
+        if (columnChunkOffsetIndexLoader != null) {
+            loadedColumnChunkOffsetIndex = columnChunkOffsetIndexLoader.get();
+            columnChunkOffsetIndexLoader = null;
         }
-        loadedColumnChunkOffsetIndex = columnChunkOffsetIndexLoader.get();
         return loadedColumnChunkOffsetIndex;
     }
 

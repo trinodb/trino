@@ -1171,6 +1171,7 @@ public class TestParquetReader
         List<TupleDomainParquetPredicate> parquetPredicates = parquetTupleDomains.stream()
                 .map(domain -> buildPredicate(fileSchema, domain, descriptorsByPath, UTC))
                 .collect(toImmutableList());
+        var memoryContext = newSimpleAggregatedMemoryContext();
         List<RowGroupInfo> rowGroups = getFilteredRowGroups(
                 0,
                 dataSource.getEstimatedSize(),
@@ -1181,7 +1182,8 @@ public class TestParquetReader
                 descriptorsByPath,
                 UTC,
                 1000,
-                options);
+                options,
+                memoryContext);
         return new ParquetReader(
                 Optional.empty(),
                 columnFields.build(),
@@ -1189,7 +1191,7 @@ public class TestParquetReader
                 rowGroups,
                 dataSource,
                 UTC,
-                newSimpleAggregatedMemoryContext(),
+                memoryContext,
                 options,
                 RuntimeException::new,
                 parquetPredicates,
@@ -2606,7 +2608,8 @@ public class TestParquetReader
                 descriptorsByPath,
                 UTC,
                 1000,
-                options);
+                options,
+                newSimpleAggregatedMemoryContext());
 
         try (ParquetReader reader = new ParquetReader(
                 Optional.ofNullable(metadata.getFileMetaData().getCreatedBy()),
@@ -2699,7 +2702,8 @@ public class TestParquetReader
                 descriptorsByPath,
                 UTC,
                 1000,
-                options);
+                options,
+                newSimpleAggregatedMemoryContext());
         assertThat(rowGroups).hasSize(2);
 
         PrimitiveField idField = new PrimitiveField(INTEGER, true, idDescriptor, 1);
