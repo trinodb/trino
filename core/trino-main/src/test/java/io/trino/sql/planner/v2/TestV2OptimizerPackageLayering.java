@@ -17,6 +17,8 @@ import com.google.common.graph.GraphBuilder;
 import com.google.common.graph.Graphs;
 import com.google.common.graph.ImmutableGraph;
 import io.trino.sql.planner.v2.analysis.ValueIdentity;
+import io.trino.sql.planner.v2.cascades.operator.Operator;
+import io.trino.sql.planner.v2.cascades.property.PhysicalPropertySet;
 import io.trino.sql.planner.v2.finalization.PlanFinalizer;
 import io.trino.sql.planner.v2.normalization.PlanNormalizer;
 import io.trino.sql.planner.v2.unnesting.SubqueryUnnester;
@@ -76,5 +78,12 @@ class TestV2OptimizerPackageLayering
         assertThat(packages.successors(unnesting)).containsExactly(analysis);
         assertThat(packages.successors(normalization)).containsExactlyInAnyOrder(analysis, unnesting);
         assertThat(packages.successors(finalization)).containsExactlyInAnyOrder(analysis, normalization);
+    }
+
+    @Test
+    void testOperatorsDoNotUseMemo()
+    {
+        assertThat(packages.successors(Operator.class.getPackageName()))
+                .containsExactly(PhysicalPropertySet.class.getPackageName());
     }
 }

@@ -15,6 +15,7 @@ package io.trino.operator.index;
 
 import com.google.inject.Inject;
 import io.trino.Session;
+import io.trino.connector.CatalogHandle;
 import io.trino.connector.CatalogServiceProvider;
 import io.trino.metadata.IndexHandle;
 import io.trino.spi.connector.ColumnHandle;
@@ -23,23 +24,33 @@ import io.trino.spi.connector.ConnectorIndexProvider;
 import io.trino.spi.connector.ConnectorSession;
 
 import java.util.List;
+import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
 
 public class IndexManager
 {
-    private final CatalogServiceProvider<ConnectorIndexProvider> indexProvider;
+    private final CatalogServiceProvider<Optional<ConnectorIndexProvider>> indexProvider;
 
     @Inject
-    public IndexManager(CatalogServiceProvider<ConnectorIndexProvider> indexProvider)
+    public IndexManager(CatalogServiceProvider<Optional<ConnectorIndexProvider>> indexProvider)
     {
         this.indexProvider = requireNonNull(indexProvider, "indexProvider is null");
+    }
+
+    /**
+     * Returns whether the tables of a catalog can have indexes. Whether one fits a query is up to the metadata of the connector.
+     */
+    public boolean supportsIndexes(CatalogHandle catalogHandle)
+    {
+        return indexProvider.getService(catalogHandle).isPresent();
     }
 
     public ConnectorIndex getIndex(Session session, IndexHandle indexHandle, List<ColumnHandle> lookupSchema, List<ColumnHandle> outputSchema)
     {
         ConnectorSession connectorSession = session.toConnectorSession(indexHandle.catalogHandle());
-        ConnectorIndexProvider provider = indexProvider.getService(indexHandle.catalogHandle());
+        ConnectorIndexProvider provider = indexProvider.getService(indexHandle.catalogHandle())
+                .orElseThrow(() -> new IllegalArgumentException("Catalog '%s' does not have an index provider".formatted(indexHandle.catalogHandle())));
         return provider.getIndex(indexHandle.transactionHandle(), connectorSession, indexHandle.connectorHandle(), lookupSchema, outputSchema);
     }
 }

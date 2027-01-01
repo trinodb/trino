@@ -17,10 +17,12 @@ import com.google.errorprone.annotations.ThreadSafe;
 import io.trino.spi.eventlistener.QueryPlanOptimizerStatistics;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.optimizations.PlanOptimizer;
+import io.trino.sql.planner.v2.cascades.SearchStatistics;
 
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -31,6 +33,8 @@ public class PlanOptimizersStatsCollector
 {
     private final Map<Class<?>, QueryPlanOptimizerStats> stats = new ConcurrentHashMap<>();
     private final int queryReportedRuleStatsLimit;
+    private volatile Optional<SearchStatistics> v2OptimizerStatistics = Optional.empty();
+    private volatile Optional<String> v2OptimizerFallbackReason = Optional.empty();
     private volatile boolean closed;
 
     public PlanOptimizersStatsCollector(int queryReportedRuleStatsLimit)
@@ -62,6 +66,34 @@ public class PlanOptimizersStatsCollector
     {
         statsForClass(rule.getClass())
                 .recordFailure();
+    }
+
+    public void recordV2OptimizerSearch(SearchStatistics statistics)
+    {
+        checkState(!closed, "Plan optimizer stats collector is closed");
+        v2OptimizerStatistics = Optional.of(statistics);
+    }
+
+    public void recordV2OptimizerFallback(String reason)
+    {
+        checkState(!closed, "Plan optimizer stats collector is closed");
+        v2OptimizerFallbackReason = Optional.of(reason);
+    }
+
+    /**
+     * Returns how much work the V2 optimizer did, or empty if it was not used for the query.
+     */
+    public Optional<SearchStatistics> getV2OptimizerStatistics()
+    {
+        return v2OptimizerStatistics;
+    }
+
+    /**
+     * Returns why the V2 optimizer left the query to the default optimizer, or empty if it did not.
+     */
+    public Optional<String> getV2OptimizerFallbackReason()
+    {
+        return v2OptimizerFallbackReason;
     }
 
     public List<QueryPlanOptimizerStatistics> getTopRuleStats()

@@ -14,21 +14,13 @@
 package io.trino.sql.planner.v2.unnesting;
 
 import com.google.common.collect.ImmutableList;
-import com.google.inject.Inject;
 import io.trino.Session;
 import io.trino.cost.ScalarStatsCalculator;
-import io.trino.cost.StatsCalculator;
-import io.trino.cost.TaskCountEstimator;
-import io.trino.split.PageSourceManager;
-import io.trino.split.SplitManager;
-import io.trino.sql.PlannerContext;
-import io.trino.sql.planner.NodePartitioningManager;
 import io.trino.sql.planner.OptimizerTuning;
 import io.trino.sql.planner.optimizations.PlanOptimizer;
 import io.trino.sql.planner.plan.AssignUniqueId;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.PlanNode;
-import io.trino.sql.planner.v2.V2OptimizerFactory;
 import io.trino.sql.planner.v2.normalization.PlanNormalizer;
 import io.trino.sql.query.QueryAssertions;
 import io.trino.testing.PlanTester;
@@ -39,9 +31,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
-import java.util.List;
-
-import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
 import static io.trino.execution.v2.V2SessionProperties.V2_EXECUTION_ENABLED;
 import static io.trino.execution.warnings.WarningCollector.NOOP;
@@ -74,9 +63,7 @@ final class TestUnnestSubqueries
             .setSystemProperty(V2_EXECUTION_ENABLED, "false")
             .setSystemProperty(V2_OPTIMIZER_ENABLED, "true")
             .build();
-    private final QueryAssertions assertions = new QueryAssertions(new StandaloneQueryRunner(session, server -> server
-            .addProperty("experimental.v2-execution-enabled", "true")
-            .setAdditionalModule(binder -> newOptionalBinder(binder, V2OptimizerFactory.class).setBinding().to(NormalizingOptimizerFactory.class))));
+    private final QueryAssertions assertions = new QueryAssertions(new StandaloneQueryRunner(session, server -> server.addProperty("experimental.v2-execution-enabled", "true")));
     private final PlanTester planTester = PlanTester.create(testSessionBuilder()
             .setSystemProperty(V2_OPTIMIZER_ENABLED, "true")
             .build());
@@ -645,46 +632,5 @@ final class TestUnnestSubqueries
                         NOOP,
                         createPlanOptimizersStatsCollector())
                 .getRoot());
-    }
-
-    /**
-     * Normalizes the plan, and leaves the rest to the default optimizers
-     */
-    private static class NormalizingOptimizerFactory
-            implements V2OptimizerFactory
-    {
-        private final PlanNormalizer normalizer;
-
-        @Inject
-        public NormalizingOptimizerFactory(
-                PlannerContext plannerContext,
-                StatsCalculator statsCalculator,
-                ScalarStatsCalculator scalarStatsCalculator,
-                TaskCountEstimator taskCountEstimator,
-                NodePartitioningManager nodePartitioningManager,
-                SplitManager splitManager,
-                PageSourceManager pageSourceManager)
-        {
-            normalizer = new PlanNormalizer(
-                    plannerContext,
-                    statsCalculator,
-                    scalarStatsCalculator,
-                    taskCountEstimator,
-                    nodePartitioningManager,
-                    splitManager,
-                    pageSourceManager,
-                    _ -> false,
-                    _ -> false,
-                    OptimizerTuning.DEFAULT.topNMinDeferredSizePerRow());
-        }
-
-        @Override
-        public List<PlanOptimizer> createOptimizers(List<PlanOptimizer> defaultOptimizers)
-        {
-            return ImmutableList.<PlanOptimizer>builder()
-                    .add(normalizer)
-                    .addAll(defaultOptimizers)
-                    .build();
-        }
     }
 }

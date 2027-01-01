@@ -15,12 +15,14 @@ package io.trino.sql.planner.v2;
 
 import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
+import io.airlift.units.Duration;
 import io.trino.Session;
 import io.trino.SystemSessionPropertiesProvider;
 import io.trino.spi.session.PropertyMetadata;
 
 import java.util.List;
 
+import static io.trino.plugin.base.session.PropertyMetadataUtil.durationProperty;
 import static io.trino.spi.session.PropertyMetadata.booleanProperty;
 
 /**
@@ -30,6 +32,7 @@ public final class V2OptimizerSessionProperties
         implements SystemSessionPropertiesProvider
 {
     public static final String V2_OPTIMIZER_ENABLED = "v2_optimizer_enabled";
+    public static final String V2_OPTIMIZER_TIMEOUT = "v2_optimizer_timeout";
     public static final String REMOVE_DERIVED_GROUPING_KEYS = "remove_derived_grouping_keys";
     public static final String LIMIT_AGGREGATION_INPUT = "limit_aggregation_input";
     public static final String CORRELATED_AGGREGATION_WINDOWS_ENABLED = "correlated_aggregation_windows_enabled";
@@ -45,6 +48,11 @@ public final class V2OptimizerSessionProperties
                         V2_OPTIMIZER_ENABLED,
                         "Plan joins, aggregations and exchanges together with the cost-based V2 optimizer",
                         config.isEnabled(),
+                        true),
+                durationProperty(
+                        V2_OPTIMIZER_TIMEOUT,
+                        "Time after which the V2 optimizer stops searching and uses the best plan found so far",
+                        config.getTimeout(),
                         true),
                 booleanProperty(
                         REMOVE_DERIVED_GROUPING_KEYS,
@@ -76,6 +84,11 @@ public final class V2OptimizerSessionProperties
     {
         return session.getSessionPropertyManager().getSystemSessionPropertyMetadata(V2_OPTIMIZER_ENABLED).isPresent() &&
                 session.getSystemProperty(V2_OPTIMIZER_ENABLED, Boolean.class);
+    }
+
+    static Duration getV2OptimizerTimeout(Session session)
+    {
+        return session.getSystemProperty(V2_OPTIMIZER_TIMEOUT, Duration.class);
     }
 
     public static boolean isRemoveDerivedGroupingKeys(Session session)

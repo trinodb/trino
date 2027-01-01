@@ -51,6 +51,13 @@ public final class TrinoAttributes
     public static final AttributeKey<Boolean> CASCADE = booleanKey("trino.cascade");
 
     public static final AttributeKey<String> OPTIMIZER_NAME = stringKey("trino.optimizer");
+    public static final AttributeKey<String> OPTIMIZER_ENGINE = stringKey("trino.optimizer_engine");
+    public static final AttributeKey<String> OPTIMIZER_FALLBACK = stringKey("trino.optimizer_fallback");
+    public static final AttributeKey<Long> OPTIMIZER_GROUPS_CREATED = longKey("trino.optimizer_groups_created");
+    public static final AttributeKey<Long> OPTIMIZER_EXPRESSIONS_CREATED = longKey("trino.optimizer_expressions_created");
+    public static final AttributeKey<Long> OPTIMIZER_TASKS_EXECUTED = longKey("trino.optimizer_tasks_executed");
+    public static final AttributeKey<Long> OPTIMIZER_PRUNED_BRANCHES = longKey("trino.optimizer_pruned_branches");
+    public static final AttributeKey<Boolean> OPTIMIZER_TIMED_OUT = booleanKey("trino.optimizer_timed_out");
 
     public static final AttributeKey<Long> SPLIT_BATCH_MAX_SIZE = longKey("trino.split_batch.max_size");
     public static final AttributeKey<Long> SPLIT_BATCH_RESULT_SIZE = longKey("trino.split_batch.result_size");

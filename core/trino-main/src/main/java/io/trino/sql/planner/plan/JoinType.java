@@ -56,6 +56,22 @@ public enum JoinType
         return this == LEFT_MARK || this == RIGHT_MARK;
     }
 
+    /**
+     * Whether every left row is output at least once
+     */
+    public boolean preservesLeft()
+    {
+        return this == LEFT || this == FULL || this == LEFT_MARK;
+    }
+
+    /**
+     * Whether every right row is output at least once
+     */
+    public boolean preservesRight()
+    {
+        return this == RIGHT || this == FULL || this == RIGHT_MARK;
+    }
+
     public boolean outputsOnlyLeft()
     {
         return this == LEFT_SEMI || this == LEFT_ANTI;

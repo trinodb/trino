@@ -71,15 +71,6 @@ class TestV2OptimizerSelection
         }
     }
 
-    @Test
-    void testServerWithoutV2Optimizer()
-    {
-        try (QueryRunner queryRunner = new StandaloneQueryRunner(TEST_SESSION, server -> server.addProperty("experimental.v2-execution-enabled", "true"))) {
-            assertThatThrownBy(() -> queryRunner.execute(withV2Optimizer(), "SELECT 1"))
-                    .hasMessage("This server does not have the V2 optimizer");
-        }
-    }
-
     private static Session withV2Optimizer()
     {
         return Session.builder(TEST_SESSION)
