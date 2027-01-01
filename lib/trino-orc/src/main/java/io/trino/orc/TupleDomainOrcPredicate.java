@@ -15,6 +15,7 @@ package io.trino.orc;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slice;
 import io.trino.orc.metadata.ColumnMetadata;
 import io.trino.orc.metadata.OrcColumnId;
@@ -42,6 +43,8 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
@@ -89,6 +92,20 @@ public class TupleDomainOrcPredicate
         this.orcBloomFiltersEnabled = orcBloomFiltersEnabled;
     }
 
+    Set<OrcColumnId> getBloomFilterColumns()
+    {
+        if (!orcBloomFiltersEnabled) {
+            return ImmutableSet.of();
+        }
+        ImmutableSet.Builder<OrcColumnId> columns = ImmutableSet.builder();
+        for (ColumnDomain column : columnDomains) {
+            if (column.discreteValues().isPresent()) {
+                columns.add(column.columnId());
+            }
+        }
+        return columns.build();
+    }
+
     @Override
     public boolean matches(long numberOfRows, ColumnMetadata<ColumnStatistics> allColumnStatistics)
     {
@@ -126,11 +143,6 @@ public class TupleDomainOrcPredicate
             return true;
         }
 
-        // NaN payloads may hash differently, so the bloom filter cannot eliminate this overlap.
-        if (predicateDomain.getValues() instanceof FloatingPointValueSet floatingPoint && floatingPoint.isNaNAllowed()) {
-            return true;
-        }
-
         if (discreteValues.isEmpty()) {
             // values are not discrete, so we can't exclude this section
             return true;
@@ -143,7 +155,8 @@ public class TupleDomainOrcPredicate
         }
 
         // if none of the discrete predicate values are found in the bloom filter, there is no overlap and the section should be skipped
-        return discreteValues.get().stream().anyMatch(value -> checkInBloomFilter(bloomFilter, value, stripeDomain.getType()));
+        BiPredicate<BloomFilter, Object> test = bloomFilterTest(predicateDomain.getType()).orElseThrow();
+        return discreteValues.get().stream().anyMatch(value -> test.test(bloomFilter, value));
     }
 
     // checks whether a value part of the effective predicate is likely to be part of this bloom filter
@@ -155,55 +168,68 @@ public class TupleDomainOrcPredicate
             return true;
         }
 
+        return bloomFilterTest(sqlType).orElse((_, _) -> true).test(bloomFilter, predicateValue);
+    }
+
+    private static Optional<BiPredicate<BloomFilter, Object>> bloomFilterTest(Type sqlType)
+    {
         if (sqlType == TINYINT || sqlType == SMALLINT || sqlType == INTEGER || sqlType == BIGINT || sqlType == DATE) {
-            return bloomFilter.testLong(((Number) predicateValue).longValue());
+            return Optional.of((bloomFilter, predicateValue) -> bloomFilter.testLong(((Number) predicateValue).longValue()));
         }
 
         if (sqlType == DOUBLE) {
-            double value = (double) predicateValue;
-            if (value == 0) {
-                // 0.0 and -0.0 are equal but hash differently
-                return bloomFilter.testDouble(0.0) || bloomFilter.testDouble(-0.0);
-            }
-            return bloomFilter.testDouble(value);
+            return Optional.of((bloomFilter, predicateValue) -> {
+                double value = (double) predicateValue;
+                if (value == 0) {
+                    // 0.0 and -0.0 are equal but hash differently
+                    return bloomFilter.testDouble(0.0) || bloomFilter.testDouble(-0.0);
+                }
+                return bloomFilter.testDouble(value);
+            });
         }
 
         if (sqlType == REAL) {
-            float value = intBitsToFloat(((Number) predicateValue).intValue());
-            if (value == 0) {
-                // 0.0 and -0.0 are equal but hash differently
-                return bloomFilter.testFloat(0.0f) || bloomFilter.testFloat(-0.0f);
-            }
-            return bloomFilter.testFloat(value);
+            return Optional.of((bloomFilter, predicateValue) -> {
+                float value = intBitsToFloat(((Number) predicateValue).intValue());
+                if (value == 0) {
+                    // 0.0 and -0.0 are equal but hash differently
+                    return bloomFilter.testFloat(0.0f) || bloomFilter.testFloat(-0.0f);
+                }
+                return bloomFilter.testFloat(value);
+            });
         }
 
         if (sqlType instanceof VarcharType || sqlType instanceof VarbinaryType) {
-            return bloomFilter.testSlice(((Slice) predicateValue));
+            return Optional.of((bloomFilter, predicateValue) -> bloomFilter.testSlice(((Slice) predicateValue)));
         }
 
         // Bloom filters for timestamps are truncated to millis
         if (sqlType.equals(TIMESTAMP_MILLIS) || sqlType.equals(TIMESTAMP_MICROS)) {
-            long epochMicros = ((Number) predicateValue).longValue();
-            long epochMillis = floorDiv(epochMicros, MICROSECONDS_PER_MILLISECOND);
-            boolean onMillisecondBoundary = floorMod(epochMicros, MICROSECONDS_PER_MILLISECOND) == 0;
-            return testMillisOrPreviousOnBoundary(bloomFilter, epochMillis, onMillisecondBoundary);
+            return Optional.of((bloomFilter, predicateValue) -> {
+                long epochMicros = ((Number) predicateValue).longValue();
+                long epochMillis = floorDiv(epochMicros, MICROSECONDS_PER_MILLISECOND);
+                boolean onMillisecondBoundary = floorMod(epochMicros, MICROSECONDS_PER_MILLISECOND) == 0;
+                return testMillisOrPreviousOnBoundary(bloomFilter, epochMillis, onMillisecondBoundary);
+            });
         }
         if (sqlType.equals(TIMESTAMP_NANOS)) {
-            return bloomFilter.testLong(floorDiv(((LongTimestamp) predicateValue).getEpochMicros(), MICROSECONDS_PER_MILLISECOND));
+            return Optional.of((bloomFilter, predicateValue) -> bloomFilter.testLong(floorDiv(((LongTimestamp) predicateValue).getEpochMicros(), MICROSECONDS_PER_MILLISECOND)));
         }
         if (sqlType.equals(TIMESTAMP_TZ_MILLIS)) {
-            return testMillisOrPreviousOnBoundary(bloomFilter, unpackMillisUtc(((Number) predicateValue).longValue()), true);
+            return Optional.of((bloomFilter, predicateValue) -> testMillisOrPreviousOnBoundary(bloomFilter, unpackMillisUtc(((Number) predicateValue).longValue()), true));
         }
         if (sqlType.equals(TIMESTAMP_TZ_MICROS)) {
-            LongTimestampWithTimeZone timestamp = (LongTimestampWithTimeZone) predicateValue;
-            return testMillisOrPreviousOnBoundary(bloomFilter, timestamp.getEpochMillis(), timestamp.getPicosOfMilli() == 0);
+            return Optional.of((bloomFilter, predicateValue) -> {
+                LongTimestampWithTimeZone timestamp = (LongTimestampWithTimeZone) predicateValue;
+                return testMillisOrPreviousOnBoundary(bloomFilter, timestamp.getEpochMillis(), timestamp.getPicosOfMilli() == 0);
+            });
         }
         if (sqlType.equals(TIMESTAMP_TZ_NANOS)) {
-            return bloomFilter.testLong(((LongTimestampWithTimeZone) predicateValue).getEpochMillis());
+            return Optional.of((bloomFilter, predicateValue) -> bloomFilter.testLong(((LongTimestampWithTimeZone) predicateValue).getEpochMillis()));
         }
 
         // todo support DECIMAL, and CHAR
-        return true;
+        return Optional.empty();
     }
 
     // Reads below nanosecond precision round half up, so a value on a millisecond boundary may be stored under the previous millisecond
@@ -382,7 +408,12 @@ public class TupleDomainOrcPredicate
 
         private Optional<Collection<Object>> extractDiscreteValues(ValueSet valueSet)
         {
-            if (!bloomFiltersEnabled) {
+            if (!bloomFiltersEnabled || valueSet.isNone() || valueSet.isAll() || bloomFilterTest(valueSet.getType()).isEmpty()) {
+                return Optional.empty();
+            }
+
+            // NaN payloads may hash differently, so a Bloom filter cannot exclude these values.
+            if (valueSet instanceof FloatingPointValueSet floatingPoint && floatingPoint.isNaNAllowed()) {
                 return Optional.empty();
             }
 
