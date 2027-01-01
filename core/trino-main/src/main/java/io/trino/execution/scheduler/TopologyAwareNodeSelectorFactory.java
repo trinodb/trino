@@ -121,12 +121,12 @@ public class TopologyAwareNodeSelectorFactory
     }
 
     @Override
-    public NodeSelector createNodeSelector(Session session)
+    public NodeSelector createNodeSelector(Session session, Set<HostAddress> excludedHosts)
     {
         // this supplier is thread-safe. TODO: this logic should probably move to the scheduler since the choice of which node to run in should be
         // done as close to when the split is about to be scheduled
         Supplier<NodeMap> nodeMap = Suppliers.memoizeWithExpiration(
-                this::createNodeMap,
+                () -> createNodeMap(excludedHosts),
                 5,
                 TimeUnit.SECONDS);
 
@@ -144,9 +144,9 @@ public class TopologyAwareNodeSelectorFactory
                 stableHostAddressProvider);
     }
 
-    private NodeMap createNodeMap()
+    private NodeMap createNodeMap(Set<HostAddress> excludedHosts)
     {
-        Set<InternalNode> nodes = nodeManager.getNodes(ACTIVE);
+        Set<InternalNode> nodes = NodeScheduler.excludeHosts(nodeManager.getNodes(ACTIVE), excludedHosts, includeCoordinator);
 
         Set<String> coordinatorNodeIds = nodeManager.getCoordinators().stream()
                 .map(InternalNode::getNodeIdentifier)

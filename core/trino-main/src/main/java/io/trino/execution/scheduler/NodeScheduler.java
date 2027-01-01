@@ -15,6 +15,7 @@ package io.trino.execution.scheduler;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMultimap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.LinkedHashMultimap;
 import com.google.common.collect.Multimap;
 import com.google.common.util.concurrent.Futures;
@@ -42,6 +43,7 @@ import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.whenAnyCompleteCancelOthers;
@@ -51,16 +53,45 @@ import static java.util.Objects.requireNonNull;
 public class NodeScheduler
 {
     private final NodeSelectorFactory nodeSelectorFactory;
+    private final Set<HostAddress> excludedHosts;
 
     @Inject
     public NodeScheduler(NodeSelectorFactory nodeSelectorFactory)
     {
+        this(nodeSelectorFactory, ImmutableSet.of());
+    }
+
+    private NodeScheduler(NodeSelectorFactory nodeSelectorFactory, Set<HostAddress> excludedHosts)
+    {
         this.nodeSelectorFactory = requireNonNull(nodeSelectorFactory, "nodeSelectorFactory is null");
+        this.excludedHosts = ImmutableSet.copyOf(requireNonNull(excludedHosts, "excludedHosts is null"));
+    }
+
+    /**
+     * Returns a scheduler that only uses the nodes at the given addresses if there is no other worker.
+     */
+    public NodeScheduler withoutHosts(Set<HostAddress> excludedHosts)
+    {
+        return new NodeScheduler(nodeSelectorFactory, excludedHosts);
     }
 
     public NodeSelector createNodeSelector(Session session)
     {
-        return nodeSelectorFactory.createNodeSelector(requireNonNull(session, "session is null"));
+        return nodeSelectorFactory.createNodeSelector(requireNonNull(session, "session is null"), excludedHosts);
+    }
+
+    static Set<InternalNode> excludeHosts(Set<InternalNode> nodes, Set<HostAddress> excludedHosts, boolean includeCoordinator)
+    {
+        if (excludedHosts.isEmpty()) {
+            return nodes;
+        }
+        Set<InternalNode> remainingNodes = nodes.stream()
+                .filter(node -> !excludedHosts.contains(node.getHostAndPort()))
+                .collect(toImmutableSet());
+        if (remainingNodes.stream().noneMatch(node -> includeCoordinator || !node.isCoordinator())) {
+            return nodes;
+        }
+        return remainingNodes;
     }
 
     public static List<InternalNode> getAllNodes(NodeMap nodeMap, boolean includeCoordinator)

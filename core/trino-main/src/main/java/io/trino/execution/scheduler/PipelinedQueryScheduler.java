@@ -62,6 +62,7 @@ import io.trino.operator.RetryPolicy;
 import io.trino.server.DynamicFilterService;
 import io.trino.server.RuntimeConstraintService;
 import io.trino.spi.ErrorCode;
+import io.trino.spi.HostAddress;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
 import io.trino.split.SplitSource;
@@ -193,6 +194,10 @@ public class PipelinedQueryScheduler
     private final RetryPolicy retryPolicy;
     private final int maxQueryRetryAttempts;
     private final AtomicInteger currentAttempt = new AtomicInteger();
+    // the attempts that do not count, because they failed only for lack of a worker that they avoided
+    private final AtomicInteger attemptsWithoutRequiredWorker = new AtomicInteger();
+    // Workers that stopped responding. Later attempts avoid them, because it takes a while until they are no longer active.
+    private final Set<HostAddress> failedHosts = ConcurrentHashMap.newKeySet();
     private final Duration retryInitialDelay;
     private final Duration retryMaxDelay;
     private final double retryDelayScaleFactor;
@@ -335,6 +340,12 @@ public class PipelinedQueryScheduler
         if (queryStateMachine.isDone()) {
             return Optional.empty();
         }
+        NodeScheduler nodeScheduler = this.nodeScheduler;
+        NodePartitioningManager nodePartitioningManager = this.nodePartitioningManager;
+        if (!failedHosts.isEmpty()) {
+            nodeScheduler = nodeScheduler.withoutHosts(failedHosts);
+            nodePartitioningManager = nodePartitioningManager.withNodeScheduler(nodeScheduler);
+        }
         DistributedStagesScheduler distributedStagesScheduler = switch (retryPolicy) {
             case QUERY, NONE -> {
                 if (attempt > 0) {
@@ -392,6 +403,7 @@ public class PipelinedQueryScheduler
             if (state == DistributedStagesSchedulerState.FAILED) {
                 StageFailureInfo stageFailureInfo = distributedStagesScheduler.getFailureCause()
                         .orElseGet(() -> new StageFailureInfo(toFailure(new VerifyException("distributedStagesScheduler failed but failure cause is not present")), Optional.empty()));
+                updateFailedHosts(stageFailureInfo.getFailureInfo());
                 ErrorCode errorCode = stageFailureInfo.getFailureInfo().errorCode();
                 if (shouldRetry(errorCode)) {
                     long delayInMillis = min(retryInitialDelay.toMillis() * ((long) pow(retryDelayScaleFactor, currentAttempt.get())), retryMaxDelay.toMillis());
@@ -414,9 +426,21 @@ public class PipelinedQueryScheduler
         return Optional.of(distributedStagesScheduler);
     }
 
+    private void updateFailedHosts(ExecutionFailureInfo failureInfo)
+    {
+        if (failureInfo.remoteHost() != null) {
+            failedHosts.add(failureInfo.remoteHost());
+        }
+        else if (NO_NODES_AVAILABLE.toErrorCode().equals(failureInfo.errorCode()) && !failedHosts.isEmpty()) {
+            // Some splits can only run on certain nodes. The worker they need may be one that is avoided and is responding again.
+            failedHosts.clear();
+            attemptsWithoutRequiredWorker.incrementAndGet();
+        }
+    }
+
     private boolean shouldRetry(ErrorCode errorCode)
     {
-        return retryPolicy == RetryPolicy.QUERY && currentAttempt.get() < maxQueryRetryAttempts && isRetryableErrorCode(errorCode);
+        return retryPolicy == RetryPolicy.QUERY && currentAttempt.get() - attemptsWithoutRequiredWorker.get() < maxQueryRetryAttempts && isRetryableErrorCode(errorCode);
     }
 
     private static boolean isRetryableErrorCode(ErrorCode errorCode)

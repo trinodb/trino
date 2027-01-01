@@ -72,6 +72,11 @@ public class NodePartitioningManager
         this.partitioningProvider = requireNonNull(partitioningProvider, "partitioningProvider is null");
     }
 
+    public NodePartitioningManager withNodeScheduler(NodeScheduler nodeScheduler)
+    {
+        return new NodePartitioningManager(nodeScheduler, partitioningProvider);
+    }
+
     public NodePartitionMap getNodePartitioningMap(Session session, PartitioningHandle partitioningHandle, int partitionCount)
     {
         return getNodePartitioningMap(session, partitioningHandle, new HashMap<>(), new AtomicReference<>(), partitionCount);
