@@ -169,7 +169,9 @@ public class PlanFragmenter
 
         SubPlan subPlan = fragmenter.buildRootFragment(root, properties);
         subPlan = reassignPartitioningHandleIfNecessary(session, subPlan);
-        if (isShareCommonFragments(session) && getRetryPolicy(session) == RetryPolicy.NONE && unchangedSubPlans.isEmpty()) {
+        // The fault-tolerant scheduler does not support fragments that have several consumers. A query retry starts all tasks again
+        // with new output buffers, so the consumers of a shared fragment start over together with it.
+        if (isShareCommonFragments(session) && getRetryPolicy(session) != RetryPolicy.TASK && unchangedSubPlans.isEmpty()) {
             subPlan = CommonFragmentDeduplicator.deduplicate(subPlan, getShareCommonFragmentsMaxSize(session), sharedOutputCanSpill);
         }
 
