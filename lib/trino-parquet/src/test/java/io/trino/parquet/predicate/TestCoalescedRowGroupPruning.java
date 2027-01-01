@@ -18,12 +18,14 @@ import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
+import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.MemoryReservationHandler;
 import io.trino.parquet.Column;
 import io.trino.parquet.DiskRange;
+import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetPrefetchLimiter;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.crypto.DecryptionKeyRetriever;
@@ -44,7 +46,9 @@ import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.metrics.Metrics;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.predicate.ValueSet;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.crypto.ColumnEncryptionProperties;
@@ -53,6 +57,7 @@ import org.apache.parquet.crypto.ParquetCipher;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.format.ColumnMetaData;
+import org.apache.parquet.format.PageHeader;
 import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
@@ -61,7 +66,6 @@ import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.io.LocalOutputFile;
 import org.apache.parquet.io.MessageColumnIO;
 import org.apache.parquet.schema.MessageType;
-import org.apache.parquet.schema.MessageTypeParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -69,6 +73,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.io.UncheckedIOException;
 import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -78,7 +83,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -87,24 +91,34 @@ import java.util.function.LongPredicate;
 import java.util.function.Predicate;
 
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.memory.context.AggregatedMemoryContext.newAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
+import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
 import static io.trino.parquet.ParquetTestUtils.rewriteFooter;
 import static io.trino.parquet.ParquetTypeUtils.constructField;
 import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
 import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
+import static io.trino.parquet.predicate.PredicateUtils.MAX_DICTIONARY_SIZE;
 import static io.trino.parquet.predicate.PredicateUtils.buildPredicate;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
+import static io.trino.spi.predicate.Domain.singleValue;
 import static io.trino.spi.predicate.TupleDomain.withColumnDomains;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static java.lang.Math.toIntExact;
+import static java.lang.Thread.currentThread;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.parquet.hadoop.ParquetFileWriter.Mode.OVERWRITE;
+import static org.apache.parquet.hadoop.metadata.CompressionCodecName.SNAPPY;
+import static org.apache.parquet.schema.MessageTypeParser.parseMessageType;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.joda.time.DateTimeZone.UTC;
 
 public class TestCoalescedRowGroupPruning
@@ -112,7 +126,7 @@ public class TestCoalescedRowGroupPruning
     private static final ParquetReaderOptions NO_FOOTER_PREFETCH = ParquetReaderOptions.builder()
             .withFooterReadSize(DataSize.ofBytes(8))
             .build();
-    private static final Domain MATCH_750 = Domain.singleValue(BIGINT, 750L);
+    private static final Domain MATCH_750 = singleValue(BIGINT, 750L);
 
     @ParameterizedTest
     @ValueSource(ints = {1, 10, 100})
@@ -321,7 +335,7 @@ public class TestCoalescedRowGroupPruning
             {
                 waitCalls.incrementAndGet();
                 lockedMonitors.addAndGet(ManagementFactory.getThreadMXBean()
-                .getThreadInfo(new long[] {Thread.currentThread().threadId()}, true, false)[0]
+                .getThreadInfo(new long[] {currentThread().threadId()}, true, false)[0]
                 .getLockedMonitors().length);
             }
         });
@@ -408,7 +422,7 @@ public class TestCoalescedRowGroupPruning
         assertThat(metadata.getPrefetchedMetadata()).isEmpty();
 
         // 1) Missing value on all 3 columns: round 1 reads c0 and prunes every RG; c1 and c2 are never read
-        Domain missing = Domain.singleValue(BIGINT, 777L);
+        Domain missing = singleValue(BIGINT, 777L);
         InspectingParquetDataSource allPrunedSource = new InspectingParquetDataSource(file, options);
         assertThat(filterByColumns(allPrunedSource, metadata, options, ImmutableMap.of("c0", missing, "c1", missing, "c2", missing)).rowGroups()).isEmpty();
         assertNoReadOverlaps(allPrunedSource.getRangeReads(), bloomRanges(metadata.getBlocks(), ImmutableSet.of("c1", "c2")), "Short-circuited Bloom filters");
@@ -442,7 +456,7 @@ public class TestCoalescedRowGroupPruning
         ColumnDescriptor shared = descriptors.get(ImmutableList.of("c2"));
         List<TupleDomain<ColumnDescriptor>> domains = ImmutableList.of(
                 withColumnDomains(ImmutableMap.of(shared, MATCH_750, descriptors.get(ImmutableList.of("c0")), MATCH_750)),
-                withColumnDomains(ImmutableMap.of(shared, Domain.singleValue(BIGINT, 777L), descriptors.get(ImmutableList.of("c1")), MATCH_750)));
+                withColumnDomains(ImmutableMap.of(shared, singleValue(BIGINT, 777L), descriptors.get(ImmutableList.of("c1")), MATCH_750)));
         List<TupleDomainParquetPredicate> predicates = domains.stream().map(domain -> buildPredicate(schema, domain, descriptors, UTC)).toList();
         List<RowGroupInfo> surviving = getFilteredRowGroups(
                 0, file.length(), source, metadata, domains, predicates, descriptors, UTC, 1000, options, source.memoryContext());
@@ -484,7 +498,7 @@ public class TestCoalescedRowGroupPruning
     public void testGuardedBloomFilterAndUnconditionalDisjunct(@TempDir Path tempDir)
             throws IOException
     {
-        MessageType schema = MessageTypeParser.parseMessageType(
+        MessageType schema = parseMessageType(
                 """
                 message test {
                   required int64 c0;
@@ -572,7 +586,7 @@ public class TestCoalescedRowGroupPruning
                 - metadata.getBlocks().getFirst().columns().getFirst().getBloomFilterOffset();
         assertThat(bytesBeforeFooter).isLessThan(64);
 
-        assertThat(filterByColumns(source, metadata, options, ImmutableMap.of("c0", Domain.singleValue(BIGINT, 500L))).rowGroups()).isEmpty();
+        assertThat(filterByColumns(source, metadata, options, ImmutableMap.of("c0", singleValue(BIGINT, 500L))).rowGroups()).isEmpty();
         assertThat(source.getRangeReads()).isEmpty();
     }
 
@@ -610,7 +624,7 @@ public class TestCoalescedRowGroupPruning
         IndexReference lastColumnIndex = columnIndexMetadata.getBlocks().getLast().columns().getFirst().getColumnIndexReference();
         long columnIndexEnd = lastColumnIndex.getOffset() + lastColumnIndex.getLength();
 
-        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+        try (var executor = newVirtualThreadPerTaskExecutor()) {
             CountDownLatch columnIndexBarrier = new CountDownLatch(2);
             try (InspectingParquetDataSource columnIndexSource = new InspectingParquetDataSource(
                     bloomFilterFile, columnIndexOptions, Optional.of(new ParquetPrefetchLimiter(executor, 8)), Optional.of(columnIndexBarrier), pos -> pos >= columnIndexStart && pos < columnIndexEnd, _ -> false)) {
@@ -718,6 +732,514 @@ public class TestCoalescedRowGroupPruning
         assertThat(source.getCurrentActiveBufferBytes()).isZero();
         assertThat(readAllMatchingRows(source, metadata, NO_FOOTER_PREFETCH, run, 750L))
                 .containsExactly(2 * 10_000L + 50L, 8 * 10_000L + 50L);
+
+        Slice dictionaryFile = writeParquetFile(
+                tempDir.resolve("encrypted_dictionary.parquet"),
+                buildInt64Schema(2),
+                2,
+                2_000,
+                500,
+                builder -> builder.withConf(new Configuration()).withEncryption(encryption).withDictionaryEncoding(true).withCompressionCodec(SNAPPY),
+                (rowGroup, r, group) -> {
+                    long value = 4L * (r % 200);
+                    if (rowGroup == 1 && r == 50) {
+                        value = 750;
+                    }
+                    group.append("c0", value).append("c1", (long) r);
+                });
+        var options = ParquetReaderOptions.builder(NO_FOOTER_PREFETCH).withUseColumnIndex(false).withMaxBufferSize(DataSize.ofBytes(256)).build();
+        var dictionarySource = new InspectingParquetDataSource(dictionaryFile, options);
+        var dictionaryMetadata = MetadataReader.readFooter(dictionarySource, options, Optional.empty(), Optional.of(decryption));
+        var chunk = dictionaryMetadata.getBlocks().getFirst().columns().getFirst();
+        long dictionaryLength = chunk.getFirstDataPageOffset() - chunk.getStartingPos();
+        assertThat(dictionaryLength).isGreaterThan(options.getMaxBufferSize().toBytes());
+        assertThat(rowOffsets(filterByColumns(dictionarySource, dictionaryMetadata, options, ImmutableMap.of("c0", MATCH_750)).rowGroups())).containsExactly(2_000L);
+        assertThat(dictionarySource.getPeakActiveBufferBytes()).isGreaterThan(dictionaryLength + 200 * Long.BYTES);
+        assertThat(dictionarySource.getCurrentActiveBufferBytes()).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {-1, 64 * 1024})
+    public void testInvalidDictionarySizeBeforeReservation(int size, @TempDir Path tempDir)
+            throws IOException
+    {
+        Slice file = writeOversizedDictionaryFile(tempDir.resolve("invalid.parquet"), 1, ImmutableSet.of());
+        ParquetReaderOptions options = ParquetReaderOptions.builder(NO_FOOTER_PREFETCH)
+                .withUseColumnIndex(false).withMaxBufferSize(DataSize.of(2, KILOBYTE)).build();
+        var source = new InspectingParquetDataSource(file, options);
+        ParquetMetadata metadata = readFooter(source, options);
+        int start = toIntExact(metadata.getBlocks().getFirst().columns().getFirst().getDictionaryPageOffset());
+        PageHeader header = Util.readPageHeader(file.slice(start, file.length() - start).getInput());
+        header.setCompressed_page_size(size);
+        var output = new DynamicSliceOutput(64);
+        Util.writePageHeader(header, output);
+        file.setBytes(start, output.slice());
+
+        var domains = ImmutableMap.of("c0", singleValue(VARCHAR, utf8Slice("hit_target")));
+        assertThatThrownBy(() -> filterByColumns(source, metadata, options, domains))
+                .isInstanceOf(ParquetCorruptionException.class)
+                .hasMessageContaining("column [c0]").hasMessageContaining(Integer.toString(size));
+        assertThat(source.getPeakActiveBufferBytes()).isEqualTo(options.getMaxBufferSize().toBytes());
+        assertThat(source.getCurrentActiveBufferBytes()).isZero();
+    }
+
+    @Test
+    public void testStreamingDictionaryReadFailures(@TempDir Path tempDir)
+            throws IOException
+    {
+        Slice file = writeOversizedDictionaryFile(tempDir.resolve("stream.parquet"), 1, ImmutableSet.of());
+        ParquetReaderOptions options = ParquetReaderOptions.builder(NO_FOOTER_PREFETCH)
+                .withUseColumnIndex(false).withMaxBufferSize(DataSize.of(2, KILOBYTE)).build();
+        var metadata = readFooter(new InspectingParquetDataSource(file, options), options);
+        ColumnChunkMetadata chunk = metadata.getBlocks().getFirst().columns().getFirst();
+        long header = chunk.getStartingPos();
+        long payload = header + options.getMaxBufferSize().toBytes();
+        assertThat(payload).isLessThan(chunk.getFirstDataPageOffset());
+        for (long offset : ImmutableList.of(header, payload)) {
+            var source = new InspectingParquetDataSource(file, options, new DiskRange(offset, 1));
+            var domains = ImmutableMap.of("c0", singleValue(VARCHAR, utf8Slice("hit_target")));
+            assertThatThrownBy(() -> filterByColumns(source, metadata, options, domains))
+                    .isInstanceOf(IOException.class)
+                    .hasMessage("Simulated dropped connection at offset %s", offset);
+            assertThat(source.getCurrentActiveBufferBytes()).isZero();
+        }
+    }
+
+    @Test
+    public void testDictionarySizeLimit(@TempDir Path tempDir)
+            throws IOException
+    {
+        Slice file = writeParquetFile(
+                tempDir.resolve("limit.parquet"),
+                buildInt64Schema(1),
+                2,
+                40_000,
+                10_000,
+                builder -> builder.withDictionaryEncoding(true),
+                (rowGroup, r, group) -> group.append("c0", 4L * ((r / 4) % (MAX_DICTIONARY_SIZE + rowGroup))));
+        var options = ParquetReaderOptions.builder(NO_FOOTER_PREFETCH).withUseColumnIndex(false).build();
+        var source = new InspectingParquetDataSource(file, options);
+        ParquetMetadata metadata = readFooter(source, options);
+        for (int i = 0; i < 2; i++) {
+            ColumnChunkMetadata chunk = metadata.getBlocks().get(i).columns().getFirst();
+            assertThat(isOnlyDictionaryEncodingPages(chunk)).isTrue();
+            int start = toIntExact(chunk.getDictionaryPageOffset());
+            PageHeader header = Util.readPageHeader(file.slice(start, file.length() - start).getInput());
+            assertThat(header.getDictionary_page_header().getNum_values()).isEqualTo(MAX_DICTIONARY_SIZE + i);
+        }
+        // 750 is absent in both groups. Only the dictionary at the limit can rule out its group.
+        assertThat(rowOffsets(filterByColumns(source, metadata, options, ImmutableMap.of("c0", MATCH_750)).rowGroups())).containsExactly(40_000L);
+    }
+
+    @Test
+    public void testSharedDictionaryCompletesDisjunct(@TempDir Path tempDir)
+            throws IOException
+    {
+        Slice file = writeMultiColumnDictionaryFile(tempDir.resolve("shared.parquet"), 2, ImmutableSet.of(1));
+        var options = ParquetReaderOptions.builder(NO_FOOTER_PREFETCH).withUseColumnIndex(false).build();
+        var source = new InspectingParquetDataSource(file, options);
+        ParquetMetadata metadata = readFooter(source, options);
+        MessageType schema = metadata.getFileMetaData().getSchema();
+        var descriptors = getDescriptors(schema, schema);
+        ColumnDescriptor shared = descriptors.get(ImmutableList.of("c1"));
+        ColumnDescriptor other = descriptors.get(ImmutableList.of("c2"));
+        var domains = ImmutableList.of(
+                withColumnDomains(ImmutableMap.of(shared, dictionaryDomains().get("c1"), other, dictionaryDomains().get("c2"))),
+                withColumnDomains(ImmutableMap.of(shared, dictionaryDomains().get("c1"))));
+        var predicates = domains.stream().map(domain -> buildPredicate(schema, domain, descriptors, UTC)).toList();
+        var surviving = getFilteredRowGroups(0, file.length(), source, metadata, domains, predicates, descriptors, UTC, 1000, options, source.memoryContext());
+        assertThat(rowOffsets(surviving)).containsExactly(2_000L);
+        List<DiskRange> expected = metadata.getBlocks().stream()
+                .map(block -> block.columns().get(1))
+                .map(chunk -> new DiskRange(chunk.getStartingPos(), chunk.getFirstDataPageOffset() - chunk.getStartingPos()))
+                .toList();
+        assertEqualsIgnoreOrder(source.getRangeReads(), expected);
+    }
+
+    @Test
+    public void testCoalescedDictionaryPruning(@TempDir Path tempDir)
+            throws IOException
+    {
+        // 1) Narrow file: dictionaries coalesce into 1 read alongside 1 ColumnIndex read
+        Set<Integer> matching = ImmutableSet.of(2, 19);
+        Slice narrowFile = writeDictionaryFile(tempDir.resolve("dict_narrow.parquet"), 30, 2, matching);
+        InspectingParquetDataSource narrowSource = new InspectingParquetDataSource(narrowFile, NO_FOOTER_PREFETCH);
+        ParquetMetadata narrowMetadata = readFooter(narrowSource, NO_FOOTER_PREFETCH);
+        FilterRun narrowRun = filterByColumns(narrowSource, narrowMetadata, NO_FOOTER_PREFETCH, ImmutableMap.of("c0", MATCH_750));
+        assertThat(rowOffsets(narrowRun.rowGroups())).containsExactly(2 * 400L, 19 * 400L);
+        assertThat(narrowSource.getRangeReads()).hasSize(2);
+        assertThat(readAllMatchingRows(narrowSource, narrowMetadata, NO_FOOTER_PREFETCH, narrowRun, 750L))
+                .containsExactly(2 * 10_000L + 50L, 19 * 10_000L + 50L);
+        assertThat(narrowSource.getCurrentActiveBufferBytes()).isZero();
+
+        // 2) Small-RG multi-column file (~256 KiB RGs): bounded merging avoids data-page over-read and short-circuits c2/c3
+        Slice smallRowGroupFile = writeMultiColumnDictionaryFile(tempDir.resolve("dict_small_rg.parquet"), 24, ImmutableSet.of(3, 18));
+        assertThat(smallRowGroupFile.length()).isGreaterThan(3 * 1024 * 1024);
+        ParquetMetadata smallRowGroupMetadata = readFooter(new InspectingParquetDataSource(smallRowGroupFile, NO_FOOTER_PREFETCH), NO_FOOTER_PREFETCH);
+
+        Domain missing = singleValue(VARCHAR, utf8Slice("mmm_missing"));
+        InspectingParquetDataSource allPrunedSource = new InspectingParquetDataSource(smallRowGroupFile, NO_FOOTER_PREFETCH);
+        assertThat(filterByColumns(allPrunedSource, smallRowGroupMetadata, NO_FOOTER_PREFETCH, ImmutableMap.of("c1", missing, "c2", missing, "c3", missing)).rowGroups()).isEmpty();
+        assertThat(allPrunedSource.rangeReadBytes()).isLessThan(smallRowGroupFile.length() / 10L);
+        List<DiskRange> shortCircuitedDictionaries = smallRowGroupMetadata.getBlocks().stream()
+                .flatMap(block -> block.columns().stream())
+                .filter(col -> col.getPath().equals(ColumnPath.get("c2")) || col.getPath().equals(ColumnPath.get("c3")))
+                .map(col -> new DiskRange(col.getStartingPos(), col.getFirstDataPageOffset() - col.getDictionaryPageOffset()))
+                .toList();
+        assertNoReadOverlaps(allPrunedSource.getRangeReads(), shortCircuitedDictionaries, "Short-circuited c2/c3 dictionaries");
+        assertThat(allPrunedSource.getCurrentActiveBufferBytes()).isZero();
+
+        InspectingParquetDataSource hitSource = new InspectingParquetDataSource(smallRowGroupFile, NO_FOOTER_PREFETCH);
+        assertThat(rowOffsets(filterByColumns(hitSource, smallRowGroupMetadata, NO_FOOTER_PREFETCH, dictionaryDomains()).rowGroups()))
+                .containsExactly(3 * 2_000L, 18 * 2_000L);
+        assertThat(hitSource.rangeReadBytes()).isLessThan(smallRowGroupFile.length() / 10L);
+        assertThat(hitSource.getCurrentActiveBufferBytes()).isZero();
+    }
+
+    @Test
+    public void testOversizedLegacyDictionaryChunkStreamingFallback(@TempDir Path tempDir)
+            throws IOException
+    {
+        int rowGroups = 6;
+        Slice legacyFile = stripDictionaryPageOffsets(writeOversizedDictionaryFile(tempDir.resolve("oversized_legacy.parquet"), rowGroups, ImmutableSet.of(1, 4)));
+        Domain hit = singleValue(VARCHAR, utf8Slice("hit_target"));
+
+        try (var executor = newVirtualThreadPerTaskExecutor()) {
+            // 1) 8 KiB buffers: dictionary fits in chunk 0 -> exactly 1 chunk read per RG (never prefetches chunk 1+)
+            DataSize largeBuffer = DataSize.of(8, KILOBYTE);
+            ParquetReaderOptions largeBufferOptions = ParquetReaderOptions.builder(NO_FOOTER_PREFETCH)
+                    .withUseColumnIndex(false)
+                    .withMaxBufferSize(largeBuffer)
+                    .withPrefetchEnabled(true)
+                    .build();
+            try (InspectingParquetDataSource source = new InspectingParquetDataSource(legacyFile, largeBufferOptions, Optional.of(new ParquetPrefetchLimiter(executor, 4)))) {
+                ParquetMetadata metadata = readFooter(source, largeBufferOptions);
+                assertThat(metadata.getBlocks()).allMatch(b -> b.columns().getFirst().getDictionaryPageOffset() == 0
+                        && b.columns().getFirst().getTotalSize() > largeBuffer.toBytes() * 2);
+                assertThat(rowOffsets(filterByColumns(source, metadata, largeBufferOptions, ImmutableMap.of("c0", hit)).rowGroups()))
+                        .containsExactly(1 * 20_000L, 4 * 20_000L);
+                assertThat(source.getRangeReads()).hasSize(rowGroups).allMatch(range -> range.length() == largeBuffer.toBytes());
+                assertThat(source.getCurrentActiveBufferBytes()).isZero();
+            }
+
+            // 2) 2 KiB buffers: multi-chunk dictionary stops right after dictionary bytes without prefetching data chunks
+            ParquetReaderOptions smallBufferOptions = ParquetReaderOptions.builder(largeBufferOptions).withMaxBufferSize(DataSize.of(2, KILOBYTE)).build();
+            try (InspectingParquetDataSource source = new InspectingParquetDataSource(legacyFile, smallBufferOptions, Optional.of(new ParquetPrefetchLimiter(executor, rowGroups)))) {
+                ParquetMetadata metadata = readFooter(source, smallBufferOptions);
+                assertThat(rowOffsets(filterByColumns(source, metadata, smallBufferOptions, ImmutableMap.of("c0", hit)).rowGroups()))
+                        .containsExactly(1 * 20_000L, 4 * 20_000L);
+                for (BlockMetadata block : metadata.getBlocks()) {
+                    ColumnChunkMetadata chunk = block.columns().getFirst();
+                    DiskRange range = new DiskRange(chunk.getStartingPos(), chunk.getTotalSize());
+                    assertThat(source.getRangeReads()).filteredOn(read -> overlaps(range, read)).hasSizeBetween(2, 4);
+                }
+                // Even with every first chunk prefetched, the dictionary copy must be charged separately.
+                assertThat(source.getPeakActiveBufferBytes()).isGreaterThan(rowGroups * smallBufferOptions.getMaxBufferSize().toBytes());
+                assertThat(source.getCurrentActiveBufferBytes()).isZero();
+            }
+        }
+    }
+
+    @Test
+    public void testPrefetchedScatteredDictionaryPruningAndCleanup(@TempDir Path tempDir)
+            throws IOException
+    {
+        Slice file = writeMultiColumnDictionaryFile(tempDir.resolve("dict_prefetch.parquet"), 24, ImmutableSet.of(3, 18));
+        ParquetReaderOptions options = ParquetReaderOptions.builder(NO_FOOTER_PREFETCH).withPrefetchEnabled(true).withUseColumnIndex(false).build();
+
+        try (var executor = newVirtualThreadPerTaskExecutor()) {
+            CountDownLatch barrier = new CountDownLatch(2);
+            try (InspectingParquetDataSource source = new InspectingParquetDataSource(
+                    file, options, Optional.of(new ParquetPrefetchLimiter(executor, 8)), Optional.of(barrier), _ -> true, _ -> false)) {
+                ParquetMetadata metadata = readFooter(source, options);
+                assertThat(rowOffsets(filterByColumns(source, metadata, options, dictionaryDomains()).rowGroups()))
+                        .containsExactly(3 * 2_000L, 18 * 2_000L);
+                assertThat(barrier.getCount()).isZero();
+                assertThat(source.getMaxConcurrentReads()).isGreaterThanOrEqualTo(2);
+                assertThat(source.rangeReadBytes()).isLessThan(file.length() / 10L);
+                assertThat(source.getCurrentActiveBufferBytes()).isZero();
+            }
+
+            // Hold the next dictionary read in flight until failure of the first one cancels it.
+            ParquetMetadata metadata = readFooter(new InspectingParquetDataSource(file, options), options);
+            long failOffset = metadata.getBlocks().getFirst().columns().get(1).getStartingPos();
+            long pendingOffset = metadata.getBlocks().get(1).columns().get(1).getStartingPos();
+            CountDownLatch pending = new CountDownLatch(1);
+            CountDownLatch interrupted = new CountDownLatch(1);
+            var failing = new InspectingParquetDataSource(
+                    file, options, Optional.of(new ParquetPrefetchLimiter(executor, 8)), Optional.empty(), _ -> false, range -> {
+                        if (range.contains(new DiskRange(pendingOffset, 1))) {
+                            pending.countDown();
+                            try {
+                                new CountDownLatch(1).await(30, SECONDS);
+                                throw new AssertionError("Outstanding prefetch was never interrupted");
+                            }
+                            catch (InterruptedException expected) {
+                                interrupted.countDown();
+                                currentThread().interrupt();
+                            }
+                        }
+                        if (!range.contains(new DiskRange(failOffset, 1))) {
+                            return false;
+                        }
+                        try {
+                            assertThat(pending.await(30, SECONDS)).as("next prefetch started").isTrue();
+                            return true;
+                        }
+                        catch (InterruptedException e) {
+                            currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                    });
+            try (failing) {
+                Domain missing = singleValue(VARCHAR, utf8Slice("mmm_missing"));
+                assertThatThrownBy(() -> filterByColumns(failing, metadata, options, ImmutableMap.of("c1", missing)))
+                        .isInstanceOf(IOException.class)
+                        .hasMessageContaining("Simulated dropped connection");
+            }
+            assertThat(interrupted.getCount()).isZero();
+            assertThat(failing.getCurrentActiveBufferBytes()).isZero();
+        }
+    }
+
+    @Test
+    public void testDictionaryPruningMemoryAccounting(@TempDir Path tempDir)
+            throws IOException
+    {
+        Slice dictionaryFile = writeMultiColumnDictionaryFile(tempDir.resolve("mem_dict.parquet"), 16, ImmutableSet.of(2, 11));
+        ParquetReaderOptions prefetchOptions = ParquetReaderOptions.builder(NO_FOOTER_PREFETCH).withPrefetchEnabled(true).withUseColumnIndex(false).build();
+
+        try (var executor = newVirtualThreadPerTaskExecutor()) {
+            AtomicLong peak = new AtomicLong();
+            AtomicLong current = new AtomicLong();
+            AggregatedMemoryContext memory = newAggregatedMemoryContext(bytes -> {
+                current.set(bytes);
+                peak.accumulateAndGet(bytes, Math::max);
+            });
+            try (InspectingParquetDataSource source = new InspectingParquetDataSource(dictionaryFile, prefetchOptions, Optional.of(new ParquetPrefetchLimiter(executor, 4)))) {
+                ParquetMetadata meta = readFooter(source, prefetchOptions);
+                Domain hit = singleValue(VARCHAR, utf8Slice("hit_target"));
+                assertThat(rowOffsets(filterByColumns(source, meta, prefetchOptions, memory, ImmutableMap.of("c1", hit)).rowGroups()))
+                        .containsExactly(2 * 2_000L, 11 * 2_000L);
+            }
+            assertThat(peak).hasPositiveValue();
+            assertThat(current).hasValue(0);
+        }
+    }
+
+    @Test
+    public void testRefusedBloomPrefetchFallsBackToRequiredReads(@TempDir Path tempDir)
+            throws IOException
+    {
+        ParquetReaderOptions prefetchOptions = ParquetReaderOptions.builder(NO_FOOTER_PREFETCH).withPrefetchEnabled(true).withUseColumnIndex(false).build();
+        try (var executor = newVirtualThreadPerTaskExecutor()) {
+            Slice bloomFile = writeMultiColumnBloomFile(tempDir.resolve("mem_refusal.parquet"), 10, ImmutableSet.of(2, 7), ImmutableSet.of(2, 7));
+            AtomicInteger prefetchRefusals = new AtomicInteger();
+            AtomicInteger requiredRefusals = new AtomicInteger();
+            AggregatedMemoryContext tightMemory = newAggregatedMemoryContext(bytes -> {
+                if (bytes > 1024 * 1024) {
+                    boolean prefetch = StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                            frame.getClassName().equals("io.trino.parquet.ParquetPrefetcher") && frame.getMethodName().equals("tryStart")));
+                    if (prefetch) {
+                        prefetchRefusals.incrementAndGet();
+                    }
+                    else {
+                        requiredRefusals.incrementAndGet();
+                    }
+                    throw new IllegalStateException("memory limit exceeded");
+                }
+            });
+            try (InspectingParquetDataSource source = new InspectingParquetDataSource(bloomFile, prefetchOptions, Optional.of(new ParquetPrefetchLimiter(executor, 8)))) {
+                ParquetMetadata meta = readFooter(source, prefetchOptions);
+                assertThat(rowOffsets(filterByColumns(source, meta, prefetchOptions, tightMemory, ImmutableMap.of("c0", MATCH_750)).rowGroups()))
+                        .containsExactly(2 * 400L, 7 * 400L);
+            }
+            assertThat(prefetchRefusals).hasPositiveValue();
+            // The first required read reclaims the accepted prefetches and retries once.
+            assertThat(requiredRefusals).hasValue(1);
+            assertThat(tightMemory.getBytes()).isZero();
+        }
+    }
+
+    @Test
+    public void testDictionaryCopyReclaimsPrefetchMemory(@TempDir Path tempDir)
+            throws IOException
+    {
+        Slice file = stripDictionaryPageOffsets(writeOversizedDictionaryFile(tempDir.resolve("dict.parquet"), 3, ImmutableSet.of(1)));
+        // A 2 KiB chunk and the dictionary fit, but the other two prefetched chunks do not fit with them.
+        assertRequiredBufferReclaimsPrefetch(file, singleValue(VARCHAR, utf8Slice("hit_target")), DataSize.of(2, KILOBYTE), 10 * 1024L, 20_000L);
+    }
+
+    @Test
+    public void testBloomBitsetReclaimsPrefetchMemory(@TempDir Path tempDir)
+            throws IOException
+    {
+        Slice file = writeMultiColumnBloomFile(tempDir.resolve("bloom.parquet"), 3, ImmutableSet.of(1), ImmutableSet.of(1));
+        ParquetMetadata metadata = readFooter(new InspectingParquetDataSource(file, NO_FOOTER_PREFETCH), NO_FOOTER_PREFETCH);
+        long limit = 3L * metadata.getBlocks().getFirst().columns().getFirst().getBloomFilterLength();
+        assertRequiredBufferReclaimsPrefetch(file, MATCH_750, DataSize.of(256, KILOBYTE), limit, 400L);
+    }
+
+    private static void assertRequiredBufferReclaimsPrefetch(Slice file, Domain domain, DataSize bufferSize, long limit, long expectedOffset)
+            throws IOException
+    {
+        ParquetReaderOptions options = ParquetReaderOptions.builder(NO_FOOTER_PREFETCH)
+                .withPrefetchEnabled(true)
+                .withMaxBufferSize(bufferSize)
+                .withUseColumnIndex(false)
+                .build();
+        try (var executor = newVirtualThreadPerTaskExecutor();
+                var source = new InspectingParquetDataSource(file, options, Optional.of(new ParquetPrefetchLimiter(executor, 2)))) {
+            ParquetMetadata metadata = readFooter(source, options);
+            AtomicInteger refusals = new AtomicInteger();
+            List<Long> waits = new ArrayList<>();
+            AggregatedMemoryContext memory = exactTrackingMemoryContext(bytes -> {
+                if (bytes > limit) {
+                    refusals.incrementAndGet();
+                    throw new IllegalStateException("memory limit exceeded: %s > %s".formatted(bytes, limit));
+                }
+            }, waits::add);
+            assertThat(rowOffsets(filterByColumns(source, metadata, options, memory, ImmutableMap.of("c0", domain)).rowGroups()))
+                    .containsExactly(expectedOffset);
+            assertThat(refusals).hasValue(1);
+            // After releasing prefetches, wait for the input buffer and the additional copy together.
+            assertThat(waits).anyMatch(bytes -> bytes > limit / 3 && bytes < limit);
+            assertThat(memory.getBytes()).isZero();
+        }
+    }
+
+    @Test
+    public void testMixedRowGroupsDisjunctsAndGuardedDomains(@TempDir Path tempDir)
+            throws IOException
+    {
+        MessageType schema = parseMessageType(
+                """
+                message mixed {
+                  required int64 c0;
+                  required int64 c1;
+                  optional int64 guard_col;
+                }
+                """);
+        Slice file = writeParquetFile(
+                tempDir.resolve("mixed_guarded.parquet"),
+                schema,
+                6,
+                400,
+                100,
+                builder -> builder.withDictionaryEncoding(false),
+                (rowGroup, r, group) -> {
+                    long c0Value = switch (rowGroup) {
+                        case 0 -> r % 100;
+                        case 1 -> 1000L + r;
+                        case 3, 5 -> r < 200 ? 200L + r : 1000L + r;
+                        default -> r < 200 ? r : 1000L + r;
+                    };
+                    if (rowGroup == 3 && r == 200) {
+                        c0Value = 750;
+                    }
+                    group.append("c0", c0Value).append("c1", (rowGroup == 1 && r == 10) ? 42L : 999L);
+                    if (rowGroup == 4 && r == 0) {
+                        group.append("guard_col", 1L);
+                    }
+                });
+        InspectingParquetDataSource source = new InspectingParquetDataSource(file, NO_FOOTER_PREFETCH);
+        ParquetMetadata metadata = readFooter(source, NO_FOOTER_PREFETCH);
+        MessageType fileSchema = metadata.getFileMetaData().getSchema();
+        Map<List<String>, ColumnDescriptor> descriptors = getDescriptors(fileSchema, fileSchema);
+        ColumnDescriptor c0 = descriptors.get(ImmutableList.of("c0"));
+        ColumnDescriptor c1 = descriptors.get(ImmutableList.of("c1"));
+        ColumnDescriptor guard = descriptors.get(ImmutableList.of("guard_col"));
+
+        // 1) Guarded domain: RG 3 matches c0=750, RG 4 has non-null guard so matches unconditionally
+        GuardedDomain guarded = new GuardedDomain(c0, MATCH_750, ImmutableList.of(guard));
+        TupleDomainParquetPredicate guardedPred = buildPredicate(fileSchema, TupleDomain.all(), ImmutableList.of(guarded), descriptors, UTC);
+        List<RowGroupInfo> guardedResult = getFilteredRowGroups(
+                0, source.getEstimatedSize(), source, metadata, ImmutableList.of(TupleDomain.all()), ImmutableList.of(guardedPred), descriptors, UTC, 1000, NO_FOOTER_PREFETCH, source.memoryContext());
+        assertThat(rowOffsets(guardedResult)).containsExactly(3 * 400L, 4 * 400L);
+        assertThat(guardedResult.getFirst().columnIndexStore()).isPresent();
+        assertThat(guardedResult.getLast().columnIndexStore()).isEmpty();
+
+        // Group 3 needs the first disjunct and group 5 fails all three.
+        // 2) Multi-disjunct OR: (c0 = 750) OR (c0 <= 100) OR (c1 = 42)
+        List<TupleDomain<ColumnDescriptor>> domains = ImmutableList.of(
+                withColumnDomains(ImmutableMap.of(c0, MATCH_750)),
+                withColumnDomains(ImmutableMap.of(c0, Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(BIGINT, 100L)), false))),
+                withColumnDomains(ImmutableMap.of(c1, singleValue(BIGINT, 42L))));
+        List<TupleDomainParquetPredicate> predicates = domains.stream().map(d -> buildPredicate(fileSchema, d, descriptors, UTC)).toList();
+        List<RowGroupInfo> disjunctResult = getFilteredRowGroups(
+                0, source.getEstimatedSize(), source, metadata, domains, predicates, descriptors, UTC, 1000, NO_FOOTER_PREFETCH, source.memoryContext());
+        assertThat(rowOffsets(disjunctResult)).containsExactly(0L, 400L, 800L, 1200L, 1600L);
+        assertThat(disjunctResult.getFirst().columnIndexStore()).isEmpty();
+        assertThat(disjunctResult.get(1).columnIndexStore()).isPresent();
+    }
+
+    @Test
+    public void testMidReadIoExceptionCleansUpMemoryWithoutLeak(@TempDir Path tempDir)
+            throws IOException
+    {
+        // Fail reads intersecting the target bytes, independently of how other reads are merged.
+        Slice columnIndexFile = writeColumnIndexFile(tempDir.resolve("fail_ci.parquet"), 20, 120, 400, ImmutableSet.of(5, 15));
+        ParquetReaderOptions tightBuffer = ParquetReaderOptions.builder(NO_FOOTER_PREFETCH).withMaxBufferSize(DataSize.of(32, KILOBYTE)).build();
+        ParquetMetadata columnIndexMetadata = readFooter(new InspectingParquetDataSource(columnIndexFile, tightBuffer), tightBuffer);
+        IndexReference index = columnIndexMetadata.getBlocks().getLast().columns().getFirst().getColumnIndexReference();
+        var failColumnIndex = new InspectingParquetDataSource(columnIndexFile, tightBuffer, new DiskRange(index.getOffset(), index.getLength()));
+        assertThatThrownBy(() -> filterByColumns(failColumnIndex, columnIndexMetadata, tightBuffer, ImmutableMap.of("c0", MATCH_750)))
+                .isInstanceOf(UncheckedIOException.class)
+                .cause().isInstanceOf(IOException.class).hasMessageContaining("Simulated dropped connection");
+        assertThat(failColumnIndex.getCurrentActiveBufferBytes()).isZero();
+
+        Slice bloomFilterFile = writeBloomFilterFile(tempDir.resolve("fail_bf.parquet"), 20, 20, ImmutableSet.of(5));
+        ParquetMetadata bloomFilterMetadata = readFooter(new InspectingParquetDataSource(bloomFilterFile, NO_FOOTER_PREFETCH), NO_FOOTER_PREFETCH);
+        DiskRange header = bloomRanges(bloomFilterMetadata.getBlocks(), ImmutableSet.of("c0")).getFirst();
+        var failBloomFilter = new InspectingParquetDataSource(bloomFilterFile, NO_FOOTER_PREFETCH, header);
+        assertThatThrownBy(() -> filterByColumns(failBloomFilter, bloomFilterMetadata, NO_FOOTER_PREFETCH, ImmutableMap.of("c0", MATCH_750)))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasMessageStartingWith("Failed to read Bloom filter header for column [c0] at offset")
+                .cause().isInstanceOf(IOException.class).hasMessageContaining("Simulated dropped connection");
+        assertThat(failBloomFilter.getCurrentActiveBufferBytes()).isZero();
+
+        Slice dictionaryFile = writeDictionaryFile(tempDir.resolve("fail_dict.parquet"), 20, 10, ImmutableSet.of(5));
+        ParquetMetadata dictionaryMetadata = readFooter(new InspectingParquetDataSource(dictionaryFile, NO_FOOTER_PREFETCH), NO_FOOTER_PREFETCH);
+        long dictionaryOffset = dictionaryMetadata.getBlocks().getFirst().columns().getFirst().getStartingPos();
+        var failDictionary = new InspectingParquetDataSource(dictionaryFile, NO_FOOTER_PREFETCH, new DiskRange(dictionaryOffset, 1));
+        assertThatThrownBy(() -> filterByColumns(failDictionary, dictionaryMetadata, NO_FOOTER_PREFETCH, ImmutableMap.of("c0", MATCH_750)))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Simulated dropped connection");
+        assertThat(failDictionary.getCurrentActiveBufferBytes()).isZero();
+
+        Slice legacyBloomFile = stripBloomFilterLengths(bloomFilterFile);
+        ParquetMetadata legacyBloomFilterMetadata = readFooter(new InspectingParquetDataSource(legacyBloomFile, NO_FOOTER_PREFETCH), NO_FOOTER_PREFETCH);
+        DiskRange lastFilter = bloomRanges(bloomFilterMetadata.getBlocks(), ImmutableSet.of("c0")).getLast();
+        var failLegacyBloomFilter = new InspectingParquetDataSource(legacyBloomFile, NO_FOOTER_PREFETCH, new DiskRange(lastFilter.end() - 1, 1));
+        assertThatThrownBy(() -> filterByColumns(failLegacyBloomFilter, legacyBloomFilterMetadata, NO_FOOTER_PREFETCH, ImmutableMap.of("c0", MATCH_750)))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasMessageStartingWith("Failed to read Bloom filter data for column [c0] at offset")
+                .cause().isInstanceOf(IOException.class).hasMessageContaining("Simulated dropped connection");
+        assertThat(failLegacyBloomFilter.getCurrentActiveBufferBytes()).isZero();
+
+        // 5) Lazy surviving OffsetIndex failure
+        var failOffset = new InspectingParquetDataSource(columnIndexFile, NO_FOOTER_PREFETCH, offsetRange(columnIndexMetadata.getBlocks().get(5).columns().getFirst()));
+        List<RowGroupInfo> surviving = filterByColumns(failOffset, columnIndexMetadata, NO_FOOTER_PREFETCH, ImmutableMap.of("c0", MATCH_750)).rowGroups();
+        assertThat(rowOffsets(surviving)).containsExactly(5 * 400L, 15 * 400L);
+        assertThatThrownBy(() -> surviving.getFirst().columnIndexStore().orElseThrow().getOffsetIndex(ColumnPath.get("c0")))
+                .isInstanceOf(UncheckedIOException.class)
+                .cause().isInstanceOf(IOException.class).hasMessageContaining("Simulated dropped connection");
+        assertThat(failOffset.getCurrentActiveBufferBytes()).isZero();
+    }
+
+    @Test
+    public void testCoalescesBloomFiltersWithoutColumnIndexes(@TempDir Path tempDir)
+            throws IOException
+    {
+        Slice bloomFilterFile = writeBloomFilterFile(tempDir.resolve("noci_bloom.parquet"), 20, 8, ImmutableSet.of(4, 15));
+        ParquetReaderOptions options = ParquetReaderOptions.builder(NO_FOOTER_PREFETCH).withUseColumnIndex(false).build();
+        InspectingParquetDataSource source = new InspectingParquetDataSource(bloomFilterFile, options);
+        ParquetMetadata metadata = readFooter(source, options);
+
+        List<RowGroupInfo> filtered = filterByColumns(source, metadata, options, ImmutableMap.of("c0", MATCH_750)).rowGroups();
+        assertThat(rowOffsets(filtered)).containsExactly(4 * 400L, 15 * 400L);
+        assertThat(filtered).allMatch(info -> info.columnIndexStore().isEmpty());
+        assertThat(source.getRangeReads()).hasSize(1);
     }
 
     private static void verifyBloomFilterRun(Slice file, Set<Integer> expectedMatching, int expectedReads)
@@ -801,6 +1323,64 @@ public class TestCoalescedRowGroupPruning
             throws IOException
     {
         return rewriteFooter(originalFile, ColumnMetaData::unsetBloom_filter_length);
+    }
+
+    private static Slice writeOversizedDictionaryFile(Path path, int rowGroups, Set<Integer> matching)
+            throws IOException
+    {
+        MessageType schema = parseMessageType("message oversized { required binary c0 (STRING); }");
+        return writeParquetFile(path, schema, rowGroups, 20_000, 2_000, builder -> builder.withDictionaryEncoding(true), (rowGroup, r, group) -> {
+            group.append("c0", dictionaryValue(r, matching.contains(rowGroup), 500));
+        });
+    }
+
+    private static String dictionaryValue(int row, boolean match, int distinct)
+    {
+        return switch (row) {
+            case 0 -> "aaa_min";
+            case 1 -> "zzz_max";
+            case 100 -> match ? "hit_target" : "dict_val_0";
+            default -> "dict_val_" + (row % distinct);
+        };
+    }
+
+    private static Map<String, Domain> dictionaryDomains()
+    {
+        return ImmutableMap.of(
+                "c1", singleValue(VARCHAR, utf8Slice("hit_target")),
+                "c2", singleValue(VARCHAR, utf8Slice("hit_target2")),
+                "c3", singleValue(VARCHAR, utf8Slice("hit_target3")));
+    }
+
+    private static Slice writeMultiColumnDictionaryFile(Path path, int rowGroups, Set<Integer> matching)
+            throws IOException
+    {
+        MessageType schema = parseMessageType(
+                """
+                message small_rg {
+                  required int64 c0;
+                  required binary c1 (STRING);
+                  required binary c2 (STRING);
+                  required binary c3 (STRING);
+                  required binary pad (STRING);
+                }
+                """);
+        String padding = "x".repeat(100);
+        return writeParquetFile(
+                path,
+                schema,
+                rowGroups,
+                2_000,
+                500,
+                builder -> builder.withDictionaryEncoding(true).withDictionaryEncoding("pad", false),
+                (rowGroup, r, group) -> {
+                    String value = dictionaryValue(r, matching.contains(rowGroup), 40);
+                    group.append("c0", rowGroup * 10_000L + r)
+                            .append("c1", value)
+                            .append("c2", value + "2")
+                            .append("c3", value + "3")
+                            .append("pad", padding);
+                });
     }
 
     private static ParquetMetadata readFooter(InspectingParquetDataSource source, ParquetReaderOptions options)
@@ -914,7 +1494,7 @@ public class TestCoalescedRowGroupPruning
         for (int c = 0; c < columns; c++) {
             sb.append("  required int64 c").append(c).append(";\n");
         }
-        return MessageTypeParser.parseMessageType(sb.append("}\n").toString());
+        return parseMessageType(sb.append("}\n").toString());
     }
 
     private static Slice writeParquetFile(
@@ -1125,7 +1705,7 @@ public class TestCoalescedRowGroupPruning
                         }
                     }
                     catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
+                        currentThread().interrupt();
                         throw new InterruptedIOException("Interrupted during simulated prefetch");
                     }
                 }
