@@ -87,6 +87,7 @@ public class StripeReader
     private final Set<OrcColumnId> includedOrcColumnIds;
     private final OptionalInt rowsInRowGroup;
     private final OrcPredicate predicate;
+    private final Set<OrcColumnId> bloomFilterColumnIds;
     private final MetadataReader metadataReader;
     private final Optional<OrcWriteValidation> writeValidation;
 
@@ -112,6 +113,18 @@ public class StripeReader
         this.hiveWriterVersion = requireNonNull(hiveWriterVersion, "hiveWriterVersion is null");
         this.metadataReader = requireNonNull(metadataReader, "metadataReader is null");
         this.writeValidation = requireNonNull(writeValidation, "writeValidation is null");
+
+        Set<OrcColumnId> bloomFilterColumnIds;
+        if (predicate == OrcPredicate.TRUE) {
+            bloomFilterColumnIds = ImmutableSet.of();
+        }
+        else if (predicate instanceof TupleDomainOrcPredicate tupleDomainPredicate) {
+            bloomFilterColumnIds = tupleDomainPredicate.getBloomFilterColumns();
+        }
+        else {
+            bloomFilterColumnIds = includedOrcColumnIds;
+        }
+        this.bloomFilterColumnIds = writeValidation.isPresent() ? includedOrcColumnIds : bloomFilterColumnIds;
     }
 
     public Stripe readStripe(StripeInformation stripe, AggregatedMemoryContext memoryUsage)
@@ -140,7 +153,7 @@ public class StripeReader
         // get streams for selected columns
         Map<StreamId, Stream> streams = new HashMap<>();
         for (Stream stream : stripeFooter.getStreams()) {
-            if (includedOrcColumnIds.contains(stream.getColumnId()) && isSupportedStreamType(stream, types.get(stream.getColumnId()).getOrcTypeKind())) {
+            if (includedOrcColumnIds.contains(stream.getColumnId()) && shouldReadStream(stream)) {
                 streams.put(new StreamId(stream), stream);
             }
         }
@@ -202,7 +215,8 @@ public class StripeReader
         ImmutableMap.Builder<StreamId, DiskRange> diskRangesBuilder = ImmutableMap.builder();
         for (Entry<StreamId, DiskRange> entry : getDiskRanges(stripeFooter.getStreams()).entrySet()) {
             StreamId streamId = entry.getKey();
-            if (streams.containsKey(streamId)) {
+            Stream stream = streams.get(streamId);
+            if (stream != null && (!isIndexStream(stream) || streamId.getStreamKind() == ROW_INDEX)) {
                 diskRangesBuilder.put(entry);
             }
         }
@@ -247,22 +261,19 @@ public class StripeReader
         return new Stripe(stripe.getNumberOfRows(), fileTimeZone, columnEncodings, ImmutableList.of(rowGroup), dictionaryStreamSources);
     }
 
-    private static boolean isSupportedStreamType(Stream stream, OrcTypeKind orcTypeKind)
+    private boolean shouldReadStream(Stream stream)
     {
-        if (stream.getStreamKind() == BLOOM_FILTER) {
-            return switch (orcTypeKind) {
-                // non-utf8 bloom filters are not allowed for character types
-                case STRING, VARCHAR, CHAR -> false;
-                // non-utf8 bloom filters are not supported for timestamp
-                case TIMESTAMP, TIMESTAMP_INSTANT -> false;
+        OrcColumnId columnId = stream.getColumnId();
+        return switch (stream.getStreamKind()) {
+            case DICTIONARY_COUNT -> false;
+            case BLOOM_FILTER -> bloomFilterColumnIds.contains(columnId) && switch (types.get(columnId).getOrcTypeKind()) {
+                case STRING, VARCHAR, CHAR, TIMESTAMP, TIMESTAMP_INSTANT -> false;
                 default -> true;
             };
-        }
-        if (stream.getStreamKind() == BLOOM_FILTER_UTF8) {
-            // char types require padding for bloom filters, which is not supported
-            return orcTypeKind != OrcTypeKind.CHAR;
-        }
-        return true;
+            // CHAR requires padding that the Bloom filter reader does not support.
+            case BLOOM_FILTER_UTF8 -> bloomFilterColumnIds.contains(columnId) && types.get(columnId).getOrcTypeKind() != OrcTypeKind.CHAR;
+            case PRESENT, DATA, LENGTH, DICTIONARY_DATA, SECONDARY, ROW_INDEX -> true;
+        };
     }
 
     private Map<StreamId, OrcChunkLoader> readDiskRanges(long stripeOffset, Map<StreamId, DiskRange> diskRanges, AggregatedMemoryContext memoryUsage)
@@ -411,6 +422,9 @@ public class StripeReader
     private Map<OrcColumnId, List<BloomFilter>> readBloomFilterIndexes(Map<StreamId, Stream> streams, Map<StreamId, OrcChunkLoader> streamsData)
             throws IOException
     {
+        if (bloomFilterColumnIds.isEmpty()) {
+            return ImmutableMap.of();
+        }
         HashMap<OrcColumnId, List<BloomFilter>> bloomFilters = new HashMap<>();
         for (Entry<StreamId, Stream> entry : streams.entrySet()) {
             Stream stream = entry.getValue();

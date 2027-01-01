@@ -13,6 +13,7 @@
  */
 package io.trino.orc;
 
+import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
 import io.trino.orc.metadata.ColumnMetadata;
 import io.trino.orc.metadata.OrcColumnId;
@@ -68,6 +69,7 @@ import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
+import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Float.floatToRawIntBits;
@@ -78,6 +80,114 @@ public class TestTupleDomainOrcPredicate
     private static final Type SHORT_DECIMAL = createDecimalType(5, 2);
     private static final Type LONG_DECIMAL = createDecimalType(20, 10);
     private static final Type CHAR = createCharType(10);
+
+    @Test
+    public void testBloomFilterColumns()
+    {
+        OrcColumnId col1 = new OrcColumnId(1);
+        OrcColumnId col2 = new OrcColumnId(2);
+        OrcColumnId col3 = new OrcColumnId(3);
+
+        // Empty and Domain.all predicates are always true and need neither index nor bloom filter columns
+        TupleDomainOrcPredicate emptyPredicate = TupleDomainOrcPredicate.builder()
+                .setBloomFiltersEnabled(true)
+                .build();
+        assertThat(emptyPredicate.getBloomFilterColumns()).isEmpty();
+
+        TupleDomainOrcPredicate allDomainPredicate = TupleDomainOrcPredicate.builder()
+                .setBloomFiltersEnabled(true)
+                .setDomainCompactionThreshold(1000)
+                .addColumn(col1, all(BIGINT))
+                .addColumn(col2, all(TINYINT))
+                .build();
+        assertThat(allDomainPredicate.getBloomFilterColumns()).isEmpty();
+
+        // Domain.all(TINYINT) paired with another constrained column must not expand to 256 bloom filter values
+        TupleDomainOrcPredicate allTinyintWithFilterPredicate = TupleDomainOrcPredicate.builder()
+                .setBloomFiltersEnabled(true)
+                .setDomainCompactionThreshold(1000)
+                .addColumn(col1, all(TINYINT))
+                .addColumn(col2, singleValue(BIGINT, 5L))
+                .build();
+        assertThat(allTinyintWithFilterPredicate.getBloomFilterColumns()).containsExactly(col2);
+
+        // IS NULL and NONE predicates need row indexes for pruning, never bloom filters
+        for (Domain domain : ImmutableList.of(onlyNull(BIGINT), none(BIGINT))) {
+            TupleDomainOrcPredicate predicate = TupleDomainOrcPredicate.builder()
+                    .setBloomFiltersEnabled(true)
+                    .addColumn(col1, domain)
+                    .build();
+            assertThat(predicate.getBloomFilterColumns()).isEmpty();
+        }
+
+        // Nullable discrete value (x = 5 OR x IS NULL) can still prune non-null row groups with a bloom filter
+        TupleDomainOrcPredicate nullableDiscretePredicate = TupleDomainOrcPredicate.builder()
+                .setBloomFiltersEnabled(true)
+                .addColumn(col1, create(ValueSet.of(BIGINT, 5L), true))
+                .build();
+        assertThat(nullableDiscretePredicate.getBloomFilterColumns()).containsExactly(col1);
+
+        // Disabled bloom filters return no bloom filter columns
+        TupleDomainOrcPredicate disabledBloomPredicate = TupleDomainOrcPredicate.builder()
+                .setBloomFiltersEnabled(false)
+                .addColumn(col1, singleValue(BIGINT, 5L))
+                .build();
+        assertThat(disabledBloomPredicate.getBloomFilterColumns()).isEmpty();
+
+        // Non-discrete range obeys domainCompactionThreshold
+        Range bigintRange = range(BIGINT, 1L, true, 5L, true);
+        TupleDomainOrcPredicate unexpandedRangePredicate = TupleDomainOrcPredicate.builder()
+                .setBloomFiltersEnabled(true)
+                .setDomainCompactionThreshold(2)
+                .addColumn(col1, create(ValueSet.ofRanges(bigintRange), false))
+                .build();
+        assertThat(unexpandedRangePredicate.getBloomFilterColumns()).isEmpty();
+
+        TupleDomainOrcPredicate expandedRangePredicate = TupleDomainOrcPredicate.builder()
+                .setBloomFiltersEnabled(true)
+                .setDomainCompactionThreshold(10)
+                .addColumn(col1, create(ValueSet.ofRanges(bigintRange), false))
+                .build();
+        assertThat(expandedRangePredicate.getBloomFilterColumns()).containsExactly(col1);
+
+        // NaN-allowing floating-point domains skip bloom filters; non-NaN discrete floating-point values keep them
+        TupleDomainOrcPredicate floatingPointPredicate = TupleDomainOrcPredicate.builder()
+                .setBloomFiltersEnabled(true)
+                .addColumn(col1, create(ValueSet.copyOf(DOUBLE, ImmutableList.of(1.0, Double.NaN)), false))
+                .addColumn(col2, singleValue(DOUBLE, 1.0))
+                .addColumn(col3, create(ValueSet.copyOf(REAL, ImmutableList.of((long) floatToRawIntBits(1.0f), (long) floatToRawIntBits(Float.NaN))), false))
+                .build();
+        assertThat(floatingPointPredicate.getBloomFilterColumns()).containsExactly(col2);
+
+        // Unsupported bloom filter SQL types (DECIMAL, CHAR, BOOLEAN) skip bloom filters; supported types keep them
+        TupleDomainOrcPredicate mixedTypesPredicate = TupleDomainOrcPredicate.builder()
+                .setBloomFiltersEnabled(true)
+                .addColumn(new OrcColumnId(1), singleValue(SHORT_DECIMAL, shortDecimal("12.34")))
+                .addColumn(new OrcColumnId(2), singleValue(LONG_DECIMAL, longDecimal("1234567890.0987654321")))
+                .addColumn(new OrcColumnId(3), singleValue(CHAR, utf8Slice("abc")))
+                .addColumn(new OrcColumnId(4), singleValue(BOOLEAN, true))
+                .addColumn(new OrcColumnId(5), singleValue(VARCHAR, utf8Slice("abc")))
+                .addColumn(new OrcColumnId(6), singleValue(VARBINARY, utf8Slice("abc")))
+                .addColumn(new OrcColumnId(7), singleValue(DATE, 100L))
+                .addColumn(new OrcColumnId(8), singleValue(TIMESTAMP_MILLIS, 100_000L))
+                .addColumn(new OrcColumnId(9), singleValue(TIMESTAMP_TZ_NANOS, LongTimestampWithTimeZone.fromEpochMillisAndFraction(100L, 0, UTC_KEY)))
+                .build();
+        assertThat(mixedTypesPredicate.getBloomFilterColumns()).containsExactlyInAnyOrder(
+                new OrcColumnId(5),
+                new OrcColumnId(6),
+                new OrcColumnId(7),
+                new OrcColumnId(8),
+                new OrcColumnId(9));
+
+        // Duplicate column IDs deduplicate and ignore Domain.all
+        TupleDomainOrcPredicate duplicateIdPredicate = TupleDomainOrcPredicate.builder()
+                .setBloomFiltersEnabled(true)
+                .addColumn(col1, all(BIGINT))
+                .addColumn(col1, singleValue(BIGINT, 5L))
+                .addColumn(col2, all(BIGINT))
+                .build();
+        assertThat(duplicateIdPredicate.getBloomFilterColumns()).containsExactly(col1);
+    }
 
     @Test
     public void testNaNBloomFilterMembership()

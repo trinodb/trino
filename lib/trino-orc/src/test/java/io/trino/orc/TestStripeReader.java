@@ -16,9 +16,12 @@ package io.trino.orc;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.filesystem.local.LocalOutputFile;
 import io.trino.memory.context.AggregatedMemoryContext;
+import io.trino.orc.OrcWriteValidation.OrcWriteValidationMode;
+import io.trino.orc.metadata.ColumnMetadata;
 import io.trino.orc.metadata.CompressionKind;
 import io.trino.orc.metadata.Footer;
 import io.trino.orc.metadata.MetadataReader;
@@ -27,11 +30,15 @@ import io.trino.orc.metadata.OrcMetadataReader;
 import io.trino.orc.metadata.OrcType;
 import io.trino.orc.metadata.PostScript.HiveWriterVersion;
 import io.trino.orc.metadata.StripeInformation;
+import io.trino.orc.metadata.statistics.ColumnStatistics;
+import io.trino.orc.stream.OrcDataReader;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.Type;
 import org.joda.time.DateTimeZone;
 import org.junit.jupiter.api.Test;
@@ -39,16 +46,22 @@ import org.junit.jupiter.api.Test;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.orc.OrcReader.MAX_BATCH_SIZE;
 import static io.trino.orc.OrcWriteValidation.OrcWriteValidationMode.HASHED;
+import static io.trino.orc.metadata.Stream.StreamKind.BLOOM_FILTER;
+import static io.trino.orc.metadata.Stream.StreamKind.BLOOM_FILTER_UTF8;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -57,6 +70,113 @@ public class TestStripeReader
 {
     private static final OrcReaderOptions UNCACHED_OPTIONS = new OrcReaderOptions().withTinyStripeThreshold(DataSize.ofBytes(0));
     private static final int ROW_GROUP_SIZE = 10_000;
+
+    @Test
+    public void testSingleRowGroupStripeSkipsBloomFilters()
+            throws Exception
+    {
+        try (TempFile tempFile = new TempFile()) {
+            writeMultiStripeTestFile(tempFile.getFile(), 2, 1, 4, -1, true);
+
+            OrcReaderOptions options = UNCACHED_OPTIONS;
+            List<StripeInformation> stripes = readStripeInfos(tempFile.getFile(), options);
+            assertThat(stripes).hasSize(2);
+            assertThat(stripes).allSatisfy(stripe -> assertThat(stripe.getNumberOfRows()).isEqualTo(ROW_GROUP_SIZE));
+
+            OrcPredicate predicate = TupleDomainOrcPredicate.builder()
+                    .addColumn(new OrcColumnId(2), Domain.singleValue(BIGINT, 500_000L))
+                    .setBloomFiltersEnabled(true)
+                    .build();
+
+            try (TrackingOrcDataSource dataSource = new TrackingOrcDataSource(tempFile.getFile(), options)) {
+                long rows = readRowCount(dataSource, options, predicate);
+                assertThat(rows).isEqualTo(2L * ROW_GROUP_SIZE);
+                assertThat(dataSource.getReadDiskRangesCallCount()).isEqualTo(2);
+                assertThat(dataSource.getRequestedStreamIds())
+                        .noneMatch(streamId -> streamId.getStreamKind() == BLOOM_FILTER || streamId.getStreamKind() == BLOOM_FILTER_UTF8);
+            }
+        }
+    }
+
+    @Test
+    public void testBloomFilterSelection()
+            throws Exception
+    {
+        try (TempFile tempFile = new TempFile()) {
+            int stripeCount = 3;
+            int rowGroupsPerStripe = 3;
+            int columnCount = 8;
+            writeMultiStripeTestFile(tempFile.getFile(), stripeCount, rowGroupsPerStripe, columnCount, -1, true);
+
+            OrcReaderOptions baseOptions = UNCACHED_OPTIONS;
+            List<StripeInformation> stripes = readStripeInfos(tempFile.getFile(), baseOptions);
+            assertThat(stripes).hasSize(stripeCount);
+
+            // col1 (OrcColumnId 2) contains even numbers spanning [0..1_000_000] in every row group.
+            // 500_001 is inside min/max range but absent from the bloom filter; 500_000 is present.
+            // Case 1: bloomFiltersEnabled = false -> no BLOOM_FILTER* streams requested, all rows returned
+            TupleDomainOrcPredicate disabledPredicate = TupleDomainOrcPredicate.builder()
+                    .addColumn(new OrcColumnId(2), Domain.singleValue(BIGINT, 500_001L))
+                    .setBloomFiltersEnabled(false)
+                    .build();
+            try (TrackingOrcDataSource dataSource = new TrackingOrcDataSource(tempFile.getFile(), baseOptions)) {
+                long rows = readRowCount(dataSource, baseOptions, disabledPredicate);
+                assertThat(rows).isEqualTo((long) stripeCount * rowGroupsPerStripe * ROW_GROUP_SIZE);
+                assertThat(dataSource.getRequestedStreamIds())
+                        .noneMatch(streamId -> streamId.getStreamKind() == BLOOM_FILTER || streamId.getStreamKind() == BLOOM_FILTER_UTF8);
+            }
+
+            // Case 2: bloomFiltersEnabled = true, absent value -> ONLY col1 bloom filter read, all row groups pruned
+            TupleDomainOrcPredicate prunedPredicate = TupleDomainOrcPredicate.builder()
+                    .addColumn(new OrcColumnId(2), Domain.singleValue(BIGINT, 500_001L))
+                    .setBloomFiltersEnabled(true)
+                    .build();
+            try (TrackingOrcDataSource dataSource = new TrackingOrcDataSource(tempFile.getFile(), baseOptions)) {
+                long rows = readRowCount(dataSource, baseOptions, prunedPredicate);
+                assertThat(rows).isZero();
+                assertThat(dataSource.getRequestedStreamIds())
+                        .contains(new StreamId(new OrcColumnId(2), BLOOM_FILTER_UTF8));
+            }
+
+            // Case 3: bloomFiltersEnabled = true, present value -> ONLY col1 bloom filter read, all rows returned
+            TupleDomainOrcPredicate matchingPredicate = TupleDomainOrcPredicate.builder()
+                    .addColumn(new OrcColumnId(2), Domain.singleValue(BIGINT, 500_000L))
+                    .setBloomFiltersEnabled(true)
+                    .build();
+            try (TrackingOrcDataSource dataSource = new TrackingOrcDataSource(tempFile.getFile(), baseOptions)) {
+                long rows = readRowCount(dataSource, baseOptions, matchingPredicate);
+                assertThat(rows).isEqualTo((long) stripeCount * rowGroupsPerStripe * ROW_GROUP_SIZE);
+                Set<StreamId> bloomStreams = dataSource.getRequestedStreamIds().stream()
+                        .filter(streamId -> streamId.getStreamKind() == BLOOM_FILTER || streamId.getStreamKind() == BLOOM_FILTER_UTF8)
+                        .collect(toImmutableSet());
+                assertThat(bloomStreams).containsExactly(new StreamId(new OrcColumnId(2), BLOOM_FILTER_UTF8));
+            }
+
+            // Case 4: bloomFiltersEnabled = true, non-discrete range (not expandable) -> ZERO bloom filter streams requested
+            TupleDomainOrcPredicate nonDiscreteRangePredicate = TupleDomainOrcPredicate.builder()
+                    .addColumn(new OrcColumnId(2), Domain.create(ValueSet.ofRanges(Range.range(BIGINT, 100L, true, 900_000L, true)), false))
+                    .setBloomFiltersEnabled(true)
+                    .setDomainCompactionThreshold(10)
+                    .build();
+            try (TrackingOrcDataSource dataSource = new TrackingOrcDataSource(tempFile.getFile(), baseOptions)) {
+                long rows = readRowCount(dataSource, baseOptions, nonDiscreteRangePredicate);
+                assertThat(rows).isEqualTo((long) stripeCount * rowGroupsPerStripe * ROW_GROUP_SIZE);
+                assertThat(dataSource.getRequestedStreamIds())
+                        .noneMatch(streamId -> streamId.getStreamKind() == BLOOM_FILTER || streamId.getStreamKind() == BLOOM_FILTER_UTF8);
+            }
+
+            // The open BIGINT range (1, 2) overlaps the statistics but expands to no values.
+            TupleDomainOrcPredicate emptyRange = TupleDomainOrcPredicate.builder()
+                    .addColumn(new OrcColumnId(2), Domain.create(ValueSet.ofRanges(Range.range(BIGINT, 1L, false, 2L, false)), false))
+                    .setBloomFiltersEnabled(true)
+                    .setDomainCompactionThreshold(10)
+                    .build();
+            try (TrackingOrcDataSource dataSource = new TrackingOrcDataSource(tempFile.getFile(), baseOptions)) {
+                assertThat(readRowCount(dataSource, baseOptions, emptyRange)).isZero();
+                assertThat(dataSource.getRequestedStreamIds()).contains(new StreamId(new OrcColumnId(2), BLOOM_FILTER_UTF8));
+            }
+        }
+    }
 
     @Test
     @SuppressWarnings("deprecation")
@@ -149,6 +269,114 @@ public class TestStripeReader
         }
     }
 
+    @Test
+    public void testWriteValidation()
+            throws Exception
+    {
+        for (OrcWriteValidationMode validationMode : OrcWriteValidationMode.values()) {
+            try (TempFile tempFile = new TempFile()) {
+                List<String> columnNames = ImmutableList.of("c0", "c1", "c2", "c3");
+                List<Type> types = Collections.nCopies(columnNames.size(), BIGINT);
+
+                OrcWriterOptions writerOptions = new OrcWriterOptions()
+                        .withStripeMinSize(DataSize.of(0, MEGABYTE))
+                        .withStripeMaxSize(DataSize.of(1, MEGABYTE))
+                        .withStripeMaxRowCount(25_000)
+                        .withRowGroupMaxRowCount(ROW_GROUP_SIZE);
+
+                OrcWriter writer = new OrcWriter(
+                        OutputStreamOrcDataSink.create(new LocalOutputFile(tempFile.getFile())),
+                        columnNames,
+                        types,
+                        OrcType.createRootOrcType(columnNames, types),
+                        CompressionKind.LZ4,
+                        writerOptions,
+                        ImmutableMap.of(),
+                        true,
+                        validationMode,
+                        new OrcWriterStats());
+
+                try (writer) {
+                    for (int rowGroup = 0; rowGroup < 5; rowGroup++) {
+                        Block[] blocks = new Block[columnNames.size()];
+                        for (int column = 0; column < columnNames.size(); column++) {
+                            long[] values = new long[ROW_GROUP_SIZE];
+                            for (int r = 0; r < ROW_GROUP_SIZE; r++) {
+                                values[r] = (long) rowGroup * 100_000L + column * 10_000L + r;
+                            }
+                            blocks[column] = new LongArrayBlock(ROW_GROUP_SIZE, Optional.empty(), values);
+                        }
+                        writer.write(new Page(ROW_GROUP_SIZE, blocks));
+                    }
+                }
+                try (FileOrcDataSource dataSource = new FileOrcDataSource(tempFile.getFile(), new OrcReaderOptions())) {
+                    writer.validate(dataSource);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testWriteValidationReadsBloomFilters()
+            throws Exception
+    {
+        try (TempFile tempFile = new TempFile()) {
+            writeMultiStripeTestFile(tempFile.getFile(), 1, 2, 4, -1, true);
+
+            OrcReaderOptions options = UNCACHED_OPTIONS;
+            List<StripeInformation> stripes = readStripeInfos(tempFile.getFile(), options);
+
+            OrcWriteValidation.OrcWriteValidationBuilder validationBuilder = new OrcWriteValidation.OrcWriteValidationBuilder(
+                    HASHED,
+                    Collections.nCopies(4, BIGINT));
+            validationBuilder.setTimeZone(ZoneId.of("UTC"));
+
+            List<ColumnMetadata<ColumnStatistics>> captured = new ArrayList<>();
+            try (FileOrcDataSource dataSource = new FileOrcDataSource(tempFile.getFile(), options)) {
+                OrcReader reader = OrcReader.createOrcReader(dataSource, options).orElseThrow();
+                StripeReader captureReader = createStripeReader(
+                        reader,
+                        dataSource,
+                        (_, stats) -> {
+                            captured.add(stats);
+                            return true;
+                        },
+                        new OrcMetadataReader(options),
+                        Optional.empty());
+                captureReader.readStripe(stripes.get(0), newSimpleAggregatedMemoryContext());
+            }
+
+            assertThat(captured).hasSize(2);
+            for (ColumnMetadata<ColumnStatistics> rowGroupStatistics : captured) {
+                ImmutableMap.Builder<OrcColumnId, ColumnStatistics> byColumn = ImmutableMap.builder();
+                for (int c = 1; c <= 4; c++) {
+                    OrcColumnId columnId = new OrcColumnId(c);
+                    ColumnStatistics stats = rowGroupStatistics.get(columnId);
+                    assertThat(stats.getBloomFilter()).isNotNull();
+                    byColumn.put(columnId, stats);
+                }
+                validationBuilder.addRowGroupStatistics(byColumn.buildOrThrow());
+            }
+            validationBuilder.addStripeStatistics(stripes.get(0).getOffset(), null);
+            OrcWriteValidation writeValidation = validationBuilder.build();
+
+            // Even with OrcPredicate.TRUE, writeValidation presence must read BLOOM_FILTER_UTF8 and pass validation
+            try (TrackingOrcDataSource dataSource = new TrackingOrcDataSource(tempFile.getFile(), options)) {
+                OrcReader reader = OrcReader.createOrcReader(dataSource, options).orElseThrow();
+                dataSource.resetCounters();
+                StripeReader validatingReader = createStripeReader(reader, dataSource, OrcPredicate.TRUE, new OrcMetadataReader(options), Optional.of(writeValidation));
+                Stripe stripe = validatingReader.readStripe(stripes.get(0), newSimpleAggregatedMemoryContext());
+                assertThat(stripe).isNotNull();
+                assertThat(dataSource.getRequestedStreamIds())
+                        .contains(
+                                new StreamId(new OrcColumnId(1), BLOOM_FILTER_UTF8),
+                                new StreamId(new OrcColumnId(2), BLOOM_FILTER_UTF8),
+                                new StreamId(new OrcColumnId(3), BLOOM_FILTER_UTF8),
+                                new StreamId(new OrcColumnId(4), BLOOM_FILTER_UTF8));
+            }
+        }
+    }
+
     private static void assertStripeFailureFreesMemory(
             File file,
             OrcReaderOptions options,
@@ -193,6 +421,29 @@ public class TestStripeReader
                 HiveWriterVersion.ORC_HIVE_8732,
                 metadataReader,
                 writeValidation);
+    }
+
+    private static long readRowCount(TrackingOrcDataSource dataSource, OrcReaderOptions options, OrcPredicate predicate)
+            throws IOException
+    {
+        OrcReader reader = OrcReader.createOrcReader(dataSource, options).orElseThrow();
+        dataSource.resetCounters();
+        List<OrcColumn> columns = reader.getRootColumn().getNestedColumns();
+        long rows = 0;
+        try (OrcRecordReader recordReader = reader.createRecordReader(
+                columns,
+                Collections.nCopies(columns.size(), BIGINT),
+                false,
+                predicate,
+                DateTimeZone.UTC,
+                newSimpleAggregatedMemoryContext(),
+                MAX_BATCH_SIZE,
+                RuntimeException::new)) {
+            for (SourcePage sourcePage = recordReader.nextPage(); sourcePage != null; sourcePage = recordReader.nextPage()) {
+                rows += sourcePage.getPage().getPositionCount();
+            }
+        }
+        return rows;
     }
 
     private static List<StripeInformation> readStripeInfos(File file, OrcReaderOptions options)
@@ -276,6 +527,100 @@ public class TestStripeReader
                     writer.write(new Page(ROW_GROUP_SIZE, blocks));
                 }
             }
+        }
+    }
+
+    private static final class TrackingOrcDataSource
+            implements OrcDataSource
+    {
+        private final FileOrcDataSource delegate;
+        private int readDiskRangesCallCount;
+        private final List<StreamId> requestedStreamIds = new ArrayList<>();
+
+        TrackingOrcDataSource(File file, OrcReaderOptions options)
+                throws IOException
+        {
+            this.delegate = new FileOrcDataSource(file, options);
+        }
+
+        void resetCounters()
+        {
+            readDiskRangesCallCount = 0;
+            requestedStreamIds.clear();
+        }
+
+        int getReadDiskRangesCallCount()
+        {
+            return readDiskRangesCallCount;
+        }
+
+        List<StreamId> getRequestedStreamIds()
+        {
+            return requestedStreamIds;
+        }
+
+        @Override
+        public OrcDataSourceId getId()
+        {
+            return delegate.getId();
+        }
+
+        @Override
+        public long getReadBytes()
+        {
+            return delegate.getReadBytes();
+        }
+
+        @Override
+        public long getReadTimeNanos()
+        {
+            return delegate.getReadTimeNanos();
+        }
+
+        @Override
+        public long getEstimatedSize()
+        {
+            return delegate.getEstimatedSize();
+        }
+
+        @Override
+        public long getRetainedSize()
+        {
+            return delegate.getRetainedSize();
+        }
+
+        @Override
+        public Slice readTail(int length)
+                throws IOException
+        {
+            return delegate.readTail(length);
+        }
+
+        @Override
+        public Slice readFully(long position, int length)
+                throws IOException
+        {
+            return delegate.readFully(position, length);
+        }
+
+        @Override
+        public <K> Map<K, OrcDataReader> readFully(Map<K, DiskRange> diskRanges)
+                throws IOException
+        {
+            readDiskRangesCallCount++;
+            for (K key : diskRanges.keySet()) {
+                if (key instanceof StreamId streamId) {
+                    requestedStreamIds.add(streamId);
+                }
+            }
+            return delegate.readFully(diskRanges);
+        }
+
+        @Override
+        public void close()
+                throws IOException
+        {
+            delegate.close();
         }
     }
 
