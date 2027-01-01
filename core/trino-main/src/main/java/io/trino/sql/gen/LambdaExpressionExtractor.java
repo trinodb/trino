@@ -14,9 +14,12 @@
 package io.trino.sql.gen;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.sql.ir.Bind;
 import io.trino.sql.ir.DefaultTraversalVisitor;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Lambda;
+import io.trino.sql.ir.Match;
+import io.trino.sql.ir.MatchClause;
 
 import java.util.List;
 
@@ -29,6 +32,24 @@ public final class LambdaExpressionExtractor
         ImmutableList.Builder<Lambda> lambdas = ImmutableList.builder();
         new DefaultTraversalVisitor<Void>()
         {
+            @Override
+            protected Void visitMatch(Match node, Void context)
+            {
+                // Clause predicates are never compiled as lambda methods, but the values they
+                // capture and their bodies may contain lambdas that are
+                process(node.operand(), context);
+                for (MatchClause clause : node.clauses()) {
+                    Bind bind = clause.bind();
+                    if (bind != null) {
+                        bind.values().forEach(value -> process(value, context));
+                    }
+                    process(clause.lambda().body(), context);
+                    process(clause.result(), context);
+                }
+                process(node.defaultValue(), context);
+                return null;
+            }
+
             @Override
             protected Void visitLambda(Lambda node, Void context)
             {
