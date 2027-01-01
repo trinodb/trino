@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -472,11 +473,12 @@ final class TestLocalBlobCache
         }
     }
 
-    @Test
-    void testScanLargerThanMappingLimit()
+    @ParameterizedTest
+    @ValueSource(ints = {0, 7})
+    void testScanLargerThanMappingLimit(int maxIdleFileChannels)
             throws IOException
     {
-        try (TestingCache cache = new TestingCache(config().setMaxMappedPages(1))) {
+        try (TestingCache cache = new TestingCache(config().setMaxMappedPages(1).setMaxIdleFileChannels(maxIdleFileChannels))) {
             List<TestingSource> sources = sources(8);
             DiskStats stats = cache.cache.getDiskStats();
             sources.forEach(source -> cache.assertRead(source, 0, 100));
@@ -488,6 +490,7 @@ final class TestLocalBlobCache
             }
             assertThat(stats.getPageMappings()).isOne();
             assertThat(stats.getMappedReads()).isEqualTo(20);
+            assertThat(stats.getReusedFileChannels()).isEqualTo(19L * maxIdleFileChannels);
             assertThat(stats.getWrittenPages()).isEqualTo(sources.size());
         }
     }
@@ -523,12 +526,41 @@ final class TestLocalBlobCache
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {0, 1})
-    void testInterruptedReadDoesNotDamageCache(int maxMappedPages)
+    @EnumSource(PageProtectionMode.class)
+    void testChannelReuseDuringInvalidation(PageProtectionMode protection)
             throws IOException
     {
         TestingSource source = new TestingSource("blob", PAGE_SIZE);
-        try (TestingCache cache = new TestingCache(config().setMaxMappedPages(maxMappedPages))) {
+        try (TestingCache cache = new TestingCache(config().setMaxIdleFileChannels(1).setPageProtection(protection))) {
+            DiskStats stats = cache.cache.getDiskStats();
+            cache.assertRead(source, 0, 100);
+            cache.assertRead(source, 0, 100);
+            source.takeLoads();
+            try (Blob blob = cache.get(source)) {
+                blob.read(4079, new byte[100], 0, 100);
+                assertThat(stats.getReusedFileChannels()).isOne();
+                // A concurrent read opens another channel and leaves it idle.
+                cache.assertRead(source, 0, 100);
+                assertThat(stats.getReusedFileChannels()).isOne();
+                assertThat(source.takeLoads()).isEmpty();
+                cache.cache.tryInvalidate(source.key, cache.salt);
+            }
+
+            // Neither the idle channel nor the one returned after invalidation can serve old data.
+            source.content[0] ^= 1;
+            cache.assertRead(source, 0, 100);
+            assertThat(source.takeLoads()).containsExactly(new Load(0, PAGE_SIZE));
+            assertThat(stats.getReusedFileChannels()).isOne();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0, 0", "1, 0", "0, 1"})
+    void testInterruptedReadDoesNotDamageCache(int maxMappedPages, int maxIdleFileChannels)
+            throws IOException
+    {
+        TestingSource source = new TestingSource("blob", PAGE_SIZE);
+        try (TestingCache cache = new TestingCache(config().setMaxMappedPages(maxMappedPages).setMaxIdleFileChannels(maxIdleFileChannels))) {
             cache.assertRead(source, 0, PAGE_SIZE);
             cache.assertRead(source, 0, PAGE_SIZE);
             source.takeLoads();
@@ -853,12 +885,15 @@ final class TestLocalBlobCache
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {0, 8})
-    void testConcurrentReadsDuringEviction(int maxMappedPages)
+    @CsvSource({"0, 0", "8, 0", "4, 16"})
+    void testConcurrentReadsDuringEviction(int maxMappedPages, int maxIdleFileChannels)
             throws Exception
     {
         List<TestingSource> sources = sources(200);
-        try (TestingCache cache = new TestingCache(config().setMaxMappedPages(maxMappedPages).setMaxCacheSizes(ImmutableList.of(DataSize.ofBytes(50L * PAGE_SIZE))));
+        try (TestingCache cache = new TestingCache(config()
+                .setMaxMappedPages(maxMappedPages)
+                .setMaxIdleFileChannels(maxIdleFileChannels)
+                .setMaxCacheSizes(ImmutableList.of(DataSize.ofBytes(50L * PAGE_SIZE))));
                 ExecutorService executor = newVirtualThreadPerTaskExecutor()) {
             List<Future<?>> futures = new ArrayList<>();
             for (int thread = 0; thread < 16; thread++) {

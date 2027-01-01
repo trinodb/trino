@@ -48,6 +48,7 @@ public class LocalBlobCacheConfig
     private Duration cacheTtl = Duration.valueOf("7d");
     private DataSize cachePageSize = DataSize.valueOf("1MB");
     private int maxMappedPages;
+    private int maxIdleFileChannels;
     private PageProtectionMode pageProtection = PageProtectionMode.NONE;
     private Optional<SecretKey> encryptionKey = Optional.empty();
 
@@ -134,6 +135,20 @@ public class LocalBlobCacheConfig
     public LocalBlobCacheConfig setMaxMappedPages(int maxMappedPages)
     {
         this.maxMappedPages = maxMappedPages;
+        return this;
+    }
+
+    @Min(0)
+    public int getMaxIdleFileChannels()
+    {
+        return maxIdleFileChannels;
+    }
+
+    @Config("fs.cache.max-idle-file-channels")
+    @ConfigDescription("Maximum number of idle page file channels to keep open per cache directory, or zero to disable reuse")
+    public LocalBlobCacheConfig setMaxIdleFileChannels(int maxIdleFileChannels)
+    {
+        this.maxIdleFileChannels = maxIdleFileChannels;
         return this;
     }
 

@@ -72,8 +72,8 @@ import static java.util.concurrent.TimeUnit.SECONDS;
  * v1/tmp/                pages being written, emptied at startup
  * v1/data/000 .. fff/    one immutable file per page, see {@link PageFile}
  * </pre>
- * The files are the only index of the cache. A read reuses a mapping or opens the file its page
- * would have, and any failure to do so is a miss.
+ * A read reuses a mapping or an idle channel, or opens the file its page would have.
+ * Any failure to do so is a miss.
  * <p>
  * A single thread sweeps the shards round-robin, for as long as the directory is open. Sweeping a
  * shard deletes its expired pages, corrects the accounting, and evicts the least popular pages
@@ -120,6 +120,7 @@ final class CacheDirectory
     private final List<Path> shards;
     private final AccessSketch sketch;
     private final PageMapping[] mappings;
+    private final IdlePageChannels idleChannels;
 
     // Every page is charged to its shard and to the total. The two are updated one after the other,
     // so a sweep can be off by a concurrent write or delete, which the next sweep corrects.
@@ -141,11 +142,12 @@ final class CacheDirectory
     private volatile int completedBatches;
     private volatile boolean closed;
 
-    CacheDirectory(Path root, long maxBytes, int pageSize, Duration ttl, PageProtection protection, DiskStats stats, int maxMappedPages)
+    CacheDirectory(Path root, long maxBytes, int pageSize, Duration ttl, PageProtection protection, DiskStats stats, int maxMappedPages, int maxIdleFileChannels)
             throws IOException
     {
         checkArgument(maxBytes > 0, "maxBytes is not positive");
         this.maxBytes = maxBytes;
+        this.idleChannels = maxIdleFileChannels == 0 ? null : new IdlePageChannels(maxIdleFileChannels, stats);
         this.pageSize = pageSize;
         this.protection = requireNonNull(protection, "protection is null");
         // A write is only declined above the high watermark, so that it always triggers an eviction
@@ -279,7 +281,7 @@ final class CacheDirectory
     {
         try {
             PageMapping mapping = mappings.length == 0 ? null : mapping(page);
-            return Optional.of(PageFile.open(protection, () -> path(page), page, pageSize, blobLength, mapping));
+            return Optional.of(PageFile.open(protection, () -> path(page), page, pageSize, blobLength, mapping, idleChannels));
         }
         catch (NoSuchFileException _) {
             return Optional.empty();
@@ -463,6 +465,7 @@ final class CacheDirectory
             charge = charge(Files.size(path(page)));
         }
         catch (IOException _) {
+            invalidate(page);
             return;
         }
         delete(page, charge);
@@ -471,10 +474,18 @@ final class CacheDirectory
     private boolean delete(PageId page, long charge)
     {
         boolean deleted = delete(path(page), shard(page), charge);
+        invalidate(page);
+        return deleted;
+    }
+
+    private void invalidate(PageId page)
+    {
         if (mappings.length > 0) {
             mapping(page).invalidate(page);
         }
-        return deleted;
+        if (idleChannels != null) {
+            idleChannels.invalidate(page);
+        }
     }
 
     private PageMapping mapping(PageId page)
@@ -743,6 +754,9 @@ final class CacheDirectory
             return;
         }
         closed = true;
+        if (idleChannels != null) {
+            idleChannels.close();
+        }
         for (PageMapping mapping : mappings) {
             mapping.close();
         }

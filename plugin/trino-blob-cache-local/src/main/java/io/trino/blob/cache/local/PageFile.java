@@ -60,6 +60,8 @@ final class PageFile
     private final PageId page;
     private final FileChannel channel;
     private final PageMapping mapping;
+    private final IdlePageChannels idleChannels;
+    private final long generation;
     private final BlockOpener opener;
     private final int trailerSize;
     private final int fullBlockPayload;
@@ -67,11 +69,13 @@ final class PageFile
     private final int payloadLength;
     private boolean closed;
 
-    private PageFile(PageProtection protection, PageId page, FileChannel channel, PageMapping mapping, int pageSize, long blobLength)
+    private PageFile(PageProtection protection, PageId page, FileChannel channel, PageMapping mapping, int pageSize, long blobLength, IdlePageChannels idleChannels, long generation)
     {
         this.page = requireNonNull(page, "page is null");
         this.channel = channel;
         this.mapping = mapping;
+        this.idleChannels = idleChannels;
+        this.generation = generation;
         this.opener = protection.opener(page);
         this.trailerSize = trailerSize(protection);
         this.fullBlockPayload = BLOCK_SIZE - trailerSize;
@@ -82,13 +86,18 @@ final class PageFile
     /**
      * Opens the file of a page of a blob of the given length. The content is not checked until it is read.
      */
-    static PageFile open(PageProtection protection, Supplier<Path> path, PageId page, int pageSize, long blobLength, PageMapping mapping)
+    static PageFile open(PageProtection protection, Supplier<Path> path, PageId page, int pageSize, long blobLength, PageMapping mapping, IdlePageChannels idleChannels)
             throws IOException
     {
         if (mapping != null && mapping.tryAcquire(page, path, fileSize(protection, payloadLength(page, pageSize, blobLength)))) {
-            return new PageFile(protection, page, null, mapping, pageSize, blobLength);
+            return new PageFile(protection, page, null, mapping, pageSize, blobLength, null, 0);
         }
-        return new PageFile(protection, page, FileChannel.open(path.get(), READ, NOFOLLOW_LINKS), null, pageSize, blobLength);
+        long generation = idleChannels == null ? 0 : idleChannels.generation();
+        FileChannel channel = idleChannels == null ? null : idleChannels.take(page);
+        if (channel == null) {
+            channel = FileChannel.open(path.get(), READ, NOFOLLOW_LINKS);
+        }
+        return new PageFile(protection, page, channel, null, pageSize, blobLength, idleChannels, generation);
     }
 
     /**
@@ -279,6 +288,9 @@ final class PageFile
         closed = true;
         if (isMapped()) {
             mapping.release();
+        }
+        else if (idleChannels != null) {
+            idleChannels.release(page, channel, generation);
         }
         else {
             channel.close();

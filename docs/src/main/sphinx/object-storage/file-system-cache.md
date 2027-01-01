@@ -209,6 +209,13 @@ The `local` cache manager uses the same properties and default values as the
   cache page plus its block metadata. When pages compete for a mapping,
   Trino keeps the current page mapped while it is frequently read and uses
   file reads for the others. Encrypted pages always use file reads.
+* `fs.cache.max-idle-file-channels` limits the number of idle page files
+  kept open for reuse per directory. The default is `0` (disabled). Reusing
+  file channels can reduce the cost of reopening pages when the working set
+  exceeds the mapping limit. It also works with mapping disabled and with
+  encrypted pages. Budget one file descriptor per idle channel in addition
+  to those used by active readers. For example, a limit of `32` with two
+  directories allows up to 64 idle file descriptors per worker.
 * The additional property `fs.cache.page-protection` selects how cached data is
   protected on the disks:
   * `NONE`, the default, detects most, but not all, data that was lost in a power

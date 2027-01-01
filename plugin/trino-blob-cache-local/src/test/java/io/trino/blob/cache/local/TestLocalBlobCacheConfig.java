@@ -52,6 +52,7 @@ final class TestLocalBlobCacheConfig
                 .setCacheTtl(Duration.valueOf("7d"))
                 .setCachePageSize(DataSize.valueOf("1MB"))
                 .setMaxMappedPages(0)
+                .setMaxIdleFileChannels(0)
                 .setPageProtection(NONE)
                 .setEncryptionKey(null));
     }
@@ -65,6 +66,7 @@ final class TestLocalBlobCacheConfig
                 .put("fs.cache.ttl", "1d")
                 .put("fs.cache.page-size", "7MB")
                 .put("fs.cache.max-mapped-pages", "1024")
+                .put("fs.cache.max-idle-file-channels", "32")
                 .put("fs.cache.page-protection", "ENCRYPTED")
                 .put("fs.cache.encryption-key", KEY)
                 .buildOrThrow();
@@ -75,6 +77,7 @@ final class TestLocalBlobCacheConfig
                 .setCacheTtl(Duration.valueOf("1d"))
                 .setCachePageSize(DataSize.valueOf("7MB"))
                 .setMaxMappedPages(1024)
+                .setMaxIdleFileChannels(32)
                 .setPageProtection(ENCRYPTED)
                 .setEncryptionKey(KEY);
 
@@ -97,6 +100,7 @@ final class TestLocalBlobCacheConfig
                 "fs.cache.ttl",
                 "fs.cache.page-size",
                 "fs.cache.max-mapped-pages",
+                "fs.cache.max-idle-file-channels",
                 "fs.cache.page-protection",
                 "fs.cache.encryption-key"));
     }
