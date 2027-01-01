@@ -21,11 +21,14 @@ import io.trino.metadata.SqlAggregationFunction;
 import io.trino.operator.ParametricImplementationsGroup;
 import io.trino.operator.aggregation.AggregationFromAnnotationsParser.AccumulatorStateDetails;
 import io.trino.operator.aggregation.AggregationFunctionAdapter.AggregationParameterKind;
+import io.trino.operator.aggregation.state.FlatStateFactory;
 import io.trino.operator.annotations.ImplementationDependency;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.AggregationFunctionMetadata;
 import io.trino.spi.function.AggregationFunctionMetadata.AggregationFunctionMetadataBuilder;
 import io.trino.spi.function.AggregationImplementation;
+import io.trino.spi.function.AggregationImplementation.AccumulatorStateDescriptor;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.FunctionDependencies;
 import io.trino.spi.function.FunctionDependencyDeclaration;
@@ -39,6 +42,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.StringJoiner;
+import java.util.function.UnaryOperator;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -145,19 +149,25 @@ public class ParametricAggregation
         AggregationImplementation.Builder builder = AggregationImplementation.builder();
         FunctionMetadata metadata = getFunctionMetadata();
         FunctionBinding functionBinding = SignatureBinder.bindFunction(metadata.getFunctionId(), metadata.getSignature(), boundSignature);
-        builder.accumulatorStateDescriptors(stateDetails.stream()
+        List<AccumulatorStateDescriptor<?>> stateDescriptors = stateDetails.stream()
                 .map(state -> state.createAccumulatorStateDescriptor(functionBinding, functionDependencies))
-                .collect(toImmutableList()));
+                .collect(toImmutableList());
 
         // Bind provided dependencies to aggregation method handlers
-        builder.inputFunction(normalizeInputMethod(
+        UnaryOperator<MethodHandle> inputFunctionAdapter = inputFunction -> normalizeInputMethod(
                 bindDependencies(
-                        concreteImplementation.getInputFunction(),
+                        inputFunction,
                         concreteImplementation.getInputDependencies(),
                         functionBinding,
                         functionDependencies),
                 boundSignature,
-                inputParameterKinds));
+                inputParameterKinds);
+        builder.inputFunction(inputFunctionAdapter.apply(concreteImplementation.getInputFunction()));
+        if (stateDescriptors.size() == 1) {
+            // a flat state can copy the input function, and only here is its direct handle, which the copy needs, at hand
+            stateDescriptors = ImmutableList.of(withInputFunction(stateDescriptors.getFirst(), concreteImplementation.getInputFunction(), inputFunctionAdapter));
+        }
+        builder.accumulatorStateDescriptors(stateDescriptors);
 
         if (getAggregationMetadata().isDecomposable()) {
             MethodHandle combineHandle = concreteImplementation.getCombineFunction()
@@ -177,6 +187,20 @@ public class ParametricAggregation
         concreteImplementation.getWindowAccumulator().ifPresent(builder::windowAccumulator);
 
         return builder.build();
+    }
+
+    private static <T extends AccumulatorState> AccumulatorStateDescriptor<T> withInputFunction(
+            AccumulatorStateDescriptor<T> descriptor,
+            MethodHandle inputFunction,
+            UnaryOperator<MethodHandle> adapter)
+    {
+        if (!(descriptor.getFactory() instanceof FlatStateFactory<T> flatStateFactory)) {
+            return descriptor;
+        }
+        return AccumulatorStateDescriptor.builder(descriptor.getStateInterface())
+                .serializer(descriptor.getSerializer())
+                .factory(flatStateFactory.withInputFunction(inputFunction, adapter))
+                .build();
     }
 
     @VisibleForTesting

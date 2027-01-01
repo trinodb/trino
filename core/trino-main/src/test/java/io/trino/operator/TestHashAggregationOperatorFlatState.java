@@ -65,6 +65,7 @@ import java.util.stream.IntStream;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
@@ -214,6 +215,20 @@ public class TestHashAggregationOperatorFlatState
                             .toList());
             // the loops of every batch are generated together, so a fused page shows that they all compiled
             assertThat(aggregationBuilder.getFusedPageCount()).isEqualTo(1);
+        }
+    }
+
+    // every aggregation in the pool that fuses updates its rows without calling the accessors of its state, which the JIT
+    // may not inline
+    @Test
+    public void testFusedAggregationsHaveRowInputFunctions()
+    {
+        for (OracleAggregation aggregation : createOracleAggregationPool()) {
+            if (!aggregation.flat() || !aggregation.fuses()) {
+                continue;
+            }
+            List<FlatStateFactory<?>> stateFactories = aggregation.createAggregatorFactory(SINGLE, aggregation.arguments(), OptionalInt.empty()).getFlatStateFactories().orElseThrow();
+            assertThat(getOnlyElement(stateFactories).rowInputFunction()).as("row input function of %s", aggregation).isPresent();
         }
     }
 

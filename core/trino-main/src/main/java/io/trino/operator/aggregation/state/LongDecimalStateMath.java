@@ -14,7 +14,8 @@
 package io.trino.operator.aggregation.state;
 
 /**
- * The 128-bit arithmetic of the decimal states' default methods, on values rather than states.
+ * The 128-bit arithmetic of the decimal states, on values rather than states. The states' default
+ * methods write it out instead, see {@link LongDecimalWithOverflowState#addToDecimal}.
  * {@link LongDecimalWithOverflowState} and {@link LongDecimalWithOverflowAndLongState} each keep
  * their own default methods: a default shared through a common super-interface would see the
  * state classes of both at its accessor calls, which would turn megamorphic and stop inlining.

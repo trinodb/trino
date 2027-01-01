@@ -13,6 +13,7 @@
  */
 package io.trino.operator.aggregation.state;
 
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
 import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.AccumulatorStateFactory;
@@ -22,7 +23,9 @@ import io.trino.spi.function.InOut;
 import java.lang.invoke.MethodHandle;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -50,23 +53,42 @@ public final class FlatStateFactory<T extends AccumulatorState>
     // (FlatStateRows, int, int)GroupedAccumulatorState
     private final Supplier<MethodHandle> flatStateConstructor;
     private final Optional<Supplier<ViewClass>> viewClass;
+    // see rowInputFunction
+    private final Function<MethodHandle, Optional<MethodHandle>> rowInputFunctionGenerator;
+    private final Supplier<Optional<MethodHandle>> rowInputFunction;
 
     /**
      * @param flatStateConstructor the constructor of the flat class generated for
      *         {@code fields}, memoized so every factory of the state shares one class
      * @param viewClass the view class generated for {@code fields}, memoized so every factory of
      *         the state shares one class, or empty if the state has no views
+     * @param rowInputFunctionGenerator generates the row input function of an input function, or
+     *         empty if it has none (see {@link RowInputFunctionCompiler})
      */
     FlatStateFactory(
             AccumulatorStateFactory<T> delegate,
             List<FlatStateField> fields,
             Supplier<MethodHandle> flatStateConstructor,
-            Optional<Supplier<ViewClass>> viewClass)
+            Optional<Supplier<ViewClass>> viewClass,
+            Function<MethodHandle, Optional<MethodHandle>> rowInputFunctionGenerator)
+    {
+        this(delegate, fields, flatStateConstructor, viewClass, rowInputFunctionGenerator, Optional::empty);
+    }
+
+    private FlatStateFactory(
+            AccumulatorStateFactory<T> delegate,
+            List<FlatStateField> fields,
+            Supplier<MethodHandle> flatStateConstructor,
+            Optional<Supplier<ViewClass>> viewClass,
+            Function<MethodHandle, Optional<MethodHandle>> rowInputFunctionGenerator,
+            Supplier<Optional<MethodHandle>> rowInputFunction)
     {
         this.delegate = requireNonNull(delegate, "delegate is null");
         this.fields = ImmutableList.copyOf(requireNonNull(fields, "fields is null"));
         this.flatStateConstructor = requireNonNull(flatStateConstructor, "flatStateConstructor is null");
         this.viewClass = requireNonNull(viewClass, "viewClass is null");
+        this.rowInputFunctionGenerator = requireNonNull(rowInputFunctionGenerator, "rowInputFunctionGenerator is null");
+        this.rowInputFunction = requireNonNull(rowInputFunction, "rowInputFunction is null");
 
         int wideWidth = 0;
         int narrowWidth = 0;
@@ -165,6 +187,34 @@ public final class FlatStateFactory<T extends AccumulatorState>
     {
         checkState(viewClass.isPresent(), "state has no views");
         return viewClass.get().get();
+    }
+
+    /**
+     * Returns a factory of the same state for an aggregation whose only state it is.
+     *
+     * @param inputFunction a direct handle of the aggregation's input function
+     * @param adapter adapts a function typed as {@code inputFunction} to the type of a raw input function
+     */
+    public FlatStateFactory<T> withInputFunction(MethodHandle inputFunction, UnaryOperator<MethodHandle> adapter)
+    {
+        requireNonNull(inputFunction, "inputFunction is null");
+        requireNonNull(adapter, "adapter is null");
+        return new FlatStateFactory<>(
+                delegate,
+                fields,
+                flatStateConstructor,
+                viewClass,
+                rowInputFunctionGenerator,
+                Suppliers.memoize(() -> rowInputFunctionGenerator.apply(inputFunction).map(adapter)));
+    }
+
+    /**
+     * Returns the function that adds raw input to a view of this state without calling its accessors, typed as the
+     * aggregation's raw input function, or empty if there is none and the raw input function must be called with the view.
+     */
+    public Optional<MethodHandle> rowInputFunction()
+    {
+        return rowInputFunction.get();
     }
 
     /**

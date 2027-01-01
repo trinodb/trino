@@ -74,9 +74,10 @@ import static java.util.concurrent.TimeUnit.HOURS;
  * Several aggregations of a batch update a group's row together, finding it once, instead of each
  * aggregation making its own pass over the page. For each position, a loop finds the group's row
  * once, and for each member creates a view of the row at the member's state placements (see
- * {@code FlatStateCompiler}) and calls the member's own input function with it. With the input
- * function and the accessors it calls inlined, the JIT removes the views, leaving loads and stores
- * at constant offsets from the row.
+ * {@code FlatStateCompiler}) and calls the member's own input function with it, or a copy of that
+ * function that does not call the view's accessors (see {@code RowInputFunctionCompiler}). With
+ * that function inlined, the JIT removes the views, leaving loads and stores at constant offsets
+ * from the row.
  * <p>
  * The members are split into batches ({@link FusedBatchPlanner}). The loops of a batch come in pairs
  * over the positions in a range: one adds each position to every member, and the other, the loop
@@ -229,6 +230,18 @@ public final class FusedAggregationCompiler
                         parameter + 1,
                         type);
             }
+        }
+
+        /**
+         * Returns the function the loop calls with views of the states: one that reads and writes the row without calling
+         * the accessors of its view, if the aggregation has it, otherwise the input function.
+         */
+        MethodHandle updateFunction()
+        {
+            if (states.size() > 1) {
+                return inputFunction;
+            }
+            return states.getFirst().factory().rowInputFunction().orElse(inputFunction);
         }
 
         int argumentCount()
@@ -427,7 +440,7 @@ public final class FusedAggregationCompiler
                     inputArguments.add(access.valuePosition().apply(position));
                     argumentIndex++;
                 }
-                BytecodeExpression input = boundMethodHandle(member.inputFunction()).invoke(inputArguments.toArray(BytecodeExpression[]::new));
+                BytecodeExpression input = boundMethodHandle(member.updateFunction()).invoke(inputArguments.toArray(BytecodeExpression[]::new));
                 Statement update = input;
                 if (!readPendingSums.isEmpty()) {
                     memberBody.append(input);
