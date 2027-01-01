@@ -14,6 +14,7 @@
 package io.trino.plugin.iceberg.system;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorSplitSource;
 import io.trino.plugin.iceberg.IcebergPartitionColumn;
 import io.trino.plugin.iceberg.IcebergTableCredentials;
 import io.trino.plugin.iceberg.system.files.FilesTableSplitSource;
@@ -164,18 +165,22 @@ public final class FilesTable
     @Override
     public Optional<ConnectorSplitSource> splitSource(ConnectorSession connectorSession, TupleDomain<ColumnHandle> constraint)
     {
-        return Optional.of(new FilesTableSplitSource(
-                icebergTable,
-                snapshotId,
-                SchemaParser.toJson(icebergTable.schema()),
-                // Only readable_metrics schema, not full FILES schema: the latter fails to build on
-                // tables with duplicate partition field names (e.g. after bucket/truncate evolution).
-                SchemaParser.toJson(MetricsUtil.readableMetricsSchema(icebergTable.schema(), icebergTable.schema())),
-                icebergTable.specs().entrySet().stream().collect(toImmutableMap(
-                        Map.Entry::getKey,
-                        partitionSpec -> PartitionSpecParser.toJson(partitionSpec.getValue()))),
-                partitionColumnType,
-                boundsColumnType));
+        // getNextBatch() runs on the engine's scheduler thread: it needs the plugin class loader, e.g. to create the
+        // KMS client that decrypts the manifest list of an encrypted table
+        return Optional.of(new ClassLoaderSafeConnectorSplitSource(
+                new FilesTableSplitSource(
+                        icebergTable,
+                        snapshotId,
+                        SchemaParser.toJson(icebergTable.schema()),
+                        // Only readable_metrics schema, not full FILES schema: the latter fails to build on
+                        // tables with duplicate partition field names (e.g. after bucket/truncate evolution).
+                        SchemaParser.toJson(MetricsUtil.readableMetricsSchema(icebergTable.schema(), icebergTable.schema())),
+                        icebergTable.specs().entrySet().stream().collect(toImmutableMap(
+                                Map.Entry::getKey,
+                                partitionSpec -> PartitionSpecParser.toJson(partitionSpec.getValue()))),
+                        partitionColumnType,
+                        boundsColumnType),
+                FilesTable.class.getClassLoader()));
     }
 
     @Override
