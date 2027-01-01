@@ -507,6 +507,38 @@ final class TestLocalBlobCache
     }
 
     @Test
+    void testInvalidateSparseBlobAfterRestart()
+            throws IOException
+    {
+        TestingSource source = new TestingSource("sparse", 10 * PAGE_SIZE, true);
+        PageId last;
+        try (TestingCache cache = open()) {
+            cache.awaitInitialized();
+            last = PageId.firstPage(source.key, cache.salt.value(), PAGE_SIZE).withIndex(9);
+            assertThat(cache.cache.directory(last).isShardEmpty(last)).isTrue();
+            cache.assertRead(source, 0, 1);
+            cache.assertRead(source, 9 * PAGE_SIZE, 1);
+            assertThat(cache.cache.directory(last).isShardEmpty(last)).isFalse();
+            assertThat(storedPages()).containsExactlyInAnyOrder(cache.path(source, 0), cache.path(source, 9));
+        }
+
+        try (TestingCache cache = open()) {
+            cache.awaitInitialized();
+            assertThat(cache.cache.directory(last).isShardEmpty(last)).isFalse();
+        }
+
+        try (TestingCache cache = open()) {
+            cache.cache.tryInvalidate(source.key, cache.salt);
+            assertThat(storedPages()).isEmpty();
+        }
+
+        try (TestingCache cache = open()) {
+            cache.awaitInitialized();
+            assertThat(cache.cache.directory(last).isShardEmpty(last)).isTrue();
+        }
+    }
+
+    @Test
     void testDropCatalog()
             throws Exception
     {

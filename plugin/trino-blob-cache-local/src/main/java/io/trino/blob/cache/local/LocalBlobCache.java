@@ -171,10 +171,13 @@ public final class LocalBlobCache
         }
         PageId firstPage = PageId.firstPage(prefix, catalogSalt.value(), pageSize);
         directory(firstPage).blobLength(firstPage).ifPresent(length -> {
-            // The first page is deleted last, so an interrupted invalidation can be repeated
+            // We just read the first page. Always delete it last so an interrupted invalidation can be repeated.
             for (long index = ceilDiv(length, pageSize) - 1; index >= 0; index--) {
                 PageId page = firstPage.withIndex(index);
-                directory(page).delete(page);
+                CacheDirectory directory = directory(page);
+                if (index == 0 || !directory.isShardEmpty(page)) {
+                    directory.delete(page);
+                }
             }
         });
     }

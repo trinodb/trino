@@ -42,6 +42,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.locks.LockSupport;
@@ -88,6 +89,10 @@ final class CacheDirectory
     @VisibleForTesting
     static final int SHARD_COUNT = 4096;
 
+    private static final int EMPTY = -2;
+    private static final int SCANNING = -1;
+    private static final int UNKNOWN = 0;
+
     private static final String SKETCH_NAME = "access.sketch";
     private static final int DISK_BLOCK_SIZE = 4096;
     // Default space per inode of ext4, so the size limit also keeps small pages from using up the inodes
@@ -123,6 +128,10 @@ final class CacheDirectory
     // so a sweep can be off by a concurrent write or delete, which the next sweep corrects.
     private final AtomicLongArray shardBytes = new AtomicLongArray(SHARD_COUNT);
     private final AtomicLong usedBytes = new AtomicLong();
+
+    // A zero byte count does not prove a shard is empty, as a concurrent delete can be counted twice.
+    // Positive states count writers publishing pages. Existing shards start in UNKNOWN.
+    private final AtomicIntegerArray shardStates = new AtomicIntegerArray(SHARD_COUNT);
 
     private final Thread sweeper;
     private final int batchCount;
@@ -261,6 +270,7 @@ final class CacheDirectory
             }
             else {
                 Files.createDirectory(shard);
+                shardStates.set(i, EMPTY);
             }
             shards.add(shard);
         }
@@ -387,10 +397,18 @@ final class CacheDirectory
             boolean rememberLength = page.index() == 0 && metadata.canRememberLength() && !isExpired(SECONDS.toMillis(metadata.timestampSeconds()));
             long timestampSeconds = rememberLength ? metadata.timestampSeconds() : MILLISECONDS.toSeconds(System.currentTimeMillis());
             PageFile.write(protection, temporary, page, pageSize, metadata.length(), rememberLength, timestampSeconds, data, offset, length);
-            // Unlike a move, creating a link fails when another read published the page first
-            Files.createLink(path(page), temporary);
+            // Invalidate any empty result before the link becomes visible and until all publishers finish.
+            int shard = shard(page);
+            shardStates.updateAndGet(shard, state -> max(state, UNKNOWN) + 1);
+            try {
+                // Unlike a move, creating a link fails when another read published the page first
+                Files.createLink(path(page), temporary);
+            }
+            finally {
+                shardStates.decrementAndGet(shard);
+            }
             added = true;
-            shardBytes.addAndGet(shard(page), charge);
+            shardBytes.addAndGet(shard, charge);
             stats.recordWrite();
         }
         catch (FileAlreadyExistsException _) {
@@ -429,6 +447,11 @@ final class CacheDirectory
         catch (IOException _) {
             return false;
         }
+    }
+
+    boolean isShardEmpty(PageId page)
+    {
+        return shardStates.get(shard(page)) == EMPTY;
     }
 
     void delete(PageId page)
@@ -580,6 +603,7 @@ final class CacheDirectory
      */
     private void sweepShard(int shard, List<StoredPage> pages)
     {
+        shardStates.updateAndGet(shard, state -> state > 0 ? state : SCANNING);
         long accountedBytes = shardBytes.get(shard);
         long actualBytes = 0;
         List<StoredPage> expired = new ArrayList<>();
@@ -613,10 +637,13 @@ final class CacheDirectory
         }
         catch (IOException | DirectoryIteratorException e) {
             log.debug(e, "Failed to list cache directory %s", shards.get(shard));
+            shardStates.compareAndSet(shard, SCANNING, UNKNOWN);
             failedShards++;
             stats.recordFailedScan();
             return;
         }
+        // Only the sweeper sets SCANNING, so any overlapping publication prevents this transition.
+        shardStates.compareAndSet(shard, SCANNING, actualBytes == 0 ? EMPTY : UNKNOWN);
         // Pages added or deleted while listing may be counted twice or not at all. That is all the
         // error that remains, as the next sweep removes it again.
         shardBytes.addAndGet(shard, actualBytes - accountedBytes);
