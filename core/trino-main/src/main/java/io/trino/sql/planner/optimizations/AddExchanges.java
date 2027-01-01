@@ -20,7 +20,6 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSetMultimap;
 import com.google.common.collect.SetMultimap;
 import io.trino.Session;
-import io.trino.SystemSessionProperties;
 import io.trino.connector.CatalogHandle;
 import io.trino.cost.CachingStatsProvider;
 import io.trino.cost.PlanNodeStatsEstimate;
@@ -33,7 +32,6 @@ import io.trino.operator.RetryPolicy;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.GroupingProperty;
 import io.trino.spi.connector.LocalProperty;
-import io.trino.spi.connector.WriterScalingOptions;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
@@ -108,7 +106,6 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
-import static io.trino.SystemSessionProperties.getMaxWriterTaskCount;
 import static io.trino.SystemSessionProperties.getMinInputRowsPerTask;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
 import static io.trino.SystemSessionProperties.getTaskConcurrency;
@@ -123,14 +120,13 @@ import static io.trino.SystemSessionProperties.isUsePartialDistinctLimit;
 import static io.trino.SystemSessionProperties.isUseTableScanNodePartitioning;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
-import static io.trino.sql.planner.SystemPartitioningHandle.SCALED_WRITER_HASH_DISTRIBUTION;
-import static io.trino.sql.planner.SystemPartitioningHandle.SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.sql.planner.optimizations.ActualProperties.Global.partitionedOn;
 import static io.trino.sql.planner.optimizations.ActualProperties.Global.singlePartition;
 import static io.trino.sql.planner.optimizations.LocalProperties.grouped;
 import static io.trino.sql.planner.optimizations.PreferredProperties.partitionedWithLocal;
 import static io.trino.sql.planner.optimizations.QueryCardinalityUtil.isAtMostScalar;
+import static io.trino.sql.planner.optimizations.WriterPartitioning.writerExchangePartitioning;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.REMOTE;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.GATHER;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
@@ -179,7 +175,6 @@ public class AddExchanges
         private final SymbolAllocator symbolAllocator;
         private final StatsProvider statsProvider;
         private final Session session;
-        private final boolean redistributeWrites;
 
         public Rewriter(PlanNodeIdAllocator idAllocator, SymbolAllocator symbolAllocator, Session session, TableStatsProvider tableStatsProvider)
         {
@@ -187,7 +182,6 @@ public class AddExchanges
             this.symbolAllocator = symbolAllocator;
             this.statsProvider = new CachingStatsProvider(statsCalculator, session, tableStatsProvider);
             this.session = session;
-            this.redistributeWrites = SystemSessionProperties.isRedistributeWrites(session);
         }
 
         @Override
@@ -803,51 +797,26 @@ public class AddExchanges
 
         private PlanWithProperties getWriterPlanWithProperties(Optional<PartitioningScheme> partitioningScheme, PlanWithProperties newSource, TableWriterNode.WriterTarget writerTarget, boolean scaleWriters)
         {
-            WriterScalingOptions scalingOptions = writerTarget.getWriterScalingOptions(plannerContext.getMetadata(), session);
-            if (partitioningScheme.isEmpty()) {
-                // use maxWritersTasks to set PartitioningScheme.partitionCount field to limit number of tasks that will take part in executing writing stage
-                int maxWriterTasks = writerTarget.getMaxWriterTasks(plannerContext.getMetadata(), session).orElse(getMaxWriterTaskCount(session));
-                OptionalInt maxWritersNodesCount = getRetryPolicy(session) != RetryPolicy.TASK
-                        ? OptionalInt.of(Math.min(maxWriterTasks, getMaxWriterTaskCount(session)))
-                        : OptionalInt.empty();
-                if (scaleWriters && scalingOptions.isWriterTasksScalingEnabled()) {
-                    partitioningScheme = Optional.of(new PartitioningScheme(Partitioning.create(SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION, ImmutableList.of()), newSource.getNode().getOutputSymbols(), false, Optional.empty(), OptionalInt.empty(), maxWritersNodesCount));
-                }
-                else if (redistributeWrites) {
-                    partitioningScheme = Optional.of(new PartitioningScheme(Partitioning.create(FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of()), newSource.getNode().getOutputSymbols(), false, Optional.empty(), OptionalInt.empty(), maxWritersNodesCount));
-                }
+            // do not insert an exchange if partitioning is compatible
+            if (partitioningScheme.isPresent() && isCompatibleWithWriter(newSource, partitioningScheme.get())) {
+                return newSource;
             }
-            else if (scaleWriters
-                    && scalingOptions.isWriterTasksScalingEnabled()
-                    && writerTarget.supportsMultipleWritersPerPartition(plannerContext.getMetadata(), session)
-                    // do not insert an exchange if partitioning is compatible
-                    && !newSource.getProperties().isCompatibleTablePartitioningWith(partitioningScheme.get().getPartitioning(), false, plannerContext.getMetadata(), session)) {
-                if (partitioningScheme.get().getPartitioning().getHandle().equals(FIXED_HASH_DISTRIBUTION)) {
-                    partitioningScheme = Optional.of(partitioningScheme.get().withPartitioningHandle(SCALED_WRITER_HASH_DISTRIBUTION));
-                }
-                else {
-                    PartitioningHandle partitioningHandle = partitioningScheme.get().getPartitioning().getHandle();
-                    verify(!(partitioningHandle.getConnectorHandle() instanceof SystemPartitioningHandle));
-                    verify(partitioningScheme.get().getPartitioning().getArguments().stream().noneMatch(Partitioning.ArgumentBinding::isConstant),
-                            "Table writer partitioning has constant arguments");
-                    partitioningScheme = Optional.of(partitioningScheme.get().withPartitioningHandle(
-                            new PartitioningHandle(
-                                    partitioningHandle.getCatalogHandle(),
-                                    partitioningHandle.getTransactionHandle(),
-                                    partitioningHandle.getConnectorHandle(),
-                                    true)));
-                }
-            }
-            if (partitioningScheme.isPresent() && !newSource.getProperties().isCompatibleTablePartitioningWith(partitioningScheme.get().getPartitioning(), false, plannerContext.getMetadata(), session)) {
+            Optional<PartitioningScheme> exchange = writerExchangePartitioning(partitioningScheme, writerTarget, newSource.getNode().getOutputSymbols(), scaleWriters, plannerContext.getMetadata(), session);
+            if (exchange.isPresent() && !isCompatibleWithWriter(newSource, exchange.get())) {
                 newSource = withDerivedProperties(
                         partitionedExchange(
                                 idAllocator.getNextId(),
                                 REMOTE,
                                 newSource.getNode(),
-                                partitioningScheme.get()),
+                                exchange.get()),
                         newSource.getProperties());
             }
             return newSource;
+        }
+
+        private boolean isCompatibleWithWriter(PlanWithProperties source, PartitioningScheme partitioningScheme)
+        {
+            return source.getProperties().isCompatibleTablePartitioningWith(partitioningScheme.getPartitioning(), false, plannerContext.getMetadata(), session);
         }
 
         @Override
