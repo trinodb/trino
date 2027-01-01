@@ -295,12 +295,16 @@ at a confidence specified by the z-score `z`.
 Compute the Beta cdf with given a, b parameters:  P(N \< v; a, b).
 The a, b parameters must be positive real numbers and value v must be a real value.
 The value v must lie on the interval \[0, 1\].
+The function fails if a or b is less than 1e-150 or greater than 1e12, unless v
+is 0 or 1. Results are less accurate when a or b is close to the upper limit.
 :::
 
 :::{function} inverse_beta_cdf(a, b, p) -> double
 Compute the inverse of the Beta cdf with given a, b parameters for the cumulative
 probability (p): P(N \< n). The a, b parameters must be positive real values.
 The probability p must lie on the interval \[0, 1\].
+The function fails if a or b is less than 1e-150 or greater than 1e12, unless p
+is 0 or 1. Results are less accurate when a or b is close to the upper limit.
 :::
 
 :::{function} inverse_normal_cdf(mean, sd, p) -> double

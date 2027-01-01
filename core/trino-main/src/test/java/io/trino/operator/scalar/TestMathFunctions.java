@@ -29,6 +29,7 @@ import java.util.function.Consumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.spi.StandardErrorCode.DIVISION_BY_ZERO;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.StandardErrorCode.TOO_MANY_ARGUMENTS;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -4262,6 +4263,122 @@ public class TestMathFunctions
 
         assertTrinoExceptionThrownBy(assertions.function("beta_cdf", "3", "5", "1.1")::evaluate)
                 .hasMessage("value must be 0 >= v >= 1");
+    }
+
+    @Test
+    public void testBetaCdfParameterLimits()
+    {
+        assertTrinoExceptionThrownBy(assertions.function("beta_cdf", "1.000001e12", "1e0", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("beta_cdf", "1e0", "1.000001e12", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("beta_cdf", "2e0", "1e18", "4e-18")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("beta_cdf", "1e17", "1e17", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("beta_cdf", "1e30", "1e30", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("beta_cdf", "3.5e0", "1e30", "6e-30")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("beta_cdf", "1e200", "1e200", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("beta_cdf", "infinity()", "1e0", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("beta_cdf", "1e0", "infinity()", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("beta_cdf", "9.99e-151", "1e0", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("beta_cdf", "1e0", "9.99e-151", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("beta_cdf", "1e-200", "1e-200", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("beta_cdf", "1e-310", "1e-310", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.expression("beta_cdf(1e200, 1e200, 0.5e0)")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.expression("beta_cdf(1e30, 1e30, 0.5e0)")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+
+        assertThat(assertions.function("beta_cdf", "1e12", "1e12", "0.5e0"))
+                .isEqualTo(0.4999839973209147);
+        assertThat(assertions.function("beta_cdf", "2e0", "1e12", "4e-12"))
+                .isEqualTo(0.90842343807389);
+        assertThat(assertions.function("beta_cdf", "1e-150", "1e-150", "0.5e0"))
+                .isEqualTo(0.49999999999999906);
+        assertThat(assertions.function("beta_cdf", "1e-150", "1e12", "0.5e0"))
+                .isEqualTo(1.0);
+        assertThat(assertions.function("beta_cdf", "2e0", "1e-20", "0.7798632931170031e0"))
+                .isEqualTo(0.0);
+        assertThat(assertions.function("beta_cdf", "1e-20", "2e0", "0.1e0"))
+                .isEqualTo(1.0);
+        assertThat(assertions.function("beta_cdf", "1e200", "1e200", "0e0"))
+                .isEqualTo(0.0);
+        assertThat(assertions.function("beta_cdf", "1e200", "1e200", "1e0"))
+                .isEqualTo(1.0);
+    }
+
+    @Test
+    public void testInverseBetaCdfParameterLimits()
+    {
+        assertTrinoExceptionThrownBy(assertions.function("inverse_beta_cdf", "1.000001e12", "1e0", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("inverse_beta_cdf", "1e0", "1.000001e12", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("inverse_beta_cdf", "1e30", "1e30", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("inverse_beta_cdf", "1e200", "1e200", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("inverse_beta_cdf", "infinity()", "1e0", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("inverse_beta_cdf", "9.99e-151", "1e0", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("inverse_beta_cdf", "1e0", "9.99e-151", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("inverse_beta_cdf", "1e-310", "1e0", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.function("inverse_beta_cdf", "1e-310", "1e-310", "0.5e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.expression("inverse_beta_cdf(1e200, 1e200, 0.5e0)")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+        assertTrinoExceptionThrownBy(assertions.expression("inverse_beta_cdf(1e30, 1e30, 0.5e0)")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("a, b must be between 1.0E-150 and 1.0E12");
+
+        assertThat(assertions.function("inverse_beta_cdf", "1e12", "1e12", "0.5e0"))
+                .isEqualTo(0.5);
+        assertThat(assertions.function("inverse_beta_cdf", "1e0", "1e12", "0.5e0"))
+                .isEqualTo(6.931471805597052e-13);
+        assertThat(assertions.function("inverse_beta_cdf", "1e-150", "1e-150", "0.5e0"))
+                .isEqualTo(0.5);
+        assertThat(assertions.function("inverse_beta_cdf", "1e200", "1e200", "0e0"))
+                .isEqualTo(0.0);
+        assertThat(assertions.function("inverse_beta_cdf", "1e200", "1e200", "1e0"))
+                .isEqualTo(1.0);
     }
 
     @Test

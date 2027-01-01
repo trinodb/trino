@@ -45,6 +45,9 @@ import io.trino.type.SmallintOperators;
 import io.trino.type.TinyintOperators;
 import org.apache.commons.math3.distribution.BetaDistribution;
 import org.apache.commons.math3.distribution.TDistribution;
+import org.apache.commons.math3.exception.MathIllegalArgumentException;
+import org.apache.commons.math3.exception.MathIllegalStateException;
+import org.apache.commons.math3.special.Beta;
 import org.apache.commons.math3.special.Erf;
 
 import java.math.BigDecimal;
@@ -86,6 +89,15 @@ import static java.lang.runtime.ExactConversionsSupport.isLongToShortExact;
 public final class MathFunctions
 {
     public static final SqlScalarFunction DECIMAL_MOD_FUNCTION = moduloScalarFunction();
+
+    // The computed beta cdf is wrong when both parameters are below about 1e-154
+    private static final double MIN_BETA_PARAMETER = 1e-150;
+    // The error of the computed beta cdf grows with the larger parameter, and reaches about 0.0002 at this limit
+    private static final double MAX_BETA_PARAMETER = 1e12;
+    // Safeguard only, parameters within the limits need fewer than 100,000 iterations
+    private static final int MAX_BETA_CDF_ITERATIONS = 1_000_000;
+    // Small enough for the relative accuracy of the solver to decide, as the result can be close to 0
+    private static final double INVERSE_BETA_CDF_ABSOLUTE_ACCURACY = 1e-300;
 
     private static final Int128[] DECIMAL_HALF_UNSCALED_FOR_SCALE;
     private static final Int128[] DECIMAL_ALMOST_HALF_UNSCALED_FOR_SCALE;
@@ -745,8 +757,12 @@ public final class MathFunctions
     {
         checkCondition(p >= 0 && p <= 1, INVALID_FUNCTION_ARGUMENT, "p must be 0 >= p >= 1");
         checkCondition(a > 0 && b > 0, INVALID_FUNCTION_ARGUMENT, "a, b must be > 0");
-        BetaDistribution distribution = new BetaDistribution(null, a, b, BetaDistribution.DEFAULT_INVERSE_ABSOLUTE_ACCURACY);
-        return distribution.inverseCumulativeProbability(p);
+        try {
+            return betaDistribution(a, b).inverseCumulativeProbability(p);
+        }
+        catch (MathIllegalStateException | MathIllegalArgumentException e) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Cannot compute inverse_beta_cdf for a=%s, b=%s, p=%s".formatted(a, b, p), e);
+        }
     }
 
     @Description("Beta cdf given the a, b parameters and value")
@@ -759,8 +775,35 @@ public final class MathFunctions
     {
         checkCondition(value >= 0 && value <= 1, INVALID_FUNCTION_ARGUMENT, "value must be 0 >= v >= 1");
         checkCondition(a > 0 && b > 0, INVALID_FUNCTION_ARGUMENT, "a, b must be > 0");
-        BetaDistribution distribution = new BetaDistribution(null, a, b, BetaDistribution.DEFAULT_INVERSE_ABSOLUTE_ACCURACY);
-        return distribution.cumulativeProbability(value);
+        try {
+            // Rounding errors can put the result slightly outside of [0, 1]
+            return Math.clamp(betaDistribution(a, b).cumulativeProbability(value), 0.0, 1.0);
+        }
+        catch (MathIllegalStateException | MathIllegalArgumentException e) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Cannot compute beta_cdf for a=%s, b=%s, value=%s".formatted(a, b, value), e);
+        }
+    }
+
+    private static BetaDistribution betaDistribution(double a, double b)
+    {
+        return new BetaDistribution(null, a, b, INVERSE_BETA_CDF_ABSOLUTE_ACCURACY)
+        {
+            // Called also by the solver of inverseCumulativeProbability, so the parameter check and the iteration limit apply to both functions
+            @Override
+            public double cumulativeProbability(double x)
+            {
+                if (x <= 0 || x >= 1) {
+                    return super.cumulativeProbability(x);
+                }
+                checkCondition(
+                        Math.min(a, b) >= MIN_BETA_PARAMETER && Math.max(a, b) <= MAX_BETA_PARAMETER,
+                        INVALID_FUNCTION_ARGUMENT,
+                        "a, b must be between %s and %s",
+                        MIN_BETA_PARAMETER,
+                        MAX_BETA_PARAMETER);
+                return Beta.regularizedBeta(x, a, b, MAX_BETA_CDF_ITERATIONS);
+            }
+        };
     }
 
     @Description("Student's t-distribution cumulative density function given the x and degrees of freedom")
