@@ -21,10 +21,10 @@ import io.airlift.configuration.secrets.SecretsResolver;
 import io.airlift.log.Logger;
 import io.airlift.node.NodeInfo;
 import io.trino.execution.ManagedQueryExecution;
-import io.trino.memory.ClusterMemoryManager;
 import io.trino.server.ResourceGroupInfo;
 import io.trino.spi.TrinoException;
 import io.trino.spi.classloader.ThreadContextClassLoader;
+import io.trino.spi.memory.ClusterMemoryPoolManager;
 import io.trino.spi.resourcegroups.ResourceGroupConfigurationManager;
 import io.trino.spi.resourcegroups.ResourceGroupConfigurationManagerContext;
 import io.trino.spi.resourcegroups.ResourceGroupConfigurationManagerFactory;
@@ -83,15 +83,17 @@ public final class InternalResourceGroupManager<C>
     private final Map<String, ResourceGroupConfigurationManagerFactory> configurationManagerFactories = new ConcurrentHashMap<>();
     private final SecretsResolver secretsResolver;
 
+    @SuppressWarnings("UnnecessaryMethodReference")
     @Inject
     public InternalResourceGroupManager(
             LegacyResourceGroupConfigurationManager legacyManager,
-            ClusterMemoryManager memoryPoolManager,
+            ClusterMemoryPoolManager memoryPoolManager,
             NodeInfo nodeInfo,
             MBeanExporter exporter,
             SecretsResolver secretsResolver)
     {
         this.exporter = requireNonNull(exporter, "exporter is null");
+        // The plugin must not get the manager itself, because the life cycle of the plugin would then also stop the manager
         this.configurationManagerContext = new ResourceGroupConfigurationManagerContextInstance(memoryPoolManager::addChangeListener, nodeInfo.getEnvironment());
         this.legacyManager = requireNonNull(legacyManager, "legacyManager is null");
         this.configurationManager = new AtomicReference<>(cast(legacyManager));

@@ -31,7 +31,8 @@ class TestCoordinatorHighAvailabilityConfig
     {
         assertRecordedDefaults(recordDefaults(CoordinatorHighAvailabilityConfig.class)
                 .setEnabled(false)
-                .setPeerRequestTimeout(new Duration(2, SECONDS)));
+                .setPeerRequestTimeout(new Duration(2, SECONDS))
+                .setAdmissionLeaseDuration(new Duration(10, SECONDS)));
     }
 
     @Test
@@ -40,11 +41,13 @@ class TestCoordinatorHighAvailabilityConfig
         Map<String, String> properties = ImmutableMap.<String, String>builder()
                 .put("coordinator.high-availability.enabled", "true")
                 .put("coordinator.high-availability.peer-request-timeout", "5s")
+                .put("coordinator.high-availability.admission-lease-duration", "20s")
                 .buildOrThrow();
 
         CoordinatorHighAvailabilityConfig expected = new CoordinatorHighAvailabilityConfig()
                 .setEnabled(true)
-                .setPeerRequestTimeout(new Duration(5, SECONDS));
+                .setPeerRequestTimeout(new Duration(5, SECONDS))
+                .setAdmissionLeaseDuration(new Duration(20, SECONDS));
 
         assertFullMapping(properties, expected);
     }

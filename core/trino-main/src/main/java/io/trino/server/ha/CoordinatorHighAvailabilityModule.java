@@ -19,6 +19,7 @@ import io.airlift.configuration.AbstractConfigurationAwareModule;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.execution.TaskManagerConfig;
+import io.trino.execution.resourcegroups.ResourceGroupManager;
 import io.trino.execution.scheduler.NodeSchedulerConfig;
 import io.trino.execution.v2.control.V2ControlPlaneConfig;
 import io.trino.server.BasicQueryInfo;
@@ -80,6 +81,11 @@ public class CoordinatorHighAvailabilityModule
             binder.bind(QueryForwarder.class).in(Scopes.SINGLETON);
             jaxrsBinder(binder).bind(ForwardedRequestFilter.class);
             jaxrsBinder(binder).bind(QueryForwardingDynamicFeature.class);
+
+            binder.bind(ClusterAdmissionManager.class).in(Scopes.SINGLETON);
+            binder.bind(ClusterResourceGroupManager.class).in(Scopes.SINGLETON);
+            newOptionalBinder(binder, ResourceGroupManager.class).setBinding().to(ClusterResourceGroupManager.class);
+            jaxrsBinder(binder).bind(AdmissionResource.class);
 
             binder.bind(PeerCoordinatorClient.class).in(Scopes.SINGLETON);
             jaxrsBinder(binder).bind(PeerQueryResource.class);

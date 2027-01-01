@@ -37,7 +37,9 @@ import io.trino.node.PeerCoordinator;
 import io.trino.operator.ForExchange;
 import io.trino.operator.ForScheduler;
 import io.trino.plugin.blackhole.BlackHolePlugin;
+import io.trino.plugin.resourcegroups.ResourceGroupManagerPlugin;
 import io.trino.plugin.tpch.TpchPlugin;
+import io.trino.server.ha.ForPeerCoordinators;
 import io.trino.server.ha.PeerDiscovery;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.server.testing.TestingTrinoServer.TestShutdownAction;
@@ -68,6 +70,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.io.MoreFiles.deleteRecursively;
@@ -80,12 +83,14 @@ import static io.airlift.http.client.StringResponseHandler.createStringResponseH
 import static io.airlift.json.JsonCodec.listJsonCodec;
 import static io.airlift.json.JsonCodec.mapJsonCodec;
 import static io.trino.execution.QueryState.FAILED;
+import static io.trino.execution.QueryState.QUEUED;
 import static io.trino.execution.QueryState.RUNNING;
 import static io.trino.node.NodeState.ACTIVE;
 import static io.trino.node.NodeState.SHUTTING_DOWN;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Comparator.comparing;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -262,7 +267,7 @@ class TestMultiCoordinatorHa
             assertEventually(() -> assertThat(cluster.workers).anySatisfy(worker ->
                     assertThat(worker.getLocalMemoryManager().getMemoryPool().getQueryMemoryReservation(queryId)).isPositive()));
 
-            cluster.crashFirstCoordinator();
+            cluster.crash(cluster.first);
 
             // the client learns at once that the query is lost
             StringResponse response = execute(prepareGet()
@@ -287,6 +292,70 @@ class TestMultiCoordinatorHa
                 assertThat(cluster.second.getInstance(Key.get(InternalNodeManager.class)).getCoordinators()).containsExactly(cluster.second.getCurrentNode());
             });
             assertThat(cluster.execute(cluster.second, JOIN_QUERY).getRowCount()).isEqualTo(5);
+        }
+    }
+
+    @Test
+    @Timeout(120)
+    void testAdmissionAcrossCoordinators()
+            throws Exception
+    {
+        try (Cluster cluster = new Cluster(ImmutableMap.of())) {
+            cluster.limitRunningQueries(2);
+            TestingTrinoServer owner = cluster.admissionOwner();
+            TestingTrinoServer survivor = cluster.otherCoordinator(owner);
+            cluster.createSlowTable(owner, 1_000_000);
+            cluster.createSlowTable(survivor, 1_000_000);
+
+            // the limit applies to the cluster, and not to each coordinator
+            Statement ownerRunning = runUntilRunning(owner, owner, SLOW_QUERY);
+            Statement survivorRunning = runUntilRunning(survivor, survivor, SLOW_QUERY);
+            Statement survivorQueued = runUntilQueued(survivor, SLOW_QUERY);
+            Statement secondSurvivorQueued = runUntilQueued(survivor, SLOW_QUERY);
+            for (TestingTrinoServer coordinator : ImmutableList.of(owner, survivor)) {
+                assertEventually(() -> assertThat(JSON_OBJECT_CODEC.fromJson(get(coordinator, "/v1/resourceGroupState/global").getBody()))
+                        .containsEntry("numRunningQueries", 2)
+                        .containsEntry("numQueuedQueries", 2));
+            }
+            assertThat(cluster.queryState(survivor, survivorQueued)).isEqualTo(QUEUED);
+
+            // a query of one coordinator makes room for a query of the other
+            owner.getDispatchManager().cancelQuery(new QueryId(ownerRunning.queryId()));
+            assertEventually(() -> assertThat(cluster.queryState(survivor, survivorQueued)).isEqualTo(RUNNING));
+            assertThat(cluster.queryState(survivor, secondSurvivorQueued)).isEqualTo(QUEUED);
+
+            cluster.crash(owner);
+
+            // the survivor takes over, and still counts the queries that run already
+            assertEventually(new Duration(30, SECONDS), () -> assertThat(JSON_OBJECT_CODEC.fromJson(get(survivor, "/v1/resourceGroupState/global").getBody()))
+                    .containsEntry("numRunningQueries", 2)
+                    .containsEntry("numQueuedQueries", 1));
+            assertThat(cluster.queryState(survivor, survivorRunning)).isEqualTo(RUNNING);
+            assertThat(cluster.queryState(survivor, secondSurvivorQueued)).isEqualTo(QUEUED);
+            survivor.getDispatchManager().cancelQuery(new QueryId(survivorRunning.queryId()));
+            assertEventually(() -> assertThat(cluster.queryState(survivor, secondSurvivorQueued)).isEqualTo(RUNNING));
+        }
+    }
+
+    @Test
+    @Timeout(120)
+    void testLostCoordinatorReleasesAdmission()
+            throws Exception
+    {
+        try (Cluster cluster = new Cluster(ImmutableMap.of())) {
+            cluster.limitRunningQueries(1);
+            TestingTrinoServer owner = cluster.admissionOwner();
+            TestingTrinoServer lost = cluster.otherCoordinator(owner);
+            cluster.createSlowTable(lost, 1_000_000);
+            runUntilRunning(lost, lost, SLOW_QUERY);
+            Statement queued = runUntilQueued(owner, "SELECT 1");
+            assertEventually(() -> assertThat(JSON_OBJECT_CODEC.fromJson(get(owner, "/v1/resourceGroupState/global").getBody()))
+                    .containsEntry("numRunningQueries", 1)
+                    .containsEntry("numQueuedQueries", 1));
+
+            cluster.crash(lost);
+
+            assertThat(finish(owner, queued).error()).isEmpty();
         }
     }
 
@@ -379,6 +448,14 @@ class TestMultiCoordinatorHa
             assertThat(statement.error()).isEmpty();
             statement = poll(poller, statement.nextUri().orElseThrow());
         }
+        return statement;
+    }
+
+    private Statement runUntilQueued(TestingTrinoServer owner, String sql)
+    {
+        Statement submitted = submit(owner, sql);
+        Statement statement = poll(owner, submitted.nextUri().orElseThrow());
+        assertEventually(() -> assertThat(owner.getDispatchManager().getQueryInfo(new QueryId(submitted.queryId())).getState()).isEqualTo(QUEUED));
         return statement;
     }
 
@@ -532,18 +609,55 @@ class TestMultiCoordinatorHa
         /**
          * Disconnects the coordinator without letting it cancel its queries, like a process that is killed.
          */
-        void crashFirstCoordinator()
+        void crash(TestingTrinoServer coordinator)
                 throws Exception
         {
-            first.getInstance(Key.get(Announcer.class)).stop();
-            first.getInstance(Key.get(TestingHttpServer.class)).stop();
-            first.getInstance(Key.get(HttpClient.class, ForScheduler.class)).close();
-            first.getInstance(Key.get(HttpClient.class, ForExchange.class)).close();
-            if (first.getInstance(Key.get(TaskManagerConfig.class)).isV2ExecutionEnabled()) {
-                first.getInstance(Key.get(HttpClient.class, ForV2ControlPlane.class)).close();
+            coordinator.getInstance(Key.get(Announcer.class)).stop();
+            coordinator.getInstance(Key.get(TestingHttpServer.class)).stop();
+            coordinator.getInstance(Key.get(HttpClient.class, ForScheduler.class)).close();
+            coordinator.getInstance(Key.get(HttpClient.class, ForPeerCoordinators.class)).close();
+            coordinator.getInstance(Key.get(HttpClient.class, ForExchange.class)).close();
+            if (coordinator.getInstance(Key.get(TaskManagerConfig.class)).isV2ExecutionEnabled()) {
+                coordinator.getInstance(Key.get(HttpClient.class, ForV2ControlPlane.class)).close();
             }
         }
 
+        void limitRunningQueries(int limit)
+                throws IOException
+        {
+            Path configFile = Files.createTempFile("resource-groups", ".json");
+            closer.register(() -> Files.deleteIfExists(configFile));
+            Files.writeString(configFile,
+                    """
+                    {
+                        "rootGroups": [{"name": "global", "hardConcurrencyLimit": %s, "maxQueued": 100}],
+                        "selectors": [{"group": "global"}]
+                    }
+                    """.formatted(limit));
+            for (TestingTrinoServer coordinator : ImmutableList.of(first, second)) {
+                coordinator.installPlugin(new ResourceGroupManagerPlugin());
+                coordinator.getResourceGroupManager().orElseThrow().setConfigurationManager("file", ImmutableMap.of("resource-groups.config-file", configFile.toString()));
+            }
+        }
+
+        TestingTrinoServer admissionOwner()
+        {
+            return Stream.of(first, second)
+                    .min(comparing(coordinator -> coordinator.getCurrentNode().getNodeIdentifier()))
+                    .orElseThrow();
+        }
+
+        TestingTrinoServer otherCoordinator(TestingTrinoServer coordinator)
+        {
+            if (coordinator == first) {
+                return second;
+            }
+            return first;
+        }
+
+        /**
+         * Creates a table that only the given coordinator knows.
+         */
         void createSlowTable(TestingTrinoServer coordinator, int pagesPerSplit)
         {
             execute(coordinator, "DROP TABLE IF EXISTS blackhole.default.slow");

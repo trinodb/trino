@@ -29,7 +29,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 public class LegacyResourceGroupConfigurationManager
         implements ResourceGroupConfigurationManager<VoidContext>
 {
-    enum VoidContext
+    public enum VoidContext
     {
         NONE
     }
