@@ -1,8 +1,9 @@
 # Graceful shutdown
 
-Trino has a graceful shutdown API that can be used exclusively on workers in
-order to ensure that they terminate without affecting running queries, given a
-sufficient grace period.
+Trino has a graceful shutdown API that can be used on workers in order to ensure
+that they terminate without affecting running queries, given a sufficient grace
+period. With [](/admin/coordinator-high-availability), the API can also be used
+on coordinators.
 
 You can invoke the API with a HTTP PUT request:
 
@@ -48,3 +49,6 @@ Once the API is called, the worker performs the following steps:
 - Sleep for the grace period again to ensure that the coordinator sees that all
   tasks are complete.
 - Shutdown the application.
+
+A coordinator immediately rejects new queries, and additionally blocks until all
+its queries are complete before it waits for tasks.
