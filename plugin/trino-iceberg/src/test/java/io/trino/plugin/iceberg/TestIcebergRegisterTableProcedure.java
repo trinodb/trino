@@ -77,6 +77,8 @@ public class TestIcebergRegisterTableProcedure
         extends AbstractTestQueryFramework
 {
     private HiveMetastore metastore;
+    private static final String TABLE_LOCATION_REQUIRED_CATALOG = "iceberg_table_location_required";
+
     private TrinoCatalog catalog;
     private File metastoreDir;
     private TrinoFileSystem fileSystem;
@@ -101,7 +103,13 @@ public class TestIcebergRegisterTableProcedure
 
         dataDir = queryRunner.getCoordinator().getBaseDataDir().resolve("iceberg_data");
         queryRunner.installPlugin(new TestingIcebergPlugin(dataDir, () -> Optional.of(new TestingIcebergFileMetastoreCatalogModule(metastore))));
-        queryRunner.createCatalog(ICEBERG_CATALOG, "iceberg", ImmutableMap.of("fs.hadoop.enabled", "true", "iceberg.register-table-procedure.enabled", "true"));
+        queryRunner.createCatalog(ICEBERG_CATALOG, "iceberg", ImmutableMap.of(
+                "fs.hadoop.enabled", "true",
+                "iceberg.register-table-procedure.enabled", "true",
+                "iceberg.register-table-procedure.table-location-optional", "true"));
+        queryRunner.createCatalog(TABLE_LOCATION_REQUIRED_CATALOG, "iceberg", ImmutableMap.of(
+                "fs.hadoop.enabled", "true",
+                "iceberg.register-table-procedure.enabled", "true"));
         queryRunner.execute("CREATE SCHEMA iceberg.tpch");
         return queryRunner;
     }
@@ -342,6 +350,112 @@ public class TestIcebergRegisterTableProcedure
     }
 
     @Test
+    public void testRegisterTableWithoutTableLocation()
+    {
+        String tableName = "test_register_table_without_table_location_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " AS SELECT 1 a", 1);
+        assertUpdate("INSERT INTO " + tableName + " VALUES 2", 1);
+        String tableLocation = getTableLocation(tableName);
+        String metadataLocation = tableLocation + "/" + METADATA_FOLDER_NAME;
+        String latestMetadataFile = getLatestMetadataLocation(fileSystem, metadataLocation);
+        String latestMetadataFileName = latestMetadataFile.substring(latestMetadataFile.lastIndexOf('/') + 1);
+
+        // The latest metadata file in metadata_location is used, and the table location is taken from it
+        dropTableFromMetastore(tableName);
+        assertUpdate("CALL iceberg.system.register_table(schema_name => CURRENT_SCHEMA, table_name => '%s', metadata_location => '%s')".formatted(tableName, metadataLocation));
+        assertThat(getTableLocation(tableName)).isEqualTo(tableLocation);
+        assertQuery("SELECT * FROM " + tableName, "VALUES 1, 2");
+
+        // A specific metadata file
+        dropTableFromMetastore(tableName);
+        assertUpdate("CALL iceberg.system.register_table(schema_name => CURRENT_SCHEMA, table_name => '%s', metadata_location => '%s', metadata_file_name => '%s')".formatted(tableName, metadataLocation, latestMetadataFileName));
+        assertThat(getTableLocation(tableName)).isEqualTo(tableLocation);
+        assertQuery("SELECT * FROM " + tableName, "VALUES 1, 2");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testRegisterTableWithoutTableLocationNotAllowed()
+    {
+        String tableName = "test_register_table_without_table_location_not_allowed_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " AS SELECT 1 a", 1);
+        String tableLocation = getTableLocation(tableName);
+        String metadataLocation = tableLocation + "/" + METADATA_FOLDER_NAME;
+        dropTableFromMetastore(tableName);
+
+        // Without iceberg.register-table-procedure.table-location-optional, table_location is still required
+        assertQueryFails(
+                "CALL %s.system.register_table(schema_name => 'tpch', table_name => '%s', metadata_location => '%s')".formatted(TABLE_LOCATION_REQUIRED_CATALOG, tableName, metadataLocation),
+                ".*table_location cannot be null or empty.*");
+        assertQueryFails(
+                "CALL %s.system.register_table('tpch', '%s')".formatted(TABLE_LOCATION_REQUIRED_CATALOG, tableName),
+                ".*table_location cannot be null or empty.*");
+        assertThat(computeActual("SHOW TABLES LIKE '" + tableName + "'").getRowCount()).isZero();
+
+        assertUpdate("CALL %s.system.register_table(schema_name => 'tpch', table_name => '%s', table_location => '%s', metadata_location => '%s')".formatted(TABLE_LOCATION_REQUIRED_CATALOG, tableName, tableLocation, metadataLocation));
+        assertQuery("SELECT * FROM " + tableName, "VALUES 1");
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testRegisterTableWithoutTableLocationOutsideMetadata()
+            throws IOException
+    {
+        // Metadata stored outside the table location, so the table location can only come from the metadata file
+        String tableName = "test_register_table_without_table_location_outside_metadata_" + randomNameSuffix();
+        SchemaTableName schemaTableName = new SchemaTableName("tpch", tableName);
+        String tableLocation = catalog.defaultTableLocation(IcebergTestUtils.SESSION, schemaTableName);
+        String writeMetadataLocation = tableLocation + "_metadata";
+        // No metadata is written under the table location, so create it up front, as an external table location must exist
+        fileSystem.createDirectory(Location.of(tableLocation));
+        catalog.newCreateTableTransaction(
+                        IcebergTestUtils.SESSION,
+                        schemaTableName,
+                        new Schema(Types.NestedField.optional(1, "x", Types.LongType.get())),
+                        PartitionSpec.unpartitioned(),
+                        SortOrder.unsorted(),
+                        Optional.of(tableLocation),
+                        ImmutableMap.of(WRITE_METADATA_LOCATION, writeMetadataLocation))
+                .commitTransaction();
+        String registeredTableName = "registered_" + tableName;
+
+        assertUpdate("CALL iceberg.system.register_table(schema_name => CURRENT_SCHEMA, table_name => '%s', metadata_location => '%s')".formatted(registeredTableName, writeMetadataLocation));
+        assertUpdate("INSERT INTO " + registeredTableName + " VALUES 7", 1);
+        assertQuery("SELECT * FROM " + registeredTableName, "VALUES 7");
+
+        // Both tables share the table location, so unregister the original before dropping the registered one
+        dropTableFromMetastore(tableName);
+        assertUpdate("DROP TABLE " + registeredTableName);
+    }
+
+    @Test
+    public void testRegisterTableWithoutTableLocationInvalidDeclaredLocation()
+            throws IOException
+    {
+        String tableName = "test_register_table_invalid_declared_location_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " AS SELECT 1 a", 1);
+        String tableLocation = getTableLocation(tableName);
+        String latestMetadataFile = getLatestMetadataLocation(fileSystem, tableLocation + "/" + METADATA_FOLDER_NAME);
+
+        // Copy the metadata file to another directory, with a location that is not a valid file system location
+        Path copiedMetadataDirectory = Files.createTempDirectory("test_register_table_invalid_declared_location");
+        String metadataJson = Files.readString(Path.of(latestMetadataFile));
+        String invalidMetadataJson = metadataJson.replaceFirst("\"location\"\\s*:\\s*\"[^\"]*\"", "\"location\":\"not-a-location\"");
+        assertThat(invalidMetadataJson).isNotEqualTo(metadataJson);
+        Path copiedMetadataFile = copiedMetadataDirectory.resolve(Path.of(latestMetadataFile).getFileName());
+        Files.writeString(copiedMetadataFile, invalidMetadataJson);
+
+        assertQueryFails(
+                "CALL iceberg.system.register_table(schema_name => CURRENT_SCHEMA, table_name => '%s', metadata_location => '%s')".formatted(tableName + "_new", copiedMetadataDirectory),
+                ".*does not declare a valid table location: \\[not-a-location].*");
+        assertThat(computeActual("SHOW TABLES LIKE '" + tableName + "_new'").getRowCount()).isZero();
+
+        deleteRecursively(copiedMetadataDirectory, ALLOW_INSECURE);
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
     public void testRegisterTableWithNoMetadataFile()
             throws IOException
     {
@@ -452,7 +566,7 @@ public class TestIcebergRegisterTableProcedure
         String tableLocation = "/test/iceberg/hive/table1/";
 
         assertQueryFails(format("CALL iceberg.system.register_table (CURRENT_SCHEMA, '%s')", tableName),
-                ".*'TABLE_LOCATION' is missing.*");
+                ".*metadata_location must be provided when table_location is not.*");
         assertQueryFails(
                 "CALL iceberg.system.register_table (CURRENT_SCHEMA)",
                 ".*'TABLE_NAME' is missing.*");
@@ -467,16 +581,23 @@ public class TestIcebergRegisterTableProcedure
                 "CALL iceberg.system.register_table (CURRENT_SCHEMA, null, null)",
                 ".*table_name cannot be null or empty.*");
         assertQueryFails("CALL iceberg.system.register_table (CURRENT_SCHEMA, '" + tableName + "', null)",
-                ".*table_location cannot be null or empty.*");
+                ".*metadata_location must be provided when table_location is not.*");
 
         assertQueryFails("CALL iceberg.system.register_table ('', '" + tableName + "', '" + tableLocation + "')",
                 ".*schema_name cannot be null or empty.*");
         assertQueryFails("CALL iceberg.system.register_table (CURRENT_SCHEMA, '', '" + tableLocation + "')",
                 ".*table_name cannot be null or empty.*");
         assertQueryFails("CALL iceberg.system.register_table (CURRENT_SCHEMA, '" + tableName + "', '')",
-                ".*table_location cannot be null or empty.*");
+                ".*table_location cannot be empty when provided as an argument.*");
         assertQueryFails("CALL iceberg.system.register_table (CURRENT_SCHEMA, '" + tableName + "', '" + tableLocation + "', '')",
                 ".*metadata_file_name cannot be empty when provided as an argument.*");
+
+        assertQueryFails("CALL iceberg.system.register_table (CURRENT_SCHEMA, '" + tableName + "', 'not-a-location')",
+                ".*Invalid table_location: \\[not-a-location].*");
+        assertQueryFails("CALL iceberg.system.register_table(schema_name => CURRENT_SCHEMA, table_name => '" + tableName + "', metadata_location => '')",
+                ".*metadata_location cannot be empty when provided as an argument.*");
+        assertQueryFails("CALL iceberg.system.register_table(schema_name => CURRENT_SCHEMA, table_name => '" + tableName + "', metadata_location => 'not-a-location')",
+                ".*Invalid metadata_location: \\[not-a-location].*");
     }
 
     @Test
