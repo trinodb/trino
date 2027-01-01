@@ -14,8 +14,12 @@
 package io.trino.filesystem.azure;
 
 import com.azure.core.exception.AzureException;
+import com.azure.storage.blob.BlobAsyncClient;
+import com.azure.storage.blob.BlobClient;
+import com.azure.storage.blob.BlobClientBuilder;
 import com.azure.storage.blob.models.BlobErrorCode;
 import com.azure.storage.blob.models.BlobStorageException;
+import com.azure.storage.blob.models.CpkInfo;
 import com.azure.storage.file.datalake.models.CustomerProvidedKey;
 import com.azure.storage.file.datalake.models.DataLakeStorageException;
 import io.trino.filesystem.TrinoFileSystemException;
@@ -98,6 +102,20 @@ final class AzureUtils
     {
         throwable.initCause(cause);
         return throwable;
+    }
+
+    // A BlobClient does not expose its async client, so this builds one with the same pipeline and customer key
+    public static BlobAsyncClient createBlobAsyncClient(BlobClient blobClient)
+    {
+        BlobClientBuilder builder = new BlobClientBuilder()
+                .pipeline(blobClient.getHttpPipeline())
+                .endpoint(blobClient.getBlobUrl())
+                .serviceVersion(blobClient.getServiceVersion());
+        CpkInfo customerProvidedKey = blobClient.getCustomerProvidedKey();
+        if (customerProvidedKey != null) {
+            builder.customerProvidedKey(new com.azure.storage.blob.models.CustomerProvidedKey(customerProvidedKey.getEncryptionKey()));
+        }
+        return builder.buildAsyncClient();
     }
 
     public static CustomerProvidedKey lakeCustomerProvidedKey(EncryptionKey key)

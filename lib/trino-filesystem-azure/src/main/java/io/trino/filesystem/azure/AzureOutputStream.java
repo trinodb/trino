@@ -14,13 +14,9 @@
 package io.trino.filesystem.azure;
 
 import com.azure.core.http.rest.Response;
-import com.azure.storage.blob.BlobAsyncClient;
 import com.azure.storage.blob.BlobClient;
-import com.azure.storage.blob.BlobClientBuilder;
 import com.azure.storage.blob.models.BlobRequestConditions;
 import com.azure.storage.blob.models.BlockBlobItem;
-import com.azure.storage.blob.models.CpkInfo;
-import com.azure.storage.blob.models.CustomerProvidedKey;
 import com.azure.storage.blob.models.ParallelTransferOptions;
 import com.azure.storage.blob.options.BlobParallelUploadOptions;
 import com.azure.storage.common.implementation.Constants.HeaderConstants;
@@ -40,6 +36,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.filesystem.azure.AzureUtils.createBlobAsyncClient;
 import static io.trino.filesystem.azure.AzureUtils.handleAzureException;
 import static java.lang.Math.min;
 import static java.util.Objects.checkFromIndexSize;
@@ -89,7 +86,7 @@ class AzureOutputStream
         }
 
         try {
-            upload = createAsyncClient(blobClient).uploadWithResponse(uploadOptions).toFuture();
+            upload = createBlobAsyncClient(blobClient).uploadWithResponse(uploadOptions).toFuture();
         }
         catch (RuntimeException e) {
             throw handleAzureException(e, "creating file", location);
@@ -207,20 +204,6 @@ class AzureOutputStream
         catch (ExecutionException e) {
             throw handleAzureException(e.getCause(), "uploading", location);
         }
-    }
-
-    // Matches the client that BlockBlobClient.getBlobOutputStream builds for its upload
-    private static BlobAsyncClient createAsyncClient(BlobClient blobClient)
-    {
-        BlobClientBuilder builder = new BlobClientBuilder()
-                .pipeline(blobClient.getHttpPipeline())
-                .endpoint(blobClient.getBlobUrl())
-                .serviceVersion(blobClient.getServiceVersion());
-        CpkInfo customerProvidedKey = blobClient.getCustomerProvidedKey();
-        if (customerProvidedKey != null) {
-            builder.customerProvidedKey(new CustomerProvidedKey(customerProvidedKey.getEncryptionKey()));
-        }
-        return builder.buildAsyncClient();
     }
 
     private final class UploadOutputStream
