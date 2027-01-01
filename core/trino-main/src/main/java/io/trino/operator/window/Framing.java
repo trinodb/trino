@@ -19,6 +19,8 @@ public interface Framing
 
     class Range
     {
+        public static final Range EMPTY = new Range(-1, -1);
+
         private final int start;
         private final int end;
 

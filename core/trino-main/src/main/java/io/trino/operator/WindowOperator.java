@@ -71,8 +71,6 @@ import static io.trino.operator.FlatSortRowLayout.SHORT_STRING_MAX_LENGTH;
 import static io.trino.operator.PositionSearcher.findEndPosition;
 import static io.trino.operator.WorkProcessor.TransformationState.needsMoreData;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
-import static io.trino.sql.planner.plan.FrameBoundType.FOLLOWING;
-import static io.trino.sql.planner.plan.FrameBoundType.PRECEDING;
 import static io.trino.sql.planner.plan.WindowFrameType.RANGE;
 import static io.trino.util.MergeSortedPages.mergeSortedPages;
 import static java.lang.Math.max;
@@ -581,11 +579,11 @@ public class WindowOperator
             Optional<FrameInfo> frame = windowFunctionDefinitions.get(i).getFrameInfo();
             if (frame.isPresent() && frame.get().getType() == RANGE) {
                 FrameInfo frameInfo = frame.get();
-                if (frameInfo.getStartType() == PRECEDING || frameInfo.getStartType() == FOLLOWING) {
+                if (frameInfo.hasStartOffset()) {
                     PagesIndexComparator comparator = pagesIndex.createChannelComparator(frameInfo.getSortKeyChannelForStartComparison(), frameInfo.getStartChannel(), frameInfo.getSortOrder().orElseThrow());
                     builder.put(new FrameBoundKey(i, FrameBoundKey.Type.START), comparator);
                 }
-                if (frameInfo.getEndType() == PRECEDING || frameInfo.getEndType() == FOLLOWING) {
+                if (frameInfo.hasEndOffset()) {
                     PagesIndexComparator comparator = pagesIndex.createChannelComparator(frameInfo.getSortKeyChannelForEndComparison(), frameInfo.getEndChannel(), frameInfo.getSortOrder().orElseThrow());
                     builder.put(new FrameBoundKey(i, FrameBoundKey.Type.END), comparator);
                 }

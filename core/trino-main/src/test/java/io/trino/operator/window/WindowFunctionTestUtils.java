@@ -14,14 +14,17 @@
 package io.trino.operator.window;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.operator.PagesHashStrategy;
 import io.trino.operator.PagesIndex;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowIndex;
+import io.trino.sql.planner.plan.FrameBoundType;
 import io.trino.sql.planner.plan.FrameExclusion;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.function.IntFunction;
@@ -30,11 +33,34 @@ import java.util.stream.IntStream;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
+import static io.trino.sql.planner.plan.FrameBoundType.FOLLOWING;
+import static io.trino.sql.planner.plan.FrameBoundType.PRECEDING;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
+import static java.util.Comparator.comparingInt;
+import static org.assertj.core.api.Assertions.assertThat;
 
 final class WindowFunctionTestUtils
 {
+    // all frame bounds that SQL allows
+    static final List<FrameBounds> FRAME_BOUNDS = ImmutableList.of(
+            new FrameBounds(UNBOUNDED_PRECEDING, PRECEDING),
+            new FrameBounds(UNBOUNDED_PRECEDING, CURRENT_ROW),
+            new FrameBounds(UNBOUNDED_PRECEDING, FOLLOWING),
+            new FrameBounds(UNBOUNDED_PRECEDING, UNBOUNDED_FOLLOWING),
+            new FrameBounds(PRECEDING, PRECEDING),
+            new FrameBounds(PRECEDING, CURRENT_ROW),
+            new FrameBounds(PRECEDING, FOLLOWING),
+            new FrameBounds(PRECEDING, UNBOUNDED_FOLLOWING),
+            new FrameBounds(CURRENT_ROW, CURRENT_ROW),
+            new FrameBounds(CURRENT_ROW, FOLLOWING),
+            new FrameBounds(CURRENT_ROW, UNBOUNDED_FOLLOWING),
+            new FrameBounds(FOLLOWING, FOLLOWING),
+            new FrameBounds(FOLLOWING, UNBOUNDED_FOLLOWING));
+
     private WindowFunctionTestUtils() {}
 
     static List<FrameSequence> createFrameSequences(int rows, long seed)
@@ -146,6 +172,49 @@ final class WindowFunctionTestUtils
         PagesIndex pagesIndex = createBigintPagesIndex(values, offsets);
         return new PagesWindowIndex(pagesIndex, 0, values.size());
     }
+
+    /// Evaluates the frames of a partition in the order of its rows.
+    static List<Framing.Range> evaluateFraming(Framing framing, PagesIndex pagesIndex, PagesHashStrategy peers, int partitionStart, int partitionEnd)
+    {
+        List<Framing.Range> ranges = new ArrayList<>();
+        int group = 0;
+        int peerStart = partitionStart;
+        while (peerStart < partitionEnd) {
+            int peerEnd = findPeerEnd(pagesIndex, peers, peerStart, partitionEnd);
+            for (int position = peerStart; position < peerEnd; position++) {
+                ranges.add(framing.getRange(position, group, peerStart, peerEnd));
+            }
+            group++;
+            peerStart = peerEnd;
+        }
+        return ranges;
+    }
+
+    static int findPeerEnd(PagesIndex pagesIndex, PagesHashStrategy peers, int peerStart, int partitionEnd)
+    {
+        int peerEnd = peerStart + 1;
+        while (peerEnd < partitionEnd && pagesIndex.positionIdenticalToPosition(peers, peerStart, peerEnd)) {
+            peerEnd++;
+        }
+        return peerEnd;
+    }
+
+    static void assertRanges(List<Framing.Range> actual, List<Framing.Range> expected, String description)
+    {
+        assertThat(actual).as(description)
+                .usingElementComparator(comparingInt(Framing.Range::getStart).thenComparingInt(Framing.Range::getEnd))
+                .withFailMessage(() -> "%s%nexpected: %s%nactual:   %s".formatted(description, format(expected), format(actual)))
+                .containsExactlyElementsOf(expected);
+    }
+
+    private static List<String> format(List<Framing.Range> ranges)
+    {
+        return ranges.stream()
+                .map(range -> "[%s, %s]".formatted(range.getStart(), range.getEnd()))
+                .toList();
+    }
+
+    record FrameBounds(FrameBoundType startType, FrameBoundType endType) {}
 
     record FrameSequence(String name, List<Frame> frames) {}
 

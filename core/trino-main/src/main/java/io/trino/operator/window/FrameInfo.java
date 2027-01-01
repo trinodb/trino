@@ -23,6 +23,8 @@ import java.util.Optional;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
+import static io.trino.sql.planner.plan.FrameBoundType.FOLLOWING;
+import static io.trino.sql.planner.plan.FrameBoundType.PRECEDING;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
 import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
@@ -93,6 +95,14 @@ public class FrameInfo
         return sortKeyChannelForStartComparison;
     }
 
+    /**
+     * Returns true if the frame start is offset PRECEDING or offset FOLLOWING.
+     */
+    public boolean hasStartOffset()
+    {
+        return startType == PRECEDING || startType == FOLLOWING;
+    }
+
     public FrameBoundType getEndType()
     {
         return endType;
@@ -106,6 +116,14 @@ public class FrameInfo
     public int getSortKeyChannelForEndComparison()
     {
         return sortKeyChannelForEndComparison;
+    }
+
+    /**
+     * Returns true if the frame end is offset PRECEDING or offset FOLLOWING.
+     */
+    public boolean hasEndOffset()
+    {
+        return endType == PRECEDING || endType == FOLLOWING;
     }
 
     public int getSortKeyChannel()
