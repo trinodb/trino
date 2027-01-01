@@ -44,6 +44,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.plugin.deltalake.DeltaLakeConfig.DEFAULT_TRANSACTION_LOG_MAX_CACHED_SIZE;
 import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_BAD_DATA;
 import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_FILESYSTEM_ERROR;
+import static io.trino.plugin.deltalake.DeltaLakeMetadata.MERGE_OPERATION;
 import static io.trino.plugin.deltalake.DeltaLakeSplitManager.buildSplitPath;
 import static io.trino.plugin.deltalake.functions.tablechanges.TableChangesFileType.CDF_FILE;
 import static io.trino.plugin.deltalake.functions.tablechanges.TableChangesFileType.DATA_FILE;
@@ -56,6 +57,8 @@ import static java.lang.String.format;
 public class TableChangesSplitSource
         implements ConnectorSplitSource
 {
+    private static final List<String> CHANGED_ROWS_METRICS = ImmutableList.of("numTargetRowsInserted", "numTargetRowsUpdated", "numTargetRowsDeleted");
+
     private final String tableLocation;
     private final Iterator<ConnectorSplit> splits;
 
@@ -110,6 +113,9 @@ public class TableChangesSplitSource
                                 containsRemoveEntry = true;
                             }
                         }
+                        if (!containsCdcEntry && isNoopMerge(commitInfo)) {
+                            return Stream.empty();
+                        }
                         if (containsRemoveEntry && !containsCdcEntry) {
                             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, format("Change Data Feed is not enabled at version %d. Version contains 'remove' entries without 'cdc' entries", version));
                         }
@@ -133,6 +139,20 @@ public class TableChangesSplitSource
                         throw new TrinoException(DELTA_LAKE_FILESYSTEM_ERROR, "Failed to access table metadata", e);
                     }
                 });
+    }
+
+    /**
+     * Delta Lake's MERGE can rewrite files without changing any row, when the underlying data ends up
+     * being unchanged.
+     * These commits have add and remove entries with dataChange set to true, but no cdc entries, and
+     * shouldn't be included in the change data feed.
+     */
+    private static boolean isNoopMerge(CommitInfoEntry commitInfo)
+    {
+        Map<String, String> metrics = commitInfo.operationMetrics();
+        return MERGE_OPERATION.equals(commitInfo.operation()) &&
+                metrics != null &&
+                CHANGED_ROWS_METRICS.stream().allMatch(metric -> "0".equals(metrics.get(metric)));
     }
 
     @Override
