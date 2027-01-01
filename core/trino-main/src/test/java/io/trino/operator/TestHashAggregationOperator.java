@@ -2057,24 +2057,8 @@ public class TestHashAggregationOperator
     @Test
     public void testAdaptivePartialAggregationTriggeredOnlyOnFlush()
     {
-        List<Integer> hashChannels = Ints.asList(0);
-
         PartialAggregationController partialAggregationController = new PartialAggregationController(DataSize.ofBytes(1), 0.8);
-        HashAggregationOperatorFactory operatorFactory = new HashAggregationOperatorFactory(
-                0,
-                new PlanNodeId("test"),
-                ImmutableList.of(BIGINT),
-                hashChannels,
-                ImmutableList.of(),
-                PARTIAL,
-                ImmutableList.of(LONG_MIN.createAggregatorFactory(PARTIAL, ImmutableList.of(0), OptionalInt.empty())),
-                OptionalInt.empty(),
-                10,
-                Optional.of(DataSize.of(16, MEGABYTE)), // this setting makes operator to flush only after all pages
-                hashStrategyCompiler,
-                fusedAggregationCompiler,
-                // 1 byte maxPartialMemory causes adaptive partial aggregation to be triggered after each page flush
-                Optional.of(partialAggregationController));
+        HashAggregationOperatorFactory operatorFactory = adaptivePartialAggregationOperatorFactory(partialAggregationController);
 
         DriverContext driverContext = createDriverContext(1024);
         List<Page> operator1Input = rowPagesBuilder(BIGINT)
@@ -2104,6 +2088,49 @@ public class TestHashAggregationOperator
         driverContext = createDriverContext(1024);
         assertOperatorEquals(driverContext, operatorFactory, operator2Input, operator2Expected);
         assertInputRowsWithPartialAggregationDisabled(driverContext, 20);
+    }
+
+    @Test
+    public void testAdaptivePartialAggregationTriggeredOnFlushStart()
+            throws Exception
+    {
+        // the 900 kB flush is enough to disable partial aggregation, and far short of the 30 MB that re-enables it
+        PartialAggregationController partialAggregationController = new PartialAggregationController(DataSize.of(100, KILOBYTE), 0.8);
+        HashAggregationOperatorFactory operatorFactory = adaptivePartialAggregationOperatorFactory(partialAggregationController);
+
+        try (Operator operator = operatorFactory.createOperator(createDriverContext())) {
+            // unique values, enough for a flush of several pages
+            operator.addInput(getOnlyElement(rowPagesBuilder(BIGINT).addSequencePage(100_000, 0).build()));
+            operator.finish();
+            assertThat(partialAggregationController.isPartialAggregationDisabled()).isFalse();
+
+            // the next operator takes the first page of the flush, and then blocks
+            assertThat(operator.getOutput().getPositionCount()).isBetween(1, 99_999);
+
+            // the started flush disables partial aggregation
+            assertThat(partialAggregationController.isPartialAggregationDisabled()).isTrue();
+        }
+    }
+
+    @Test
+    public void testAdaptivePartialAggregationIgnoresInputNotFlushed()
+            throws Exception
+    {
+        PartialAggregationController partialAggregationController = new PartialAggregationController(DataSize.ofBytes(1), 0.8);
+        HashAggregationOperatorFactory operatorFactory = adaptivePartialAggregationOperatorFactory(partialAggregationController);
+
+        // an operator that closes before it flushes, such as when a limit is reached, reports nothing
+        try (Operator operator = operatorFactory.createOperator(createDriverContext())) {
+            operator.addInput(getOnlyElement(rowPagesBuilder(BIGINT).addSequencePage(10, 0).build()));
+        }
+        assertThat(partialAggregationController.isPartialAggregationDisabled()).isFalse();
+
+        // so the unique values of the next operator alone disable partial aggregation
+        assertOperatorEquals(
+                operatorFactory,
+                rowPagesBuilder(BIGINT).addSequencePage(10, 0).build(),
+                rowPagesBuilder(BIGINT, BIGINT).addSequencePage(10, 0, 0).build());
+        assertThat(partialAggregationController.isPartialAggregationDisabled()).isTrue();
     }
 
     @Test
@@ -2357,6 +2384,25 @@ public class TestHashAggregationOperator
                 .build()
                 .addPipelineContext(0, true, true, false)
                 .addDriverContext();
+    }
+
+    private HashAggregationOperatorFactory adaptivePartialAggregationOperatorFactory(PartialAggregationController partialAggregationController)
+    {
+        return new HashAggregationOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                ImmutableList.of(BIGINT),
+                Ints.asList(0),
+                ImmutableList.of(),
+                PARTIAL,
+                ImmutableList.of(LONG_MIN.createAggregatorFactory(PARTIAL, ImmutableList.of(0), OptionalInt.empty())),
+                OptionalInt.empty(),
+                10,
+                // the buffer never fills, so the operator flushes only when it finishes
+                Optional.of(DataSize.of(16, MEGABYTE)),
+                hashStrategyCompiler,
+                fusedAggregationCompiler,
+                Optional.of(partialAggregationController));
     }
 
     private HashAggregationOperatorFactory maxByOperatorFactory(TestingAggregationFunction maxBy, Step step, List<Integer> inputChannels, int expectedGroups)
