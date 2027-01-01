@@ -27,6 +27,7 @@ import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.execution.v2.ExecutionContext;
+import io.trino.execution.v2.spill.SpillRunHints.ReadPattern;
 import io.trino.operator.SpillContext;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
@@ -376,7 +377,7 @@ public final class LocalSpillStorage
     }
 
     @Override
-    public SpillRunHandle attachSegment(SpillRunDescriptor descriptor, TaskId taskId)
+    public SpillRunHandle attachSegment(SpillRunDescriptor descriptor, TaskId taskId, ReadPattern readPattern)
     {
         throw new UnsupportedOperationException("Segments on local disk cannot be attached");
     }

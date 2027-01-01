@@ -548,10 +548,7 @@ public final class TieredSpillStorage
             release(taskId -> taskId.queryId().equals(queryId));
         }
         finally {
-            // Runs that share an object come with the same key.
-            for (String key : ImmutableSet.copyOf(publishedRemoteKeys)) {
-                deleter.delete(key, null);
-            }
+            deletePublishedObjects(publishedRemoteKeys);
         }
     }
 
@@ -634,16 +631,16 @@ public final class TieredSpillStorage
     @Override
     public SpillRunHandle attachRun(SpillRunDescriptor descriptor, List<Type> types, TaskId taskId, AttachMode mode)
     {
-        return attach(descriptor, types, taskId, mode, SPILL_HOT);
-    }
-
-    private SpillRunHandle attach(SpillRunDescriptor descriptor, List<Type> types, TaskId taskId, AttachMode mode, DiskTier tier)
-    {
-        requireNonNull(mode, "mode is null");
         ReadPattern readPattern = switch (mode) {
             case EXCLUSIVE -> READ_ONCE;
             case SHARED -> MULTI_READ;
         };
+        return attach(descriptor, types, taskId, mode, readPattern, SPILL_HOT);
+    }
+
+    private SpillRunHandle attach(SpillRunDescriptor descriptor, List<Type> types, TaskId taskId, AttachMode mode, ReadPattern readPattern, DiskTier tier)
+    {
+        requireNonNull(mode, "mode is null");
         RunIdentity identity = new RunIdentity(
                 descriptor.id(),
                 taskId,
@@ -814,9 +811,24 @@ public final class TieredSpillStorage
     }
 
     @Override
-    public SpillRunHandle attachSegment(SpillRunDescriptor descriptor, TaskId taskId)
+    public SpillRunHandle attachSegment(SpillRunDescriptor descriptor, TaskId taskId, ReadPattern readPattern)
     {
-        return attach(descriptor, ImmutableList.of(), taskId, AttachMode.SHARED, MULTI_CONSUMER_BUFFER);
+        return attach(descriptor, ImmutableList.of(), taskId, AttachMode.SHARED, readPattern, MULTI_CONSUMER_BUFFER);
+    }
+
+    @Override
+    public boolean isDurable()
+    {
+        return true;
+    }
+
+    @Override
+    public void deletePublishedObjects(Collection<String> remoteKeys)
+    {
+        // Segments that share an object come with the same key.
+        for (String key : ImmutableSet.copyOf(remoteKeys)) {
+            deleter.delete(key, null);
+        }
     }
 
     @Override

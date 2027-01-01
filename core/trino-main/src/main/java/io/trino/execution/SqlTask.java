@@ -84,6 +84,7 @@ import static io.airlift.units.DataSize.succinctBytes;
 import static io.airlift.units.Duration.succinctDuration;
 import static io.trino.execution.DynamicFiltersCollector.INITIAL_DYNAMIC_FILTERS_VERSION;
 import static io.trino.execution.DynamicFiltersCollector.INITIAL_DYNAMIC_FILTER_DOMAINS;
+import static io.trino.execution.SqlTaskManager.updateSpill;
 import static io.trino.execution.TaskState.FAILED;
 import static io.trino.execution.TaskState.FAILING;
 import static io.trino.execution.TaskState.FINISHED;
@@ -197,7 +198,8 @@ public class SqlTask
                 Lazy.from(() -> queryContext.getTaskContextByTaskId(taskId).aggregateUserMemoryContext().newLocalMemoryContext(LazyOutputBuffer.class.getSimpleName())),
                 this::notifyStatusChanged,
                 exchangeManagerRegistry,
-                outputBufferSpill);
+                outputBufferSpill,
+                bytes -> updateSpill(queryContext, bytes));
         taskStateMachine = new TaskStateMachine(taskId, taskNotificationExecutor);
     }
 

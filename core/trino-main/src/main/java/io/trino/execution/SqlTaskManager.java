@@ -370,7 +370,7 @@ public class SqlTaskManager
                 localMemoryManager.getMaintenanceHeadroom());
     }
 
-    private static void updateSpill(QueryContext queryContext, long bytes)
+    static void updateSpill(QueryContext queryContext, long bytes)
     {
         if (bytes >= 0) {
             queryContext.reserveSpill(bytes);

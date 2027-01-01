@@ -38,6 +38,7 @@ import io.trino.execution.JoinKeySalting.ExtractedKey;
 import io.trino.execution.JoinKeySalting.InstallationStatus;
 import io.trino.execution.NodeTaskMap.PartitionedSplitCountTracker;
 import io.trino.execution.StateMachine.StateChangeListener;
+import io.trino.execution.buffer.CheckpointSegment;
 import io.trino.execution.buffer.LazyOutputBuffer;
 import io.trino.execution.buffer.OutputBuffer;
 import io.trino.execution.buffer.OutputBuffers;
@@ -254,7 +255,8 @@ public class MockRemoteTaskFactory
                     Lazy.from(() -> new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test")),
                     () -> {},
                     new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
-                    Optional.empty());
+                    Optional.empty(),
+                    _ -> {});
 
             this.fragment = requireNonNull(fragment, "fragment is null");
             this.nodeId = requireNonNull(nodeId, "nodeId is null");
@@ -602,6 +604,12 @@ public class MockRemoteTaskFactory
         public synchronized int getUnacknowledgedPartitionedSplitCount()
         {
             return unacknowledgedSplits;
+        }
+
+        @Override
+        public ListenableFuture<List<CheckpointSegment>> getCheckpointSegments()
+        {
+            throw new UnsupportedOperationException();
         }
 
         @Override

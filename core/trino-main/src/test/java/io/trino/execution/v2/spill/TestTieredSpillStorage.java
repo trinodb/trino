@@ -333,7 +333,7 @@ final class TestTieredSpillStorage
         // The segment goes with the other runs of its task, but the object stays.
         storage.deleteTaskRuns(task.getTaskId());
         TieredSpillStorage reader = storage(noDisk, NONE);
-        SpilledSegment attached = new SpilledSegment(reader.attachSegment(descriptor, task().getTaskId()), segment.pageOffsets());
+        SpilledSegment attached = new SpilledSegment(reader.attachSegment(descriptor, task().getTaskId(), MULTI_READ), segment.pageOffsets());
         assertSegmentPages(reader, attached, pages);
         reader.deleteSegment(attached.handle());
         remoteIo.awaitIdle();
@@ -401,7 +401,7 @@ final class TestTieredSpillStorage
         TieredSpillStorage reader = storage(noDisk, NONE);
         List<List<Slice>> result = ImmutableList.of(new ArrayList<>(), new ArrayList<>());
         for (PublishedSegment segment : published) {
-            SpilledSegment attached = new SpilledSegment(reader.attachSegment(segment.descriptor(), task().getTaskId()), segment.pageOffsets());
+            SpilledSegment attached = new SpilledSegment(reader.attachSegment(segment.descriptor(), task().getTaskId(), MULTI_READ), segment.pageOffsets());
             for (PartitionPages pages : segment.partitions()) {
                 List<Slice> partition = result.get(pages.partition());
                 assertThat(pages.firstSequence()).isEqualTo(partition.size());

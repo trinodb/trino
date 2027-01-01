@@ -34,6 +34,7 @@ import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.sql.planner.LocalExecutionPlanner;
 import io.trino.sql.planner.LocalExecutionPlanner.LocalExecutionPlan;
 import io.trino.sql.planner.PlanFragment;
+import io.trino.sql.planner.plan.CheckpointNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.tracing.TrinoAttributes;
 
@@ -97,6 +98,10 @@ public class SqlTaskExecutionFactory
             Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
             Runnable notifyStatusChanged)
     {
+        if (fragment.getRoot() instanceof CheckpointNode checkpoint) {
+            // The output buffer writes the checkpoint
+            return create(session, taskSpan, queryContext, taskStateMachine, outputBuffer, fragment.withRoot(checkpoint.getSource()), tableCredentials, notifyStatusChanged);
+        }
         boolean v2 = v2Planner.isPresent() && isV2ExecutionEnabled(session);
         TaskContext taskContext = null;
         if (!v2) {

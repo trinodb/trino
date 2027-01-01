@@ -17,8 +17,10 @@ import com.google.common.primitives.ImmutableLongArray;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
 import io.trino.execution.TaskId;
+import io.trino.execution.v2.spill.SpillRunHints.ReadPattern;
 import io.trino.operator.SpillContext;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.function.Supplier;
 
@@ -83,8 +85,23 @@ public interface SpillSegmentStore
 
     /// Like [SpillStorage#attachRun] for one of several consumers, so deleting the
     /// attached segment leaves the remote data. The caller has to keep the page
-    /// offsets that go with the descriptor.
-    SpillRunHandle attachSegment(SpillRunDescriptor descriptor, TaskId taskId);
+    /// offsets that go with the descriptor, and says whether this node reads the
+    /// same pages again.
+    SpillRunHandle attachSegment(SpillRunDescriptor descriptor, TaskId taskId, ReadPattern readPattern);
+
+    /// Whether the storage outlives this node, so that [#publishSegments] works.
+    default boolean isDurable()
+    {
+        return false;
+    }
+
+    /// Delete the objects of published segments in the background. Every node may
+    /// call this, also one that did not write them, but only when nobody reads any
+    /// segment in them anymore. Never fails.
+    default void deletePublishedObjects(Collection<String> remoteKeys)
+    {
+        throw new UnsupportedOperationException("Publishing segments is not supported");
+    }
 
     /// Delete a sealed segment. Its file and its charges go away soon after. A
     /// read under way may still succeed, and then the file goes when it ends.

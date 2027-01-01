@@ -23,10 +23,12 @@ import io.airlift.slice.Slice;
 import io.trino.execution.TaskId;
 import io.trino.execution.v2.spill.SpillRunDescriptor;
 import io.trino.execution.v2.spill.SpillRunHandle;
+import io.trino.execution.v2.spill.SpillRunHints.ReadPattern;
 import io.trino.execution.v2.spill.SpillSegmentStore;
 import io.trino.operator.SpillContext;
 
 import java.util.ArrayDeque;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,7 +37,10 @@ import java.util.Queue;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.Futures.nonCancellationPropagating;
+import static io.airlift.slice.Slices.EMPTY_SLICE;
+import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static java.lang.Math.max;
 
 /// Keeps segments in memory. Writes and reads can be held until the test lets them go.
@@ -45,6 +50,9 @@ public final class TestingSpillSegmentStore
 {
     @GuardedBy("this")
     private final Map<String, List<Slice>> segments = new HashMap<>();
+    // published segments, by the key of their object
+    @GuardedBy("this")
+    private final Map<String, List<Slice>> objects = new HashMap<>();
     @GuardedBy("this")
     private final Queue<HeldCall<?>> heldWrites = new ArrayDeque<>();
     @GuardedBy("this")
@@ -59,6 +67,8 @@ public final class TestingSpillSegmentStore
     private int reads;
     @GuardedBy("this")
     private int storedSegments;
+    @GuardedBy("this")
+    private int attachedSegments;
 
     public synchronized void holdWrites()
     {
@@ -101,6 +111,12 @@ public final class TestingSpillSegmentStore
     public synchronized int segments()
     {
         return segments.size();
+    }
+
+    /// Objects of published segments that nobody has deleted.
+    public synchronized int objects()
+    {
+        return objects.size();
     }
 
     public void releaseWrite()
@@ -202,15 +218,33 @@ public final class TestingSpillSegmentStore
     }
 
     @Override
-    public ListenableFuture<List<SpillRunDescriptor>> publishSegments(List<SpillRunHandle> segments)
+    public synchronized ListenableFuture<List<SpillRunDescriptor>> publishSegments(List<SpillRunHandle> segments)
     {
-        throw new UnsupportedOperationException();
+        ImmutableList.Builder<SpillRunDescriptor> descriptors = ImmutableList.builder();
+        for (SpillRunHandle segment : segments) {
+            List<Slice> pages = this.segments.get(segment.id());
+            checkState(pages != null, "Segment is deleted");
+            String remoteKey = "object-" + segment.id();
+            objects.put(remoteKey, pages);
+            descriptors.add(new SpillRunDescriptor(segment.id(), remoteKey, 0, segment.diskBytes(), false, segment.rowCount(), segment.uncompressedBytes(), segment.diskBytes(), segment.maxFrameBytes(), NONE, EMPTY_SLICE));
+        }
+        return immediateFuture(descriptors.build());
     }
 
     @Override
-    public SpillRunHandle attachSegment(SpillRunDescriptor descriptor, TaskId taskId)
+    public synchronized SpillRunHandle attachSegment(SpillRunDescriptor descriptor, TaskId taskId, ReadPattern readPattern)
     {
-        throw new UnsupportedOperationException();
+        List<Slice> pages = objects.get(descriptor.remoteKey());
+        checkState(pages != null, "Object is deleted");
+        SpillRunHandle handle = new SpillRunHandle("attached-" + attachedSegments++, descriptor.rowCount(), descriptor.uncompressedBytes(), descriptor.diskBytes(), descriptor.maxFrameBytes());
+        segments.put(handle.id(), pages);
+        return handle;
+    }
+
+    @Override
+    public synchronized void deletePublishedObjects(Collection<String> remoteKeys)
+    {
+        remoteKeys.forEach(objects::remove);
     }
 
     private record HeldCall<T>(Supplier<T> work, SettableFuture<T> result)

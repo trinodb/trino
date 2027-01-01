@@ -33,6 +33,7 @@ import io.trino.execution.JoinKeySalting.InstallationStatus;
 import io.trino.execution.NodeTaskMap.PartitionedSplitCountTracker;
 import io.trino.execution.StateMachine.StateChangeListener;
 import io.trino.execution.buffer.BufferState;
+import io.trino.execution.buffer.CheckpointSegment;
 import io.trino.execution.buffer.OutputBufferInfo;
 import io.trino.execution.buffer.OutputBufferStatus;
 import io.trino.execution.buffer.OutputBuffers;
@@ -487,6 +488,12 @@ public class TestingRemoteTaskFactory
         public int getUnacknowledgedPartitionedSplitCount()
         {
             return 0;
+        }
+
+        @Override
+        public ListenableFuture<List<CheckpointSegment>> getCheckpointSegments()
+        {
+            throw new UnsupportedOperationException();
         }
 
         @Override

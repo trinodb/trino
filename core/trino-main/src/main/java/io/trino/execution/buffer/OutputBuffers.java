@@ -23,6 +23,7 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
 @JsonSubTypes({
         @JsonSubTypes.Type(value = PipelinedOutputBuffers.class, name = "pipelined"),
         @JsonSubTypes.Type(value = SpoolingOutputBuffers.class, name = "spool"),
+        @JsonSubTypes.Type(value = CheckpointOutputBuffers.class, name = "checkpoint"),
 })
 public abstract class OutputBuffers
 {

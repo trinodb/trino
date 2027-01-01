@@ -25,6 +25,7 @@ import io.trino.execution.StateMachine.StateChangeListener;
 import io.trino.execution.TaskId;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.SpillContext;
 import io.trino.plugin.base.util.Lazy;
 import io.trino.spi.exchange.ExchangeManager;
 import io.trino.spi.exchange.ExchangeSink;
@@ -63,6 +64,7 @@ public class LazyOutputBuffer
     private final Runnable notifyStatusChanged;
     private final ExchangeManagerRegistry exchangeManagerRegistry;
     private final Optional<OutputBufferSpill> spill;
+    private final SpillContext checkpointSpillContext;
 
     // Note: this is a write once field, so an unsynchronized volatile read that returns a non-null value is safe, but if a null value is observed instead
     // a subsequent synchronized read is required to ensure only one thread does the initialization
@@ -89,7 +91,8 @@ public class LazyOutputBuffer
             Lazy<LocalMemoryContext> memoryContextSupplier,
             Runnable notifyStatusChanged,
             ExchangeManagerRegistry exchangeManagerRegistry,
-            Optional<OutputBufferSpill> spill)
+            Optional<OutputBufferSpill> spill,
+            SpillContext checkpointSpillContext)
     {
         this.taskInstanceId = taskInstanceId;
         this.executor = requireNonNull(executor, "executor is null");
@@ -102,6 +105,7 @@ public class LazyOutputBuffer
         this.notifyStatusChanged = requireNonNull(notifyStatusChanged, "notifyStatusChanged is null");
         this.exchangeManagerRegistry = requireNonNull(exchangeManagerRegistry, "exchangeManagerRegistry is null");
         this.spill = requireNonNull(spill, "spill is null");
+        this.checkpointSpillContext = requireNonNull(checkpointSpillContext, "checkpointSpillContext is null");
     }
 
     @Override
@@ -231,6 +235,9 @@ public class LazyOutputBuffer
                         ExchangeManager exchangeManager = exchangeManagerRegistry.getExchangeManager();
                         ExchangeSink exchangeSink = exchangeManager.createSink(exchangeSinkInstanceHandle);
                         outputBuffer = new SpoolingExchangeOutputBuffer(stateMachine, outputBuffers, exchangeSink, memoryContextSupplier);
+                    }
+                    else if (newOutputBuffers instanceof CheckpointOutputBuffers outputBuffers) {
+                        outputBuffer = new CheckpointOutputBuffer(taskId, stateMachine, outputBuffers, maxBufferSize, exchangeManagerRegistry.getCheckpointStore(), checkpointSpillContext, memoryContextSupplier, executor);
                     }
                     else {
                         throw new IllegalArgumentException("Unexpected output buffers type: " + newOutputBuffers.getClass());

@@ -18,6 +18,7 @@ import io.airlift.configuration.secrets.SecretsResolver;
 import io.airlift.log.Logger;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Tracer;
+import io.trino.execution.v2.spill.SpillSegmentStore;
 import io.trino.spi.TrinoException;
 import io.trino.spi.classloader.ThreadContextClassLoader;
 import io.trino.spi.exchange.ExchangeManager;
@@ -37,6 +38,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Strings.isNullOrEmpty;
 import static io.airlift.configuration.ConfigurationLoader.loadPropertiesFrom;
 import static io.trino.spi.StandardErrorCode.EXCHANGE_MANAGER_NOT_CONFIGURED;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
@@ -54,18 +56,40 @@ public class ExchangeManagerRegistry
     private volatile ExchangeManager exchangeManager;
     private final SecretsResolver secretsResolver;
     private final Optional<File> configFile;
+    private final Optional<SpillSegmentStore> checkpointStore;
 
-    @Inject
     public ExchangeManagerRegistry(
             OpenTelemetry openTelemetry,
             Tracer tracer,
             SecretsResolver secretsResolver,
             ExchangeManagerConfig config)
     {
+        this(openTelemetry, tracer, secretsResolver, config, Optional.empty());
+    }
+
+    @Inject
+    public ExchangeManagerRegistry(
+            OpenTelemetry openTelemetry,
+            Tracer tracer,
+            SecretsResolver secretsResolver,
+            ExchangeManagerConfig config,
+            Optional<SpillSegmentStore> checkpointStore)
+    {
         this.openTelemetry = requireNonNull(openTelemetry, "openTelemetry is null");
         this.tracer = requireNonNull(tracer, "tracer is null");
         this.secretsResolver = requireNonNull(secretsResolver, "secretsResolver is null");
         this.configFile = config.getExchangeManagerConfigFile();
+        this.checkpointStore = requireNonNull(checkpointStore, "checkpointStore is null");
+    }
+
+    /**
+     * Returns where checkpoints are. Every node of the cluster can read what another one has written.
+     */
+    public SpillSegmentStore getCheckpointStore()
+    {
+        return checkpointStore
+                .filter(SpillSegmentStore::isDurable)
+                .orElseThrow(() -> new TrinoException(NOT_SUPPORTED, "Query checkpoints require spill to object storage. Set spill.tier.enabled to true on all nodes."));
     }
 
     public void addExchangeManagerFactory(ExchangeManagerFactory factory)
