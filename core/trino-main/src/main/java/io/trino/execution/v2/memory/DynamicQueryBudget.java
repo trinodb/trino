@@ -181,8 +181,9 @@ public final class DynamicQueryBudget
 
     @GuardedBy("this")
     private int trimEpoch;
+    // Leases holding a cushion, each with the cushion the budget last charged it
     @GuardedBy("this")
-    private final Set<LeaseParticipant> leasesWithSlack = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Map<LeaseParticipant, ChargedCushion> leasesWithSlack = new IdentityHashMap<>();
     @GuardedBy("this")
     private final Set<LeaseParticipant> pendingTrimLeases = Collections.newSetFromMap(new IdentityHashMap<>());
     @GuardedBy("this")
@@ -1401,7 +1402,8 @@ public final class DynamicQueryBudget
     private void updateLeaseSlackMembershipLocked(LeaseParticipant lease, long grantedCushion)
     {
         if (grantedCushion > 0) {
-            leasesWithSlack.add(lease);
+            // The caller is the lease's own driver, so its leased bytes are the value before this grant
+            leasesWithSlack.put(lease, new ChargedCushion(lease.leasedBytesOpaque(), grantedCushion));
         }
         else {
             leasesWithSlack.remove(lease);
@@ -1426,7 +1428,7 @@ public final class DynamicQueryBudget
         // Scale cushion by active slack holders rather than all live leases: parked
         // drivers trim before parking and hold zero slack, so counting them would
         // drop the cushion to zero hundreds of MiB below the cap on deep queries.
-        int activeWithSlack = leasesWithSlack.size() + (callerLease != null && leasesWithSlack.contains(callerLease) ? 0 : 1);
+        int activeWithSlack = leasesWithSlack.size() + (callerLease != null && leasesWithSlack.containsKey(callerLease) ? 0 : 1);
         int activeDrivers = Math.max(4, activeWithSlack);
         long perDriverShare = headroom / (4L * activeDrivers);
         if (perDriverShare < MIN_LEASE_GRANULE_BYTES) {
@@ -1444,10 +1446,7 @@ public final class DynamicQueryBudget
             if (lease == excludeLease) {
                 continue;
             }
-            // Acquire-read leasedBytes before opaque-read usedBytes: exact grants write
-            // usedBytes before release-storing leasedBytes, and lock-free !slackExposed
-            // epoch refresh relies on this order so an exact grant never enters pendingTrimLeases.
-            long slack = lease.leasedBytesOpaque() - lease.usedBytesOpaque();
+            long slack = reclaimableSlackLocked(lease);
             if (slack > 0) {
                 total = saturatedAdd(total, slack);
                 if (slackHolders != null) {
@@ -1463,12 +1462,36 @@ public final class DynamicQueryBudget
     {
         long total = 0;
         for (LeaseParticipant lease : pendingTrimLeases) {
-            long slack = lease.leasedBytesOpaque() - lease.usedBytesOpaque();
+            long slack = reclaimableSlackLocked(lease);
             if (slack > 0) {
                 total = saturatedAdd(total, slack);
             }
         }
         return total;
+    }
+
+    /// Slack `lease` can return on a trim. A lease publishes a grant only after
+    /// the budget charged it, so until it does, the charged cushion counts as
+    /// reclaimable even though the lease still shows no slack; a reservation in
+    /// between then waits for the trim instead of failing the query.
+    @GuardedBy("this")
+    private long reclaimableSlackLocked(LeaseParticipant lease)
+    {
+        // Acquire-read leasedBytes before opaque-read usedBytes: exact grants write
+        // usedBytes before release-storing leasedBytes, and lock-free !slackExposed
+        // epoch refresh relies on this order so an exact grant never enters pendingTrimLeases.
+        long leased = lease.leasedBytesOpaque();
+        long used = lease.usedBytesOpaque();
+        ChargedCushion charged = leasesWithSlack.get(lease);
+        // Only while the lease has published nothing since. The grant covers the lease's new used
+        // bytes exactly, plus the cushion. A close, or a trim back to the pre-grant leased bytes
+        // (zero after a lease's first grant), also matches, so the returned cushion still counts
+        // until freeLease takes the lock; that is harmless, as freeLease drops the entry and
+        // resolves any wait the count caused.
+        if (charged != null && leased == charged.leasedBefore()) {
+            return charged.cushion();
+        }
+        return leased - used;
     }
 
     @GuardedBy("this")
@@ -1692,6 +1715,10 @@ public final class DynamicQueryBudget
             }
         }
     }
+
+    /// The leased bytes a lease held when the budget last charged it a cushioned
+    /// grant, and that grant's cushion.
+    private record ChargedCushion(long leasedBefore, long cushion) {}
 
     private static final class DeferredReserve
     {

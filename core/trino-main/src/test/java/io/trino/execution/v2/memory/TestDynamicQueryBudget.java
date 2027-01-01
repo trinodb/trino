@@ -21,6 +21,7 @@ import io.trino.execution.TaskId;
 import io.trino.execution.v2.memory.DynamicQueryBudget.LeaseGrant;
 import io.trino.execution.v2.memory.DynamicQueryBudget.LeaseParticipant;
 import io.trino.execution.v2.memory.DynamicQueryBudget.OwnerHandle;
+import io.trino.execution.v2.memory.V2OperatorMemory.Slot;
 import io.trino.memory.MemoryPool;
 import io.trino.memory.MemoryPoolListener;
 import io.trino.memory.context.AggregatedMemoryContext;
@@ -38,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -1690,6 +1692,57 @@ final class TestDynamicQueryBudget
         }
         finally {
             shared.close();
+        }
+        assertThat(pool.getReservedBytes()).isZero();
+    }
+
+    @Test
+    void testChargedCushionCountsAsReclaimableBeforeLeasePublishes()
+    {
+        long cap = 8L * 1024 * 1024;
+        MemoryPool pool = new MemoryPool(DataSize.ofBytes(8 * cap));
+        DynamicQueryBudget budget = new DynamicQueryBudget(QUERY_1, pool, cap, cap, SPILL_AT_BUDGET);
+        SharedMemoryAccount ballast = new SharedMemoryAccount(TASK_2, "Ballast", budget, null, null);
+        // Inside the second grant the query holds both 320 KiB grants, 640 KiB; only the second
+        // grant's 256 KiB cushion is reclaimable, so a ballast of cap - 384 KiB overshoots the cap
+        // by exactly that cushion. No owner can spill, so one byte more fails the query.
+        long ballastAtCushion = cap - 384 * 1024;
+        AtomicInteger grants = new AtomicInteger();
+        AtomicReference<ListenableFuture<Void>> ballastWait = new AtomicReference<>();
+        LeaseGrantor racing = new ForwardingLeaseGrantor(budget)
+        {
+            @Override
+            public LeaseGrant reserveLease(LeaseParticipant lease, TaskId taskId, long exactNeed, long desiredCushion)
+            {
+                LeaseGrant grant = super.reserveLease(lease, taskId, exactNeed, desiredCushion);
+                if (grants.incrementAndGet() == 2) {
+                    // The lease still publishes the first grant: 320 KiB leased, 128 KiB used, 192 KiB slack
+                    assertThatThrownBy(() -> ballast.setBytes(ballastAtCushion + 1))
+                            .isInstanceOf(ExceededMemoryLimitException.class);
+                    ballastWait.set(ballast.setBytes(ballastAtCushion));
+                }
+                return grant;
+            }
+        };
+        try (DriverMemoryLease lease = new DriverMemoryLease(TASK_1, racing, null, () -> false)) {
+            Slot slot = lease.newOperatorMemory().allocateSlot("Probe");
+            // First grant: 64 KiB plus a 256 KiB cushion, of which the lease then uses 64 KiB
+            lease.updateSlot(slot, 64 * 1024);
+            lease.updateSlot(slot, 128 * 1024);
+            assertThat(lease.leasedBytesOpaque() - lease.usedBytesOpaque()).isEqualTo(192 * 1024);
+
+            // Growing to 384 KiB needs 64 KiB past the lease, so the second grant adds another 256 KiB cushion
+            lease.updateSlot(slot, 384 * 1024);
+            assertThat(grants.get()).isEqualTo(2);
+            assertThat(lease.leasedBytesOpaque() - lease.usedBytesOpaque()).isEqualTo(256 * 1024);
+            assertThat(ballastWait.get().isDone()).isFalse();
+
+            lease.checkpointTrim();
+            assertThat(ballastWait.get().isDone()).isTrue();
+            assertThat(budget.usedBytes()).isEqualTo(cap);
+        }
+        finally {
+            ballast.close();
         }
         assertThat(pool.getReservedBytes()).isZero();
     }
