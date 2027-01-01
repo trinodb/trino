@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMultimap;
 import com.google.common.collect.Multimap;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.planner.DeterminismEvaluator;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.GroupReference;
@@ -37,6 +38,8 @@ import java.util.Optional;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
+import static io.trino.sql.planner.iterative.Lookup.noLookup;
 import static io.trino.sql.planner.iterative.rule.PushProjectionThroughJoin.pushProjectionThroughJoin;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static java.util.Objects.requireNonNull;
@@ -59,7 +62,17 @@ public class JoinGraph
      */
     public static JoinGraph buildFrom(PlanNode plan, Lookup lookup, PlanNodeIdAllocator planNodeIdAllocator)
     {
-        return plan.accept(new Builder(lookup, planNodeIdAllocator), new Context());
+        return plan.accept(new Builder(lookup, planNodeIdAllocator, false), new Context());
+    }
+
+    /**
+     * Builds {@link JoinGraph} containing {@code plan} node, for a plan without references to groups. A random filter below
+     * a join is part of a node of the graph, and not one of the filters that are applied above all of its joins. It decides
+     * once for each row of its input, and above the other joins it would decide again for each row that this row is joined to.
+     */
+    public static JoinGraph buildKeepingRandomFilters(PlanNode plan, PlanNodeIdAllocator planNodeIdAllocator)
+    {
+        return plan.accept(new Builder(noLookup(), planNodeIdAllocator, true), new Context());
     }
 
     public JoinGraph(PlanNode node)
@@ -188,11 +201,30 @@ public class JoinGraph
     {
         private final Lookup lookup;
         private final PlanNodeIdAllocator planNodeIdAllocator;
+        private final boolean keepRandomFilters;
 
-        private Builder(Lookup lookup, PlanNodeIdAllocator planNodeIdAllocator)
+        private Builder(Lookup lookup, PlanNodeIdAllocator planNodeIdAllocator, boolean keepRandomFilters)
         {
             this.lookup = requireNonNull(lookup, "lookup cannot be null");
             this.planNodeIdAllocator = requireNonNull(planNodeIdAllocator, "planNodeIdAllocator is null");
+            this.keepRandomFilters = keepRandomFilters;
+        }
+
+        private JoinGraph visitInput(PlanNode node, Context context)
+        {
+            if (keepRandomFilters && hasRandomFilter(node)) {
+                return visitPlan(node, context);
+            }
+            return node.accept(this, context);
+        }
+
+        private static boolean hasRandomFilter(PlanNode node)
+        {
+            return switch (node) {
+                case FilterNode filter -> !isDeterministic(filter.getPredicate());
+                case JoinNode join -> !join.getFilter().map(DeterminismEvaluator::isDeterministic).orElse(true);
+                default -> false;
+            };
         }
 
         @Override
@@ -207,7 +239,7 @@ public class JoinGraph
         @Override
         public JoinGraph visitFilter(FilterNode node, Context context)
         {
-            JoinGraph graph = node.getSource().accept(this, context);
+            JoinGraph graph = visitInput(node.getSource(), context);
             return graph.withFilter(node.getPredicate());
         }
 
@@ -219,8 +251,8 @@ public class JoinGraph
                 return visitPlan(node, context);
             }
 
-            JoinGraph left = node.getLeft().accept(this, context);
-            JoinGraph right = node.getRight().accept(this, context);
+            JoinGraph left = visitInput(node.getLeft(), context);
+            JoinGraph right = visitInput(node.getRight(), context);
 
             JoinGraph graph = left.joinWith(right, node.getCriteria(), context, node.getId(), node.isCrossJoin());
 
@@ -235,7 +267,7 @@ public class JoinGraph
         {
             Optional<PlanNode> rewrittenNode = pushProjectionThroughJoin(node, lookup, planNodeIdAllocator);
             if (rewrittenNode.isPresent()) {
-                return rewrittenNode.get().accept(this, context);
+                return visitInput(rewrittenNode.get(), context);
             }
 
             return visitPlan(node, context);

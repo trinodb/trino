@@ -1,0 +1,235 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.sql.planner.rewrite;
+
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Sets;
+import io.trino.Session;
+import io.trino.cost.PlanNodeStatsEstimate;
+import io.trino.cost.StatsProvider;
+import io.trino.metadata.Metadata;
+import io.trino.metadata.TableHandle;
+import io.trino.spi.connector.BasicRelationStatistics;
+import io.trino.spi.connector.ColumnHandle;
+import io.trino.spi.connector.JoinApplicationResult;
+import io.trino.spi.connector.JoinStatistics;
+import io.trino.spi.connector.JoinType;
+import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.TupleDomain;
+import io.trino.sql.ir.Booleans;
+import io.trino.sql.ir.Expression;
+import io.trino.sql.planner.ConnectorExpressionTranslator;
+import io.trino.sql.planner.ConnectorExpressionTranslator.ConnectorExpressionTranslation;
+import io.trino.sql.planner.PlanNodeIdAllocator;
+import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.plan.Assignments;
+import io.trino.sql.planner.plan.JoinNode;
+import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.ProjectNode;
+import io.trino.sql.planner.plan.TableScanNode;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.spi.predicate.Domain.onlyNull;
+import static io.trino.sql.ir.IrUtils.and;
+import static io.trino.sql.planner.plan.JoinType.FULL;
+import static io.trino.sql.planner.plan.JoinType.LEFT;
+import static io.trino.sql.planner.plan.JoinType.RIGHT;
+import static io.trino.sql.planner.rewrite.TableScans.deriveTableStatisticsForPushdown;
+import static java.lang.Double.isNaN;
+
+/**
+ * Lets the connector join two of its own tables.
+ */
+public final class JoinIntoTableScan
+{
+    private JoinIntoTableScan() {}
+
+    public static Optional<PlanNode> pushJoin(
+            JoinNode joinNode,
+            TableScanNode left,
+            TableScanNode right,
+            Metadata metadata,
+            Session session,
+            PlanNodeIdAllocator idAllocator,
+            StatsProvider statsProvider)
+    {
+        if (joinNode.isCrossJoin() || joinNode.getType().isSemiOrAnti() || joinNode.getType().isMark()) {
+            return Optional.empty();
+        }
+
+        if (left.isUpdateTarget() && !right.isUpdateTarget()) {
+            return Optional.empty();
+        }
+
+        Map<String, ColumnHandle> leftAssignments = left.getAssignments().entrySet().stream()
+                .collect(toImmutableMap(entry -> entry.getKey().name(), Map.Entry::getValue));
+
+        Map<String, ColumnHandle> rightAssignments = right.getAssignments().entrySet().stream()
+                .collect(toImmutableMap(entry -> entry.getKey().name(), Map.Entry::getValue));
+
+        Expression effectiveFilter = getEffectiveFilter(joinNode, metadata, session);
+        ConnectorExpressionTranslation translation = ConnectorExpressionTranslator.translateConjuncts(
+                session,
+                effectiveFilter,
+                Sets.union(leftAssignments.keySet(), rightAssignments.keySet()));
+
+        if (!translation.remainingExpression().equals(Booleans.TRUE)) {
+            // TODO add extra filter node above join
+            return Optional.empty();
+        }
+
+        if (left.getEnforcedConstraint().isNone() || right.getEnforcedConstraint().isNone()) {
+            // bailing out on one of the tables empty; this is not interesting case which makes handling
+            // enforced constraint harder below.
+            return Optional.empty();
+        }
+
+        /*
+         * We are (lazily) computing estimated statistics for join node and left and right table
+         * and passing those to connector via applyJoin.
+         *
+         * There are a couple reasons for this approach:
+         * - the engine knows how to estimate join and connector may not
+         * - the engine may have cached stats for the table scans (within the stats provider), so can be able to provide information more inexpensively
+         * - in the future, the engine may be able to provide stats for table scan even in case when connector no longer can (see https://github.com/trinodb/trino/issues/6998)
+         * - the pushdown feasibility assessment logic may be different (or configured differently) for different connectors/catalogs.
+         */
+        JoinStatistics joinStatistics = getJoinStatistics(joinNode, left, right, statsProvider);
+
+        Optional<JoinApplicationResult<TableHandle>> joinApplicationResult = metadata.applyJoin(
+                session,
+                getJoinType(joinNode),
+                left.getTable(),
+                right.getTable(),
+                translation.connectorExpression(),
+                // TODO we could pass only subset of assignments here, those which are needed to resolve translation.getPushableConditions
+                leftAssignments,
+                rightAssignments,
+                joinStatistics);
+
+        if (joinApplicationResult.isEmpty()) {
+            return Optional.empty();
+        }
+
+        TableHandle handle = joinApplicationResult.get().getTableHandle();
+
+        Map<ColumnHandle, ColumnHandle> leftColumnHandlesMapping = joinApplicationResult.get().getLeftColumnHandles();
+        Map<ColumnHandle, ColumnHandle> rightColumnHandlesMapping = joinApplicationResult.get().getRightColumnHandles();
+
+        ImmutableMap.Builder<Symbol, ColumnHandle> assignmentsBuilder = ImmutableMap.builder();
+        assignmentsBuilder.putAll(left.getAssignments().entrySet().stream().collect(toImmutableMap(
+                Map.Entry::getKey,
+                entry -> leftColumnHandlesMapping.get(entry.getValue()))));
+        assignmentsBuilder.putAll(right.getAssignments().entrySet().stream().collect(toImmutableMap(
+                Map.Entry::getKey,
+                entry -> rightColumnHandlesMapping.get(entry.getValue()))));
+        Map<Symbol, ColumnHandle> assignments = assignmentsBuilder.buildOrThrow();
+
+        // convert enforced constraint
+        io.trino.sql.planner.plan.JoinType joinType = joinNode.getType();
+        TupleDomain<ColumnHandle> leftConstraint = deriveConstraint(left.getEnforcedConstraint(), leftColumnHandlesMapping, joinType == RIGHT || joinType == FULL);
+        TupleDomain<ColumnHandle> rightConstraint = deriveConstraint(right.getEnforcedConstraint(), rightColumnHandlesMapping, joinType == LEFT || joinType == FULL);
+
+        TupleDomain<ColumnHandle> newEnforcedConstraint = TupleDomain.withColumnDomains(
+                ImmutableMap.<ColumnHandle, Domain>builder()
+                        // we are sure that domains map is present as we bailed out on isNone above
+                        .putAll(leftConstraint.getDomains().orElseThrow())
+                        .putAll(rightConstraint.getDomains().orElseThrow())
+                        .buildOrThrow());
+
+        return Optional.of(
+                new ProjectNode(
+                        idAllocator.getNextId(),
+                        new TableScanNode(
+                                joinNode.getId(),
+                                handle,
+                                ImmutableList.copyOf(assignments.keySet()),
+                                assignments,
+                                newEnforcedConstraint,
+                                deriveTableStatisticsForPushdown(statsProvider, session, joinApplicationResult.get().isPrecalculateStatistics(), joinNode),
+                                false,
+                                Optional.empty()),
+                        Assignments.identity(joinNode.getOutputSymbols())));
+    }
+
+    private static JoinStatistics getJoinStatistics(JoinNode join, TableScanNode left, TableScanNode right, StatsProvider statsProvider)
+    {
+        return new JoinStatistics()
+        {
+            @Override
+            public Optional<BasicRelationStatistics> getLeftStatistics()
+            {
+                return getBasicRelationStats(left, left.getOutputSymbols());
+            }
+
+            @Override
+            public Optional<BasicRelationStatistics> getRightStatistics()
+            {
+                return getBasicRelationStats(right, right.getOutputSymbols());
+            }
+
+            @Override
+            public Optional<BasicRelationStatistics> getJoinStatistics()
+            {
+                return getBasicRelationStats(join, join.getOutputSymbols());
+            }
+
+            private Optional<BasicRelationStatistics> getBasicRelationStats(PlanNode node, List<Symbol> outputSymbols)
+            {
+                PlanNodeStatsEstimate stats = statsProvider.getStats(node);
+                double outputRowCount = stats.getOutputRowCount();
+                double outputSize = stats.getOutputSizeInBytes(outputSymbols);
+                if (isNaN(outputRowCount) || isNaN(outputSize)) {
+                    return Optional.empty();
+                }
+                return Optional.of(new BasicRelationStatistics((long) outputRowCount, (long) outputSize));
+            }
+        };
+    }
+
+    private static TupleDomain<ColumnHandle> deriveConstraint(TupleDomain<ColumnHandle> constraint, Map<ColumnHandle, ColumnHandle> columnMapping, boolean nullable)
+    {
+        if (nullable) {
+            constraint = constraint.transformDomains((_, domain) -> domain.union(onlyNull(domain.getType())));
+        }
+        return constraint.transformKeys(columnMapping::get);
+    }
+
+    private static Expression getEffectiveFilter(JoinNode node, Metadata metadata, Session session)
+    {
+        Expression effectiveFilter = and(node.getCriteria().stream().map(clause -> clause.toExpression(metadata, getCharVarcharCoercion(session))).collect(toImmutableList()));
+        if (node.getFilter().isPresent()) {
+            effectiveFilter = and(effectiveFilter, node.getFilter().get());
+        }
+        return effectiveFilter;
+    }
+
+    private static JoinType getJoinType(JoinNode joinNode)
+    {
+        return switch (joinNode.getType()) {
+            case INNER -> JoinType.INNER;
+            case LEFT -> JoinType.LEFT_OUTER;
+            case RIGHT -> JoinType.RIGHT_OUTER;
+            case FULL -> JoinType.FULL_OUTER;
+            case LEFT_SEMI, LEFT_ANTI, RIGHT_SEMI, RIGHT_ANTI, LEFT_MARK, RIGHT_MARK -> throw new IllegalArgumentException("Unsupported join type: " + joinNode.getType());
+        };
+    }
+}

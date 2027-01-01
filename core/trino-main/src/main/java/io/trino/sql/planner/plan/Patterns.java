@@ -31,6 +31,17 @@ import static io.trino.sql.planner.plan.Patterns.Values.rowCount;
 
 public final class Patterns
 {
+    // A single instance, so that code analyzing a pattern can recognize the property
+    private static final Property<PlanNode, Lookup, PlanNode> SOURCE = optionalProperty(
+            "source",
+            (node, lookup) -> {
+                if (node.getSources().size() == 1) {
+                    PlanNode source = getOnlyElement(node.getSources());
+                    return Optional.of(lookup.resolve(source));
+                }
+                return Optional.empty();
+            });
+
     private Patterns() {}
 
     public static Pattern<AssignUniqueId> assignUniqueId()
@@ -250,15 +261,7 @@ public final class Patterns
 
     public static Property<PlanNode, Lookup, PlanNode> source()
     {
-        return optionalProperty(
-                "source",
-                (node, lookup) -> {
-                    if (node.getSources().size() == 1) {
-                        PlanNode source = getOnlyElement(node.getSources());
-                        return Optional.of(lookup.resolve(source));
-                    }
-                    return Optional.empty();
-                });
+        return SOURCE;
     }
 
     public static Property<PlanNode, Lookup, List<PlanNode>> sources()
