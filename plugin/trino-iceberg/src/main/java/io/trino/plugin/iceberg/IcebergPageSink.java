@@ -761,7 +761,7 @@ public class IcebergPageSink
                         writerContext.getWriter(),
                         sortingFileWriterBufferSize,
                         sortingFileWriterMaxOpenFiles,
-                        writeSchema.inputTypes(),
+                        writeSchema.writerTypes(),
                         sortIndexPaths,
                         sortFields,
                         pageSorter,

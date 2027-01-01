@@ -16,6 +16,7 @@ package io.trino.plugin.iceberg;
 import com.google.common.collect.ImmutableList;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
+import io.trino.plugin.geospatial.GeoPlugin;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.sql.TestTable;
@@ -40,7 +41,7 @@ public class TestIcebergSortedWriting
     protected QueryRunner createQueryRunner()
             throws Exception
     {
-        return IcebergQueryRunner.builder()
+        QueryRunner queryRunner = IcebergQueryRunner.builder()
                 .setInitialTables(ImmutableList.of(TpchTable.LINE_ITEM))
                 .addIcebergProperty("iceberg.sorted-writing-enabled", "true")
                 // Test staging of sorted writes to local disk
@@ -48,12 +49,24 @@ public class TestIcebergSortedWriting
                 // Allows testing the sorting writer flushing to the file system with smaller tables
                 .addIcebergProperty("iceberg.writer-sort-buffer-size", "1MB")
                 .build();
+        queryRunner.installPlugin(new GeoPlugin());
+        return queryRunner;
     }
 
     @BeforeAll
     public void initFileSystem()
     {
         fileSystem = getFileSystemFactory(getDistributedQueryRunner()).create(SESSION);
+    }
+
+    @Test
+    void testSortedWritingWithGeometry()
+    {
+        try (TestTable table = newTrinoTable("test_sorted_geometry", "(id BIGINT, points ARRAY(Geometry)) WITH (format_version = 3, sorted_by = ARRAY['id'])")) {
+            // Write enough data to spill the sorted rows to temporary files.
+            assertUpdate("INSERT INTO " + table.getName() + " SELECT orderkey, transform(sequence(1, 16), i -> ST_Point(orderkey, i)) FROM tpch.tiny.lineitem", 60175);
+            assertQuery("SELECT count_if(ST_X(points[1]) = id AND ST_Y(points[16]) = 16) FROM " + table.getName(), "VALUES 60175");
+        }
     }
 
     @Test
