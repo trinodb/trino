@@ -30,7 +30,9 @@ import static io.trino.plugin.hive.util.AcidTables.deleteDeltaSubdir;
 import static io.trino.plugin.hive.util.AcidTables.getAcidState;
 import static io.trino.plugin.hive.util.AcidTables.parseBase;
 import static io.trino.plugin.hive.util.AcidTables.parseDelta;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * See TestHiveAcidUtils for equivalent tests against Hive AcidUtils from the Hive codebase.
@@ -512,6 +514,93 @@ public class TestAcidTables
         assertThat(deltas.get(1).path()).isEqualTo("memory:///_db/.tbl/part1/delete_delta_007_007");
         assertThat(deltas.get(1).files()).hasSize(1);
         assertThat(deltas.get(1).files().get(0).location()).isEqualTo(Location.of("memory:///_db/.tbl/part1/delete_delta_007_007/bucket_0"));
+    }
+
+    @Test
+    public void testTruncatedBase()
+            throws IOException
+    {
+        // Hive 4 TRUNCATE and DROP PARTITION keep the old files and add a base directory that holds only a metadata file
+        for (String dataFormat : List.of("truncated", "dropped")) {
+            TrinoFileSystem fileSystem = new MemoryFileSystem();
+            createFile(fileSystem, "memory:///tbl/part1/000000_0", FAKE_DATA);
+            createFile(fileSystem, "memory:///tbl/part1/base_2/bucket_00000", FAKE_DATA);
+            createFile(fileSystem, "memory:///tbl/part1/delta_003_003_0000/bucket_00000_0", FAKE_DATA);
+            createFile(fileSystem, "memory:///tbl/part1/delete_delta_004_004_0000/bucket_00000_0", FAKE_DATA);
+            createFile(fileSystem, "memory:///tbl/part1/base_5/_metadata_acid", acidMetadata(dataFormat));
+            createFile(fileSystem, "memory:///tbl/part1/delta_006_006_0000/bucket_00000_0", FAKE_DATA);
+
+            AcidState state = getAcidState(
+                    fileSystem,
+                    Location.of("memory:///tbl/part1"),
+                    new ValidWriteIdList("tbl:100:%d:".formatted(Long.MAX_VALUE)));
+
+            assertThat(state.baseDirectory()).contains(Location.of("memory:///tbl/part1/base_5"));
+            assertThat(state.baseFiles()).isEmpty();
+            assertThat(state.originalFiles()).isEmpty();
+            assertThat(state.deltas()).extracting(ParsedDelta::path).containsExactly("memory:///tbl/part1/delta_006_006_0000");
+        }
+    }
+
+    @Test
+    public void testTruncatedBaseNotCommitted()
+            throws IOException
+    {
+        TrinoFileSystem fileSystem = new MemoryFileSystem();
+        createFile(fileSystem, "memory:///tbl/part1/delta_001_001_0000/bucket_00000_0", FAKE_DATA);
+        createFile(fileSystem, "memory:///tbl/part1/base_2/_metadata_acid", acidMetadata("truncated"));
+
+        // open and aborted write ids
+        for (String writeIds : List.of("tbl:2:2:2:", "tbl:2:%d::2".formatted(Long.MAX_VALUE), "tbl:1:%d:".formatted(Long.MAX_VALUE))) {
+            AcidState state = getAcidState(fileSystem, Location.of("memory:///tbl/part1"), new ValidWriteIdList(writeIds));
+
+            assertThat(state.baseDirectory()).isEmpty();
+            assertThat(state.deltas()).extracting(ParsedDelta::path).containsExactly("memory:///tbl/part1/delta_001_001_0000");
+        }
+    }
+
+    @Test
+    public void testInsertOverwriteBaseNotCommitted()
+            throws IOException
+    {
+        TrinoFileSystem fileSystem = new MemoryFileSystem();
+        createFile(fileSystem, "memory:///tbl/part1/delta_001_001_0000/bucket_00000_0", FAKE_DATA);
+        createFile(fileSystem, "memory:///tbl/part1/base_2/bucket_00000_0", FAKE_DATA);
+
+        for (String writeIds : List.of("tbl:2:2:2:", "tbl:2:%d::2".formatted(Long.MAX_VALUE))) {
+            AcidState state = getAcidState(fileSystem, Location.of("memory:///tbl/part1"), new ValidWriteIdList(writeIds));
+
+            assertThat(state.baseDirectory()).isEmpty();
+            assertThat(state.deltas()).extracting(ParsedDelta::path).containsExactly("memory:///tbl/part1/delta_001_001_0000");
+        }
+    }
+
+    @Test
+    public void testCompactedBaseNotEnoughHistory()
+            throws IOException
+    {
+        // Compaction erases the history, so a snapshot older than the base cannot be read
+        TrinoFileSystem fileSystem = new MemoryFileSystem();
+        createFile(fileSystem, "memory:///tbl/metadata/base_5/_metadata_acid", acidMetadata("compacted"));
+        createFile(fileSystem, "memory:///tbl/metadata/base_5/bucket_00000", FAKE_DATA);
+        createFile(fileSystem, "memory:///tbl/visibility/base_5_v0000010/bucket_00000", FAKE_DATA);
+        // base of an open INSERT OVERWRITE that is older than the compacted base
+        createFile(fileSystem, "memory:///tbl/overwrite/base_3/bucket_00000", FAKE_DATA);
+        createFile(fileSystem, "memory:///tbl/overwrite/base_5_v0000010/bucket_00000", FAKE_DATA);
+
+        for (String partition : List.of("metadata", "visibility", "overwrite")) {
+            assertThatThrownBy(() -> getAcidState(
+                    fileSystem,
+                    Location.of("memory:///tbl/" + partition),
+                    new ValidWriteIdList("tbl:5:3:3:")))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("Not enough history available");
+        }
+    }
+
+    private static byte[] acidMetadata(String dataFormat)
+    {
+        return "{\"thisFileVersion\":\"0\",\"dataFormat\":\"%s\"}".formatted(dataFormat).getBytes(UTF_8);
     }
 
     private static void createFile(TrinoFileSystem fileSystem, String location, byte[] data)
