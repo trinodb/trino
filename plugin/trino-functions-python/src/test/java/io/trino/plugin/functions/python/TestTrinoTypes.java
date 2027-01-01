@@ -28,10 +28,17 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
+import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createEmptyLongsBlock;
+import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.block.BlockAssertions.createRowBlock;
 import static io.trino.plugin.functions.python.TrinoTypes.binaryToJava;
+import static io.trino.plugin.functions.python.TrinoTypes.javaToBinary;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
@@ -40,6 +47,47 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class TestTrinoTypes
 {
+    @Test
+    void testArrayOfRowsResult()
+    {
+        RowType row = RowType.anonymousRow(BIGINT, VARCHAR, new ArrayType(BIGINT));
+        ArrayType array = new ArrayType(row);
+        Block rows = createRowBlock(
+                row.getFieldTypes(),
+                new Object[] {11L, "first", createLongsBlock(1L, null, 3L)},
+                null,
+                new Object[] {null, null, null},
+                new Object[] {42L, null, createEmptyLongsBlock()},
+                new Object[] {null, "last", null});
+
+        RowType resultType = RowType.anonymousRow(array, BIGINT);
+        SliceInput input = javaToBinary(resultType.getFieldTypes(), new Object[] {rows, 99L}).getInput();
+        SqlRow result = (SqlRow) binaryToJava(resultType, input);
+        assertBlockEquals(row, array.getObject(result.getRawFieldBlock(0), result.getRawIndex()), rows);
+        assertThat(BIGINT.getLong(result.getRawFieldBlock(1), result.getRawIndex())).isEqualTo(99);
+        assertThat(input.available()).isZero();
+    }
+
+    @Test
+    void testInvalidMapValueBeforeNullKey()
+    {
+        SliceInput input = mapWithNullKey(Long.MAX_VALUE / 1000 + 1, 0);
+        assertTrinoExceptionThrownBy(() -> binaryToJava(arrayOfRowsWithMap(), input))
+                .hasErrorCode(FUNCTION_IMPLEMENTATION_ERROR)
+                .hasMessage("Python function returned an interval outside the supported range");
+        assertThat(input.available()).isEqualTo(1 + Long.BYTES);
+    }
+
+    @Test
+    void testNullMapKeyBeforeInvalidFollowingField()
+    {
+        SliceInput input = mapWithNullKey(0, Long.MAX_VALUE / 1000 + 1);
+        assertTrinoExceptionThrownBy(() -> binaryToJava(arrayOfRowsWithMap(), input))
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("map key cannot be null");
+        assertThat(input.available()).isEqualTo(1 + Long.BYTES);
+    }
+
     @Test
     void testIntervalResultRange()
     {
@@ -161,5 +209,30 @@ class TestTrinoTypes
             case IntervalYearMonthType _ -> output.writeInt(toIntExact(value));
             default -> output.writeLong(type.equals(BIGINT) ? 1 : value);
         }
+    }
+
+    private static ArrayType arrayOfRowsWithMap()
+    {
+        MapType attributes = new MapType(BIGINT, RowType.anonymousRow(INTERVAL_DAY_TIME), new TypeOperators());
+        return new ArrayType(RowType.anonymousRow(attributes, INTERVAL_DAY_TIME));
+    }
+
+    // [({None: (0,), 1: (lastValueMillis,)}, followingFieldMillis)]
+    private static SliceInput mapWithNullKey(long lastValueMillis, long followingFieldMillis)
+    {
+        DynamicSliceOutput output = new DynamicSliceOutput(64);
+        output.writeBoolean(true);
+        output.writeInt(1);
+        output.writeBoolean(true);
+        output.writeBoolean(true);
+        output.writeInt(2);
+        output.writeBoolean(false);
+        output.writeBoolean(true);
+        writeIntervalResult(INTERVAL_DAY_TIME, 0, output);
+        writeIntervalResult(BIGINT, 1, output);
+        output.writeBoolean(true);
+        writeIntervalResult(INTERVAL_DAY_TIME, lastValueMillis, output);
+        writeIntervalResult(INTERVAL_DAY_TIME, followingFieldMillis, output);
+        return output.slice().getInput();
     }
 }
