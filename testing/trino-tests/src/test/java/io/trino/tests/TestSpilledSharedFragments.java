@@ -13,6 +13,7 @@
  */
 package io.trino.tests;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import com.google.inject.Key;
 import io.trino.Session;
@@ -64,7 +65,6 @@ import static io.trino.SystemSessionProperties.USE_EXACT_PARTITIONING;
 import static io.trino.SystemSessionProperties.USE_TABLE_SCAN_NODE_PARTITIONING;
 import static io.trino.execution.TaskState.CANCELED;
 import static io.trino.execution.buffer.OutputBufferInfo.SPILLED_BYTES_METRIC_NAME;
-import static io.trino.execution.buffer.PagesSerdeUtil.createPageCipher;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_BROADCAST_DISTRIBUTION;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
@@ -78,6 +78,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Runs queries that share a fragment on several workers, with output buffers that hold much less than the shared output.
  * A producer that waited for its consumers would deadlock with consumers that wait for each other.
+ * <p>
+ * Output is spilled in the background, and pages that all consumers have read by then are not spilled. When both sides
+ * of a join read the shared output, some of it always spills, however slow the writes are. The probe side stops until
+ * the build side has read all of the shared output. The queries pad their rows, so that the tasks have more output than
+ * the probe side reads before it stops plus what they may be writing at once. So they have to wait for a write to end.
+ * A broadcast gives no such guarantee, see {@code testBroadcast}.
  */
 @SequentialMethods // assertNothingLeft looks at the memory and the spill files of the whole cluster
 @Timeout(120)
@@ -92,9 +98,6 @@ final class TestSpilledSharedFragments
     {
         spillPath = Files.createTempDirectory("shared-fragments");
         closeAfterClass(() -> deleteRecursively(spillPath, ALLOW_INSECURE));
-        // On Linux ARM, creating the first page cipher loads a native library. That can take longer than the first query,
-        // whose output would then not be spilled.
-        createPageCipher();
         Session session = testSessionBuilder()
                 .setCatalog("tpch")
                 .setSchema("tiny")
@@ -112,10 +115,16 @@ final class TestSpilledSharedFragments
                 .addExtraProperty("driver.max-page-partitioning-buffer-size", "16kB")
                 .addExtraProperty("sink.max-buffer-size", "16kB")
                 .addExtraProperty("exchange.max-buffer-size", "16kB")
+                // An exchange with any free space asks for a response of up to this size, so this limits what the probe side reads
+                // before it stops.
+                .addExtraProperty("exchange.max-response-size", "1MB")
+                // a task waits while it is writing this much output
+                .addExtraProperty("spillable-output-buffer.max-in-flight-spill-size", "1MB")
                 .build();
         try {
             queryRunner.installPlugin(new TpchPlugin());
-            queryRunner.createCatalog("tpch", "tpch");
+            // the size of the pages, and so what the probe side reads before it stops, must not depend on the number of processors
+            queryRunner.createCatalog("tpch", "tpch", ImmutableMap.of("tpch.splits-per-node", "4"));
             queryRunner.installPlugin(new MemoryPlugin());
             queryRunner.createCatalog("memory", "memory");
         }
@@ -129,17 +138,23 @@ final class TestSpilledSharedFragments
     @Test
     void testBuildAndProbeOfOneJoin()
     {
+        // Exact partitioning makes the join read the result of the aggregation through an exchange. Otherwise both sides
+        // would share the input of the final aggregation, which is read to the end without waiting for the join.
         assertSpilledAndSameResults(
+                Session.builder(getSession())
+                        .setSystemProperty(USE_EXACT_PARTITIONING, "true")
+                        .build(),
                 """
-                WITH t AS (SELECT suppkey, partkey, sum(quantity) quantity FROM lineitem GROUP BY suppkey, partkey)
-                SELECT count(*), sum(a.quantity), sum(b.quantity)
-                FROM t a JOIN t b ON a.suppkey = b.suppkey AND a.partkey = b.partkey + 1
+                WITH t AS (SELECT suppkey, partkey, rpad(max(comment), 2000, '.') comment FROM lineitem GROUP BY suppkey, partkey)
+                SELECT count(*), max(a.comment), min(b.comment)
+                FROM t a JOIN t b ON a.suppkey = b.suppkey
+                WHERE a.partkey < b.partkey
                 """,
                 2L);
         // the scan of the probe side would have a dynamic filter that depends on the build side
         assertSpilledAndSameResults(
                 """
-                WITH t AS (SELECT orderkey % 1000 k, linenumber, comment FROM lineitem)
+                WITH t AS (SELECT orderkey % 1000 k, linenumber, rpad(comment, 300, '.') comment FROM lineitem)
                 SELECT count(*), max(a.comment), min(b.comment)
                 FROM t a JOIN t b ON a.k = b.k
                 WHERE a.linenumber < b.linenumber
@@ -152,7 +167,7 @@ final class TestSpilledSharedFragments
     {
         assertSpilledAndSameResults(
                 """
-                WITH t AS (SELECT partkey, comment FROM lineitem)
+                WITH t AS (SELECT partkey, rpad(comment, 300, '.') comment FROM lineitem)
                 SELECT 'join', count(*), max(a.comment), max(b.comment) FROM t a JOIN t b ON a.partkey = b.partkey
                 UNION ALL
                 SELECT 'part', count(*), max(p.name), max(t.comment) FROM part p JOIN t ON p.partkey = t.partkey
@@ -166,14 +181,15 @@ final class TestSpilledSharedFragments
     {
         // The build side of each join is the probe side of the other one, so neither shared output is read to the end
         // before the other one is. The dynamic filters of the two joins depend on each other in the same way.
+        // Whichever output is complete first has spilled by then, because its reader on a probe side still waits for the other.
         assertSpilledAndSameResults(
                 Session.builder(getSession())
                         .setSystemProperty(EXECUTION_POLICY, executionPolicy)
                         .build(),
                 """
                 WITH
-                    a AS (SELECT partkey, comment FROM lineitem),
-                    b AS (SELECT partkey, comment FROM partsupp)
+                    a AS (SELECT partkey, rpad(comment, 300, '.') comment FROM lineitem),
+                    b AS (SELECT partkey, rpad(comment, 2000, '.') comment FROM partsupp)
                 SELECT 'ab', count(*), max(a.comment), max(b.comment) FROM a JOIN b ON a.partkey = b.partkey
                 UNION ALL
                 SELECT 'ba', count(*), max(a.comment), min(b.comment) FROM b JOIN a ON a.partkey = b.partkey
@@ -185,35 +201,43 @@ final class TestSpilledSharedFragments
     @Test
     void testNestedSharedFragments()
     {
-        // s is shared by the union and by p, which is shared itself
+        // The union and p both use s, and p is shared itself. Both sides of the first join read p, so its probe side stops
+        // until the build side has read all of p. That join comes first, because the dynamic filter from part would otherwise
+        // keep its two sides from sharing p.
         assertSpilledAndSameResults(
                 Session.builder(getSession())
                         .setSystemProperty(USE_EXACT_PARTITIONING, "true")
                         .build(),
                 """
                 WITH
-                    s AS (SELECT partkey, suppkey, sum(quantity) quantity FROM lineitem GROUP BY partkey, suppkey),
-                    p AS (SELECT partkey, quantity FROM s WHERE quantity > 10)
-                SELECT sum(u.quantity)
-                FROM (SELECT partkey, quantity FROM s UNION ALL SELECT partkey, quantity FROM p) u
+                    s AS (
+                        SELECT partkey, suppkey, sum(quantity) quantity, rpad(max(comment), 2000, '.') comment
+                        FROM lineitem
+                        GROUP BY partkey, suppkey),
+                    p AS (SELECT partkey, quantity, comment FROM s WHERE quantity > 10)
+                SELECT sum(a.quantity + b.quantity), max(a.comment), min(b.comment) FROM p a JOIN p b ON a.partkey = b.partkey
+                UNION ALL
+                SELECT sum(u.quantity), max(u.comment), min(u.comment)
+                FROM (SELECT partkey, quantity, comment FROM s UNION ALL SELECT partkey, quantity, comment FROM p) u
                 JOIN part ON u.partkey = part.partkey
                 WHERE part.size = 1
-                UNION ALL
-                SELECT sum(p.quantity) FROM partsupp JOIN p ON partsupp.partkey = p.partkey
                 """,
                 2L,
-                2L);
+                3L);
     }
 
     @Test
     void testBroadcast()
     {
-        QueryInfo queryInfo = assertSpilledAndSameResults(
+        // All consumers of a broadcast are build sides, which never wait. A spill is very likely, but not certain: there
+        // is none if the consumers read every page before its write starts. So this does not expect one, and
+        // TestSpillableMultiConsumerOutputBuffer.testStalledConsumer checks that a broadcast spills.
+        QueryInfo queryInfo = assertSharedAndSameResults(
                 Session.builder(getSession())
                         .setSystemProperty(JOIN_DISTRIBUTION_TYPE, "BROADCAST")
                         .build(),
                 """
-                WITH t AS (SELECT custkey, address, comment FROM customer WHERE acctbal > 0)
+                WITH t AS (SELECT custkey, address, rpad(comment, 10000, '.') comment FROM customer WHERE acctbal > 0)
                 SELECT count(*), max(a.address), max(a.comment), max(b.address), max(b.comment), max(c.address), max(c.comment)
                 FROM orders o
                 JOIN t a ON o.custkey = a.custkey
@@ -236,7 +260,7 @@ final class TestSpilledSharedFragments
                         .setSystemProperty(DEFAULT_FILTER_FACTOR_ENABLED, "false")
                         .build(),
                 """
-                WITH t AS (SELECT partkey, comment FROM lineitem WHERE regexp_like(comment, 'a.*e'))
+                WITH t AS (SELECT partkey, rpad(comment, 400, '.') comment FROM lineitem WHERE regexp_like(comment, 'a.*e'))
                 SELECT count(*), max(a.comment), min(b.comment)
                 FROM t a JOIN t b ON a.partkey = b.partkey
                 """,
@@ -246,21 +270,20 @@ final class TestSpilledSharedFragments
     @Test
     void testConsumerEndsEarly()
     {
-        // The LIMIT ends its stage, which cancels the join below it while that is still reading t. The other join still gets all rows.
+        // The LIMIT ends its stage, which cancels the join below it while that is still reading t. The join of t with itself
+        // still gets all rows, and its probe side stops until the build side has read all of t.
         QueryInfo queryInfo = assertSpilledAndSameResults(
                 """
-                WITH t AS (SELECT partkey, suppkey, comment FROM lineitem)
+                WITH t AS (SELECT partkey, suppkey, rpad(comment, 300, '.') comment FROM lineitem)
                 SELECT 'limit', count(comment), NULL, NULL
                 FROM (
                     SELECT t.comment
                     FROM t JOIN part p ON t.partkey = p.partkey JOIN supplier s ON t.suppkey = s.suppkey
                     LIMIT 3)
                 UNION ALL
-                SELECT 'all', count(*), max(t.comment), sum(t.suppkey) FROM part p JOIN t ON p.partkey = t.partkey
+                SELECT 'all', count(*), max(a.comment), min(b.comment) FROM t a JOIN t b ON a.partkey = b.partkey WHERE a.suppkey <= b.suppkey
                 """,
-                2L,
-                2L);
-        // both joins read the scans of lineitem and part
+                3L);
         Set<PlanFragmentId> shared = consumerCounts(queryInfo).keySet();
         assertThat(stages(queryInfo).stream()
                 .filter(stage -> sourceFragments(stage).anyMatch(shared::contains))
@@ -296,10 +319,12 @@ final class TestSpilledSharedFragments
     @Test
     void testConsumerFails()
     {
+        // The division fails once the probe side continues, which is after the build side has read all of t. By then some of t
+        // has spilled, and the failed query has to clean that up.
         assertThatThrownBy(() -> getQueryRunner().execute(
                 """
-                WITH t AS (SELECT partkey, suppkey, max(comment) comment FROM lineitem GROUP BY partkey, suppkey)
-                SELECT count(*), sum(a.partkey / (b.suppkey - b.suppkey)) FROM t a JOIN t b ON a.partkey = b.partkey
+                WITH t AS (SELECT partkey, suppkey, rpad(comment, 300, '.') comment FROM lineitem)
+                SELECT max(a.comment), min(b.comment), sum(a.suppkey / (b.suppkey - b.suppkey)) FROM t a JOIN t b ON a.partkey = b.partkey
                 """))
                 .hasMessageContaining("Division by zero")
                 .isInstanceOfSatisfying(QueryFailedException.class, e -> {
@@ -316,7 +341,7 @@ final class TestSpilledSharedFragments
         @Language("SQL") String sql =
                 """
                 EXPLAIN ANALYZE
-                WITH t AS (SELECT partkey, comment FROM lineitem)
+                WITH t AS (SELECT partkey, rpad(comment, 300, '.') comment FROM lineitem)
                 SELECT max(a.comment), max(b.comment) FROM t a JOIN t b ON a.partkey = b.partkey
                 """;
         assertThat((String) computeScalar(sql)).containsOnlyOnce("Spilled output: ");
@@ -358,11 +383,17 @@ final class TestSpilledSharedFragments
 
     private QueryInfo assertSpilledAndSameResults(Session session, @Language("SQL") String sql, Long... consumerCounts)
     {
+        QueryInfo queryInfo = assertSharedAndSameResults(session, sql, consumerCounts);
+        // only output with several consumers spills
+        assertThat(spilledOutputBytes(queryInfo)).isPositive();
+        return queryInfo;
+    }
+
+    private QueryInfo assertSharedAndSameResults(Session session, @Language("SQL") String sql, Long... consumerCounts)
+    {
         MaterializedResultWithPlan shared = getQueryRunner().executeWithPlan(session, sql);
         QueryInfo queryInfo = finalQueryInfo(shared.queryId());
         assertThat(consumerCounts(queryInfo).values()).containsExactlyInAnyOrder(consumerCounts);
-        // only output with several consumers spills
-        assertThat(spilledOutputBytes(queryInfo)).isPositive();
         assertNothingLeft();
 
         MaterializedResult expected = getQueryRunner().execute(
