@@ -20,6 +20,7 @@ import io.airlift.units.Duration;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.plugin.base.metrics.DurationTiming;
 import io.trino.plugin.base.metrics.LongCount;
+import io.trino.spi.StorageReads;
 import io.trino.spi.metrics.Metrics;
 import jakarta.annotation.Nullable;
 
@@ -128,7 +129,13 @@ final class ParquetPrefetcher
         }
         long start = System.nanoTime();
         try {
-            prefetch.ended.await();
+            // The data may come from a local cache, which is not worth reporting
+            prefetch.storageReadStartedOrEnded.await();
+            if (!prefetch.isEnded()) {
+                try (StorageReads.Read _ = StorageReads.start(prefetch.length)) {
+                    prefetch.ended.await();
+                }
+            }
         }
         catch (InterruptedException _) {
             Thread.currentThread().interrupt();
@@ -291,6 +298,7 @@ final class ParquetPrefetcher
         private byte[] data;
         private Metrics inputMetrics;
         private Throwable failure;
+        private final CountDownLatch storageReadStartedOrEnded = new CountDownLatch(1);
         private final CountDownLatch ended = new CountDownLatch(1);
 
         // Guarded by this
@@ -307,6 +315,17 @@ final class ParquetPrefetcher
         @Override
         public void run()
         {
+            StorageReads.runWithListener(this::storageReadStarted, this::readAndEnd);
+        }
+
+        private StorageReads.Read storageReadStarted(long bytes)
+        {
+            storageReadStartedOrEnded.countDown();
+            return StorageReads.UNOBSERVED;
+        }
+
+        private void readAndEnd()
+        {
             try {
                 if (tryBegin()) {
                     read();
@@ -318,6 +337,7 @@ final class ParquetPrefetcher
             finally {
                 limiter.release();
                 ended.countDown();
+                storageReadStartedOrEnded.countDown();
             }
         }
 

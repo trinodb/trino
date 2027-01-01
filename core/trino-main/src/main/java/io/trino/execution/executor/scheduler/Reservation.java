@@ -35,7 +35,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 @ThreadSafe
 final class Reservation<T>
 {
-    private final Semaphore semaphore;
+    private final Slots semaphore;
 
     @GuardedBy("this")
     private final Set<T> reservations = new HashSet<>();
@@ -44,7 +44,7 @@ final class Reservation<T>
     public Reservation(int slots)
     {
         this.slots = slots;
-        semaphore = new Semaphore(this.slots);
+        semaphore = new Slots(this.slots);
     }
 
     public int totalSlots()
@@ -71,6 +71,13 @@ final class Reservation<T>
         }
     }
 
+    /// Reserves a slot even when none is free. The available slots are then negative until enough of them are released.
+    public synchronized void reserve(T entry)
+    {
+        checkArgument(reservations.add(entry), "Already acquired: %s", entry);
+        semaphore.take();
+    }
+
     public synchronized void release(T entry)
     {
         checkArgument(reservations.contains(entry), "Already released: %s", entry);
@@ -91,5 +98,19 @@ final class Reservation<T>
                 .add("semaphore=" + semaphore)
                 .add("reservations=" + reservations)
                 .toString();
+    }
+
+    private static final class Slots
+            extends Semaphore
+    {
+        public Slots(int permits)
+        {
+            super(permits);
+        }
+
+        public void take()
+        {
+            reducePermits(1);
+        }
     }
 }

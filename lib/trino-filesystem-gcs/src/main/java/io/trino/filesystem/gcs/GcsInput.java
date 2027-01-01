@@ -19,6 +19,7 @@ import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.Storage;
 import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.encryption.EncryptionKey;
+import io.trino.spi.StorageReads;
 
 import java.io.EOFException;
 import java.io.IOException;
@@ -66,7 +67,7 @@ final class GcsInput
             return;
         }
 
-        try (ReadChannel readChannel = openReadChannel(position, bufferLength)) {
+        try (StorageReads.Read _ = StorageReads.start(bufferLength); ReadChannel readChannel = openReadChannel(position, bufferLength)) {
             int readSize = readNBytes(readChannel, buffer, bufferOffset, bufferLength);
             if (readSize != bufferLength) {
                 throw new EOFException("End of file reached before reading fully: " + location);
@@ -87,7 +88,7 @@ final class GcsInput
             return 0;
         }
 
-        try (ReadChannel readChannel = openTailReadChannel(bufferLength)) {
+        try (StorageReads.Read _ = StorageReads.start(bufferLength); ReadChannel readChannel = openTailReadChannel(bufferLength)) {
             return readNBytes(readChannel, buffer, bufferOffset, bufferLength);
         }
         catch (IOException | RuntimeException e) {

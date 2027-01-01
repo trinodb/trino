@@ -15,6 +15,7 @@ package io.trino.filesystem.s3;
 
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoInput;
+import io.trino.spi.StorageReads;
 import software.amazon.awssdk.core.exception.AbortedException;
 import software.amazon.awssdk.core.exception.RetryableException;
 import software.amazon.awssdk.core.exception.SdkException;
@@ -101,7 +102,7 @@ final class S3Input
     private int read(byte[] buffer, int offset, int length, GetObjectRequest rangeRequest)
             throws IOException
     {
-        try {
+        try (StorageReads.Read _ = StorageReads.start(length)) {
             return client.getObject(rangeRequest, (_, inputStream) -> {
                 try (inputStream) {
                     return inputStream.readNBytes(buffer, offset, length);

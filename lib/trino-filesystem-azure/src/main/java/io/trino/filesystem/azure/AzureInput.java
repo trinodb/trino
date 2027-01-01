@@ -18,6 +18,7 @@ import com.azure.storage.blob.models.BlobRange;
 import com.azure.storage.blob.options.BlobInputStreamOptions;
 import com.azure.storage.blob.specialized.BlobInputStream;
 import io.trino.filesystem.TrinoInput;
+import io.trino.spi.StorageReads;
 
 import java.io.EOFException;
 import java.io.IOException;
@@ -59,7 +60,7 @@ class AzureInput
         BlobInputStreamOptions options = new BlobInputStreamOptions()
                 .setRange(new BlobRange(position, (long) bufferLength))
                 .setBlockSize(bufferLength);
-        try (BlobInputStream blobInputStream = blobClient.openInputStream(options)) {
+        try (StorageReads.Read _ = StorageReads.start(bufferLength); BlobInputStream blobInputStream = blobClient.openInputStream(options)) {
             long fileSize = blobInputStream.getProperties().getBlobSize();
             if (position >= fileSize) {
                 throw new IOException("Cannot read at %s. File size is %s: %s".formatted(position, fileSize, location));
@@ -81,8 +82,11 @@ class AzureInput
     {
         ensureOpen();
         checkFromIndexSize(bufferOffset, bufferLength, buffer.length);
+        if (bufferLength == 0) {
+            return 0;
+        }
 
-        try {
+        try (StorageReads.Read _ = StorageReads.start(bufferLength)) {
             if (length.isEmpty()) {
                 length = OptionalLong.of(blobClient.getProperties().getBlobSize());
             }

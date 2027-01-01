@@ -74,6 +74,8 @@ public class TaskManagerConfig
     private int minDriversPerTask = 3;
     private int maxDriversPerTask = Integer.MAX_VALUE;
     private boolean idleLeafSplitAdmissionEnabled = true;
+    // One full-sized read for each processor
+    private DataSize storageReadSlotLendingMaxSize = DataSize.of(8L * Runtime.getRuntime().availableProcessors(), Unit.MEGABYTE);
     private Duration splitConcurrencyAdjustmentInterval = new Duration(100, TimeUnit.MILLISECONDS);
 
     private DataSize sinkMaxBufferSize = DataSize.of(32, Unit.MEGABYTE);
@@ -427,6 +429,20 @@ public class TaskManagerConfig
     public TaskManagerConfig setIdleLeafSplitAdmissionEnabled(boolean idleLeafSplitAdmissionEnabled)
     {
         this.idleLeafSplitAdmissionEnabled = idleLeafSplitAdmissionEnabled;
+        return this;
+    }
+
+    @NotNull
+    public DataSize getStorageReadSlotLendingMaxSize()
+    {
+        return storageReadSlotLendingMaxSize;
+    }
+
+    @Config("task.storage-read-slot-lending.max-size")
+    @ConfigDescription("Size of the storage reads in flight up to which a waiting split lends its worker thread slot to another split")
+    public TaskManagerConfig setStorageReadSlotLendingMaxSize(DataSize storageReadSlotLendingMaxSize)
+    {
+        this.storageReadSlotLendingMaxSize = storageReadSlotLendingMaxSize;
         return this;
     }
 

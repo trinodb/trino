@@ -30,6 +30,8 @@ import io.trino.execution.executor.scheduler.FairScheduler;
 import io.trino.execution.executor.scheduler.Group;
 import io.trino.execution.executor.scheduler.Schedulable;
 import io.trino.execution.executor.scheduler.SchedulerContext;
+import io.trino.execution.v2.scheduler.SynchronousSplitRunner;
+import io.trino.spi.StorageReads;
 import io.trino.spi.VersionEmbedder;
 import jakarta.annotation.Nullable;
 
@@ -42,6 +44,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
 import java.util.function.LongConsumer;
@@ -62,6 +65,7 @@ class TaskEntry
     private final Set<RunningSplitInfo> runningSplitInfos;
     private final DoubleSupplier utilization;
     private final SplitBlockedListener splitBlockedListener;
+    private final BiFunction<TaskEntry, SchedulerContext, StorageReads.Listener> storageReadListener;
     private final Runnable targetConcurrencyIncreased;
     // Notified when the pending leaf split queue becomes non-empty.
     private final Consumer<TaskEntry> leafSplitsQueued;
@@ -95,6 +99,7 @@ class TaskEntry
             Duration concurrencyAdjustmentInterval,
             DoubleSupplier utilization,
             SplitBlockedListener splitBlockedListener,
+            BiFunction<TaskEntry, SchedulerContext, StorageReads.Listener> storageReadListener,
             Runnable targetConcurrencyIncreased,
             Consumer<TaskEntry> leafSplitsQueued,
             TaskMemory taskMemory)
@@ -107,6 +112,7 @@ class TaskEntry
         this.runningSplitInfos = requireNonNull(runningSplitInfos, "runningSplitInfos is null");
         this.utilization = requireNonNull(utilization, "utilization is null");
         this.splitBlockedListener = requireNonNull(splitBlockedListener, "splitBlockedListener is null");
+        this.storageReadListener = requireNonNull(storageReadListener, "storageReadListener is null");
         this.targetConcurrencyIncreased = requireNonNull(targetConcurrencyIncreased, "targetConcurrencyIncreased is null");
         this.leafSplitsQueued = requireNonNull(leafSplitsQueued, "leafSplitsQueued is null");
         this.leafMemoryEstimate = new LeafSplitMemoryEstimate(taskMemory);
@@ -347,10 +353,18 @@ class TaskEntry
     private ListenableFuture<Void> submit(SplitRunner split, boolean leaf, LongConsumer quantumProcessed)
     {
         int splitId = nextSplitId();
+        SplitProcessor processor = new SplitProcessor(taskId, splitId, split, tracer, ticker, runningSplitInfos, reason -> splitBlockedListener.splitBlocked(this, leaf, reason), quantumProcessed);
         return scheduler.submit(
                 group,
                 splitId,
-                new VersionEmbedderBridge(versionEmbedder, new SplitProcessor(taskId, splitId, split, tracer, ticker, runningSplitInfos, reason -> splitBlockedListener.splitBlocked(this, leaf, reason), quantumProcessed)));
+                new VersionEmbedderBridge(versionEmbedder, context -> {
+                    if (split instanceof SynchronousSplitRunner) {
+                        StorageReads.runWithListener(storageReadListener.apply(this, context), () -> processor.run(context));
+                    }
+                    else {
+                        processor.run(context);
+                    }
+                }));
     }
 
     private void splitDone(SplitRunner split)

@@ -183,7 +183,7 @@ public final class DriverScheduler
             runPendingReclaims();
             checkForStop(null);
         }
-        if (System.nanoTime() - startNanos >= QUANTUM_NANOS) {
+        if (System.nanoTime() - startNanos >= QUANTUM_NANOS || scheduler.isSlotOverdue()) {
             yieldQuantum();
             checkForStop(null);
             if (!reclaiming && wakeup.reclaimPending) {

@@ -25,11 +25,14 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.parquet.ChunkReader;
 import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.spi.StorageReads;
 import io.trino.spi.connector.MemoryContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.InterruptedIOException;
@@ -214,6 +217,33 @@ public class TestParquetDataSource
             readers.forEach(ChunkReader::free);
         }
         assertThat(memoryContext.getBytes()).isEqualTo(0);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @Timeout(30)
+    public void testPrefetchWaitReportsOnlyStorageReads(boolean remote)
+            throws Exception
+    {
+        try (BlockingParquetDataSource dataSource = new BlockingParquetDataSource(createTestingInput(), prefetchOptions(400), remote)) {
+            ChunkReader reader = planSeparateReads(dataSource, newSimpleAggregatedMemoryContext(), 1).getFirst();
+            reader.prefetch(true);
+
+            Thread waitingThread = Thread.currentThread();
+            Thread.startVirtualThread(() -> {
+                assertEventually(() -> assertThat(waitingThread.getState()).isEqualTo(Thread.State.WAITING));
+                dataSource.unblockPrefetches();
+            });
+            List<Long> storageReads = new ArrayList<>();
+            StorageReads.runWithListener(
+                    bytes -> {
+                        storageReads.add(bytes);
+                        return StorageReads.UNOBSERVED;
+                    },
+                    () -> assertThat(ImmutableList.of(reader)).map(ChunkReader::read).containsExactly(createTestingInput().slice(0, 200)));
+            assertThat(storageReads).isEqualTo(remote ? ImmutableList.of(200L) : ImmutableList.of());
+            reader.free();
+        }
     }
 
     @Test

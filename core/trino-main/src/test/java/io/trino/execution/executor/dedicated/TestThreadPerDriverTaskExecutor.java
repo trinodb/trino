@@ -34,7 +34,10 @@ import io.trino.execution.executor.TaskHandle;
 import io.trino.execution.executor.TaskMemory;
 import io.trino.execution.executor.TestingTaskMemory;
 import io.trino.execution.executor.scheduler.FairScheduler;
+import io.trino.execution.v2.scheduler.DriverScheduler;
+import io.trino.execution.v2.scheduler.SynchronousSplitRunner;
 import io.trino.server.TaskExecutorResource;
+import io.trino.spi.StorageReads;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -520,6 +523,7 @@ public class TestThreadPerDriverTaskExecutor
                 new Duration(1, MILLISECONDS),
                 () -> 0,
                 (_, _, _) -> () -> {},
+                (_, _) -> _ -> () -> {},
                 () -> {},
                 _ -> {},
                 NO_TASK_MEMORY);
@@ -623,7 +627,8 @@ public class TestThreadPerDriverTaskExecutor
                 3,
                 4,
                 8,
-                true);
+                true,
+                DataSize.ofBytes(0));
         executor.start();
 
         try {
@@ -670,7 +675,8 @@ public class TestThreadPerDriverTaskExecutor
                 3,
                 4,
                 8,
-                true);
+                true,
+                DataSize.ofBytes(0));
         TaskExecutorResource resource = new TaskExecutorResource(executor);
 
         CountDownLatch started = new CountDownLatch(2);
@@ -945,6 +951,112 @@ public class TestThreadPerDriverTaskExecutor
 
     @Test
     @Timeout(30)
+    public void testStorageReadLendsSlot()
+    {
+        ThreadPerDriverTaskExecutor executor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), FairScheduler.newInstance(1), 1, 4, 1, true, DataSize.of(1, MEGABYTE));
+        StorageReadSplit readingSplit = new StorageReadSplit(DataSize.of(1, MEGABYTE));
+        AdmissionSplit computingSplit = new AdmissionSplit(BlockedReason.OUTPUT, true);
+        try {
+            TaskHandle taskHandle = addLeafAdmissionTask(executor, "test", new TestingTaskMemory(DataSize.of(1, MEGABYTE), DataSize.of(1, GIGABYTE), DataSize.of(1, GIGABYTE)));
+            ListenableFuture<Void> readingSplitDone = executor.enqueueSplits(taskHandle, false, ImmutableList.of(readingSplit, computingSplit)).getFirst();
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(computingSplit.isStarted()).isTrue());
+            assertThat(executor.getStorageReads()).isEqualTo(1);
+            assertThat(executor.getStorageReadsHoldingSlot()).isEqualTo(0);
+
+            // the split continues after its read while another split has the only slot
+            readingSplit.finishRead();
+            getFutureValue(readingSplitDone);
+            assertThat(executor.getStorageReads()).isEqualTo(0);
+
+            computingSplit.release();
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(executor.getConcurrencyControlAvailableSlots()).isEqualTo(1));
+            executor.removeTask(taskHandle);
+        }
+        finally {
+            readingSplit.finishRead();
+            computingSplit.release();
+            executor.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testStorageReadKeepsSlotWhenEnoughBytesAreInFlight()
+    {
+        ThreadPerDriverTaskExecutor executor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), FairScheduler.newInstance(1), 1, 4, 1, true, DataSize.of(1, MEGABYTE));
+        StorageReadSplit readingSplit = new StorageReadSplit(DataSize.of(2, MEGABYTE));
+        AdmissionSplit queuedSplit = new AdmissionSplit(BlockedReason.OUTPUT, false);
+        try {
+            TaskHandle taskHandle = addLeafAdmissionTask(executor, "test", new TestingTaskMemory(DataSize.of(1, MEGABYTE), DataSize.of(1, GIGABYTE), DataSize.of(1, GIGABYTE)));
+            executor.enqueueSplits(taskHandle, false, ImmutableList.of(readingSplit, queuedSplit));
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(executor.getStorageReadsHoldingSlot()).isEqualTo(1));
+
+            executor.scheduleMoreLeafSplits();
+            assertThat(executor.getLeafSplitsAdmittedAboveMinDrivers()).isEqualTo(0);
+            assertThat(queuedSplit.isStarted()).isFalse();
+
+            readingSplit.finishRead();
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(queuedSplit.isStarted()).isTrue());
+            executor.removeTask(taskHandle);
+        }
+        finally {
+            readingSplit.finishRead();
+            executor.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testStorageReadKeepsSlotWhenLendingIsDisabled()
+    {
+        ThreadPerDriverTaskExecutor executor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), FairScheduler.newInstance(1), 1, 4, 1, true, DataSize.ofBytes(0));
+        StorageReadSplit readingSplit = new StorageReadSplit(DataSize.ofBytes(0));
+        try {
+            TaskHandle taskHandle = addLeafAdmissionTask(executor, "test", new TestingTaskMemory(DataSize.of(1, MEGABYTE), DataSize.of(1, GIGABYTE), DataSize.of(1, GIGABYTE)));
+            executor.enqueueSplits(taskHandle, false, ImmutableList.of(readingSplit));
+            readingSplit.awaitReadStarted();
+            assertThat(executor.getConcurrencyControlAvailableSlots()).isEqualTo(0);
+        }
+        finally {
+            readingSplit.finishRead();
+            executor.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testStorageReadKeepsSlotWhileQueryWaitsForOutput()
+    {
+        ThreadPerDriverTaskExecutor executor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), FairScheduler.newInstance(1), 1, 4, 1, true, DataSize.of(1, MEGABYTE));
+        StorageReadSplit readingSplit = new StorageReadSplit(DataSize.of(1, MEGABYTE));
+        StorageReadSplit otherReadingSplit = new StorageReadSplit(DataSize.of(1, MEGABYTE));
+        try {
+            TestingTaskMemory taskMemory = new TestingTaskMemory(DataSize.of(1, MEGABYTE), DataSize.of(1, GIGABYTE), DataSize.of(1, GIGABYTE));
+            TaskHandle producer = executor.addTask(new TaskId(new StageId("test", 0), 0, 0), () -> 0, 4, new Duration(1, MILLISECONDS), OptionalInt.empty(), taskMemory);
+            TaskHandle reader = executor.addTask(new TaskId(new StageId("test", 1), 0, 0), () -> 0, 4, new Duration(1, MILLISECONDS), OptionalInt.empty(), taskMemory);
+            executor.enqueueSplits(producer, false, ImmutableList.of(new AdmissionSplit(BlockedReason.OUTPUT, false)));
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(executor.getBlockedSplits()).isEqualTo(1));
+
+            executor.enqueueSplits(reader, false, ImmutableList.of(readingSplit));
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(executor.getStorageReadsHoldingSlot()).isEqualTo(1));
+            readingSplit.finishRead();
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(executor.getStorageReads()).isEqualTo(0));
+
+            // the output of one query does not hold back the reads of another one
+            TaskHandle otherReader = addLeafAdmissionTask(executor, "other", taskMemory);
+            executor.enqueueSplits(otherReader, false, ImmutableList.of(otherReadingSplit));
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(executor.getStorageReads()).isEqualTo(1));
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(executor.getConcurrencyControlAvailableSlots()).isEqualTo(1));
+        }
+        finally {
+            readingSplit.finishRead();
+            otherReadingSplit.finishRead();
+            executor.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
     public void testLeafAdmissionRefusedWithoutEstimate()
     {
         FairScheduler scheduler = FairScheduler.newInstance(4);
@@ -1038,7 +1150,7 @@ public class TestThreadPerDriverTaskExecutor
     public void testLeafAdmissionDisabled()
     {
         FairScheduler scheduler = FairScheduler.newInstance(4);
-        ThreadPerDriverTaskExecutor executor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), scheduler, 1, 4, 1, false);
+        ThreadPerDriverTaskExecutor executor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), scheduler, 1, 4, 1, false, DataSize.ofBytes(0));
         // splits are scheduled only by enqueueSplits, by leaf completions and by explicit passes
         CountDownLatch finishingSplitStarted = new CountDownLatch(1);
         CountDownLatch finishingSplitReleased = new CountDownLatch(1);
@@ -1389,6 +1501,71 @@ public class TestThreadPerDriverTaskExecutor
         {
             return BlockedReason.SOURCE;
         }
+    }
+
+    private static class StorageReadSplit
+            implements SynchronousSplitRunner
+    {
+        private final DataSize readSize;
+        private final CountDownLatch readStarted = new CountDownLatch(1);
+        private final CountDownLatch readFinished = new CountDownLatch(1);
+        private volatile boolean finished;
+
+        public StorageReadSplit(DataSize readSize)
+        {
+            this.readSize = requireNonNull(readSize, "readSize is null");
+        }
+
+        @Override
+        public void run(DriverScheduler.Factory schedulerFactory)
+        {
+            StorageReads.Read read = StorageReads.start(readSize.toBytes());
+            // a read within another one, and closing a read again, change nothing
+            try (StorageReads.Read _ = StorageReads.start(readSize.toBytes())) {
+                readStarted.countDown();
+                awaitUninterruptibly(readFinished);
+            }
+            read.close();
+            read.close();
+            finished = true;
+        }
+
+        public void awaitReadStarted()
+        {
+            awaitUninterruptibly(readStarted);
+        }
+
+        public void finishRead()
+        {
+            readFinished.countDown();
+        }
+
+        @Override
+        public int getPipelineId()
+        {
+            return 0;
+        }
+
+        @Override
+        public Span getPipelineSpan()
+        {
+            return Span.getInvalid();
+        }
+
+        @Override
+        public boolean isFinished()
+        {
+            return finished;
+        }
+
+        @Override
+        public String getInfo()
+        {
+            return "storage read split";
+        }
+
+        @Override
+        public void close() {}
     }
 
     private static class AdmissionSplit
