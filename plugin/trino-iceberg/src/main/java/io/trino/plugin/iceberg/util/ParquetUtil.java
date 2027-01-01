@@ -63,6 +63,7 @@ import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static java.util.Objects.requireNonNull;
 import static java.util.function.Function.identity;
 import static org.apache.iceberg.MetricsUtil.createNanValueCounts;
@@ -371,7 +372,11 @@ public final class ParquetUtil
         return switch (type.typeId()) {
             case BOOLEAN -> (Literal<T>) Literal.of((Boolean) value);
             case INTEGER, DATE -> (Literal<T>) Literal.of((Integer) value);
-            case LONG, TIME, TIMESTAMP, TIMESTAMP_NANO -> (Literal<T>) Literal.of((Long) value);
+            case LONG, TIMESTAMP_NANO -> (Literal<T>) Literal.of((Long) value);
+            case TIME, TIMESTAMP -> {
+                Function<Object, Object> timeConversion = converterFromParquet(parquetType);
+                yield (Literal<T>) Literal.of((Long) timeConversion.apply(value));
+            }
             case FLOAT -> (Literal<T>) Literal.of((Float) value);
             case DOUBLE -> (Literal<T>) Literal.of((Double) value);
             case STRING -> {
@@ -398,6 +403,9 @@ public final class ParquetUtil
     {
         if (type.getOriginalType() != null) {
             switch (type.getOriginalType()) {
+                case TIME_MILLIS, TIMESTAMP_MILLIS -> {
+                    return millis -> ((Number) millis).longValue() * MICROSECONDS_PER_MILLISECOND;
+                }
                 case UTF8 -> {
                     // decode to CharSequence to avoid copying into a new String
                     return binary -> StandardCharsets.UTF_8.decode(((Binary) binary).toByteBuffer());

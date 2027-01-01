@@ -13,25 +13,47 @@
  */
 package io.trino.plugin.iceberg.procedure;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.Slice;
 import io.trino.Session;
 import io.trino.filesystem.Location;
+import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.plugin.hive.TestingHivePlugin;
 import io.trino.plugin.iceberg.TestingIcebergPlugin;
+import io.trino.spi.Page;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.services.junit.SequentialMethods;
+import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.Types;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
+import java.time.LocalTime;
 import java.util.List;
 import java.util.Map;
 
 import static com.google.common.base.Verify.verify;
+import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
 import static io.trino.plugin.iceberg.IcebergQueryRunner.ICEBERG_CATALOG;
+import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
+import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static java.time.temporal.ChronoField.MILLI_OF_DAY;
+import static org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit.MILLIS;
+import static org.apache.parquet.schema.LogicalTypeAnnotation.timeType;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
+import static org.assertj.core.api.Assertions.assertThat;
 
 @SequentialMethods // Uses file metastore sharing location between catalogs
 final class TestIcebergAddFilesProcedure
@@ -493,6 +515,60 @@ final class TestIcebergAddFilesProcedure
 
         assertUpdate("DROP TABLE hive.tpch." + hiveTableName);
         assertUpdate("DROP TABLE iceberg.tpch." + icebergTableName);
+    }
+
+    @Test
+    void testAddFilesTimestampMillis()
+            throws Exception
+    {
+        String tableName = "test_add_files_timestamp_millis_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " (ts timestamp(6), tstz timestamp(6) with time zone)");
+
+        long epochMillis = Instant.parse("2021-05-10T12:34:56.789Z").toEpochMilli();
+        Slice parquetFile = writeParquetFile(
+                ParquetWriterOptions.builder().build(),
+                ImmutableList.of(TIMESTAMP_MILLIS, TIMESTAMP_TZ_MILLIS),
+                ImmutableList.of("ts", "tstz"),
+                ImmutableList.of(new Page(
+                        writeNativeValue(TIMESTAMP_MILLIS, epochMillis * MICROSECONDS_PER_MILLISECOND),
+                        writeNativeValue(TIMESTAMP_TZ_MILLIS, packDateTimeWithZone(epochMillis, UTC_KEY)))));
+        Path path = dataDirectory.resolve(tableName + ".parquet");
+        Files.write(path, parquetFile.getBytes());
+
+        assertUpdate("ALTER TABLE " + tableName + " EXECUTE add_files('" + path + "', 'PARQUET')");
+
+        assertThat(query("SELECT ts FROM " + tableName + " WHERE ts = TIMESTAMP '2021-05-10 12:34:56.789'"))
+                .matches("VALUES TIMESTAMP '2021-05-10 12:34:56.789000'");
+        assertThat(query("SELECT tstz FROM " + tableName + " WHERE tstz = TIMESTAMP '2021-05-10 12:34:56.789 UTC'"))
+                .matches("VALUES TIMESTAMP '2021-05-10 12:34:56.789000 UTC'");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    void testAddFilesTimeMillis()
+            throws Exception
+    {
+        String tableName = "test_add_files_time_millis_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " (t time(6))");
+
+        MessageType schema = Types.buildMessage()
+                .optional(INT32).as(timeType(false, MILLIS)).named("t")
+                .named("test");
+        Slice parquetFile = writeParquetFile(
+                ParquetWriterOptions.builder().build(),
+                schema,
+                ImmutableMap.of(ImmutableList.of("t"), INTEGER),
+                ImmutableList.of(new Page(writeNativeValue(INTEGER, LocalTime.parse("12:34:56.789").getLong(MILLI_OF_DAY)))));
+        Path path = dataDirectory.resolve(tableName + ".parquet");
+        Files.write(path, parquetFile.getBytes());
+
+        assertUpdate("ALTER TABLE " + tableName + " EXECUTE add_files('" + path + "', 'PARQUET')");
+
+        assertThat(query("SELECT t FROM " + tableName + " WHERE t = TIME '12:34:56.789'"))
+                .matches("VALUES TIME '12:34:56.789000'");
+
+        assertUpdate("DROP TABLE " + tableName);
     }
 
     @Test
