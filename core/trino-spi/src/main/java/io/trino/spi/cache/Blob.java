@@ -33,7 +33,8 @@ public interface Blob
      * Reads exactly {@code length} bytes at {@code position} of the entry's content into
      * {@code buffer} at {@code offset}, or fails without reading anything when the range is
      * not fully within the content. A range outside the content fails with an
-     * {@link java.io.EOFException} without a partial read.
+     * {@link java.io.EOFException} without a partial read. If a read of a valid range fails,
+     * part of the destination buffer may have been written.
      */
     void read(long position, byte[] buffer, int offset, int length)
             throws IOException;

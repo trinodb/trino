@@ -153,6 +153,8 @@ final class BlobTrinoInputStream
         // The caller checked that at least one byte remains, and a blob only serves ranges
         // fully within its content, so the fill is clamped to the end of the file
         int fillLength = toIntExact(min(BUFFER_SIZE, length - position));
+        // Drop the old range first because the read can overwrite part of the buffer before failing.
+        bufferLength = 0;
         blob.read(position, readBuffer, 0, fillLength);
         bufferStart = position;
         bufferLength = fillLength;
