@@ -37,6 +37,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestEvaluateIn
 {
+    private static final RewriteVerifier VERIFIER = new RewriteVerifier(PLANNER_CONTEXT);
+
     @Test
     void test()
     {
@@ -123,6 +125,6 @@ public class TestEvaluateIn
 
     private Optional<Expression> optimize(Expression expression)
     {
-        return new EvaluateIn(PLANNER_CONTEXT).apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of());
+        return VERIFIER.verify(expression, new EvaluateIn(PLANNER_CONTEXT).apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of()));
     }
 }

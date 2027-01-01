@@ -66,6 +66,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class TestRemoveRedundantArithmetic
 {
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
+    private static final RewriteVerifier VERIFIER = new RewriteVerifier(FUNCTIONS.getPlannerContext());
 
     @Test
     void testAddZero()
@@ -414,6 +415,6 @@ public class TestRemoveRedundantArithmetic
 
     private static Optional<Expression> optimize(Expression expression)
     {
-        return new RemoveRedundantArithmetic().apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of());
+        return VERIFIER.verify(expression, new RemoveRedundantArithmetic().apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of()));
     }
 }

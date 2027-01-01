@@ -66,6 +66,7 @@ public class TestUnwrapMatchingCastsInComparison
 
     private static final Type SHORT_DECIMAL = createDecimalType(18, 2);
     private static final Type LONG_DECIMAL = createDecimalType(19, 2);
+    private static final RewriteVerifier VERIFIER = new RewriteVerifier(FUNCTIONS.getPlannerContext());
 
     @Test
     public void testExactWidening()
@@ -231,6 +232,6 @@ public class TestUnwrapMatchingCastsInComparison
 
     private static Optional<Expression> optimize(Expression expression)
     {
-        return new UnwrapMatchingCastsInComparison(PLANNER_CONTEXT).apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of());
+        return VERIFIER.verify(expression, new UnwrapMatchingCastsInComparison(PLANNER_CONTEXT).apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of()));
     }
 }

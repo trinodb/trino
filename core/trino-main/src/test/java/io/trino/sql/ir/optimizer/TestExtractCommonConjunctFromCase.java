@@ -56,6 +56,8 @@ final class TestExtractCommonConjunctFromCase
     private static final Reference CONDITION = new Reference(BOOLEAN, "condition");
     private static final Reference CONDITION2 = new Reference(BOOLEAN, "condition2");
 
+    private static final RewriteVerifier VERIFIER = new RewriteVerifier(PLANNER_CONTEXT);
+
     @Test
     void extractsConjunctSharedByEveryBranch()
     {
@@ -213,6 +215,6 @@ final class TestExtractCommonConjunctFromCase
 
     private Optional<Expression> optimize(Expression expression)
     {
-        return new ExtractCommonConjunctFromCase(PLANNER_CONTEXT).apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of());
+        return VERIFIER.verify(expression, new ExtractCommonConjunctFromCase(PLANNER_CONTEXT).apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of()));
     }
 }

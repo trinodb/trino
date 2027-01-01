@@ -2656,7 +2656,9 @@ public class TestDomainTranslator
 
     private ExtractionResult fromPredicate(Session session, Expression originalPredicate)
     {
-        return DomainTranslator.getExtractionResult(functionResolution.getPlannerContext(), session, originalPredicate);
+        ExtractionResult result = DomainTranslator.getExtractionResult(functionResolution.getPlannerContext(), session, originalPredicate);
+        new ExtractionResultVerifier(functionResolution.getPlannerContext(), session).verify(originalPredicate, result);
+        return result;
     }
 
     private Expression toPredicate(TupleDomain<Symbol> tupleDomain)
