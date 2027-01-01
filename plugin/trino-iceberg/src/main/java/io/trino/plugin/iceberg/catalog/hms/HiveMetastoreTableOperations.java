@@ -30,6 +30,7 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.TableNotFoundException;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.io.FileIO;
 
 import java.util.Map;
@@ -122,6 +123,14 @@ public class HiveMetastoreTableOperations
             checkState(currentMetadataLocation != null, "No current metadata location for existing table");
             String metadataLocation = fixBrokenMetadataLocation(currentTable.getParameters().get(METADATA_LOCATION_PROP));
             if (!currentMetadataLocation.equals(metadataLocation)) {
+                // Iceberg retries CommitFailedException, and each retry would read the same outdated table from the shared cache.
+                // Retrying on the current table could commit results computed from the outdated one, so fail without a retry.
+                if (metastore.invalidateSharedTableIf(
+                        database,
+                        table.getTableName(),
+                        cached -> currentMetadataLocation.equals(fixBrokenMetadataLocation(cached.getParameters().get(METADATA_LOCATION_PROP))))) {
+                    throw new ValidationException("Table %s has changed since the query read it, run the query again", getSchemaTableName());
+                }
                 throw new CommitFailedException(
                         "Metadata location [%s] is not same as table metadata location [%s] for %s",
                         currentMetadataLocation,
@@ -129,13 +138,13 @@ public class HiveMetastoreTableOperations
                         getSchemaTableName());
             }
 
-            Table updatedTable = tableUpdateFunction.apply(table, newMetadataLocation);
+            Table updatedTable = tableUpdateFunction.apply(currentTable, newMetadataLocation);
 
             // Passing environment context causes redundant operations if Hive locking is enabled
             Map<String, String> environmentContext = lockingEnabled ? ImmutableMap.of() : environmentContext(metadataLocation);
 
             // todo privileges should not be replaced for an alter
-            PrincipalPrivileges privileges = table.getOwner().map(MetastoreUtil::buildInitialPrivilegeSet).orElse(NO_PRIVILEGES);
+            PrincipalPrivileges privileges = currentTable.getOwner().map(MetastoreUtil::buildInitialPrivilegeSet).orElse(NO_PRIVILEGES);
             try {
                 metastore.replaceTable(table.getDatabaseName(), table.getTableName(), updatedTable, privileges, environmentContext);
             }

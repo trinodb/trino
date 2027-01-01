@@ -41,6 +41,7 @@ import static io.trino.testing.containers.Floci.FLOCI_ACCESS_KEY;
 import static io.trino.testing.containers.Floci.FLOCI_REGION;
 import static io.trino.testing.containers.Floci.FLOCI_SECRET_KEY;
 import static java.lang.String.format;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
@@ -50,6 +51,8 @@ public class TestSharedHiveThriftMetastore
         extends BaseSharedMetastoreTest
 {
     private static final String HIVE_CATALOG = "hive";
+    private static final String CACHING_CATALOG = "iceberg_with_metastore_cache";
+
     private String bucketName;
 
     @Override
@@ -78,42 +81,37 @@ public class TestSharedHiveThriftMetastore
         dataDirectory.toFile().deleteOnExit();
 
         queryRunner.installPlugin(new IcebergPlugin());
-        queryRunner.createCatalog(
-                ICEBERG_CATALOG,
-                "iceberg",
-                ImmutableMap.<String, String>builder()
-                        .put("iceberg.catalog.type", "HIVE_METASTORE")
-                        .put("hive.metastore.uri", hiveFlociDataLake.getHiveHadoop().getHiveMetastoreEndpoint().toString())
-                        .put("hive.metastore.thrift.client.read-timeout", "1m") // read timed out sometimes happens with the default timeout
-                        .put("fs.s3.enabled", "true")
-                        .put("s3.aws-access-key", FLOCI_ACCESS_KEY)
-                        .put("s3.aws-secret-key", FLOCI_SECRET_KEY)
-                        .put("s3.endpoint", hiveFlociDataLake.floci().endpoint().toString())
-                        .put("s3.region", FLOCI_REGION)
-                        .put("s3.path-style-access", "true")
-                        .put("s3.streaming.part-size", "5MB") // minimize memory usage
-                        .put("s3.max-connections", "2") // verify no leaks
-                        .put("iceberg.register-table-procedure.enabled", "true")
-                        .put("iceberg.writer-sort-buffer-size", "1MB")
-                        .buildOrThrow());
+        Map<String, String> icebergProperties = ImmutableMap.<String, String>builder()
+                .put("iceberg.catalog.type", "HIVE_METASTORE")
+                .put("hive.metastore.uri", hiveFlociDataLake.getHiveHadoop().getHiveMetastoreEndpoint().toString())
+                .put("hive.metastore.thrift.client.read-timeout", "1m") // read timed out sometimes happens with the default timeout
+                .put("fs.s3.enabled", "true")
+                .put("s3.aws-access-key", FLOCI_ACCESS_KEY)
+                .put("s3.aws-secret-key", FLOCI_SECRET_KEY)
+                .put("s3.endpoint", hiveFlociDataLake.floci().endpoint().toString())
+                .put("s3.region", FLOCI_REGION)
+                .put("s3.path-style-access", "true")
+                .put("s3.streaming.part-size", "5MB") // minimize memory usage
+                .put("s3.max-connections", "2") // verify no leaks
+                .put("iceberg.register-table-procedure.enabled", "true")
+                .put("iceberg.writer-sort-buffer-size", "1MB")
+                .buildOrThrow();
+        queryRunner.createCatalog(ICEBERG_CATALOG, "iceberg", icebergProperties);
         queryRunner.createCatalog(
                 "iceberg_with_redirections",
                 "iceberg",
                 ImmutableMap.<String, String>builder()
-                        .put("iceberg.catalog.type", "HIVE_METASTORE")
-                        .put("hive.metastore.uri", hiveFlociDataLake.getHiveHadoop().getHiveMetastoreEndpoint().toString())
-                        .put("hive.metastore.thrift.client.read-timeout", "1m") // read timed out sometimes happens with the default timeout
-                        .put("fs.s3.enabled", "true")
-                        .put("s3.aws-access-key", FLOCI_ACCESS_KEY)
-                        .put("s3.aws-secret-key", FLOCI_SECRET_KEY)
-                        .put("s3.endpoint", hiveFlociDataLake.floci().endpoint().toString())
-                        .put("s3.region", FLOCI_REGION)
-                        .put("s3.path-style-access", "true")
-                        .put("s3.streaming.part-size", "5MB") // minimize memory usage
-                        .put("s3.max-connections", "2") // verify no leaks
-                        .put("iceberg.register-table-procedure.enabled", "true")
-                        .put("iceberg.writer-sort-buffer-size", "1MB")
+                        .putAll(icebergProperties)
                         .put("iceberg.hive-catalog-name", "hive")
+                        .buildOrThrow());
+        // Acts as another cluster that caches tables for longer than any test runs
+        queryRunner.createCatalog(
+                CACHING_CATALOG,
+                "iceberg",
+                ImmutableMap.<String, String>builder()
+                        .putAll(icebergProperties)
+                        .put("hive.metastore-cache-ttl", "1h")
+                        .put("iceberg.metadata-cache.enabled", "false") // notice when metadata files are deleted
                         .buildOrThrow());
 
         queryRunner.installPlugin(new TestingHivePlugin(dataDirectory));
@@ -185,4 +183,127 @@ public class TestSharedHiveThriftMetastore
     @Test
     @Disabled("view names with $ are not supported")
     public void testRedirectedIcebergViewWithTableSuffix() {}
+
+    @Test
+    void testInsertIntoOutdatedTable()
+    {
+        String name = "test_write_outdated_" + randomNameSuffix();
+        String table = "iceberg." + testSchema + "." + name;
+        String cachedTable = CACHING_CATALOG + "." + testSchema + "." + name;
+        assertUpdate("CREATE TABLE " + table + " AS SELECT 1 x", 1);
+        assertQuery("SELECT * FROM " + cachedTable, "VALUES 1");
+        assertUpdate("INSERT INTO " + table + " VALUES 2", 1);
+        // Queries that only read accept data as old as the cache
+        assertQuery("SELECT * FROM " + cachedTable, "VALUES 1");
+
+        assertQueryFails("INSERT INTO " + cachedTable + " SELECT max(x) + 1 FROM " + cachedTable, ".* has changed since the query read it, run the query again");
+        assertUpdate("INSERT INTO " + cachedTable + " SELECT max(x) + 1 FROM " + cachedTable, 1);
+        assertQuery("SELECT * FROM " + table, "VALUES 1, 2, 3");
+        assertQuery("SELECT * FROM " + cachedTable, "VALUES 1, 2, 3");
+
+        assertUpdate("DROP TABLE " + table);
+    }
+
+    @Test
+    void testInsertIntoOutdatedTableAfterRecreate()
+    {
+        String name = "test_recreate_outdated_" + randomNameSuffix();
+        String table = "iceberg." + testSchema + "." + name;
+        String cachedTable = CACHING_CATALOG + "." + testSchema + "." + name;
+        assertUpdate("CREATE TABLE " + table + " AS SELECT 1 x", 1);
+        assertQuery("SELECT * FROM " + cachedTable, "VALUES 1");
+        assertUpdate("DROP TABLE " + table);
+        assertUpdate("CREATE TABLE " + table + " AS SELECT 2 x", 1);
+
+        assertUpdate("INSERT INTO " + cachedTable + " VALUES 3", 1);
+        assertQuery("SELECT * FROM " + table, "VALUES 2, 3");
+
+        assertUpdate("DROP TABLE " + table);
+    }
+
+    @Test
+    void testDropOutdatedTableAfterRename()
+    {
+        String name = "test_drop_outdated_" + randomNameSuffix();
+        String table = "iceberg." + testSchema + "." + name;
+        String renamedTable = table + "_renamed";
+        String cachedTable = CACHING_CATALOG + "." + testSchema + "." + name;
+        assertUpdate("CREATE TABLE " + table + " AS SELECT 1 x", 1);
+        assertQuery("SELECT * FROM " + cachedTable, "VALUES 1");
+        assertUpdate("ALTER TABLE " + table + " RENAME TO " + renamedTable);
+        assertUpdate("CREATE TABLE " + table + " AS SELECT 2 x", 1);
+
+        assertUpdate("DROP TABLE " + cachedTable);
+        assertQuery("SELECT * FROM " + renamedTable, "VALUES 1");
+        assertQueryFails("SELECT * FROM " + table, ".*Table .* does not exist");
+
+        assertUpdate("DROP TABLE " + renamedTable);
+    }
+
+    @Test
+    void testCommentOnOutdatedView()
+    {
+        for (String type : ImmutableList.of("VIEW", "MATERIALIZED VIEW")) {
+            for (String target : ImmutableList.of(type + " %s", "COLUMN %s.x")) {
+                String name = "test_comment_outdated_" + randomNameSuffix();
+                String view = "iceberg." + testSchema + "." + name;
+                String cachedView = CACHING_CATALOG + "." + testSchema + "." + name;
+                assertUpdate("CREATE " + type + " " + view + " AS SELECT 1 x");
+                assertQuery("SELECT * FROM " + cachedView, "VALUES 1");
+                assertUpdate("CREATE OR REPLACE " + type + " " + view + " AS SELECT 2 x");
+
+                assertUpdate("COMMENT ON " + target.formatted(cachedView) + " IS 'comment'");
+                assertQuery("SELECT * FROM " + view, "VALUES 2");
+
+                assertUpdate("DROP " + type + " " + view);
+            }
+        }
+    }
+
+    @Test
+    void testOutdatedMaterializedView()
+    {
+        String name = "test_refresh_outdated_" + randomNameSuffix();
+        String view = "iceberg." + testSchema + "." + name;
+        String cachedView = CACHING_CATALOG + "." + testSchema + "." + name;
+        assertUpdate("CREATE MATERIALIZED VIEW " + view + " AS SELECT 1 x");
+        assertQuery("SELECT * FROM " + cachedView, "VALUES 1");
+        assertUpdate("COMMENT ON MATERIALIZED VIEW " + view + " IS 'comment'");
+        assertUpdate("REFRESH MATERIALIZED VIEW " + cachedView, 1);
+        assertThat((String) computeScalar("SHOW CREATE MATERIALIZED VIEW " + view)).contains("COMMENT 'comment'");
+
+        assertQuery("SELECT * FROM " + cachedView, "VALUES 1");
+        assertUpdate("CREATE OR REPLACE MATERIALIZED VIEW " + view + " AS SELECT 2 x");
+
+        // The query to store was planned from the outdated definition
+        assertQueryFails("REFRESH MATERIALIZED VIEW " + cachedView, ".* has changed since the query read it, run the query again");
+        assertUpdate("REFRESH MATERIALIZED VIEW " + cachedView, 1);
+        assertQuery("SELECT * FROM " + view, "VALUES 2");
+
+        assertQuery("SELECT * FROM " + cachedView, "VALUES 2");
+        assertUpdate("DROP MATERIALIZED VIEW " + view);
+        assertUpdate("CREATE MATERIALIZED VIEW " + view + " AS SELECT 3 x");
+        // The first query can still use the outdated definition
+        assertQuerySucceeds("SELECT * FROM " + cachedView);
+        assertQuery("SELECT * FROM " + cachedView, "VALUES 3");
+
+        assertUpdate("DROP MATERIALIZED VIEW " + view);
+    }
+
+    @Test
+    void testDropOutdatedViewReplacedByTable()
+    {
+        String name = "test_drop_outdated_view_" + randomNameSuffix();
+        String table = "iceberg." + testSchema + "." + name;
+        String cachedView = CACHING_CATALOG + "." + testSchema + "." + name;
+        assertUpdate("CREATE VIEW " + table + " AS SELECT 1 x");
+        assertQuery("SELECT * FROM " + cachedView, "VALUES 1");
+        assertUpdate("DROP VIEW " + table);
+        assertUpdate("CREATE TABLE " + table + " AS SELECT 2 x", 1);
+
+        assertQueryFails("DROP VIEW " + cachedView, ".*View .* not found");
+        assertQuery("SELECT * FROM " + table, "VALUES 2");
+
+        assertUpdate("DROP TABLE " + table);
+    }
 }

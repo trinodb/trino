@@ -40,6 +40,7 @@ import io.trino.plugin.iceberg.catalog.AbstractTrinoCatalog;
 import io.trino.plugin.iceberg.catalog.IcebergTableOperations;
 import io.trino.plugin.iceberg.catalog.IcebergTableOperationsProvider;
 import io.trino.plugin.iceberg.fileio.ForwardingFileIoFactory;
+import io.trino.spi.ErrorCode;
 import io.trino.spi.TrinoException;
 import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.connector.CatalogSchemaTableName;
@@ -105,6 +106,7 @@ import static io.trino.plugin.hive.util.HiveUtil.isHiveSystemSchema;
 import static io.trino.plugin.hive.util.HiveUtil.isIcebergTable;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_BAD_DATA;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_INVALID_METADATA;
+import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_MISSING_METADATA;
 import static io.trino.plugin.iceberg.IcebergExceptions.translateMetadataException;
 import static io.trino.plugin.iceberg.IcebergMaterializedViewDefinition.encodeMaterializedViewData;
 import static io.trino.plugin.iceberg.IcebergMaterializedViewDefinition.fromConnectorMaterializedViewDefinition;
@@ -112,6 +114,7 @@ import static io.trino.plugin.iceberg.IcebergMaterializedViewProperties.STORAGE_
 import static io.trino.plugin.iceberg.IcebergSchemaProperties.LOCATION_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isUseFileSizeFromMetadata;
 import static io.trino.plugin.iceberg.IcebergTableName.isMaterializedViewStorage;
+import static io.trino.plugin.iceberg.IcebergTableName.tableNameFrom;
 import static io.trino.plugin.iceberg.IcebergUtil.buildSchemaIndexes;
 import static io.trino.plugin.iceberg.IcebergUtil.getIcebergTableWithMetadata;
 import static io.trino.plugin.iceberg.IcebergUtil.isGcEnabled;
@@ -363,6 +366,7 @@ public class TrinoHiveCatalog
     @Override
     public void unregisterTable(ConnectorSession session, SchemaTableName schemaTableName)
     {
+        invalidateSharedTable(schemaTableName);
         dropTableFromMetastore(schemaTableName);
         invalidateTableCache(schemaTableName);
     }
@@ -430,14 +434,24 @@ public class TrinoHiveCatalog
         return Optional.empty();
     }
 
+    private boolean invalidateSharedTable(SchemaTableName schemaTableName)
+    {
+        if (metastore.invalidateSharedTable(schemaTableName.getSchemaName(), schemaTableName.getTableName())) {
+            invalidateTableCache(schemaTableName);
+            return true;
+        }
+        return false;
+    }
+
     @Override
     public void dropTable(ConnectorSession session, SchemaTableName schemaTableName)
     {
+        // Must come before loadTable, which would otherwise return the metadata of an outdated table
+        Table metastoreTable = fetchCurrentTable(schemaTableName)
+                .orElseThrow(() -> new TableNotFoundException(schemaTableName));
         BaseTable table = loadTable(session, schemaTableName);
         TableMetadata metadata = table.operations().current();
 
-        Table metastoreTable = metastore.getTable(schemaTableName.getSchemaName(), schemaTableName.getTableName())
-                .orElseThrow(() -> new TableNotFoundException(schemaTableName));
         metastore.dropTable(
                 schemaTableName.getSchemaName(),
                 schemaTableName.getTableName(),
@@ -464,6 +478,12 @@ public class TrinoHiveCatalog
         Table table = dropTableFromMetastore(schemaTableName);
         deleteTableDirectory(fileSystemFactory.create(session), schemaTableName, table.getStorage().getLocation());
         invalidateTableCache(schemaTableName);
+    }
+
+    private Optional<Table> fetchCurrentTable(SchemaTableName tableName)
+    {
+        invalidateSharedTable(tableName);
+        return metastore.getTable(tableName.getSchemaName(), tableName.getTableName());
     }
 
     private Table dropTableFromMetastore(SchemaTableName schemaTableName)
@@ -497,6 +517,32 @@ public class TrinoHiveCatalog
     @Override
     public BaseTable loadTable(ConnectorSession session, SchemaTableName schemaTableName)
     {
+        try {
+            return doLoadTable(session, schemaTableName);
+        }
+        catch (TrinoException e) {
+            ErrorCode errorCode = e.getErrorCode();
+            boolean corrupted = errorCode.equals(ICEBERG_MISSING_METADATA.toErrorCode()) || errorCode.equals(ICEBERG_INVALID_METADATA.toErrorCode());
+            // An outdated table can point to metadata that has since been deleted
+            if (corrupted && invalidateSharedTable(metastoreTableName(schemaTableName))) {
+                invalidateTableCache(schemaTableName);
+                return doLoadTable(session, schemaTableName);
+            }
+            throw e;
+        }
+    }
+
+    private static SchemaTableName metastoreTableName(SchemaTableName schemaTableName)
+    {
+        // The metastore keeps the location of a hidden storage table in the materialized view
+        if (isMaterializedViewStorage(schemaTableName.getTableName())) {
+            return new SchemaTableName(schemaTableName.getSchemaName(), tableNameFrom(schemaTableName.getTableName()));
+        }
+        return schemaTableName;
+    }
+
+    private BaseTable doLoadTable(ConnectorSession session, SchemaTableName schemaTableName)
+    {
         TableMetadata metadata;
         try {
             metadata = uncheckedCacheGet(
@@ -521,12 +567,14 @@ public class TrinoHiveCatalog
     @Override
     public void updateViewComment(ConnectorSession session, SchemaTableName viewName, Optional<String> comment)
     {
+        invalidateSharedTable(viewName);
         trinoViewHiveMetastore.updateViewComment(session, viewName, comment);
     }
 
     @Override
     public void updateViewColumnComment(ConnectorSession session, SchemaTableName viewName, String columnName, Optional<String> comment)
     {
+        invalidateSharedTable(viewName);
         trinoViewHiveMetastore.updateViewColumnComment(session, viewName, columnName, comment);
     }
 
@@ -553,6 +601,7 @@ public class TrinoHiveCatalog
         if (!viewProperties.isEmpty()) {
             throw new TrinoException(NOT_SUPPORTED, "Hive catalog does not support creating views with properties");
         }
+        invalidateSharedTable(schemaViewName);
         trinoViewHiveMetastore.createView(session, schemaViewName, definition, replace);
     }
 
@@ -573,6 +622,7 @@ public class TrinoHiveCatalog
     @Override
     public void dropView(ConnectorSession session, SchemaTableName schemaViewName)
     {
+        invalidateSharedTable(schemaViewName);
         trinoViewHiveMetastore.dropView(schemaViewName);
     }
 
@@ -591,7 +641,7 @@ public class TrinoHiveCatalog
             boolean replace,
             boolean ignoreExisting)
     {
-        Optional<Table> existing = metastore.getTable(viewName.getSchemaName(), viewName.getTableName());
+        Optional<Table> existing = fetchCurrentTable(viewName);
 
         if (existing.isPresent()) {
             if (!isTrinoMaterializedView(existing.get().getTableType(), existing.get().getParameters())) {
@@ -661,6 +711,7 @@ public class TrinoHiveCatalog
                 .map(CatalogSchemaTableName::getSchemaTableName)
                 .orElseThrow(() -> new IllegalStateException("Storage table missing in definition of materialized view " + viewName));
 
+        invalidateSharedTable(storageTableName);
         replaceMaterializedViewStorageTable(session, storageTableName, definition, materializedViewProperties, icebergScanExecutor);
 
         if (!isMaterializedViewStorage(storageTableName.getTableName())) {
@@ -710,7 +761,7 @@ public class TrinoHiveCatalog
     @Override
     public void updateMaterializedViewComment(ConnectorSession session, SchemaTableName viewName, Optional<String> comment)
     {
-        Table existing = metastore.getTable(viewName.getSchemaName(), viewName.getTableName())
+        Table existing = fetchCurrentTable(viewName)
                 .orElseThrow(() -> new ViewNotFoundException(viewName));
 
         if (!isTrinoMaterializedView(existing.getTableType(), existing.getParameters())) {
@@ -737,7 +788,7 @@ public class TrinoHiveCatalog
     @Override
     public void updateMaterializedViewColumnComment(ConnectorSession session, SchemaTableName viewName, String columnName, Optional<String> comment)
     {
-        Table existing = metastore.getTable(viewName.getSchemaName(), viewName.getTableName())
+        Table existing = fetchCurrentTable(viewName)
                 .orElseThrow(() -> new ViewNotFoundException(viewName));
 
         if (!isTrinoMaterializedView(existing.getTableType(), existing.getParameters())) {
@@ -779,7 +830,7 @@ public class TrinoHiveCatalog
     @Override
     public void dropMaterializedView(ConnectorSession session, SchemaTableName viewName)
     {
-        Table view = metastore.getTable(viewName.getSchemaName(), viewName.getTableName())
+        Table view = fetchCurrentTable(viewName)
                 .orElseThrow(() -> new MaterializedViewNotFoundException(viewName));
 
         if (!isTrinoMaterializedView(view.getTableType(), view.getParameters())) {
