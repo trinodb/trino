@@ -96,6 +96,19 @@ Splits: 13 total, 13 done (100.00%)
 2.92 [25 rows, 0B] [8 rows/s, 0B/s]
 ```
 
+While a query runs, the CLI also shows a range for the remaining time when
+[`query.progress-estimator.enabled`](/admin/properties-query-management) is
+`true` on the cluster:
+
+```text
+ETA: 1m06s-5m01s (95% confidence)  [spilling]
+```
+
+The line shows `estimating...` or `calibrating...` instead of the range until
+the remaining time is known well enough, and `unknown, no progress` when the
+query is stuck. Each of `queued`, `retrying`, `replanning`, and `spilling` that
+applies to the query follows in brackets.
+
 As part of starting the CLI, you can set the default catalog and schema. This
 allows you to query tables directly without specifying catalog and schema.
 
@@ -798,8 +811,17 @@ In agent mode, the CLI behaves as follows:
   lines with the regular progress output of the CLI.
 
   ```text
-  progress: query_id=20200707_170726_00030_2iup9 state=RUNNING progress=42% elapsed=12s rows=1234567 bytes=34567890
+  progress: query_id=20200707_170726_00030_2iup9 state=RUNNING progress=42% elapsed=12s rows=1234567 bytes=34567890 remaining_low=5s remaining_high=27s confidence=0.95
   ```
+
+  The remaining time is part of the line when
+  [`query.progress-estimator.enabled`](/admin/properties-query-management) is
+  `true` on the cluster. It is between `remaining_low` and `remaining_high` with
+  the given confidence. The CLI omits these values when the remaining time is
+  unknown or the range is too wide to be useful, for example right after the
+  query starts. The line ends with `flags=` and a list such as
+  `replanning,spilling` when the query is `queued`, `retrying`,
+  `replanning`, or `spilling`. The progress can go back when that happens.
 
 (cli-spooling-protocol)=
 ## Spooling protocol

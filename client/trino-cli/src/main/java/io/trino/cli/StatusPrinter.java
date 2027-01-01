@@ -34,12 +34,14 @@ import static com.google.common.base.Strings.padStart;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.units.Duration.nanosSince;
 import static io.airlift.units.Duration.succinctDuration;
+import static io.trino.cli.FormatUtils.estimatedProgressPercentage;
 import static io.trino.cli.FormatUtils.formatCount;
 import static io.trino.cli.FormatUtils.formatCountRate;
 import static io.trino.cli.FormatUtils.formatDataRate;
 import static io.trino.cli.FormatUtils.formatDataSize;
 import static io.trino.cli.FormatUtils.formatFinalTime;
 import static io.trino.cli.FormatUtils.formatProgressBar;
+import static io.trino.cli.FormatUtils.formatRemainingTime;
 import static io.trino.cli.FormatUtils.formatTime;
 import static io.trino.cli.FormatUtils.pluralize;
 import static io.trino.cli.TerminalUtils.isRealTerminal;
@@ -271,7 +273,7 @@ Spilled: 20GB
         Duration wallTime = nanosSince(start);
 
         // cap progress at 99%, otherwise it looks weird when the query is still running and it says 100%
-        int progressPercentage = (int) min(99, stats.getProgressPercentage().orElse(0.0));
+        int progressPercentage = (int) min(99, estimatedProgressPercentage(stats).orElse(0.0));
 
         if (isRealTerminal()) {
             // blank line
@@ -307,6 +309,8 @@ Spilled: 20GB
             }
 
             if ((nodes == 0) || (stats.getTotalSplits() == 0)) {
+                // ETA: estimating...  [queued]
+                formatRemainingTime(stats).ifPresent(this::reprintLine);
                 return;
             }
 
@@ -354,7 +358,9 @@ Spilled: 20GB
             verify(terminalWidth >= 75); // otherwise handled above
             int progressWidth = (min(terminalWidth, 100) - 75) + 17; // progress bar is 17-42 characters wide
 
-            if (stats.isScheduled()) {
+            // the estimate covers the stages that are not scheduled yet
+            boolean estimated = stats.getProgressEstimate() != null && stats.getProgressEstimate().getRemainingTimeHighMillis().isPresent();
+            if (stats.isScheduled() || estimated) {
                 String progressBar = formatProgressBar(
                         progressWidth,
                         progressPercentage,
@@ -388,6 +394,9 @@ Spilled: 20GB
 
                 reprintLine(progressLine);
             }
+
+            // ETA: 1m06s-5m01s (95% confidence)  [spilling]
+            formatRemainingTime(stats).ifPresent(this::reprintLine);
 
             // blank line
             reprintLine("");

@@ -261,6 +261,8 @@ the cluster gets busy, because nothing announces that in advance. Flags tell
 when a query is queued, spills, is planned again, or is retried. Except for
 queued queries, the progress can go back when that happens.
 
+The [CLI](/client/cli) shows the estimate while a query runs.
+
 ## `query.remote-task.enable-adaptive-request-size`
 
 - **Type:** {ref}`prop-type-boolean`

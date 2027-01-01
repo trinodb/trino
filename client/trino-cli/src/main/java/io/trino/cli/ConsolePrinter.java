@@ -25,6 +25,7 @@ public class ConsolePrinter
 
     private final PrintStream out;
     private int lines;
+    private int previousLines;
 
     public ConsolePrinter(PrintStream out)
     {
@@ -47,12 +48,14 @@ public class ConsolePrinter
     {
         if (lines > 0) {
             if (isRealTerminal()) {
-                out.print(cursorUp(lines));
+                // erase what is left of a longer previous status
+                out.print((lines < previousLines ? ERASE_SCREEN_FORWARD : "") + cursorUp(lines));
             }
             else {
                 out.print('\r');
             }
             out.flush();
+            previousLines = lines;
             lines = 0;
         }
     }
