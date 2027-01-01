@@ -36,9 +36,7 @@ public final class Union
     @InputFunction
     public static void input(@AggregationState SketchState state, @SqlType(StandardTypes.VARBINARY) Slice inputValue)
     {
-        state.setNominalEntries(DEFAULT_NOMINAL_ENTRIES);
-        state.setSeed(DEFAULT_UPDATE_SEED);
-        state.addSketch(inputValue);
+        UnionWithParams.addSketch(state, inputValue, DEFAULT_NOMINAL_ENTRIES, DEFAULT_UPDATE_SEED);
     }
 
     @CombineFunction

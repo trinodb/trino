@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.datasketches;
 
+import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.Session;
@@ -49,6 +50,7 @@ import static io.trino.testing.MaterializedResult.resultBuilder;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.util.stream.Collectors.joining;
 import static org.apache.datasketches.common.Util.DEFAULT_UPDATE_SEED;
+import static org.apache.datasketches.common.Util.computeSeedHash;
 import static org.apache.datasketches.thetacommon.ThetaUtil.DEFAULT_NOMINAL_ENTRIES;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -379,6 +381,163 @@ public class TestDataSketches
                 .failure()
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
                 .hasMessage(expectedMessage);
+    }
+
+    @Test
+    public void testInvalidSketch()
+    {
+        byte[] sketch = toSketchSlice(new int[] {1, 2, 3}, DEFAULT_UPDATE_SEED, DEFAULT_ENTRIES).getBytes();
+        byte[] singleItemSketch = toSketchSlice(new int[] {1}, DEFAULT_UPDATE_SEED, DEFAULT_ENTRIES).getBytes();
+        byte[] otherSeedSketch = toSketchSlice(new int[] {1, 2, 3}, TEST_SEED, DEFAULT_ENTRIES).getBytes();
+        // The first byte declares a zero-length preamble, so decoding runs past the end
+        byte[] zeroLengthPreamble = base16().decode("00030300000ACC93");
+
+        assertInvalidSketch(new byte[] {1, 2, 3}, "Cannot read theta sketch: Possible Corruption: Size of MemorySegment not large enough: Size: 3 < Required: 8");
+        assertInvalidSketch(Arrays.copyOf(sketch, sketch.length - 1), "Cannot read theta sketch: Possible corruption: curCount 3 needs 40 bytes, MemorySegment has 39");
+        assertInvalidSketch(zeroLengthPreamble, "Cannot read theta sketch: unexpected end of data");
+        assertInvalidSketch(Arrays.copyOf(singleItemSketch, singleItemSketch.length - 1), "Cannot read theta sketch: unexpected end of data");
+        assertInvalidSketch(otherSeedSketch, "Cannot read theta sketch: Incompatible Seed Hashes. a7a8, 93cc");
+    }
+
+    @Test
+    public void testSketchWithNonPositiveTheta()
+    {
+        UpdatableThetaSketch updatableSketch = UpdatableThetaSketch.builder().setNominalEntries(16).build();
+        IntStream.range(0, 200).forEach(updatableSketch::update);
+        byte[] sketch = updatableSketch.toByteArray();
+
+        // Bytes 16 to 23 are theta
+        byte[] zeroTheta = sketch.clone();
+        Arrays.fill(zeroTheta, 16, 24, (byte) 0);
+        assertInvalidSketch(zeroTheta, "Cannot read theta sketch: Possible corruption: theta is not positive: 0");
+
+        // Byte 23 is the top byte of theta
+        byte[] negativeTheta = sketch.clone();
+        negativeTheta[23] = (byte) 0xCD;
+        assertInvalidSketch(negativeTheta, "Cannot read theta sketch: Possible corruption: theta is not positive: -3643553651172225439");
+    }
+
+    @Test
+    public void testUnionOfSketchWithNegativeHash()
+    {
+        byte[] sketch = toSketchSlice(new int[] {1}, DEFAULT_UPDATE_SEED, DEFAULT_ENTRIES).getBytes();
+        // The sign bit of the single hash
+        sketch[sketch.length - 1] = (byte) 0x80;
+
+        // Only the union is checked, because the cardinality of a single-item sketch never reads the hash
+        assertUnionOfInvalidSketch(base16().encode(sketch), "Cannot read theta sketch: Data Corruption: hash was negative: Hash: -9177906415883388651");
+    }
+
+    @Test
+    public void testEmptyVarbinary()
+    {
+        assertThat(computeScalar("SELECT theta_sketch_cardinality(X'')")).isEqualTo(0d);
+        assertUnionOfInvalidSketch("", "Cannot read theta sketch: Possible Corruption: Given MemorySegment is empty.");
+    }
+
+    private void assertInvalidSketch(byte[] sketch, String expectedMessage)
+    {
+        String hexSketch = base16().encode(sketch);
+        assertInvalidArgument("SELECT theta_sketch_cardinality(X'%s')".formatted(hexSketch), expectedMessage);
+        assertInvalidArgument("SELECT theta_sketch_cardinality(X'%s', %s)".formatted(hexSketch, DEFAULT_UPDATE_SEED), expectedMessage);
+        assertUnionOfInvalidSketch(hexSketch, expectedMessage);
+    }
+
+    private void assertUnionOfInvalidSketch(String hexSketch, String expectedMessage)
+    {
+        String validRow = "(1, X'%s')".formatted(toHexSketch(new int[] {1, 2}));
+        String invalidRow = "(1, X'%s')".formatted(hexSketch);
+        for (String rows : ImmutableList.of(validRow + ", " + invalidRow, invalidRow + ", " + validRow)) {
+            for (String union : ImmutableList.of("theta_sketch_union(sketch)", "theta_sketch_union(sketch, %s, %s)".formatted(DEFAULT_ENTRIES, DEFAULT_UPDATE_SEED))) {
+                assertInvalidArgument("SELECT %s FROM (VALUES %s) t(id, sketch)".formatted(union, rows), expectedMessage);
+                assertInvalidArgument("SELECT id, %s FROM (VALUES %s) t(id, sketch) GROUP BY id".formatted(union, rows), expectedMessage);
+            }
+        }
+    }
+
+    private void assertInvalidArgument(@Language("SQL") String sql, String expectedMessage)
+    {
+        assertThat(query(sql))
+                .failure()
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage(expectedMessage);
+    }
+
+    @Test
+    public void testCardinalityWithInvalidSeed()
+    {
+        assertInvalidArgument(
+                "SELECT theta_sketch_cardinality(X'%s', -54949)".formatted(toHexSketch(new int[] {1, 2, 3})),
+                "The given seed: -54949 produced a seedHash of zero. You must choose a different seed.");
+        assertThat(computeScalar("SELECT theta_sketch_cardinality(X'', -54949)")).isEqualTo(0d);
+    }
+
+    @Test
+    public void testUnionWithDifferentSeedsInGroup()
+    {
+        assertUnionWithDifferentSeedsRejected(
+                unionRow(1, 0, 3, DEFAULT_ENTRIES, 1),
+                unionRow(1, 0, 3, DEFAULT_ENTRIES, 2),
+                "Cannot union theta sketches with different seeds: (1 and 2|2 and 1)");
+    }
+
+    @Test
+    public void testUnionWithDifferentSeedsOfSameHashInGroup()
+    {
+        assertThat(computeSeedHash(1)).isEqualTo(computeSeedHash(13482));
+
+        assertUnionWithDifferentSeedsRejected(
+                unionRow(1, 0, 3, DEFAULT_ENTRIES, 1),
+                unionRow(1, 0, 3, DEFAULT_ENTRIES, 13482),
+                "Cannot union theta sketches with different seeds: (1 and 13482|13482 and 1)");
+    }
+
+    @Test
+    public void testUnionWithEmptySketchOfDifferentSeed()
+    {
+        assertUnionWithDifferentSeedsRejected(
+                unionRow(1, 0, 3, DEFAULT_ENTRIES, 1),
+                unionRow(1, 0, 0, DEFAULT_ENTRIES, 2),
+                "Cannot union theta sketches with different seeds: (1 and 2|2 and 1)");
+    }
+
+    private void assertUnionWithDifferentSeedsRejected(String firstRow, String secondRow, @Language("RegExp") String expectedMessage)
+    {
+        assertUnionRejected("VALUES %s, %s".formatted(firstRow, secondRow), expectedMessage);
+        assertUnionRejected("VALUES %s, %s".formatted(secondRow, firstRow), expectedMessage);
+
+        String rowsInSeparatePartialAggregations = "VALUES %s UNION ALL VALUES %s".formatted(firstRow, secondRow);
+        assertThat((String) computeScalar("EXPLAIN SELECT theta_sketch_union(sketch, nominal_entries, seed) FROM (%s) t(id, sketch, nominal_entries, seed)".formatted(rowsInSeparatePartialAggregations)))
+                .contains("Aggregate[type = PARTIAL", "Aggregate[type = FINAL");
+        assertThat((String) computeScalar("EXPLAIN SELECT id, theta_sketch_union(sketch, nominal_entries, seed) FROM (%s) t(id, sketch, nominal_entries, seed) GROUP BY id".formatted(rowsInSeparatePartialAggregations)))
+                .contains("Aggregate[type = PARTIAL", "Aggregate[type = FINAL");
+        assertUnionRejected(rowsInSeparatePartialAggregations, expectedMessage);
+    }
+
+    private void assertUnionRejected(@Language("SQL") String rows, @Language("RegExp") String expectedMessage)
+    {
+        for (String groupBy : ImmutableList.of("", "GROUP BY id")) {
+            assertThat(query("SELECT theta_sketch_union(sketch, nominal_entries, seed) FROM (%s) t(id, sketch, nominal_entries, seed) %s".formatted(rows, groupBy)))
+                    .failure()
+                    .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                    .hasMessageMatching(expectedMessage);
+        }
+    }
+
+    @Test
+    public void testUnionIgnoresSeedOfNullSketch()
+    {
+        String nullRow = "(1, CAST(NULL AS varbinary), %s, BIGINT '%s')";
+        String sketchRow = unionRow(1, 0, 3, DEFAULT_ENTRIES, 1);
+
+        for (String rows : ImmutableList.of(
+                "VALUES %s, %s, %s".formatted(nullRow.formatted(DEFAULT_ENTRIES, 2), sketchRow, nullRow.formatted(1, -54949)),
+                "VALUES %s UNION ALL VALUES %s".formatted(nullRow.formatted(DEFAULT_ENTRIES, 2), sketchRow))) {
+            for (String groupBy : ImmutableList.of("", "GROUP BY id")) {
+                assertThat(query("SELECT theta_sketch_cardinality(theta_sketch_union(sketch, nominal_entries, seed), 1) FROM (%s) t(id, sketch, nominal_entries, seed) %s".formatted(rows, groupBy)))
+                        .matches("VALUES 3e0");
+            }
+        }
     }
 
     private String toHexSketch(int[] data)

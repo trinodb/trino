@@ -56,7 +56,8 @@ on serialized Theta sketches only; other sketch families are not supported.
 Returns a serialized sketch as `varbinary`, which is a merged collection of
 sketches. The optional `nominal_entries` and `seed` parameters let you specify
 non-default sketch size and seed when merging sketches created with custom
-settings.
+settings. All rows of a group must use the same `seed`, including rows with
+empty sketches.
 :::
 
 :::{function} theta_sketch_cardinality(sketch) -> double

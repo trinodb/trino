@@ -18,10 +18,11 @@ import io.trino.spi.function.Description;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.StandardTypes;
-import org.apache.datasketches.theta.ThetaSketch;
+import org.apache.datasketches.common.SketchesArgumentException;
 
-import java.lang.foreign.MemorySegment;
-
+import static io.trino.plugin.datasketches.theta.ThetaSketches.invalidSketch;
+import static io.trino.plugin.datasketches.theta.ThetaSketches.validateSeed;
+import static io.trino.plugin.datasketches.theta.ThetaSketches.wrapSketch;
 import static org.apache.datasketches.common.Util.DEFAULT_UPDATE_SEED;
 
 public class Estimate
@@ -41,9 +42,18 @@ public class Estimate
     @SqlType(StandardTypes.DOUBLE)
     public static double estimate(@SqlType(StandardTypes.VARBINARY) Slice inputValue, @SqlType(StandardTypes.BIGINT) long seed)
     {
-        if (inputValue.getBytes().length == 0) {
+        if (inputValue.length() == 0) {
             return 0;
         }
-        return ThetaSketch.wrap(MemorySegment.ofArray(inputValue.getBytes()), seed).getEstimate();
+        validateSeed(seed);
+        try {
+            return wrapSketch(inputValue, seed).getEstimate();
+        }
+        catch (SketchesArgumentException e) {
+            throw invalidSketch(e);
+        }
+        catch (IndexOutOfBoundsException e) {
+            throw invalidSketch(e);
+        }
     }
 }
