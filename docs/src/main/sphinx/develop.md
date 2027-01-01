@@ -30,4 +30,5 @@ develop/group-provider
 develop/secrets-provider
 develop/event-listener
 develop/client-protocol
+develop/client-protocol-binary
 ```

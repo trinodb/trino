@@ -211,6 +211,19 @@ A correct client acknowledges every segment it reads. Whether the server acts on
 the acknowledgement immediately or falls back to TTL-based cleanup is a
 server-side decision.
 
+## Result streams and binary encodings
+
+A client can also ask for the whole result of a query in the response to the
+`POST` to `/v1/statement`, instead of sending a `GET` request for each part of
+it. With this [result stream](result-stream-flow), or with the [spooling
+protocol](spooling-protocol-flow), it can receive rows in a [columnar
+encoding](columnar-encoding) or as [Arrow](arrow-results) instead of JSON.
+
+A client [negotiates](result-stream-negotiation) this with the `Accept` header
+of the `POST`, and falls back to the responses described in this document if the
+server does not support it. This takes no extra request, so a client can support
+all servers. Find the specification in [](/develop/client-protocol-binary).
+
 ## Important `QueryResults` attributes
 
 The most important attributes of the `QueryResults` JSON document returned by
@@ -365,8 +378,12 @@ requests, just like browser cookies.
     encodings the client supports, in order of preference. If set and supported
     by the server, results are returned with the spooling protocol; otherwise the
     server falls back to the direct protocol.
+* - `X-Trino-Statement-Key`
+  - Identifies the statement, so that a client can safely repeat the request for
+    a [result stream](result-stream-flow).
 :::
 
+(client-response-headers)=
 ## Client response headers
 
 This table lists the supported client response headers. After receiving a
@@ -427,6 +444,9 @@ subsequent requests to be consistent with the response headers received.
 * - `X-Trino-Query-Data-Encoding`
   - The [spooling protocol](spooling-protocol-flow) encoding selected by the
     server, present when the query uses the spooling protocol.
+* - `X-Trino-Query-Id`
+  - The ID of the query, present when the response is a [result
+    stream](result-stream-flow).
 :::
 
 ## `ProtocolHeaders`
