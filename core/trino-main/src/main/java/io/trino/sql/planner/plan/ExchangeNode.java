@@ -69,6 +69,24 @@ public class ExchangeNode
 
     private final Optional<OrderingScheme> orderingScheme;
 
+    // whether the sources run only once for all shared reads that have equal sources
+    private final boolean sharedRead;
+
+    /**
+     * Creates an exchange that is not a shared read. To rebuild an exchange, pass on {@link #isSharedRead()}.
+     */
+    public ExchangeNode(
+            PlanNodeId id,
+            Type type,
+            Scope scope,
+            PartitioningScheme partitioningScheme,
+            List<PlanNode> sources,
+            List<List<Symbol>> inputs,
+            Optional<OrderingScheme> orderingScheme)
+    {
+        this(id, type, scope, partitioningScheme, sources, inputs, orderingScheme, false);
+    }
+
     @JsonCreator
     public ExchangeNode(
             @JsonProperty("id") PlanNodeId id,
@@ -77,7 +95,8 @@ public class ExchangeNode
             @JsonProperty("partitioningScheme") PartitioningScheme partitioningScheme,
             @JsonProperty("sources") List<PlanNode> sources,
             @JsonProperty("inputs") List<List<Symbol>> inputs,
-            @JsonProperty("orderingScheme") Optional<OrderingScheme> orderingScheme)
+            @JsonProperty("orderingScheme") Optional<OrderingScheme> orderingScheme,
+            @JsonProperty("sharedRead") boolean sharedRead)
     {
         super(id);
 
@@ -98,6 +117,8 @@ public class ExchangeNode
         checkArgument(scope != LOCAL || partitioningScheme.getPartitioning().getArguments().stream().allMatch(ArgumentBinding::isVariable),
                 "local exchanges do not support constant partition function arguments");
 
+        checkArgument(scope == REMOTE || !sharedRead, "Only a remote exchange can be a shared read");
+
         checkArgument(scope != REMOTE || type == Type.REPARTITION || !partitioningScheme.isReplicateNullsAndAny(), "Only REPARTITION can replicate remotely");
 
         orderingScheme.ifPresent(ordering -> {
@@ -114,6 +135,7 @@ public class ExchangeNode
         this.partitioningScheme = partitioningScheme;
         this.inputs = listOfListsCopy(inputs);
         this.orderingScheme = orderingScheme;
+        this.sharedRead = sharedRead;
     }
 
     public static ExchangeNode partitionedExchange(PlanNodeId id, Scope scope, PlanNode child, List<Symbol> partitioningColumns)
@@ -266,6 +288,21 @@ public class ExchangeNode
         return inputs;
     }
 
+    /**
+     * Returns whether the optimizer has decided that the sources run only once, for this and all other shared reads that have equal
+     * sources. A rule must not change the sources because of what is above the exchange, or they are not equal anymore.
+     */
+    @JsonProperty
+    public boolean isSharedRead()
+    {
+        return sharedRead;
+    }
+
+    public ExchangeNode asSharedRead()
+    {
+        return new ExchangeNode(getId(), type, scope, partitioningScheme, sources, inputs, orderingScheme, true);
+    }
+
     @Override
     public <R, C> R accept(PlanVisitor<R, C> visitor, C context)
     {
@@ -275,6 +312,6 @@ public class ExchangeNode
     @Override
     public PlanNode replaceChildren(List<PlanNode> newChildren)
     {
-        return new ExchangeNode(getId(), type, scope, partitioningScheme, newChildren, inputs, orderingScheme);
+        return new ExchangeNode(getId(), type, scope, partitioningScheme, newChildren, inputs, orderingScheme, sharedRead);
     }
 }
