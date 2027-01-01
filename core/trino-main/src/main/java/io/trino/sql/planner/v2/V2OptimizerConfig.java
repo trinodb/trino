@@ -23,6 +23,10 @@ import io.airlift.configuration.ConfigHidden;
 public class V2OptimizerConfig
 {
     private boolean enabled;
+    private boolean removeDerivedGroupingKeys = true;
+    private boolean limitAggregationInput = true;
+    private boolean correlatedAggregationWindowsEnabled = true;
+    private boolean topNLateMaterializationEnabled = true;
 
     public boolean isEnabled()
     {
@@ -35,6 +39,62 @@ public class V2OptimizerConfig
     public V2OptimizerConfig setEnabled(boolean enabled)
     {
         this.enabled = enabled;
+        return this;
+    }
+
+    public boolean isRemoveDerivedGroupingKeys()
+    {
+        return removeDerivedGroupingKeys;
+    }
+
+    @ConfigHidden
+    @Config("v2-optimizer.remove-derived-grouping-keys")
+    @ConfigDescription("Compute grouping keys that are determined by other grouping keys after the aggregation")
+    public V2OptimizerConfig setRemoveDerivedGroupingKeys(boolean removeDerivedGroupingKeys)
+    {
+        this.removeDerivedGroupingKeys = removeDerivedGroupingKeys;
+        return this;
+    }
+
+    public boolean isLimitAggregationInput()
+    {
+        return limitAggregationInput;
+    }
+
+    @ConfigHidden
+    @Config("v2-optimizer.limit-aggregation-input")
+    @ConfigDescription("Skip input rows of an aggregation when a limit on its groups drops their group")
+    public V2OptimizerConfig setLimitAggregationInput(boolean limitAggregationInput)
+    {
+        this.limitAggregationInput = limitAggregationInput;
+        return this;
+    }
+
+    public boolean isCorrelatedAggregationWindowsEnabled()
+    {
+        return correlatedAggregationWindowsEnabled;
+    }
+
+    @ConfigHidden
+    @Config("v2-optimizer.correlated-aggregation-windows.enabled")
+    @ConfigDescription("Compute a correlated subquery that aggregates the rows of the outer query with a window function, instead of reading the tables again")
+    public V2OptimizerConfig setCorrelatedAggregationWindowsEnabled(boolean correlatedAggregationWindowsEnabled)
+    {
+        this.correlatedAggregationWindowsEnabled = correlatedAggregationWindowsEnabled;
+        return this;
+    }
+
+    public boolean isTopNLateMaterializationEnabled()
+    {
+        return topNLateMaterializationEnabled;
+    }
+
+    @ConfigHidden
+    @Config("v2-optimizer.topn-late-materialization.enabled")
+    @ConfigDescription("Find the rows of a TopN query first, then read the remaining columns of only those rows")
+    public V2OptimizerConfig setTopNLateMaterializationEnabled(boolean topNLateMaterializationEnabled)
+    {
+        this.topNLateMaterializationEnabled = topNLateMaterializationEnabled;
         return this;
     }
 }

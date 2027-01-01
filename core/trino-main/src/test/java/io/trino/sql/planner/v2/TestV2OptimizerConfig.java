@@ -28,16 +28,30 @@ class TestV2OptimizerConfig
     void testDefaults()
     {
         assertRecordedDefaults(recordDefaults(V2OptimizerConfig.class)
-                .setEnabled(false));
+                .setEnabled(false)
+                .setRemoveDerivedGroupingKeys(true)
+                .setLimitAggregationInput(true)
+                .setCorrelatedAggregationWindowsEnabled(true)
+                .setTopNLateMaterializationEnabled(true));
     }
 
     @Test
     void testExplicitPropertyMappings()
     {
-        Map<String, String> properties = ImmutableMap.of("v2-optimizer.enabled", "true");
+        Map<String, String> properties = ImmutableMap.<String, String>builder()
+                .put("v2-optimizer.enabled", "true")
+                .put("v2-optimizer.remove-derived-grouping-keys", "false")
+                .put("v2-optimizer.limit-aggregation-input", "false")
+                .put("v2-optimizer.correlated-aggregation-windows.enabled", "false")
+                .put("v2-optimizer.topn-late-materialization.enabled", "false")
+                .buildOrThrow();
 
         V2OptimizerConfig expected = new V2OptimizerConfig()
-                .setEnabled(true);
+                .setEnabled(true)
+                .setRemoveDerivedGroupingKeys(false)
+                .setLimitAggregationInput(false)
+                .setCorrelatedAggregationWindowsEnabled(false)
+                .setTopNLateMaterializationEnabled(false);
 
         assertFullMapping(properties, expected);
     }

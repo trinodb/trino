@@ -218,6 +218,8 @@ import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.sanity.PlanSanityChecker;
+import io.trino.sql.planner.v2.V2OptimizerConfig;
+import io.trino.sql.planner.v2.V2OptimizerSessionProperties;
 import io.trino.sql.rewrite.DescribeInputRewrite;
 import io.trino.sql.rewrite.DescribeOutputRewrite;
 import io.trino.sql.rewrite.ExplainRewrite;
@@ -607,7 +609,7 @@ public class PlanTester
                 new NodeMemoryConfig(),
                 new DynamicFilterConfig(),
                 new NodeSchedulerConfig());
-        return CatalogServiceProviderModule.createSessionPropertyManager(ImmutableSet.of(sessionProperties), connectorServicesProvider);
+        return CatalogServiceProviderModule.createSessionPropertyManager(ImmutableSet.of(sessionProperties, new V2OptimizerSessionProperties(new V2OptimizerConfig())), connectorServicesProvider);
     }
 
     private static StatsCalculator createNewStatsCalculator(PlannerContext plannerContext)
