@@ -135,6 +135,7 @@ import io.trino.sql.planner.PlanOptimizersFactory;
 import io.trino.sql.planner.RuleStatsRecorder;
 import io.trino.sql.planner.SplitSourceFactory;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContributionBatch;
+import io.trino.sql.planner.v2.CascadesOptimizerFactory;
 import io.trino.sql.planner.v2.V2OptimizerFactory;
 import io.trino.sql.rewrite.DescribeInputRewrite;
 import io.trino.sql.rewrite.DescribeOutputRewrite;
@@ -375,8 +376,11 @@ public class CoordinatorModule
         // planner
         binder.bind(PlanFragmenter.class).in(Scopes.SINGLETON);
         binder.bind(PlanOptimizersFactory.class).to(PlanOptimizers.class).in(Scopes.SINGLETON);
-        // V2 optimizer, bound only by a server that has one
-        OptionalBinder.newOptionalBinder(binder, V2OptimizerFactory.class);
+        // V2 optimizer, bound only when V2 is enabled
+        OptionalBinder<V2OptimizerFactory> v2OptimizerFactory = OptionalBinder.newOptionalBinder(binder, V2OptimizerFactory.class);
+        if (buildConfigObject(TaskManagerConfig.class).isV2ExecutionEnabled()) {
+            v2OptimizerFactory.setDefault().to(CascadesOptimizerFactory.class).in(Scopes.SINGLETON);
+        }
 
         // Optimizer/Rule Stats exporter
         binder.bind(RuleStatsRecorder.class).in(Scopes.SINGLETON);

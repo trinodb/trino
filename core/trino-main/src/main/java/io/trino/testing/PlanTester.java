@@ -218,6 +218,7 @@ import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.sanity.PlanSanityChecker;
+import io.trino.sql.planner.v2.CascadesOptimizerFactory;
 import io.trino.sql.planner.v2.V2OptimizerConfig;
 import io.trino.sql.planner.v2.V2OptimizerSessionProperties;
 import io.trino.sql.rewrite.DescribeInputRewrite;
@@ -947,7 +948,16 @@ public class PlanTester
                 taskCountEstimator,
                 nodePartitioningManager,
                 new RuleStatsRecorder(),
-                Optional.empty());
+                Optional.of(new CascadesOptimizerFactory(
+                        plannerContext,
+                        taskManagerConfig,
+                        splitManager,
+                        pageSourceManager,
+                        statsCalculator,
+                        scalarStatsCalculator,
+                        taskCountEstimator,
+                        nodePartitioningManager,
+                        indexManager)));
     }
 
     public Plan createPlan(Session session, @Language("SQL") String sql, List<PlanOptimizer> optimizers, LogicalPlanner.Stage stage, WarningCollector warningCollector, PlanOptimizersStatsCollector planOptimizersStatsCollector)
