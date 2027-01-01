@@ -108,6 +108,7 @@ import static io.trino.client.uri.ConnectionProperties.VALIDATE_CONNECTION;
 import static io.trino.client.uri.LoggingLevel.NONE;
 import static java.lang.String.CASE_INSENSITIVE_ORDER;
 import static java.lang.String.format;
+import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
 import static java.util.stream.Collectors.joining;
@@ -183,7 +184,7 @@ public class TrinoUri
 
     public URI getHttpUri()
     {
-        return URI.create(format("%s://%s:%d", isUseSecureConnection() ? "https" : "http", uri.getHost(), getPort()));
+        return URI.create(format(ENGLISH, "%s://%s:%d", isUseSecureConnection() ? "https" : "http", uri.getHost(), getPort()));
     }
 
     private int getPort()

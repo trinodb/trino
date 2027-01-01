@@ -13,9 +13,16 @@
  */
 package io.trino.cli;
 
+import com.google.common.collect.ImmutableList;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
+
+import java.util.List;
+import java.util.Locale;
+import java.util.Random;
+import java.util.function.Supplier;
 
 import static io.airlift.units.DataSize.ofBytes;
 import static io.trino.cli.FormatUtils.formatCount;
@@ -24,12 +31,16 @@ import static io.trino.cli.FormatUtils.formatDataRate;
 import static io.trino.cli.FormatUtils.formatDataSize;
 import static io.trino.cli.FormatUtils.formatFinalTime;
 import static io.trino.cli.FormatUtils.formatProgressBar;
+import static io.trino.cli.FormatUtils.formatTime;
 import static java.lang.Double.NEGATIVE_INFINITY;
 import static java.lang.Double.NaN;
 import static java.lang.Double.POSITIVE_INFINITY;
+import static java.lang.Math.floorMod;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+@Isolated("Changes the default locale")
 public class TestFormatUtils
 {
     @Test
@@ -457,6 +468,47 @@ public class TestFormatUtils
     }
 
     @Test
+    public void testFormatTimeIsLocaleIndependent()
+    {
+        Locale original = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            for (String languageTag : ImmutableList.of("en-US", "ar-EG", "fa-IR")) {
+                Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag(languageTag));
+                assertThat(formatTime(Duration.valueOf("61s"))).isEqualTo("1:01");
+                assertThat(formatTime(Duration.valueOf("25h"))).isEqualTo("1500:00");
+                assertThat(formatFinalTime(Duration.valueOf("1234ms"))).isEqualTo("1.23");
+                assertThat(formatFinalTime(Duration.valueOf("61s"))).isEqualTo("1:01");
+                assertThat(formatFinalTime(Duration.valueOf("25h"))).isEqualTo("1500:00");
+            }
+        }
+        finally {
+            Locale.setDefault(Locale.Category.FORMAT, original);
+        }
+    }
+
+    @Test
+    public void testFormatIsLocaleIndependentForAllLocales()
+    {
+        Random random = new Random(42);
+        ImmutableList.Builder<Duration> durations = ImmutableList.builder();
+        ImmutableList.Builder<Long> counts = ImmutableList.builder();
+        for (int i = 0; i < 50; i++) {
+            // vary the order of magnitude to cover all units and both paths of formatFinalTime
+            durations.add(new Duration(floorMod(random.nextLong(), 1L << random.nextInt(28)), MILLISECONDS));
+            counts.add(floorMod(random.nextLong(), 1L << random.nextInt(63)));
+        }
+        List<Duration> sampleDurations = durations.build();
+        List<Long> sampleCounts = counts.build();
+
+        List<String> expected = withDefaultFormatLocale(Locale.US, () -> formatAll(sampleDurations, sampleCounts));
+        for (Locale locale : Locale.getAvailableLocales()) {
+            assertThat(withDefaultFormatLocale(locale, () -> formatAll(sampleDurations, sampleCounts)))
+                    .as("formatted with default locale %s", locale.toLanguageTag())
+                    .isEqualTo(expected);
+        }
+    }
+
+    @Test
     public void testFormatIndeterminateProgressBar()
     {
         assertThat(formatProgressBar(10, 0)).isEqualTo("<=>       ");
@@ -497,5 +549,32 @@ public class TestFormatUtils
         assertThatThrownBy(() -> formatProgressBar(10, -100, 0))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("count is negative: -9");
+    }
+
+    private static List<String> formatAll(List<Duration> durations, List<Long> counts)
+    {
+        ImmutableList.Builder<String> formatted = ImmutableList.builder();
+        for (Duration duration : durations) {
+            formatted.add(formatTime(duration));
+            formatted.add(formatFinalTime(duration));
+        }
+        for (long count : counts) {
+            formatted.add(formatCount(count));
+            formatted.add(formatDataSize(ofBytes(count), true, false));
+            formatted.add(formatDataSize(ofBytes(count), false, true));
+        }
+        return formatted.build();
+    }
+
+    private static <T> T withDefaultFormatLocale(Locale locale, Supplier<T> action)
+    {
+        Locale original = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            Locale.setDefault(Locale.Category.FORMAT, locale);
+            return action.get();
+        }
+        finally {
+            Locale.setDefault(Locale.Category.FORMAT, original);
+        }
     }
 }
