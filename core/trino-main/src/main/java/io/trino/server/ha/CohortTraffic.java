@@ -13,6 +13,7 @@
  */
 package io.trino.server.ha;
 
+import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -39,6 +40,8 @@ import static io.trino.node.NodeState.ACTIVE;
 import static io.trino.node.NodeState.GONE;
 import static java.util.Comparator.comparingDouble;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.Collectors.groupingBy;
 import static java.util.stream.Collectors.toList;
 
@@ -49,12 +52,22 @@ import static java.util.stream.Collectors.toList;
 @ThreadSafe
 public class CohortTraffic
 {
+    // Longer than the restart of a cohort with a single coordinator and a single worker
+    private static final long ABSENT_COHORT_RETENTION_NANOS = MINUTES.toNanos(1);
+    // A query that was accepted just before is known only after its client asked for the results
+    private static final long DRAIN_SETTLE_NANOS = SECONDS.toNanos(10);
+
     private final Supplier<Set<CohortNode>> nodes;
     private final InternalNode currentNode;
     private final Cohort localCohort;
+    private final Ticker ticker;
 
     @GuardedBy("this")
     private final Map<String, CohortOverride> overrides = new HashMap<>();
+    @GuardedBy("this")
+    private final Map<String, ConfirmedDrain> confirmedDrains = new HashMap<>();
+    @GuardedBy("this")
+    private final Map<String, Long> absentSince = new HashMap<>();
     // Smooth weighted round robin: every cohort gains its weight with every query, and the one that is ahead gets the query
     @GuardedBy("this")
     private final Map<Cohort, Double> credits = new HashMap<>();
@@ -64,14 +77,15 @@ public class CohortTraffic
     @Inject
     public CohortTraffic(InternalNodeManager nodeManager, InternalNode currentNode, Cohort localCohort)
     {
-        this(nodeManager::getNodesOfAllCohorts, currentNode, localCohort);
+        this(nodeManager::getNodesOfAllCohorts, currentNode, localCohort, Ticker.systemTicker());
     }
 
-    CohortTraffic(Supplier<Set<CohortNode>> nodes, InternalNode currentNode, Cohort localCohort)
+    CohortTraffic(Supplier<Set<CohortNode>> nodes, InternalNode currentNode, Cohort localCohort, Ticker ticker)
     {
         this.nodes = requireNonNull(nodes, "nodes is null");
         this.currentNode = requireNonNull(currentNode, "currentNode is null");
         this.localCohort = requireNonNull(localCohort, "localCohort is null");
+        this.ticker = requireNonNull(ticker, "ticker is null");
     }
 
     /**
@@ -99,6 +113,8 @@ public class CohortTraffic
         }
     }
 
+    private record ConfirmedDrain(CohortOverride override, long confirmedAt) {}
+
     public synchronized Map<String, CohortOverride> getOverrides()
     {
         return ImmutableMap.copyOf(overrides);
@@ -107,14 +123,90 @@ public class CohortTraffic
     /**
      * Takes over the overrides that are newer than the known ones.
      */
-    public synchronized void updateOverrides(Map<String, CohortOverride> updates)
+    public void updateOverrides(Map<String, CohortOverride> updates)
     {
-        updates.forEach((cohortId, update) -> overrides.merge(cohortId, update, (known, candidate) -> {
-            if (candidate.updateTimeMillis() > known.updateTimeMillis()) {
-                return candidate;
+        // another coordinator may still remember the override of a cohort that is gone
+        Set<String> presentCohorts = getPresentCohorts();
+        synchronized (this) {
+            updates.forEach((cohortId, update) -> {
+                CohortOverride known = overrides.get(cohortId);
+                if (presentCohorts.contains(cohortId) && (known == null || update.isNewerThan(known))) {
+                    overrides.put(cohortId, update);
+                }
+            });
+        }
+    }
+
+    /**
+     * Replaces the override of a cohort.
+     */
+    synchronized CohortOverride setOverride(String cohortId, Optional<Integer> weight, boolean draining)
+    {
+        long updateTime = System.currentTimeMillis();
+        CohortOverride known = overrides.get(cohortId);
+        if (known != null) {
+            // the clock of another coordinator can be ahead
+            updateTime = Math.max(updateTime, known.updateTimeMillis() + 1);
+        }
+        CohortOverride override = new CohortOverride(weight, draining, updateTime);
+        overrides.put(cohortId, override);
+        return override;
+    }
+
+    /**
+     * Remembers which draining cohorts no longer take queries.
+     *
+     * @param cohortIds cohorts that drain, and whose coordinators all know it
+     */
+    synchronized void updateConfirmedDrains(Set<String> cohortIds)
+    {
+        confirmedDrains.keySet().retainAll(cohortIds);
+        for (String cohortId : cohortIds) {
+            CohortOverride override = overrides.get(cohortId);
+            ConfirmedDrain confirmed = confirmedDrains.get(cohortId);
+            if (override != null && (confirmed == null || !confirmed.override().equals(override))) {
+                confirmedDrains.put(cohortId, new ConfirmedDrain(override, ticker.read()));
             }
-            return known;
-        }));
+        }
+    }
+
+    /**
+     * Returns whether all queries of a draining cohort are known.
+     */
+    synchronized boolean isDrainSettled(String cohortId)
+    {
+        ConfirmedDrain confirmed = confirmedDrains.get(cohortId);
+        return confirmed != null &&
+                confirmed.override().equals(overrides.get(cohortId)) &&
+                ticker.read() - confirmed.confirmedAt() >= DRAIN_SETTLE_NANOS;
+    }
+
+    /**
+     * Forgets the overrides of cohorts that have had no nodes for a while, so that a version that is deployed again
+     * later, for example by a rollback, starts without them.
+     */
+    void forgetAbsentCohorts()
+    {
+        Set<String> presentCohorts = getPresentCohorts();
+        long now = ticker.read();
+        synchronized (this) {
+            Set<String> absentCohorts = Sets.difference(overrides.keySet(), presentCohorts).immutableCopy();
+            absentSince.keySet().retainAll(absentCohorts);
+            for (String cohortId : absentCohorts) {
+                if (now - absentSince.computeIfAbsent(cohortId, _ -> now) >= ABSENT_COHORT_RETENTION_NANOS) {
+                    overrides.remove(cohortId);
+                    absentSince.remove(cohortId);
+                }
+            }
+        }
+    }
+
+    private Set<String> getPresentCohorts()
+    {
+        return nodes.get().stream()
+                .filter(node -> node.state() != GONE)
+                .map(node -> node.cohort().id())
+                .collect(toImmutableSet());
     }
 
     public List<CohortShare> getShares()

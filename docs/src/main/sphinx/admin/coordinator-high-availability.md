@@ -28,10 +28,12 @@ these phases.
 
 The following requirements apply:
 
-- All nodes run the same version of Trino, and use the same `node.environment`
-  and the same `internal-communication.shared-secret`.
-- All nodes use static catalogs, with the same catalog files. A node with
-  `catalog.management=dynamic` does not start.
+- All nodes use the same `node.environment` and the same
+  `internal-communication.shared-secret`.
+- All nodes run the same version of Trino, except during a
+  [rolling upgrade](/admin/rolling-upgrade).
+- All nodes use static catalogs. Nodes of the same version have the same catalog
+  files. A node with `catalog.management=dynamic` does not start.
 - All coordinators use the same authentication, access control, and resource
   group configuration.
 - When the Web UI uses form or OAuth 2.0 authentication, all coordinators use
@@ -79,7 +81,7 @@ Run several active coordinators on one pool of workers.
 
 Time that a cluster-wide view, such as the query list in the Web UI, waits for
 the other coordinators. A coordinator that does not answer in time is left out
-of the view.
+of the view. The [cohort API](/admin/rolling-upgrade) waits for the same time.
 
 ### `coordinator.high-availability.admission-lease-duration`
 

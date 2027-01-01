@@ -15,6 +15,7 @@ package io.trino.server.ha;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import io.airlift.testing.TestingTicker;
 import io.trino.node.Cohort;
 import io.trino.node.CohortNode;
 import io.trino.node.InternalNode;
@@ -30,8 +31,9 @@ import java.util.Set;
 
 import static io.trino.node.NodeState.ACTIVE;
 import static io.trino.node.NodeState.DRAINING;
+import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.data.Offset.offset;
 
 /**
  * Coordinator "old" receives 100 queries, and sends some of them to coordinator "new" of the other cohort.
@@ -44,8 +46,9 @@ class TestCohortTraffic
     private static final InternalNode NEW_COORDINATOR = node("new", NEW, true);
     private static final String REJECTED = "rejected";
 
+    private final TestingTicker ticker = new TestingTicker();
     private Set<CohortNode> nodes = nodes(1, 1);
-    private final CohortTraffic traffic = new CohortTraffic(() -> nodes, OLD_COORDINATOR, OLD);
+    private final CohortTraffic traffic = new CohortTraffic(() -> nodes, OLD_COORDINATOR, OLD, ticker);
     private long updateTime;
 
     @Test
@@ -114,11 +117,58 @@ class TestCohortTraffic
     @Test
     void testLatestOverrideWins()
     {
-        traffic.updateOverrides(ImmutableMap.of(NEW.id(), new CohortOverride(Optional.of(30), false, 20)));
-        traffic.updateOverrides(ImmutableMap.of(NEW.id(), new CohortOverride(Optional.of(50), false, 10)));
-        assertThat(traffic.getShares()).filteredOn(share -> share.cohort().equals(NEW))
-                .singleElement()
-                .satisfies(share -> assertThat(share.effectiveWeight()).isEqualTo(30, offset(0.001)));
+        CohortOverride latest = new CohortOverride(Optional.of(30), false, 20);
+        CohortOverride older = new CohortOverride(Optional.of(50), false, 10);
+        traffic.updateOverrides(ImmutableMap.of(NEW.id(), latest));
+        traffic.updateOverrides(ImmutableMap.of(NEW.id(), older));
+        assertThat(traffic.getOverrides()).isEqualTo(Map.of(NEW.id(), latest));
+
+        // two operators sent different updates in the same millisecond, and every coordinator chooses the same one
+        CohortOverride draining = new CohortOverride(Optional.empty(), true, 20);
+        traffic.updateOverrides(ImmutableMap.of(NEW.id(), draining));
+        traffic.updateOverrides(ImmutableMap.of(NEW.id(), latest));
+        assertThat(traffic.getOverrides()).isEqualTo(Map.of(NEW.id(), draining));
+    }
+
+    @Test
+    void testForgetsOverrideOfAbsentCohort()
+    {
+        override(OLD, Optional.empty(), true);
+        override(NEW, Optional.empty(), true);
+        Map<String, CohortOverride> overrides = traffic.getOverrides();
+        nodes = ImmutableSet.of(new CohortNode(OLD_COORDINATOR, OLD, ACTIVE));
+        traffic.forgetAbsentCohorts();
+        // the nodes of the cohort only restart
+        ticker.increment(59, SECONDS);
+        traffic.forgetAbsentCohorts();
+        assertThat(traffic.getOverrides()).containsOnlyKeys(OLD.id(), NEW.id());
+
+        ticker.increment(1, SECONDS);
+        traffic.forgetAbsentCohorts();
+        // another coordinator did not forget it yet
+        traffic.updateOverrides(overrides);
+        assertThat(traffic.getOverrides()).containsOnlyKeys(OLD.id());
+    }
+
+    @Test
+    void testDrainSettlesAfterAllCoordinatorsKnowIt()
+    {
+        override(NEW, Optional.empty(), true);
+        ticker.increment(1, MINUTES);
+        traffic.updateConfirmedDrains(Set.of(NEW.id()));
+        ticker.increment(9, SECONDS);
+        assertThat(traffic.isDrainSettled(NEW.id())).isFalse();
+
+        // a coordinator of the cohort restarted, and takes queries until it knows the override again
+        traffic.updateConfirmedDrains(Set.of());
+        traffic.updateConfirmedDrains(Set.of(NEW.id()));
+        ticker.increment(9, SECONDS);
+        assertThat(traffic.isDrainSettled(NEW.id())).isFalse();
+        ticker.increment(1, SECONDS);
+        assertThat(traffic.isDrainSettled(NEW.id())).isTrue();
+
+        override(NEW, Optional.empty(), false);
+        assertThat(traffic.isDrainSettled(NEW.id())).isFalse();
     }
 
     private Map<String, Integer> route(boolean localAcceptsQueries, Set<InternalNode> unreachable)

@@ -91,7 +91,10 @@ public class CoordinatorHighAvailabilityModule
             jaxrsBinder(binder).bind(AdmissionResource.class);
 
             binder.bind(CohortTraffic.class).in(Scopes.SINGLETON);
+            binder.bind(CohortManager.class).in(Scopes.SINGLETON);
             jaxrsBinder(binder).bind(StatementRoutingFilter.class);
+            jaxrsBinder(binder).bind(CoordinatorStatusResource.class);
+            jaxrsBinder(binder).bind(ClusterCohortResource.class);
 
             binder.bind(PeerCoordinatorClient.class).in(Scopes.SINGLETON);
             jaxrsBinder(binder).bind(PeerQueryResource.class);
