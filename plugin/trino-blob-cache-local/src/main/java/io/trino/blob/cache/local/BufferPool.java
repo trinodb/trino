@@ -19,12 +19,14 @@ import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
+import static java.lang.Math.min;
+
 /**
  * Direct buffers for file access. Reading a file into an array makes the JDK copy the data through
  * a direct buffer of its own. Checking the data in this buffer avoids another copy.
  * <p>
  * A thread normally gets back the buffer it used before. The number of direct buffers is limited, as
- * they are only freed by a garbage collection. Threads beyond that get a heap buffer.
+ * they are only freed by a garbage collection. Threads beyond that get a heap buffer sized to their transfer.
  */
 @ThreadSafe
 final class BufferPool
@@ -44,7 +46,11 @@ final class BufferPool
         this.bufferSize = bufferSize;
     }
 
-    ByteBuffer take()
+    /**
+     * Returns a pooled direct buffer of the configured buffer size or, when none is available,
+     * a heap buffer sized to the transfer, up to the configured buffer size.
+     */
+    ByteBuffer take(long transferSize)
     {
         for (int probe = 0; probe < SLOTS; probe++) {
             if (probe == PROBES && directBuffers.get() < SLOTS) {
@@ -61,7 +67,7 @@ final class BufferPool
                 }
             }
         }
-        return ByteBuffer.allocate(bufferSize);
+        return ByteBuffer.allocate((int) min(bufferSize, transferSize));
     }
 
     void release(ByteBuffer buffer)

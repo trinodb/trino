@@ -90,21 +90,23 @@ final class PageFile
     static BlobMetadata readBlobMetadata(PageProtection protection, Path path, PageId page)
             throws IOException
     {
-        ByteBuffer block = BUFFERS.take();
         try (FileChannel channel = FileChannel.open(path, READ, NOFOLLOW_LINKS)) {
             int size = (int) min(channel.size(), BLOCK_SIZE);
             int trailerSize = trailerSize(protection);
             if (size <= trailerSize) {
                 throw new CorruptPageException("Page file is truncated");
             }
-            readFully(channel, block.clear().limit(size), 0);
-            protection.opener(page).open(block, 0, size, 0);
-            long encodedLength = block.getLong(size - trailerSize);
-            long timestampSeconds = Integer.toUnsignedLong(block.getInt(size - trailerSize + Long.BYTES));
-            return new BlobMetadata(encodedLength & ~REMEMBERED_LENGTH, timestampSeconds, (encodedLength & REMEMBERED_LENGTH) != 0);
-        }
-        finally {
-            BUFFERS.release(block);
+            ByteBuffer block = BUFFERS.take(size);
+            try {
+                readFully(channel, block.clear().limit(size), 0);
+                protection.opener(page).open(block, 0, size, 0);
+                long encodedLength = block.getLong(size - trailerSize);
+                long timestampSeconds = Integer.toUnsignedLong(block.getInt(size - trailerSize + Long.BYTES));
+                return new BlobMetadata(encodedLength & ~REMEMBERED_LENGTH, timestampSeconds, (encodedLength & REMEMBERED_LENGTH) != 0);
+            }
+            finally {
+                BUFFERS.release(block);
+            }
         }
     }
 
@@ -116,24 +118,26 @@ final class PageFile
         long encodedLength = rememberLength ? blobLength | REMEMBERED_LENGTH : blobLength;
         BlockSealer sealer = protection.sealer(page);
         int fullBlockPayload = BLOCK_SIZE - trailerSize(protection);
-        ByteBuffer file = BUFFERS.take();
         try (FileChannel channel = FileChannel.open(path, CREATE_NEW, WRITE)) {
-            file.clear();
-            for (int position = 0; position < length; position += fullBlockPayload) {
-                int blockStart = file.position();
-                file.put(data, offset + position, min(fullBlockPayload, length - position))
-                        .putLong(encodedLength)
-                        .putInt((int) timestampSeconds);
-                sealer.seal(file, blockStart, position / fullBlockPayload);
-                if (!file.hasRemaining()) {
-                    writeFully(channel, file.flip());
-                    file.clear();
+            ByteBuffer file = BUFFERS.take(fileSize(protection, length));
+            try {
+                file.clear();
+                for (int position = 0; position < length; position += fullBlockPayload) {
+                    int blockStart = file.position();
+                    file.put(data, offset + position, min(fullBlockPayload, length - position))
+                            .putLong(encodedLength)
+                            .putInt((int) timestampSeconds);
+                    sealer.seal(file, blockStart, position / fullBlockPayload);
+                    if (!file.hasRemaining()) {
+                        writeFully(channel, file.flip());
+                        file.clear();
+                    }
                 }
+                writeFully(channel, file.flip());
             }
-            writeFully(channel, file.flip());
-        }
-        finally {
-            BUFFERS.release(file);
+            finally {
+                BUFFERS.release(file);
+            }
         }
     }
 
@@ -172,12 +176,13 @@ final class PageFile
             throws IOException
     {
         verify(position >= 0 && length > 0 && length <= payloadLength - position, "Read outside of page %s", page);
+        int block = position / fullBlockPayload;
         int end = position + length;
         int endBlock = ceilDiv(end, fullBlockPayload);
         long timestampSeconds = 0;
-        ByteBuffer blocks = BUFFERS.take();
+        // Request whole blocks so capacity / BLOCK_SIZE is never zero, even for a short read into a heap buffer.
+        ByteBuffer blocks = BUFFERS.take((long) (endBlock - block) * BLOCK_SIZE);
         try {
-            int block = position / fullBlockPayload;
             while (block < endBlock) {
                 int firstBlock = block;
                 int batchEnd = min(endBlock, firstBlock + blocks.capacity() / BLOCK_SIZE);

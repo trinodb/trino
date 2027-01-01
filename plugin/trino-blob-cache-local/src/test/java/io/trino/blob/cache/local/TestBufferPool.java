@@ -34,14 +34,23 @@ final class TestBufferPool
         for (int round = 0; round < 3; round++) {
             List<ByteBuffer> taken = new ArrayList<>();
             for (int i = 0; i < 300; i++) {
-                taken.add(pool.take());
+                taken.add(pool.take(10));
             }
             Set<ByteBuffer> distinct = Collections.newSetFromMap(new IdentityHashMap<>());
             distinct.addAll(taken);
             assertThat(distinct).hasSize(300);
 
             taken.stream().filter(ByteBuffer::isDirect).forEach(allDirectBuffers::add);
-            assertThat(taken).filteredOn(ByteBuffer::isDirect).hasSize(256);
+            assertThat(taken).filteredOn(ByteBuffer::isDirect)
+                    .hasSize(256)
+                    .allMatch(buffer -> buffer.capacity() == 100);
+            assertThat(taken).filteredOn(buffer -> !buffer.isDirect())
+                    .allMatch(buffer -> buffer.capacity() == 10);
+
+            // All direct buffers are checked out, so even a large transfer must use a heap buffer.
+            ByteBuffer fallback = pool.take(Long.MAX_VALUE);
+            assertThat(fallback.isDirect()).isFalse();
+            assertThat(fallback.capacity()).isEqualTo(100);
             taken.forEach(pool::release);
         }
         // All of them were used again
