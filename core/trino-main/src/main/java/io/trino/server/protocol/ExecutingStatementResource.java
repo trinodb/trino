@@ -17,17 +17,13 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.inject.Inject;
 import io.airlift.concurrent.BoundedExecutor;
-import io.airlift.log.Logger;
 import io.airlift.units.Duration;
-import io.trino.Session;
-import io.trino.client.ProtocolHeaders;
 import io.trino.execution.QueryManager;
 import io.trino.server.ExternalUriInfo;
 import io.trino.server.ForStatementResource;
 import io.trino.server.ServerConfig;
 import io.trino.server.security.ResourceSecurity;
 import io.trino.spi.QueryId;
-import jakarta.annotation.PreDestroy;
 import jakarta.ws.rs.BeanParam;
 import jakarta.ws.rs.DELETE;
 import jakarta.ws.rs.GET;
@@ -42,89 +38,41 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.Response.ResponseBuilder;
 
-import java.net.URLEncoder;
-import java.util.Map.Entry;
 import java.util.NoSuchElementException;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.Optional;
 
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
-import static io.airlift.concurrent.Threads.threadsNamed;
 import static io.airlift.jaxrs.AsyncResponseHandler.bindAsyncResponse;
 import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
 import static io.trino.server.protocol.Slug.Context.EXECUTING_QUERY;
 import static io.trino.server.security.ResourceSecurity.AccessType.PUBLIC;
-import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
-import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 @Path("/v1/statement/executing")
 @ResourceSecurity(PUBLIC)
 public class ExecutingStatementResource
 {
-    private static final Logger log = Logger.get(ExecutingStatementResource.class);
     private static final Duration MAX_WAIT_TIME = new Duration(1, SECONDS);
     private final QueryManager queryManager;
-    private final ProtocolQueryFactory queryFactory;
+    private final ExecutingQueries queries;
+    private final ResultsHeaders resultsHeaders;
     private final BoundedExecutor responseExecutor;
-
-    private final ConcurrentMap<QueryId, Query> queries = new ConcurrentHashMap<>();
-    private final ScheduledExecutorService queryPurger = newSingleThreadScheduledExecutor(threadsNamed("execution-query-purger"));
-    private final PreparedStatementEncoder preparedStatementEncoder;
     private final boolean compressionEnabled;
 
     @Inject
     public ExecutingStatementResource(
             QueryManager queryManager,
-            ProtocolQueryFactory queryFactory,
+            ExecutingQueries queries,
+            ResultsHeaders resultsHeaders,
             @ForStatementResource BoundedExecutor responseExecutor,
-            PreparedStatementEncoder preparedStatementEncoder,
             ServerConfig serverConfig)
     {
         this.queryManager = requireNonNull(queryManager, "queryManager is null");
-        this.queryFactory = requireNonNull(queryFactory, "queryFactory is null");
+        this.queries = requireNonNull(queries, "queries is null");
+        this.resultsHeaders = requireNonNull(resultsHeaders, "resultsHeaders is null");
         this.responseExecutor = requireNonNull(responseExecutor, "responseExecutor is null");
-        this.preparedStatementEncoder = requireNonNull(preparedStatementEncoder, "preparedStatementEncoder is null");
         this.compressionEnabled = serverConfig.isQueryResultsCompressionEnabled();
-
-        queryPurger.scheduleWithFixedDelay(
-                () -> {
-                    try {
-                        for (QueryId queryId : queries.keySet()) {
-                            // forget about this query if the query manager is no longer tracking it
-                            if (!queryManager.hasQuery(queryId)) {
-                                Query query = queries.remove(queryId);
-                                if (query != null) {
-                                    query.dispose();
-                                }
-                            }
-                        }
-                    }
-                    catch (Throwable e) {
-                        log.warn(e, "Error removing old queries");
-                    }
-
-                    try {
-                        for (Query query : queries.values()) {
-                            query.markResultsConsumedIfReady();
-                        }
-                    }
-                    catch (Throwable e) {
-                        log.warn(e, "Error marking results consumed");
-                    }
-                },
-                200,
-                200,
-                MILLISECONDS);
-    }
-
-    @PreDestroy
-    public void stop()
-    {
-        queryPurger.shutdownNow();
     }
 
     @GET
@@ -137,7 +85,7 @@ public class ExecutingStatementResource
             @BeanParam ExternalUriInfo externalUriInfo,
             @Suspended AsyncResponse asyncResponse)
     {
-        Query query = getQuery(queryId, slug, token);
+        Query query = queries.getQuery(queryId, slug, token);
         asyncQueryResults(query, token, externalUriInfo, asyncResponse);
     }
 
@@ -146,40 +94,12 @@ public class ExecutingStatementResource
     @Produces(MediaType.APPLICATION_JSON)
     public Response heartbeat(@PathParam("queryId") QueryId queryId, @PathParam("slug") String slug, @PathParam("token") long token)
     {
-        Query query = queries.get(queryId);
-        if (query != null && query.isSlugValid(slug, token)) {
+        Optional<Query> query = queries.getStartedQuery(queryId);
+        if (query.isPresent() && query.get().isSlugValid(slug, token)) {
             queryManager.recordHeartbeat(queryId);
             return Response.ok().build();
         }
         throw new NotFoundException("Query not found");
-    }
-
-    protected Query getQuery(QueryId queryId, String slug, long token)
-    {
-        Query query = queries.get(queryId);
-        if (query != null) {
-            if (!query.isSlugValid(slug, token)) {
-                throw new NotFoundException("Query not found");
-            }
-            return query;
-        }
-
-        // this is the first time the query has been accessed on this coordinator
-        Session session;
-        Slug querySlug;
-        try {
-            session = queryManager.getQuerySession(queryId);
-            querySlug = queryManager.getQuerySlug(queryId);
-            if (!querySlug.isValid(EXECUTING_QUERY, slug, token)) {
-                throw new NotFoundException("Query not found");
-            }
-        }
-        catch (NoSuchElementException e) {
-            throw new NotFoundException("Query not found");
-        }
-
-        query = queries.computeIfAbsent(queryId, _ -> queryFactory.createQuery(session, querySlug));
-        return query;
     }
 
     private void asyncQueryResults(
@@ -199,51 +119,7 @@ public class ExecutingStatementResource
     {
         ResponseBuilder response = Response.ok(resultsResponse.queryResults());
 
-        ProtocolHeaders protocolHeaders = resultsResponse.protocolHeaders();
-        resultsResponse.setCatalog().ifPresent(catalog -> response.header(protocolHeaders.responseSetCatalog(), catalog));
-        resultsResponse.setSchema().ifPresent(schema -> response.header(protocolHeaders.responseSetSchema(), schema));
-        resultsResponse.setPath().ifPresent(path -> response.header(protocolHeaders.responseSetPath(), path));
-        resultsResponse.setAuthorizationUser().ifPresent(authorizationUser -> response.header(protocolHeaders.responseSetAuthorizationUser(), authorizationUser));
-        if (resultsResponse.resetAuthorizationUser()) {
-            response.header(protocolHeaders.responseResetAuthorizationUser(), true);
-        }
-
-        // add set original roles
-        resultsResponse.setOriginalRoles()
-                .forEach(name -> response.header(protocolHeaders.responseOriginalRole(), name));
-
-        // add set session properties
-        resultsResponse.setSessionProperties()
-                .forEach((key, value) -> response.header(protocolHeaders.responseSetSession(), key + '=' + urlEncode(value)));
-
-        // add clear session properties
-        resultsResponse.resetSessionProperties()
-                .forEach(name -> response.header(protocolHeaders.responseClearSession(), name));
-
-        // add set roles
-        resultsResponse.setRoles()
-                .forEach((key, value) -> response.header(protocolHeaders.responseSetRole(), key + '=' + urlEncode(value.toString())));
-
-        // add added prepare statements
-        for (Entry<String, String> entry : resultsResponse.addedPreparedStatements().entrySet()) {
-            String encodedKey = urlEncode(entry.getKey());
-            String encodedValue = urlEncode(preparedStatementEncoder.encodePreparedStatementForHeader(entry.getValue()));
-            response.header(protocolHeaders.responseAddedPrepare(), encodedKey + '=' + encodedValue);
-        }
-
-        // add deallocated prepare statements
-        for (String name : resultsResponse.deallocatedPreparedStatements()) {
-            response.header(protocolHeaders.responseDeallocatedPrepare(), urlEncode(name));
-        }
-
-        // add new transaction ID
-        resultsResponse.startedTransactionId()
-                .ifPresent(transactionId -> response.header(protocolHeaders.responseStartedTransactionId(), transactionId));
-
-        // add clear transaction ID directive
-        if (resultsResponse.clearTransactionId()) {
-            response.header(protocolHeaders.responseClearTransactionId(), true);
-        }
+        resultsHeaders.get(resultsResponse).forEach(response::header);
 
         if (!compressionEnabled) {
             response.encoding("identity");
@@ -263,12 +139,12 @@ public class ExecutingStatementResource
             @PathParam("slug") String slug,
             @PathParam("token") long token)
     {
-        Query query = queries.get(queryId);
-        if (query != null) {
-            if (!query.isSlugValid(slug, token)) {
+        Optional<Query> query = queries.getStartedQuery(queryId);
+        if (query.isPresent()) {
+            if (!query.get().isSlugValid(slug, token)) {
                 throw new NotFoundException("Query not found");
             }
-            query.cancel();
+            query.get().cancel();
             return Response.noContent().build();
         }
 
@@ -293,12 +169,7 @@ public class ExecutingStatementResource
             @PathParam("slug") String slug,
             @PathParam("token") long token)
     {
-        Query query = getQuery(queryId, slug, token);
+        Query query = queries.getQuery(queryId, slug, token);
         query.partialCancel(stage);
-    }
-
-    private static String urlEncode(String value)
-    {
-        return URLEncoder.encode(value, UTF_8);
     }
 }

@@ -115,9 +115,11 @@ import io.trino.node.InternalNode;
 import io.trino.node.InternalNodeManager;
 import io.trino.operator.ForScheduler;
 import io.trino.operator.OperatorStats;
+import io.trino.server.protocol.ExecutingQueries;
 import io.trino.server.protocol.ExecutingStatementResource;
 import io.trino.server.protocol.ProtocolQueryFactory;
 import io.trino.server.protocol.QueryInfoUrlFactory;
+import io.trino.server.protocol.ResultsHeaders;
 import io.trino.server.remotetask.RemoteTaskStats;
 import io.trino.server.remotetask.RuntimeConstraintPayloadStore;
 import io.trino.server.ui.WebUiModule;
@@ -184,6 +186,8 @@ public class CoordinatorModule
         newExporter(binder).export(StatementHttpExecutionMBean.class).withGeneratedName();
         binder.bind(QueryInfoUrlFactory.class).in(Scopes.SINGLETON);
         binder.bind(ProtocolQueryFactory.class).in(Scopes.SINGLETON);
+        binder.bind(ExecutingQueries.class).in(Scopes.SINGLETON);
+        binder.bind(ResultsHeaders.class).in(Scopes.SINGLETON);
 
         // allow large prepared statements in headers
         configBinder(binder).bindConfigDefaults(HttpServerConfig.class, config -> {
