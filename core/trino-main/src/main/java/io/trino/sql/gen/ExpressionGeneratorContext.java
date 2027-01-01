@@ -45,6 +45,7 @@ final class ExpressionGeneratorContext
     private final Variable wasNull;
     private final ClassDefinition classDefinition;
     private final Map<String, LetBinding> lets;
+    private final int treeNestingDepth;
     @Nullable
     private final ShortCircuitGuard shortCircuitGuard;
 
@@ -58,6 +59,7 @@ final class ExpressionGeneratorContext
             Variable wasNull,
             ClassDefinition classDefinition,
             Map<String, LetBinding> lets,
+            int treeNestingDepth,
             @Nullable ShortCircuitGuard shortCircuitGuard)
     {
         this.expressionCompiler = requireNonNull(expressionCompiler, "expressionCompiler is null");
@@ -69,6 +71,7 @@ final class ExpressionGeneratorContext
         this.wasNull = requireNonNull(wasNull, "wasNull is null");
         this.classDefinition = requireNonNull(classDefinition, "classDefinition is null");
         this.lets = ImmutableMap.copyOf(requireNonNull(lets, "lets is null"));
+        this.treeNestingDepth = treeNestingDepth;
         this.shortCircuitGuard = shortCircuitGuard;
     }
 
@@ -89,7 +92,24 @@ final class ExpressionGeneratorContext
                 wasNull,
                 classDefinition,
                 lets,
+                treeNestingDepth,
                 newShortCircuitGuard);
+    }
+
+    ExpressionGeneratorContext withAddedTreeNestingDepth(int addedDepth)
+    {
+        return new ExpressionGeneratorContext(
+                expressionCompiler,
+                cachedInstanceBinder,
+                functionManager,
+                thisVariable,
+                session,
+                block,
+                wasNull,
+                classDefinition,
+                lets,
+                treeNestingDepth + addedDepth,
+                shortCircuitGuard);
     }
 
     @Nullable
@@ -104,6 +124,11 @@ final class ExpressionGeneratorContext
         return expressionCompiler.templateBindings();
     }
 
+    boolean methodHasRawJumps()
+    {
+        return expressionCompiler.methodHasRawJumps();
+    }
+
     String uniqueName(String prefix)
     {
         return expressionCompiler.uniqueName(prefix);
@@ -116,12 +141,22 @@ final class ExpressionGeneratorContext
 
     BytecodeExpression generate(Expression expression)
     {
-        return expressionCompiler.compileInto(expression, block, wasNull, Optional.empty(), lets);
+        return expressionCompiler.compileInto(expression, block, wasNull, Optional.empty(), lets, treeNestingDepth);
     }
 
     BytecodeExpression compile(Expression expression, CodeBlock.Builder targetBlock, Optional<Class<?>> lambdaInterface)
     {
-        return expressionCompiler.compileInto(expression, targetBlock, wasNull, lambdaInterface, lets);
+        return expressionCompiler.compileInto(expression, targetBlock, wasNull, lambdaInterface, lets, treeNestingDepth);
+    }
+
+    BytecodeExpression compileWithWasNull(Expression expression, CodeBlock.Builder targetBlock, Variable targetWasNull)
+    {
+        return expressionCompiler.compileInto(expression, targetBlock, targetWasNull, Optional.empty(), lets, treeNestingDepth);
+    }
+
+    int treeNestingDepth()
+    {
+        return treeNestingDepth;
     }
 
     Optional<InputReferenceExpression> tryInputReference(Expression expression)
