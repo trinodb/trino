@@ -24,6 +24,7 @@ import io.trino.array.BooleanBigArray;
 import io.trino.array.DoubleBigArray;
 import io.trino.array.LongBigArray;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.aggregation.state.FlatAggregationStateLayout.StatePlacement;
 import io.trino.operator.aggregation.state.FlatStateFactory.PendingAdd;
 import io.trino.operator.aggregation.state.FlatStateFactory.ViewClass;
 import io.trino.spi.block.Block;
@@ -56,7 +57,6 @@ import io.trino.sql.gen.IsolatedClass;
 import org.junit.jupiter.api.Test;
 
 import java.lang.constant.ClassDesc;
-import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
@@ -986,10 +986,12 @@ public class TestStateCompiler
                 .map(TestFlatState.class::cast)
                 .collect(toImmutableList());
         assertThat(flatStates.get(1).getClass()).isSameAs(flatStates.get(0).getClass());
-        List<MethodHandle> viewConstructors = layout.placements().stream()
-                .map(placement -> placement.generateView().constructor())
-                .collect(toImmutableList());
+        // a view class that unloads takes the call counts of the input functions with it, and the JIT then stops
+        // inlining its accessors, so there is one for the lifetime of the state interface
+        ViewClass viewClass = flatFactory.viewClass();
+        assertThat(otherFlatFactory.viewClass()).isSameAs(viewClass);
         List<TestFlatState> bigArrayStates = ImmutableList.of(factory.createGroupedState(), factory.createGroupedState());
+        List<StatePlacement> placements = layout.placements();
 
         // cross the first slab's growth steps and two slab boundaries, growing as groups appear
         int groupCount = 2 * (rows.records().mask() + 1) + 7;
@@ -1002,7 +1004,7 @@ public class TestStateCompiler
                     // every other group's flat row is written through a view, created while the
                     // flat state is still on another group
                     if (groupedState == flatStates.get(state) && groupId % 2 == 1) {
-                        written = (TestFlatState) view(viewConstructors.get(state), rows, groupId, grouped);
+                        written = (TestFlatState) view(viewClass, placements.get(state), rows, groupId, grouped);
                     }
                     else {
                         grouped.setGroupId(groupId);
@@ -1036,7 +1038,7 @@ public class TestStateCompiler
                 TestFlatState bigArrayState = bigArrayStates.get(state);
                 ((GroupedAccumulatorState) bigArrayState).setGroupId(groupId);
                 // the view is created and read while the flat state is still on another group
-                TestFlatState view = (TestFlatState) view(viewConstructors.get(state), rows, groupId, (GroupedAccumulatorState) flatState);
+                TestFlatState view = (TestFlatState) view(viewClass, placements.get(state), rows, groupId, (GroupedAccumulatorState) flatState);
                 assertThat(view.getLong()).isEqualTo(bigArrayState.getLong());
                 assertThat(view.getDouble()).isEqualTo(bigArrayState.getDouble());
                 assertThat(view.isFlag()).isEqualTo(bigArrayState.isFlag());
@@ -1092,9 +1094,9 @@ public class TestStateCompiler
         LongDecimalWithOverflowState decimalState = (LongDecimalWithOverflowState) decimalGroupedState;
         decimalGroupedState.ensureCapacity(10);
         decimalGroupedState.setGroupId(2);
-        ViewClass decimalViewClass = getOnlyElement(decimalLayout.placements()).generateView();
+        ViewClass decimalViewClass = decimalFactories.getFirst().viewClass();
         PendingAdd pendingOverflow = getOnlyElement(decimalViewClass.pendingAdds());
-        LongDecimalWithOverflowState decimalView = (LongDecimalWithOverflowState) view(decimalViewClass.constructor(), decimalRows, 7, decimalGroupedState);
+        LongDecimalWithOverflowState decimalView = (LongDecimalWithOverflowState) view(decimalViewClass, getOnlyElement(decimalLayout.placements()), decimalRows, 7, decimalGroupedState);
         decimalView.addOverflow(3);
         decimalView.addOverflow(4);
         assertThat(decimalView.getOverflow()).isEqualTo(7);
@@ -1230,10 +1232,11 @@ public class TestStateCompiler
     }
 
     // a view of the group's row at a state's placement, reading fields kept outside the row from the state
-    private static AccumulatorState view(MethodHandle viewConstructor, FlatStateRows rows, int groupId, GroupedAccumulatorState state)
+    private static AccumulatorState view(ViewClass viewClass, StatePlacement placement, FlatStateRows rows, int groupId, GroupedAccumulatorState state)
     {
+        int base = rows.records().offset(groupId);
         try {
-            return (AccumulatorState) viewConstructor.invokeExact(rows.records().slab(groupId), rows.records().offset(groupId), groupId, state);
+            return (AccumulatorState) viewClass.constructor().invokeExact(rows.records().slab(groupId), base + placement.wideOffset(), base + placement.narrowOffset(), groupId, state);
         }
         catch (Throwable e) {
             throwIfUnchecked(e);

@@ -26,7 +26,6 @@ import io.airlift.classfile.Variable;
 import io.airlift.slice.SizeOf;
 import io.trino.array.LongBigArray;
 import io.trino.operator.FixedSizeRecords;
-import io.trino.operator.aggregation.state.FlatAggregationStateLayout.StatePlacement;
 import io.trino.operator.aggregation.state.FlatStateFactory.PendingAdd;
 import io.trino.operator.aggregation.state.FlatStateFactory.ViewClass;
 import io.trino.spi.block.Block;
@@ -93,21 +92,27 @@ import static java.util.Objects.requireNonNull;
  * row are instance fields, so one class serves every placement of the state in any row layout;
  * field offsets within each part are constants.
  * <p>
- * This class also generates <em>views</em>: a view is the state of one row at one placement, the
- * offsets of the state's wide and narrow parts in the row, with the row's slab and the offset of
- * the row in it as final fields and every field offset a constant. A fused update loop creates a
- * view per row and passes it to the aggregation's input function; once the JIT inlines the
- * function, escape analysis removes the view, leaving loads and stores at constant offsets from
- * the row. To keep the view removable, a view accessor reads and writes the slab itself rather
- * than calling a helper the JIT may not inline. {@link InOut} states, such as those of min and
- * max, have no views: on x86, C2 did not remove their views, and updating them through views was
- * slower in every shape measured. {@link ConditionallyUpdated} states have no views either, since
- * the JIT may judge their accessors too rare to inline.
+ * This class also generates <em>views</em>: a view is the state of one row, with the row's slab and
+ * the offsets of the state's wide and narrow parts in it as final fields, and every field offset
+ * within a part a constant. A fused update loop creates a view per row and passes it to the
+ * aggregation's input function; once the JIT inlines the function and the accessors it calls,
+ * escape analysis removes the view, leaving loads and stores at constant offsets from the row.
+ * <p>
+ * A state interface must have one view class that lives as long as the interface. When a class that
+ * an input function called accessors of is unloaded, HotSpot drops the counts it recorded for that
+ * class at those calls. A compiled function no longer records new ones, so C2 can then find the
+ * calls too rare to inline into loops compiled later.
+ * <p>
+ * To keep the view removable, a view accessor reads and writes the slab itself rather than calling
+ * a helper the JIT may not inline. {@link InOut} states, such as those of min and max, have no
+ * views: on x86, C2 did not remove their views, and updating them through views was slower in every
+ * shape measured. {@link ConditionallyUpdated} states have no views either, since the JIT may judge
+ * their accessors too rare to inline.
  */
 final class FlatStateCompiler
 {
     // see FlatStateFactory.ViewClass#constructor
-    private static final MethodType VIEW_CONSTRUCTOR_TYPE = methodType(AccumulatorState.class, byte[].class, int.class, int.class, GroupedAccumulatorState.class);
+    private static final MethodType VIEW_CONSTRUCTOR_TYPE = methodType(AccumulatorState.class, byte[].class, int.class, int.class, int.class, GroupedAccumulatorState.class);
 
     private FlatStateCompiler() {}
 
@@ -128,19 +133,18 @@ final class FlatStateCompiler
     }
 
     /**
-     * Generates a view class of a state interface for the state at {@code placement} in a row.
-     * The getters and setters map one to one onto {@code fields} in the row and the {@code long}
-     * fields named in {@code rarelyNonZeroFields}, which are kept outside the row.
+     * Generates the view class of a state interface. The getters and setters map one to one onto
+     * {@code fields} in the row and the {@code long} fields named in {@code rarelyNonZeroFields},
+     * which are kept outside the row.
      *
      * @return the view's constructor and pending adds, see {@link FlatStateFactory.ViewClass}
      */
     static ViewClass generateFlatStateView(
             Class<? extends AccumulatorState> stateInterface,
             List<FlatStateField> fields,
-            List<String> rarelyNonZeroFields,
-            StatePlacement placement)
+            List<String> rarelyNonZeroFields)
     {
-        FlatViewClass view = new FlatViewClass("Flat" + stateInterface.getSimpleName() + "View", stateInterface, rarelyNonZeroFields, placement);
+        FlatViewClass view = new FlatViewClass("Flat" + stateInterface.getSimpleName() + "View", stateInterface, rarelyNonZeroFields);
         return view.viewClass(view.define(fields));
     }
 
@@ -605,8 +609,8 @@ final class FlatStateCompiler
     }
 
     /**
-     * Generates a view, whose members are the row's slab and the offset of the row in it; the
-     * offsets of the state's wide and narrow parts in the row are constants. It reads and writes a
+     * Generates a view, whose members are the row's slab and the offsets of the state's wide and
+     * narrow parts in it; the field offsets in each part are constants. It reads and writes a
      * field kept outside the row through the state that keeps it, its owner, moving the owner to
      * the view's group. Its adds to such a field only go to a pending sum of the view, which
      * whoever created the view passes on to the owner.
@@ -614,29 +618,31 @@ final class FlatStateCompiler
     private static final class FlatViewClass
             extends FlatClass
     {
-        private final StatePlacement placement;
         private final FieldDefinition slabField;
-        private final FieldDefinition baseField;
+        private final FieldDefinition wideOffsetField;
+        private final FieldDefinition narrowOffsetField;
         // the fields a view adds to without the owner, see generateOwnerAccessors
         private final List<String> pendingAddFields = new ArrayList<>();
 
-        FlatViewClass(String name, Class<?> stateInterface, List<String> rarelyNonZeroFields, StatePlacement placement)
+        FlatViewClass(String name, Class<?> stateInterface, List<String> rarelyNonZeroFields)
         {
             super(name, stateInterface);
-            this.placement = requireNonNull(placement, "placement is null");
 
             slabField = definition().field("slab", byte[].class).access(PRIVATE, FINAL).build();
-            baseField = definition().field("base", int.class).access(PRIVATE, FINAL).build();
+            wideOffsetField = definition().field("wideOffset", int.class).access(PRIVATE, FINAL).build();
+            narrowOffsetField = definition().field("narrowOffset", int.class).access(PRIVATE, FINAL).build();
 
             Parameter slab = arg("slab", byte[].class);
-            Parameter base = arg("base", int.class);
+            Parameter wideOffset = arg("wideOffset", int.class);
+            Parameter narrowOffset = arg("narrowOffset", int.class);
             Parameter groupId = arg("groupId", int.class);
             Parameter owner = arg("owner", GroupedAccumulatorState.class);
-            MethodDefinition constructor = definition().constructor(slab, base, groupId, owner).access(PUBLIC);
+            MethodDefinition constructor = definition().constructor(slab, wideOffset, narrowOffset, groupId, owner).access(PUBLIC);
             CodeBlock.Builder constructorBody = constructor.body()
                     .invokeSuperConstructor()
                     .append(constructor.thisVariable().setField(slabField, slab))
-                    .append(constructor.thisVariable().setField(baseField, base));
+                    .append(constructor.thisVariable().setField(wideOffsetField, wideOffset))
+                    .append(constructor.thisVariable().setField(narrowOffsetField, narrowOffset));
 
             if (!rarelyNonZeroFields.isEmpty()) {
                 FieldDefinition groupIdField = definition().field("groupId", int.class).access(PRIVATE, FINAL).build();
@@ -750,7 +756,7 @@ final class FlatStateCompiler
          */
         private MethodHandle constructor(Class<?> stateClass)
         {
-            return constructorMethodHandle(stateClass, byte[].class, int.class, int.class, GroupedAccumulatorState.class).asType(VIEW_CONSTRUCTOR_TYPE);
+            return constructorMethodHandle(stateClass, byte[].class, int.class, int.class, int.class, GroupedAccumulatorState.class).asType(VIEW_CONSTRUCTOR_TYPE);
         }
 
         @Override
@@ -821,11 +827,11 @@ final class FlatStateCompiler
 
         private BytecodeExpression fieldOffset(BytecodeExpression thisVariable, FlatStateField field)
         {
-            int offset = field.offset() + (field.wide() ? placement.wideOffset() : placement.narrowOffset());
-            if (offset == 0) {
-                return thisVariable.getField(baseField);
+            BytecodeExpression partOffset = thisVariable.getField(field.wide() ? wideOffsetField : narrowOffsetField);
+            if (field.offset() == 0) {
+                return partOffset;
             }
-            return thisVariable.getField(baseField).add(constantInt(offset));
+            return partOffset.add(constantInt(field.offset()));
         }
     }
 }

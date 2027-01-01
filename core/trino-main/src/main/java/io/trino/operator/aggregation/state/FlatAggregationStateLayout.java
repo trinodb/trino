@@ -15,7 +15,6 @@ package io.trino.operator.aggregation.state;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
-import io.trino.operator.aggregation.state.FlatStateFactory.ViewClass;
 import io.trino.spi.function.GroupedAccumulatorState;
 
 import java.util.List;
@@ -134,7 +133,7 @@ public final class FlatAggregationStateLayout
 
     /**
      * Where a state is in the row: the offsets of its wide and narrow parts. Equal placements have
-     * the same state factory at the same offsets, so views generated for them are interchangeable.
+     * the same state factory at the same offsets, so the fused update cache can match members by them.
      */
     public record StatePlacement(FlatStateFactory<?> factory, int wideOffset, int narrowOffset)
     {
@@ -143,14 +142,6 @@ public final class FlatAggregationStateLayout
             requireNonNull(factory, "factory is null");
             checkArgument(wideOffset >= 0, "wideOffset is negative: %s", wideOffset);
             checkArgument(narrowOffset >= 0, "narrowOffset is negative: %s", narrowOffset);
-        }
-
-        /**
-         * Generates a view class of the state at this placement (see {@link FlatStateFactory#generateView}).
-         */
-        public ViewClass generateView()
-        {
-            return factory.generateView(this);
         }
     }
 }
