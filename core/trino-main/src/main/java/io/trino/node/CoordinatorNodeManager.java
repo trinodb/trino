@@ -52,7 +52,9 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.trino.node.NodeState.ACTIVE;
 import static io.trino.node.NodeState.GONE;
+import static io.trino.node.NodeState.INACTIVE;
 import static io.trino.node.NodeState.INVALID;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
@@ -288,7 +290,7 @@ public final class CoordinatorNodeManager
     {
         ImmutableSet.Builder<PeerCoordinator> peers = ImmutableSet.builder();
         for (RemoteNodeState remoteNodeState : nodeStates.values()) {
-            NodeState state = remoteNodeState.getState();
+            NodeState state = getPeerState(remoteNodeState);
             Optional<InternalNode> node = remoteNodeState.getInternalNode();
             Optional<String> coordinatorId = remoteNodeState.getCoordinatorId();
             if (state != INVALID && node.isPresent() && node.get().isCoordinator() && coordinatorId.isPresent()) {
@@ -296,6 +298,16 @@ public final class CoordinatorNodeManager
             }
         }
         return peers.build();
+    }
+
+    private static NodeState getPeerState(RemoteNodeState remoteNodeState)
+    {
+        NodeState state = remoteNodeState.getState();
+        // a coordinator that is starting already reports to be active, but it cannot answer other coordinators
+        if (state == ACTIVE && remoteNodeState.isStarting()) {
+            return INACTIVE;
+        }
+        return state;
     }
 
     @Managed

@@ -134,6 +134,7 @@ import io.trino.operator.scalar.json.JsonValueFunction;
 import io.trino.server.PluginManager.PluginsProvider;
 import io.trino.server.SliceSerialization.SliceDeserializer;
 import io.trino.server.SliceSerialization.SliceSerializer;
+import io.trino.server.ha.CoordinatorHighAvailabilityModule;
 import io.trino.server.protocol.PreparedStatementEncoder;
 import io.trino.server.protocol.spooling.SpoolingServerModule;
 import io.trino.server.remotetask.HttpLocationFactory;
@@ -237,6 +238,8 @@ public class ServerMainModule
     protected void setup(Binder binder)
     {
         ServerConfig serverConfig = buildConfigObject(ServerConfig.class);
+
+        install(new CoordinatorHighAvailabilityModule());
 
         if (serverConfig.isCoordinator()) {
             install(new CoordinatorModule());

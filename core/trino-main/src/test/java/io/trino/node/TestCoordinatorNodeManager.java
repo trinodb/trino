@@ -38,6 +38,7 @@ import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
@@ -235,12 +236,13 @@ class TestCoordinatorNodeManager
     {
         InternalNode node = new InternalNode("failing", "failing-instance", URI.create("https://192.0.6.1"), currentNode.getNodeVersion(), true);
         AtomicReference<IOException> probeFailure = new AtomicReference<>();
+        AtomicBoolean starting = new AtomicBoolean();
         TestingHttpClient httpClient = new TestingHttpClient(_ -> {
             IOException failure = probeFailure.get();
             if (failure != null) {
                 throw failure;
             }
-            return serverInfoResponse(toServerInfo(node, ACTIVE, EXPECTED_ENVIRONMENT));
+            return serverInfoResponse(toServerInfo(node, ACTIVE, EXPECTED_ENVIRONMENT, starting.get()));
         });
         TestingTicker testingTicker = new TestingTicker();
         CoordinatorNodeManager manager = new CoordinatorNodeManager(
@@ -279,7 +281,14 @@ class TestCoordinatorNodeManager
             assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, GONE));
             assertThat(manager.isGone(node.getHostAndPort())).isTrue();
 
+            // other coordinators cannot use the process that answers again until its startup is complete
             probeFailure.set(null);
+            starting.set(true);
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, INACTIVE));
+
+            starting.set(false);
             testingTicker.increment(5, SECONDS);
             manager.refreshNodes(true);
             assertThat(manager.getAllNodes().activeNodes()).containsExactlyInAnyOrder(currentNode, node);
@@ -581,6 +590,11 @@ class TestCoordinatorNodeManager
 
     private static ServerInfo toServerInfo(InternalNode inactiveNode, NodeState nodeState, String environment)
     {
+        return toServerInfo(inactiveNode, nodeState, environment, false);
+    }
+
+    private static ServerInfo toServerInfo(InternalNode inactiveNode, NodeState nodeState, String environment, boolean starting)
+    {
         return new ServerInfo(
                 inactiveNode.getNodeIdentifier(),
                 // a server running a different version may not report the instance id
@@ -590,7 +604,7 @@ class TestCoordinatorNodeManager
                 environment,
                 inactiveNode.isCoordinator(),
                 Optional.of(COORDINATOR_ID).filter(_ -> inactiveNode.isCoordinator()),
-                false,
+                starting,
                 Duration.ZERO);
     }
 }
