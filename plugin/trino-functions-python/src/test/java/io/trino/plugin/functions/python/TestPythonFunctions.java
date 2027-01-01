@@ -2249,6 +2249,30 @@ public class TestPythonFunctions
     }
 
     @Test
+    public void testMapFieldsInArrayOfRows()
+    {
+        String value =
+                """
+                CAST(ARRAY[ROW(7, map(), 11), NULL, ROW(8, NULL, 12), ROW(9, map(ARRAY[5], ARRAY[ROW(13)]), 14)]
+                    AS array(row(bigint, map(bigint, row(bigint)), bigint)))
+                """;
+        assertThat(assertions.query(
+                """
+                WITH FUNCTION round_trip(x array(row(bigint, map(bigint, row(bigint)), bigint)))
+                RETURNS array(row(bigint, map(bigint, row(bigint)), bigint))
+                LANGUAGE PYTHON
+                WITH (handler = 'round_trip')
+                AS $$
+                def round_trip(x):
+                    assert x == [(7, {}, 11), None, (8, None, 12), (9, {5: (13,)}, 14)]
+                    return x
+                $$
+                SELECT round_trip(%s)
+                """.formatted(value)))
+                .matches("SELECT " + value);
+    }
+
+    @Test
     public void testTypeMap()
     {
         assertThat(assertions.query(
@@ -2266,6 +2290,20 @@ public class TestPythonFunctions
                 """))
                 .skippingTypesCheck()
                 .matches("VALUES map_from_entries(ARRAY[(1, 'a'), (2, 'b'), (3, 'c')])");
+
+        assertThat(assertions.query(
+                """
+                WITH FUNCTION get_row_keys()
+                RETURNS map(row(integer), array(integer))
+                LANGUAGE PYTHON
+                WITH (handler = 'get_row_keys')
+                AS $$
+                def get_row_keys():
+                    return {(1,): None, (2,): [42]}
+                $$
+                SELECT get_row_keys()
+                """))
+                .matches("SELECT CAST(map(ARRAY[ROW(1), ROW(2)], ARRAY[NULL, ARRAY[42]]) AS map(row(integer), array(integer)))");
 
         assertThat(assertions.query(
                 """

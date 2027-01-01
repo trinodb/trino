@@ -63,6 +63,19 @@ class TestPythonIntervalResults
         }
     }
 
+    @Test
+    void testNestedIntervalOverflow()
+    {
+        for (String[] example : new String[][] {
+                {"row(bigint, array(row(interval day to second)))", "(1, [(timedelta.max,)])"},
+                {"map(bigint, array(row(interval day to second)))", "{1: [(timedelta.max,)]}"},
+        }) {
+            assertTrinoExceptionThrownBy(() -> execute(example[0], example[1]))
+                    .hasErrorCode(FUNCTION_IMPLEMENTATION_ERROR)
+                    .hasMessage("Python function returned an interval outside the supported range");
+        }
+    }
+
     private static Object execute(String sqlType, String expression)
             throws IOException
     {

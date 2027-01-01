@@ -20,7 +20,11 @@ import io.airlift.slice.SliceOutput;
 import io.trino.json.Json;
 import io.trino.json.JsonItems;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.MapBlockBuilder;
+import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
 import io.trino.spi.block.ValueBlock;
@@ -61,10 +65,8 @@ import java.util.List;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.plugin.functions.python.TimeZoneOffset.zoneOffsetMinutes;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
-import static io.trino.spi.block.ArrayValueBuilder.buildArrayValue;
-import static io.trino.spi.block.MapValueBuilder.buildMapValue;
-import static io.trino.spi.block.RowValueBuilder.buildRowValue;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.DateTimeEncoding.packTimeWithTimeZone;
 import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
@@ -411,10 +413,74 @@ final class TrinoTypes
             return null;
         }
 
+        // Discard the whole builder on failure. Padding an open nested entry can mask the conversion error.
         return switch (type) {
-            case RowType rowType -> rowBinaryToJava(rowType, input);
-            case ArrayType arrayType -> binaryArrayToJava(arrayType, input);
-            case MapType mapType -> binaryMapToJava(mapType, input);
+            case ArrayType arrayType -> {
+                int count = input.readInt();
+                BlockBuilder elementBuilder = arrayType.getElementType().createBlockBuilder(null, count);
+                readArrayElements(arrayType, input, elementBuilder, count);
+                yield elementBuilder.build();
+            }
+            case RowType _, MapType _ -> {
+                BlockBuilder builder = type.createBlockBuilder(null, 1);
+                writeNonNullValue(type, input, builder);
+                yield type.getObject(builder.build(), 0);
+            }
+            default -> readScalar(type, input);
+        };
+    }
+
+    private static void binaryToBlock(Type type, SliceInput input, BlockBuilder builder)
+    {
+        if (!input.readBoolean()) {
+            builder.appendNull();
+            return;
+        }
+        writeNonNullValue(type, input, builder);
+    }
+
+    private static void writeNonNullValue(Type type, SliceInput input, BlockBuilder builder)
+    {
+        switch (type) {
+            case RowType rowType -> ((RowBlockBuilder) builder).buildEntry(fieldBuilders -> {
+                for (int i = 0; i < fieldBuilders.size(); i++) {
+                    binaryToBlock(rowType.getFieldTypes().get(i), input, fieldBuilders.get(i));
+                }
+            });
+            case ArrayType arrayType -> ((ArrayBlockBuilder) builder).buildEntry(elementBuilder ->
+                    readArrayElements(arrayType, input, elementBuilder, input.readInt()));
+            case MapType mapType -> ((MapBlockBuilder) builder).buildEntry((keyBuilder, valueBuilder) -> {
+                int count = input.readInt();
+                boolean hasNullKey = false;
+                for (int i = 0; i < count; i++) {
+                    if (input.readBoolean()) {
+                        writeNonNullValue(mapType.getKeyType(), input, keyBuilder);
+                    }
+                    else {
+                        keyBuilder.appendNull();
+                        hasNullKey = true;
+                    }
+                    binaryToBlock(mapType.getValueType(), input, valueBuilder);
+                }
+                // Validate after all entries, before decoding the next sibling.
+                if (hasNullKey) {
+                    throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "map key cannot be null");
+                }
+            });
+            default -> writeNativeValue(type, builder, readScalar(type, input));
+        }
+    }
+
+    private static void readArrayElements(ArrayType arrayType, SliceInput input, BlockBuilder elementBuilder, int count)
+    {
+        for (int i = 0; i < count; i++) {
+            binaryToBlock(arrayType.getElementType(), input, elementBuilder);
+        }
+    }
+
+    private static Object readScalar(Type type, SliceInput input)
+    {
+        return switch (type) {
             case DecimalType decimalType -> {
                 BigDecimal decimal = new BigDecimal(input.readSlice(input.readInt()).toStringUtf8());
                 try {
@@ -467,41 +533,6 @@ final class TrinoTypes
             }
             default -> binaryToJavaSimple(type, input);
         };
-    }
-
-    private static Object rowBinaryToJava(RowType rowType, SliceInput input)
-    {
-        return buildRowValue(rowType, fieldBuilders -> {
-            for (int i = 0; i < rowType.getFields().size(); i++) {
-                Type fieldType = rowType.getFields().get(i).getType();
-                Object value = binaryToJava(fieldType, input);
-                writeNativeValue(fieldType, fieldBuilders.get(i), value);
-            }
-        });
-    }
-
-    private static Object binaryArrayToJava(ArrayType arrayType, SliceInput input)
-    {
-        int count = input.readInt();
-        return buildArrayValue(arrayType, count, builder -> {
-            for (int i = 0; i < count; i++) {
-                Object element = binaryToJava(arrayType.getElementType(), input);
-                writeNativeValue(arrayType.getElementType(), builder, element);
-            }
-        });
-    }
-
-    private static Object binaryMapToJava(MapType mapType, SliceInput input)
-    {
-        int count = input.readInt();
-        return buildMapValue(mapType, count, (keyBuilder, valueBuilder) -> {
-            for (int i = 0; i < count; i++) {
-                Object key = binaryToJava(mapType.getKeyType(), input);
-                Object value = binaryToJava(mapType.getValueType(), input);
-                writeNativeValue(mapType.getKeyType(), keyBuilder, key);
-                writeNativeValue(mapType.getValueType(), valueBuilder, value);
-            }
-        });
     }
 
     @SuppressWarnings("DuplicateBranchesInSwitch")
