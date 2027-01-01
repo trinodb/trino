@@ -46,8 +46,9 @@ import static java.lang.management.ManagementFactory.getPlatformMBeanServer;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 /**
- * Time a single query from submission through fetching the result on a single-node Trino server.
- * The default Parquet reader loads these small files in full even for a narrow projection.
+ * Time each query from submission through fetching the result on a single-node Trino server.
+ * Use JMH sample time with multiple threads to measure concurrent queries sharing the cache.
+ * At scale factor one, the default Parquet reader loads small files in full even for a narrow projection.
  * The range scan disables this optimization so it only reads the ranges needed for the keys.
  */
 @State(Scope.Benchmark)
@@ -67,6 +68,9 @@ public class BenchmarkIcebergLocalCache
 
     @Param("0")
     public int maxIdleFileChannels;
+
+    @Param("1")
+    public int scaleFactor;
 
     private Path directory;
     private DistributedQueryRunner runner;
@@ -101,9 +105,9 @@ public class BenchmarkIcebergLocalCache
             runner.execute(
                     """
                     CREATE TABLE orders WITH (format = 'PARQUET', partitioning = ARRAY['part']) AS
-                    SELECT orderkey, custkey, comment, custkey % 32 AS part
-                    FROM tpch.sf1.orders
-                    """);
+                    SELECT orderkey, custkey, comment, custkey %% 32 AS part
+                    FROM tpch.sf%d.orders
+                    """.formatted(scaleFactor));
             rangeSession = Session.builder(runner.getDefaultSession())
                     .setCatalogSessionProperty("iceberg", "parquet_small_file_threshold", "0B")
                     .build();
