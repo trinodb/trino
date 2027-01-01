@@ -82,7 +82,7 @@ public abstract class BaseCostBasedPlanTest
     private static final Logger log = Logger.get(BaseCostBasedPlanTest.class);
     private static final String CATALOG_NAME = "local";
 
-    protected static final List<String> TPCH_SQL_FILES = IntStream.rangeClosed(1, 22)
+    public static final List<String> TPCH_SQL_FILES = IntStream.rangeClosed(1, 22)
             .mapToObj(i -> format("q%02d", i))
             .map(queryId -> format("/sql/trino/tpch/%s.sql", queryId))
             .collect(toImmutableList());
@@ -90,7 +90,7 @@ public abstract class BaseCostBasedPlanTest
     // Queries whose template defines two query parts, generated as separate "a" and "b" files.
     private static final Set<Integer> TPCDS_QUERIES_WITH_TWO_PARTS = ImmutableSet.of(14, 23, 24, 39);
 
-    protected static final List<String> TPCDS_SQL_FILES = IntStream.range(1, 100)
+    public static final List<String> TPCDS_SQL_FILES = IntStream.range(1, 100)
             .boxed()
             .flatMap(queryNumber -> {
                 if (TPCDS_QUERIES_WITH_TWO_PARTS.contains(queryNumber)) {
@@ -224,7 +224,7 @@ public abstract class BaseCostBasedPlanTest
         }
     }
 
-    private static String readQuery(String resource)
+    public static String readQuery(String resource)
     {
         return read(resource).replaceAll("\\s+;\\s+$", "")
                 .replace("${database}.${schema}.", "")
