@@ -154,8 +154,6 @@ final class CacheDirectory
         this.lowWatermark = min((long) (maxBytes * 0.9), highWatermark);
         this.ttlMillis = ttl.toMillis();
         this.stats = requireNonNull(stats, "stats is null");
-        this.mappings = new PageMapping[maxMappedPages];
-        Arrays.setAll(mappings, _ -> new PageMapping(stats));
 
         // Independent of the version of the page files, which are counted and evicted regardless of it
         this.directory = root.resolve("v1");
@@ -178,6 +176,8 @@ final class CacheDirectory
             verifyHardLinks();
             this.shards = createShards(dataDirectory);
             this.sketch = AccessSketch.load(sketchFile, maxBytes / min(pageSize, TYPICAL_PAGE_SIZE));
+            this.mappings = new PageMapping[maxMappedPages];
+            Arrays.setAll(mappings, _ -> new PageMapping(stats, sketch));
 
             // Pages are evicted relative to others of the same batch, so a batch must hold enough of them
             long batches = clamp(lowWatermark / ((long) MIN_PAGES_PER_BATCH * maxPageCharge), 1, SHARD_COUNT);
@@ -344,7 +344,7 @@ final class CacheDirectory
             throws ClosedByInterruptException
     {
         try {
-            BlobMetadata metadata = PageFile.readBlobMetadata(protection, path(firstPage), firstPage);
+            BlobMetadata metadata = readBlobMetadata(firstPage);
             if (metadata.canRememberLength() && !isExpired(SECONDS.toMillis(metadata.timestampSeconds()))) {
                 return Optional.of(metadata);
             }
@@ -356,6 +356,23 @@ final class CacheDirectory
             recordFailedRead(firstPage, e);
         }
         return Optional.empty();
+    }
+
+    private BlobMetadata readBlobMetadata(PageId firstPage)
+            throws IOException
+    {
+        if (mappings.length > 0) {
+            PageMapping mapping = mapping(firstPage);
+            if (mapping.tryAcquireExisting(firstPage)) {
+                try {
+                    return PageFile.readBlobMetadata(protection, firstPage, mapping.buffer());
+                }
+                finally {
+                    mapping.release();
+                }
+            }
+        }
+        return PageFile.readBlobMetadata(protection, path(firstPage), firstPage);
     }
 
     /**

@@ -41,6 +41,7 @@ final class PageMapping
     private static final int REPEATED_MISSES_BEFORE_REPLACEMENT = 8;
 
     private final DiskStats stats;
+    private final AccessSketch sketch;
 
     private PageId candidate;
     private int repeatedMisses;
@@ -50,9 +51,24 @@ final class PageMapping
     private int readers;
     private boolean closed;
 
-    PageMapping(DiskStats stats)
+    PageMapping(DiskStats stats, AccessSketch sketch)
     {
         this.stats = requireNonNull(stats, "stats is null");
+        this.sketch = requireNonNull(sketch, "sketch is null");
+    }
+
+    // Length lookups can reuse a mapping, but should not influence which data pages are mapped.
+    synchronized boolean tryAcquireExisting(PageId requested)
+            throws ClosedByInterruptException
+    {
+        if (!requested.equals(page)) {
+            return false;
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            throw new ClosedByInterruptException();
+        }
+        readers++;
+        return true;
     }
 
     synchronized boolean tryAcquire(PageId requested, Supplier<Path> path, long size)
@@ -71,8 +87,7 @@ final class PageMapping
             return true;
         }
 
-        // Do not map every file of a scan. Wait for a repeat open of the same page.
-        if (!requested.equals(candidate) || readers > 0) {
+        if (readers > 0 || !isRepeatOpen(requested)) {
             candidate = requested;
             return false;
         }
@@ -80,7 +95,7 @@ final class PageMapping
 
         // With more pages than slots, a repeat open alone can replace a useful mapping every
         // few reads. Count pairs of opens that could have used a mapping since the last hit.
-        // Single opens from a scan do not count, and an empty slot needs only one pair.
+        // Single opens from a scan do not count towards replacing an occupied slot.
         repeatedMisses++;
         if (page != null && repeatedMisses < REPEATED_MISSES_BEFORE_REPLACEMENT) {
             return false;
@@ -113,6 +128,13 @@ final class PageMapping
                 arena.close();
             }
         }
+    }
+
+    private boolean isRepeatOpen(PageId requested)
+    {
+        // A scan of more pages than slots may never open the same page twice in a row.
+        // For an empty slot, the directory's access sketch also identifies repeat visits.
+        return requested.equals(candidate) || (page == null && sketch.accesses(requested.hash()) > 0);
     }
 
     // Only while pinned. In particular CRC32C changes the buffer position, so each reader needs its own view.

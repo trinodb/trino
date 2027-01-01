@@ -473,17 +473,46 @@ final class TestLocalBlobCache
     }
 
     @Test
-    void testDamagedMappedPage()
+    void testScanLargerThanMappingLimit()
+            throws IOException
+    {
+        try (TestingCache cache = new TestingCache(config().setMaxMappedPages(1))) {
+            List<TestingSource> sources = sources(8);
+            DiskStats stats = cache.cache.getDiskStats();
+            sources.forEach(source -> cache.assertRead(source, 0, 100));
+            assertThat(stats.getPageMappings()).isZero();
+
+            // All eight pages share one slot, so there are no consecutive opens of the same page.
+            for (int scan = 0; scan < 20; scan++) {
+                sources.forEach(source -> cache.assertRead(source, 0, 100));
+            }
+            assertThat(stats.getPageMappings()).isOne();
+            assertThat(stats.getMappedReads()).isEqualTo(20);
+            assertThat(stats.getWrittenPages()).isEqualTo(sources.size());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDamagedMappedPage(boolean rememberLength)
             throws IOException
     {
         try (TestingCache cache = new TestingCache(config().setMaxMappedPages(1).setPageProtection(CHECKSUM))) {
-            TestingSource source = new TestingSource("blob", PAGE_SIZE);
+            TestingSource source = new TestingSource("blob", PAGE_SIZE, rememberLength);
             cache.assertRead(source, 0, PAGE_SIZE);
             cache.assertRead(source, 0, PAGE_SIZE);
             assertThat(cache.cache.getDiskStats().getMappedReads()).isOne();
             source.takeLoads();
             try (FileChannel channel = FileChannel.open(cache.path(source, 0), WRITE)) {
                 channel.write(ByteBuffer.wrap(new byte[] {(byte) ~source.content[0]}), 0);
+            }
+            if (rememberLength) {
+                // Checking the first block for the length must find the damage before a data read.
+                try (Blob blob = cache.get(source)) {
+                    assertThat(blob.length()).isEqualTo(PAGE_SIZE);
+                    assertThat(source.lengthCalls).hasValue(2);
+                    assertThat(cache.cache.getDiskStats().getCorruptPages()).isOne();
+                }
             }
             cache.assertRead(source, 0, PAGE_SIZE);
             assertThat(source.takeLoads()).containsExactly(new Load(0, PAGE_SIZE));

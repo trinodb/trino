@@ -29,7 +29,7 @@ final class TestPageMapping
     void testUnavailableMapping(@TempDir Path directory)
             throws IOException
     {
-        PageMapping mapping = new PageMapping(new DiskStats());
+        PageMapping mapping = new PageMapping(new DiskStats(), AccessSketch.load(directory.resolve("sketch"), 16));
         PageId page = new PageId(0, 0, 0);
         Path path = directory.resolve("page");
         assertThat(mapping.tryAcquire(page, () -> path, 2)).isFalse();
@@ -57,7 +57,7 @@ final class TestPageMapping
         Path second = Files.write(directory.resolve("second"), new byte[] {2});
         PageId firstPage = new PageId(0, 0, 0);
         PageId secondPage = firstPage.withIndex(1);
-        PageMapping mapping = new PageMapping(new DiskStats());
+        PageMapping mapping = new PageMapping(new DiskStats(), AccessSketch.load(directory.resolve("sketch"), 16));
         assertThat(mapping.tryAcquire(firstPage, () -> first, 1)).isFalse();
         assertThat(mapping.tryAcquire(firstPage, () -> first, 1)).isTrue();
         assertThat(mapping.tryAcquire(firstPage, () -> first, 1)).isTrue();

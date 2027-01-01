@@ -100,19 +100,26 @@ final class PageFile
         ByteBuffer block = BUFFERS.take();
         try (FileChannel channel = FileChannel.open(path, READ, NOFOLLOW_LINKS)) {
             int size = (int) min(channel.size(), BLOCK_SIZE);
-            int trailerSize = trailerSize(protection);
-            if (size <= trailerSize) {
-                throw new CorruptPageException("Page file is truncated");
-            }
             readFully(channel, block.clear().limit(size), 0);
-            protection.opener(page).open(block, 0, size, 0);
-            long encodedLength = block.getLong(size - trailerSize);
-            long timestampSeconds = Integer.toUnsignedLong(block.getInt(size - trailerSize + Long.BYTES));
-            return new BlobMetadata(encodedLength & ~REMEMBERED_LENGTH, timestampSeconds, (encodedLength & REMEMBERED_LENGTH) != 0);
+            return readBlobMetadata(protection, page, block);
         }
         finally {
             BUFFERS.release(block);
         }
+    }
+
+    static BlobMetadata readBlobMetadata(PageProtection protection, PageId page, ByteBuffer block)
+            throws CorruptPageException
+    {
+        int size = min(block.limit(), BLOCK_SIZE);
+        int trailerSize = trailerSize(protection);
+        if (size <= trailerSize) {
+            throw new CorruptPageException("Page file is truncated");
+        }
+        protection.opener(page).open(block, 0, size, 0);
+        long encodedLength = block.getLong(size - trailerSize);
+        long timestampSeconds = Integer.toUnsignedLong(block.getInt(size - trailerSize + Long.BYTES));
+        return new BlobMetadata(encodedLength & ~REMEMBERED_LENGTH, timestampSeconds, (encodedLength & REMEMBERED_LENGTH) != 0);
     }
 
     static void write(PageProtection protection, Path path, PageId page, int pageSize, long blobLength, boolean rememberLength, long timestampSeconds, byte[] data, int offset, int length)
