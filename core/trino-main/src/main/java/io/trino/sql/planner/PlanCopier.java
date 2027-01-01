@@ -15,28 +15,33 @@ package io.trino.sql.planner;
 
 import io.trino.sql.planner.iterative.GroupReference;
 import io.trino.sql.planner.iterative.Lookup;
-import io.trino.sql.planner.optimizations.UnaliasSymbolReferences;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.ApplyNode;
+import io.trino.sql.planner.plan.AssignUniqueId;
 import io.trino.sql.planner.plan.CorrelatedJoinNode;
 import io.trino.sql.planner.plan.DynamicFilterSourceNode;
 import io.trino.sql.planner.plan.EnforceSingleRowNode;
 import io.trino.sql.planner.plan.ExceptNode;
+import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.GroupIdNode;
 import io.trino.sql.planner.plan.IntersectNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.LimitNode;
+import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.OffsetNode;
 import io.trino.sql.planner.plan.PatternRecognitionNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.ProjectNode;
+import io.trino.sql.planner.plan.RowNumberNode;
 import io.trino.sql.planner.plan.SampleNode;
+import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.SimplePlanRewriter;
 import io.trino.sql.planner.plan.SortNode;
 import io.trino.sql.planner.plan.TableFunctionNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.TopNNode;
+import io.trino.sql.planner.plan.TopNRankingNode;
 import io.trino.sql.planner.plan.UnionNode;
 import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.ValuesNode;
@@ -45,6 +50,7 @@ import io.trino.sql.planner.plan.WindowNode;
 import java.util.List;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.sql.planner.rewrite.SymbolUnaliasing.reallocateSymbolsKeepingNodes;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -64,8 +70,20 @@ public final class PlanCopier
 
     public static NodeAndMappings copyPlan(PlanNode plan, List<Symbol> fields, SymbolAllocator symbolAllocator, PlanNodeIdAllocator idAllocator, Lookup lookup)
     {
-        PlanNode copy = SimplePlanRewriter.rewriteWith(new Copier(idAllocator, lookup), plan, null);
-        return new UnaliasSymbolReferences().reallocateSymbols(copy, fields, symbolAllocator);
+        return reallocateSymbolsKeepingNodes(copyWithNewIds(plan, idAllocator, lookup), fields, symbolAllocator);
+    }
+
+    /**
+     * Copies a plan that still has the symbols of the original.
+     */
+    public static PlanNode copyWithNewIds(PlanNode plan, PlanNodeIdAllocator idAllocator)
+    {
+        return copyWithNewIds(plan, idAllocator, Lookup.noLookup());
+    }
+
+    private static PlanNode copyWithNewIds(PlanNode plan, PlanNodeIdAllocator idAllocator, Lookup lookup)
+    {
+        return SimplePlanRewriter.rewriteWith(new Copier(idAllocator, lookup), plan, null);
     }
 
     private static class Copier
@@ -278,6 +296,62 @@ public final class PlanCopier
         }
 
         @Override
+        public PlanNode visitSemiJoin(SemiJoinNode node, RewriteContext<Void> context)
+        {
+            return new SemiJoinNode(
+                    idAllocator.getNextId(),
+                    context.rewrite(node.getSource()),
+                    context.rewrite(node.getFilteringSource()),
+                    node.getSourceJoinSymbol(),
+                    node.getFilteringSourceJoinSymbol(),
+                    node.getSemiJoinOutput(),
+                    node.getDistributionType(),
+                    node.getDynamicFilterId());
+        }
+
+        @Override
+        public PlanNode visitMarkDistinct(MarkDistinctNode node, RewriteContext<Void> context)
+        {
+            return new MarkDistinctNode(idAllocator.getNextId(), context.rewrite(node.getSource()), node.getMarkerSymbol(), node.getDistinctSymbols());
+        }
+
+        @Override
+        public PlanNode visitRowNumber(RowNumberNode node, RewriteContext<Void> context)
+        {
+            return new RowNumberNode(idAllocator.getNextId(), context.rewrite(node.getSource()), node.getPartitionBy(), node.isOrderSensitive(), node.getRowNumberSymbol(), node.getMaxRowCountPerPartition());
+        }
+
+        @Override
+        public PlanNode visitTopNRanking(TopNRankingNode node, RewriteContext<Void> context)
+        {
+            return new TopNRankingNode(
+                    idAllocator.getNextId(),
+                    context.rewrite(node.getSource()),
+                    node.getSpecification(),
+                    node.getRankingType(),
+                    node.getRankingSymbol(),
+                    node.getMaxRankingPerPartition(),
+                    node.isPartial());
+        }
+
+        @Override
+        public PlanNode visitExchange(ExchangeNode node, RewriteContext<Void> context)
+        {
+            List<PlanNode> copiedSources = node.getSources().stream()
+                    .map(context::rewrite)
+                    .collect(toImmutableList());
+            return new ExchangeNode(
+                    idAllocator.getNextId(),
+                    node.getType(),
+                    node.getScope(),
+                    node.getPartitioningScheme(),
+                    copiedSources,
+                    node.getInputs(),
+                    node.getOrderingScheme(),
+                    node.isSharedRead());
+        }
+
+        @Override
         public PlanNode visitApply(ApplyNode node, RewriteContext<Void> context)
         {
             return new ApplyNode(idAllocator.getNextId(), context.rewrite(node.getInput()), context.rewrite(node.getSubquery()), node.getSubqueryAssignments(), node.getCorrelation(), node.getOriginSubquery());
@@ -287,6 +361,12 @@ public final class PlanCopier
         public PlanNode visitCorrelatedJoin(CorrelatedJoinNode node, RewriteContext<Void> context)
         {
             return new CorrelatedJoinNode(idAllocator.getNextId(), context.rewrite(node.getInput()), context.rewrite(node.getSubquery()), node.getCorrelation(), node.getType(), node.getFilter(), node.getOriginSubquery());
+        }
+
+        @Override
+        public PlanNode visitAssignUniqueId(AssignUniqueId node, RewriteContext<Void> context)
+        {
+            return new AssignUniqueId(idAllocator.getNextId(), context.rewrite(node.getSource()), node.getIdColumn());
         }
     }
 }
