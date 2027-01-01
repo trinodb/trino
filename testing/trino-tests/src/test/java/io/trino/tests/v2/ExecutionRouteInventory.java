@@ -76,6 +76,7 @@ import io.trino.sql.planner.plan.AdaptivePlanNode;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.ApplyNode;
 import io.trino.sql.planner.plan.AssignUniqueId;
+import io.trino.sql.planner.plan.CheckpointNode;
 import io.trino.sql.planner.plan.CorrelatedJoinNode;
 import io.trino.sql.planner.plan.DistinctLimitNode;
 import io.trino.sql.planner.plan.DynamicFilterSourceNode;
@@ -435,6 +436,7 @@ public final class ExecutionRouteInventory
             .put(ExplainAnalyzeNode.class, local(ExplainAnalyzeOperator.class))
             .put(TableFunctionProcessorNode.class, local(LeafTableFunctionOperator.class, TableFunctionOperator.class, OutputValidatingSourceOperator.class))
             .put(AdaptivePlanNode.class, new NotPlannedLocally("planned as its current plan"))
+            .put(CheckpointNode.class, new NotPlannedLocally("planned as its source"))
             .put(UnionNode.class, new NotPlannedLocally("replaced by exchanges"))
             .put(ApplyNode.class, new NotPlannedLocally("decorrelated into joins"))
             .put(CorrelatedJoinNode.class, new NotPlannedLocally("decorrelated into joins"))

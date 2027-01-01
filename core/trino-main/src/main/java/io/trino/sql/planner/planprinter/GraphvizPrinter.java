@@ -26,6 +26,7 @@ import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Aggregation;
 import io.trino.sql.planner.plan.ApplyNode;
 import io.trino.sql.planner.plan.AssignUniqueId;
+import io.trino.sql.planner.plan.CheckpointNode;
 import io.trino.sql.planner.plan.CorrelatedJoinNode;
 import io.trino.sql.planner.plan.DistinctLimitNode;
 import io.trino.sql.planner.plan.DynamicFilterSourceNode;
@@ -472,6 +473,13 @@ public final class GraphvizPrinter
         {
             printNode(node, "Values", NODE_COLORS.get(NodeType.TABLESCAN));
             return null;
+        }
+
+        @Override
+        public Void visitCheckpoint(CheckpointNode node, Void context)
+        {
+            printNode(node, "Checkpoint", NODE_COLORS.get(NodeType.EXCHANGE));
+            return node.getSource().accept(this, context);
         }
 
         @Override

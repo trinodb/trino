@@ -80,6 +80,7 @@ import io.trino.sql.planner.plan.AggregationNode.Aggregation;
 import io.trino.sql.planner.plan.ApplyNode;
 import io.trino.sql.planner.plan.AssignUniqueId;
 import io.trino.sql.planner.plan.Assignments;
+import io.trino.sql.planner.plan.CheckpointNode;
 import io.trino.sql.planner.plan.CorrelatedJoinNode;
 import io.trino.sql.planner.plan.DistinctLimitNode;
 import io.trino.sql.planner.plan.DynamicFilterId;
@@ -1792,6 +1793,14 @@ public class PlanPrinter
                     "TableUpdate",
                     ImmutableMap.of("target", anonymizer.anonymize(node.getTarget())),
                     context);
+
+            return processChildren(node, new Context(context.isInitialPlan()));
+        }
+
+        @Override
+        public Void visitCheckpoint(CheckpointNode node, Context context)
+        {
+            addNode(node, "Checkpoint", context);
 
             return processChildren(node, new Context(context.isInitialPlan()));
         }
