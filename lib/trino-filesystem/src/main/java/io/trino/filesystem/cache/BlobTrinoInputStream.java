@@ -18,6 +18,8 @@ import io.trino.spi.cache.Blob;
 
 import java.io.IOException;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Verify.verify;
 import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
@@ -32,6 +34,7 @@ final class BlobTrinoInputStream
         extends TrinoInputStream
 {
     private static final int BUFFER_SIZE = 8192;
+    private static final int MAX_BULK_READ_SIZE = 8 * 1024 * 1024;
 
     private final Blob blob;
     private final long length;
@@ -120,6 +123,24 @@ final class BlobTrinoInputStream
         }
         fillBuffer();
         return copyFromBuffer(buffer, offset, toRead);
+    }
+
+    @Override
+    public byte[] readNBytes(int len)
+            throws IOException
+    {
+        checkArgument(len >= 0, "len is negative");
+        ensureOpen();
+        // InputStream.readAllBytes also calls this method. Read the unbuffered remainder in one
+        // request so the cache can load adjacent pages together, but limit the upfront allocation.
+        int toRead = toIntExact(min(len, length - position));
+        if (toRead > MAX_BULK_READ_SIZE) {
+            return super.readNBytes(toRead);
+        }
+        byte[] result = new byte[toRead];
+        int read = readNBytes(result, 0, toRead);
+        verify(read == toRead);
+        return result;
     }
 
     /**
