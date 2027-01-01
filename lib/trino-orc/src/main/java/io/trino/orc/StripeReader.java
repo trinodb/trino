@@ -49,6 +49,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -59,9 +60,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 
-import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
-import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.orc.checkpoint.Checkpoints.getDictionaryStreamCheckpoint;
 import static io.trino.orc.checkpoint.Checkpoints.getStreamCheckpoints;
 import static io.trino.orc.metadata.ColumnEncoding.ColumnEncodingKind.DICTIONARY;
@@ -368,14 +367,10 @@ public class StripeReader
             Map<StreamId, StreamCheckpoint> checkpoints = getStreamCheckpoints(includedOrcColumnIds, types, decompressor.isPresent(), rowGroupId, encodings, streams, columnIndexes);
             int rowOffset = rowGroupId * rowsInRowGroup;
             long rowsInGroup = Math.min(rowsInStripe - rowOffset, rowsInRowGroup);
-            long minAverageRowBytes = columnIndexes
-                    .entrySet()
-                    .stream()
-                    .mapToLong(e -> e.getValue()
-                            .get(rowGroupId)
-                            .getColumnStatistics()
-                            .getMinAverageValueSizeInBytes())
-                    .sum();
+            long minAverageRowBytes = 0;
+            for (List<RowGroupIndex> rowGroupIndexes : columnIndexes.values()) {
+                minAverageRowBytes += rowGroupIndexes.get(rowGroupId).getColumnStatistics().getMinAverageValueSizeInBytes();
+            }
             rowGroupBuilder.add(createRowGroup(rowGroupId, rowOffset, rowsInGroup, minAverageRowBytes, valueStreams, checkpoints));
         }
 
@@ -469,12 +464,21 @@ public class StripeReader
         long rowsInStripe = stripe.getNumberOfRows();
         int groupsInStripe = ceil(rowsInStripe, rowsInRowGroup);
 
+        List<ColumnRowGroupIndexes> rowGroupIndexesByColumn = new ArrayList<>(columnIndexes.size());
+        for (Entry<StreamId, List<RowGroupIndex>> entry : columnIndexes.entrySet()) {
+            rowGroupIndexesByColumn.add(new ColumnRowGroupIndexes(entry.getKey().getColumnId().getId(), entry.getValue()));
+        }
+
+        ColumnStatistics[] rowGroupStatistics = new ColumnStatistics[types.size()];
+        List<ColumnStatistics> rowGroupStatisticsList = Arrays.asList(rowGroupStatistics);
         ImmutableSet.Builder<Integer> selectedRowGroups = ImmutableSet.builder();
         long remainingRows = rowsInStripe;
         for (int rowGroup = 0; rowGroup < groupsInStripe; ++rowGroup) {
             long rows = Math.min(remainingRows, rowsInRowGroup);
-            ColumnMetadata<ColumnStatistics> statistics = getRowGroupStatistics(types, columnIndexes, rowGroup);
-            if (predicate.matches(rows, statistics)) {
+            for (ColumnRowGroupIndexes entry : rowGroupIndexesByColumn) {
+                rowGroupStatistics[entry.columnId()] = entry.rowGroupIndexes().get(rowGroup).getColumnStatistics();
+            }
+            if (predicate.matches(rows, new ColumnMetadata<>(rowGroupStatisticsList))) {
                 selectedRowGroups.add(rowGroup);
             }
             remainingRows -= rows;
@@ -482,26 +486,7 @@ public class StripeReader
         return selectedRowGroups.build();
     }
 
-    private static ColumnMetadata<ColumnStatistics> getRowGroupStatistics(ColumnMetadata<OrcType> types, Map<StreamId, List<RowGroupIndex>> columnIndexes, int rowGroup)
-    {
-        requireNonNull(columnIndexes, "columnIndexes is null");
-        checkArgument(rowGroup >= 0, "rowGroup is negative");
-
-        Map<Integer, List<RowGroupIndex>> rowGroupIndexesByColumn = columnIndexes.entrySet().stream()
-                .collect(toImmutableMap(entry -> entry.getKey().getColumnId().getId(), Entry::getValue));
-
-        List<ColumnStatistics> statistics = new ArrayList<>(types.size());
-        for (int columnIndex = 0; columnIndex < types.size(); columnIndex++) {
-            List<RowGroupIndex> rowGroupIndexes = rowGroupIndexesByColumn.get(columnIndex);
-            if (rowGroupIndexes != null) {
-                statistics.add(rowGroupIndexes.get(rowGroup).getColumnStatistics());
-            }
-            else {
-                statistics.add(null);
-            }
-        }
-        return new ColumnMetadata<>(statistics);
-    }
+    private record ColumnRowGroupIndexes(int columnId, List<RowGroupIndex> rowGroupIndexes) {}
 
     private static boolean isDictionary(Stream stream, ColumnEncodingKind columnEncoding)
     {
