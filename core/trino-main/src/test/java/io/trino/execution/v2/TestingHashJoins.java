@@ -168,6 +168,7 @@ final class TestingHashJoins
                 buildJoinChannels,
                 buildOutputChannels,
                 collector,
+                false,
                 filterFunctionFactory.map(factory -> directFilter(factory, buildTypes, buildFilterChannels)).orElse(null),
                 buildFilterChannels,
                 outer,

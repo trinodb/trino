@@ -4525,6 +4525,7 @@ public final class V2LocalExecutionPlanner
                     buildChannels,
                     buildLayout.channels(join.getRightOutputSymbols()),
                     collector,
+                    reportsDynamicFilterForRemoteProbe(join, dynamicFilters),
                     compiledFilter.map(CompiledJoinFilter::factory).orElse(null),
                     compiledFilter.map(filter -> buildLayout.channels(filter.buildSymbols())).orElse(ImmutableList.of()),
                     join.getType() == RIGHT || join.getType() == FULL,
@@ -4594,6 +4595,21 @@ public final class V2LocalExecutionPlanner
             }
             probe.layout = new ChannelLayout(join.getOutputSymbols());
             return probe;
+        }
+
+        // Task partition zero alone reports a replicated join's filters. When none of its filters is
+        // consumed by this task's own probe, they prune only scans in other stages, which can still
+        // produce probe rows for other tasks after this task finishes its probe, so this task keeps
+        // its build until the filters complete.
+        // TODO: when some filters are consumed by this task's probe and others only in other stages, the
+        //  build still stops early, and the filters consumed only in other stages match all rows, losing
+        //  their pruning
+        private boolean reportsDynamicFilterForRemoteProbe(JoinNode join, Optional<JoinDynamicFilters> dynamicFilters)
+        {
+            return dynamicFilters.isPresent() &&
+                    isBuildSideReplicated(join) &&
+                    task.getTaskId().partitionId() == 0 &&
+                    dynamicFilters.get().localFilters().isEmpty();
         }
 
         private Optional<JoinDomainCollector> joinDomainCollector(JoinDynamicFilters filters, ChannelLayout buildLayout, boolean singleDriver)

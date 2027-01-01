@@ -294,18 +294,21 @@ public final class JoinDomainCollector
         consumer.setPartitionCount(count);
     }
 
-    /// The build stops before every partition finished, because every probe finished and no
-    /// reader remains. Never call this for cancellation or failure.
+    /// The build stops before every partition finished, because every probe of this task finished
+    /// and no reader remains. The filters complete without the build values: a partitioned filter
+    /// gets no values from this task, and a replicated filter matches every row. Never call this
+    /// for cancellation or failure.
     public void abandon()
     {
-        if (replicated) {
-            // Remote readers may still need task zero's filters, so a partition that
-            // still finishes completes the whole domain, and nothing else is published
-            return;
-        }
-        // This task's partition of the probe reads no more rows, so it needs no build values.
         // A retried task could read probe rows again, but task retries collect filters elsewhere.
         verify(getRetryPolicy(task.getSession()) != TASK, "Join collects dynamic filters with task retries");
+        if (replicated) {
+            // Task partition zero reports a replicated filter for the probe of every task, and the
+            // build values are unknown, so the filter must not prune any rows
+            consumer.abandonCollectionMatchingAll();
+            return;
+        }
+        // This task's partition of the probe reads no more rows, so it needs no build values
         consumer.abandonCollection();
     }
 

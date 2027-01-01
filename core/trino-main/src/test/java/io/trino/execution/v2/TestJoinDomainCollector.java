@@ -252,6 +252,9 @@ final class TestJoinDomainCollector
             first.finish();
         }
 
+        // A partitioned task's probe reads no more rows, while task zero reports a replicated filter for the
+        // probe of every task, so without the build values it matches every row
+        Map<DynamicFilterId, Domain> published = ImmutableMap.of(FILTER, replicated ? Domain.all(BIGINT) : Domain.none(BIGINT));
         SettableFuture<Page> lastKey = SettableFuture.create();
         try (var scheduler = FairScheduler.newInstance(1)) {
             BlockingQueue<BlockedReason> waits = new LinkedBlockingQueue<>();
@@ -276,8 +279,7 @@ final class TestJoinDomainCollector
                 assertThat(operator.usedBytesOpaque()).isPositive();
                 collector.abandon();
             }).get(10, SECONDS);
-            // A partitioned task's probe reads no more rows, but task zero publishes a replicated build for every reader
-            assertThat(coordinatorDomains(task)).isEqualTo(replicated ? ImmutableMap.of() : ImmutableMap.of(FILTER, Domain.none(BIGINT)));
+            assertThat(coordinatorDomains(task)).isEqualTo(published);
 
             switch (ending) {
                 case "finish" -> {
@@ -296,9 +298,7 @@ final class TestJoinDomainCollector
             }
         }
 
-        Map<DynamicFilterId, Domain> published = !replicated ? ImmutableMap.of(FILTER, Domain.none(BIGINT)) :
-                ending.equals("finish") ? ImmutableMap.of(FILTER, Domain.multipleValues(BIGINT, ImmutableList.of(1L, 2L, 7L))) :
-                ImmutableMap.of();
+        // The waiting partition's ending changes nothing that was published
         assertThat(coordinatorDomains(task)).isEqualTo(published);
         assertThat(task.getMemoryReservation().toBytes()).isZero();
     }

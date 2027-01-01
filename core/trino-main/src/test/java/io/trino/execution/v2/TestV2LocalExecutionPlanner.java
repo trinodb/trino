@@ -3530,6 +3530,73 @@ final class TestV2LocalExecutionPlanner
         }
     }
 
+    // Task partition zero alone reports a replicated join's filter. When none of the join's filters
+    // is consumed by this task's own probe, because the probe is read from other stages or its scan
+    // consumes only the filter of the join below, scans in other stages still read rows the filter
+    // prunes after the probe of this task finishes, so its build runs on for the filter. A probe
+    // scan that consumes the filter reads no more rows, so the build stops and the filter matches
+    // every row.
+    @ParameterizedTest
+    @ValueSource(strings = {"REMOTE_PROBE", "UNRELATED_SCAN", "CONSUMING_SCAN"})
+    void testReplicatedJoinBuildAfterProbeFinishes(String shape)
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var innerId = new DynamicFilterId("inner");
+        var scan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(TABLE_SCAN_NODE_ID).setSymbols(ImmutableList.of(SYMBOL)).setAssignmentsForSymbols(ImmutableList.of(SYMBOL)));
+        var innerBuild = gatheringExchange(new PlanNodeId("inner_gather"), LOCAL, new RemoteSourceNode(new PlanNodeId("inner_build"), new PlanFragmentId("inner_stage"), ImmutableList.of(FIRST), Optional.empty(), REPLICATE, RetryPolicy.NONE));
+        PlanNode probe = switch (shape) {
+            case "REMOTE_PROBE" -> new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe_stage"), ImmutableList.of(SYMBOL), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+            // The scan joins another build first, and only scans in other stages consume this join's filter
+            case "UNRELATED_SCAN" -> builder.join(INNER, new FilterNode(new PlanNodeId("filter"), scan, marker(innerId, SYMBOL)), innerBuild, ImmutableList.of(new EquiJoinClause(SYMBOL, FIRST)), ImmutableList.of(SYMBOL), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(innerId, FIRST));
+            case "CONSUMING_SCAN" -> new FilterNode(new PlanNodeId("filter"), scan, marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL));
+            default -> throw new IllegalArgumentException(shape);
+        };
+        var remote = new RemoteSourceNode(new PlanNodeId("build"), new PlanFragmentId("build_stage"), ImmutableList.of(SECOND), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var build = gatheringExchange(new PlanNodeId("gather"), LOCAL, remote);
+        var join = builder.join(INNER, probe, build, ImmutableList.of(new EquiJoinClause(SYMBOL, SECOND)), ImmutableList.of(SYMBOL), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, SECOND));
+        boolean remoteProbe = shape.equals("REMOTE_PROBE");
+        var fragment = remoteProbe ? fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of()) : fragment(join, SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID));
+
+        try (var executor = newSingleThreadScheduledExecutor();
+                var scheduler = FairScheduler.newInstance(1)) {
+            var task = v2TaskContext(executor, executor, session, new TaskStateMachine(new TaskId(new StageId("test_query", 0), 0, 0), executor));
+            var buffer = outputBuffer(task);
+            var pipelines = createTestingV2Planner().bind(task, prepared(task, fragment), buffer).pipelines();
+            ImmutableMap.Builder<DynamicFilterId, Domain> expected = ImmutableMap.builder();
+            if (shape.equals("UNRELATED_SCAN")) {
+                // The join below builds while its probe is open
+                runRemoteInput(task, pipelines.getFirst(), new Page(createLongsBlock(1L)));
+                run(task, pipelines.get(1));
+                expected.put(innerId, Domain.singleValue(BIGINT, 1L));
+            }
+            // The probe of this task reads no rows, as a task given no splits, and finishes before the build input arrives
+            var reader = pipelines.getLast();
+            if (remoteProbe) {
+                runRemoteInput(task, reader);
+            }
+            else {
+                reader.noMoreDrivers();
+            }
+            runRemoteInput(task, pipelines.get(pipelines.size() - 3), new Page(createLongsBlock(7L, 11L)));
+            var publisher = pipelines.get(pipelines.size() - 2);
+            var driver = task.addPipelineContext(publisher.getPipelineId(), false, false, false).addDriverContext();
+            var built = TestingExchangeDriver.submit(scheduler, driver, publisher.source(), publisher.operators(), publisher.sink(), publisher::noMoreDrivers);
+            if (shape.equals("CONSUMING_SCAN")) {
+                assertThatThrownBy(() -> built.done().get(10, SECONDS)).hasCauseInstanceOf(DownstreamFinishedException.class);
+                expected.put(DYNAMIC_FILTER_SOURCE_ID, Domain.all(BIGINT));
+            }
+            else {
+                built.awaitSuccess();
+                expected.put(DYNAMIC_FILTER_SOURCE_ID, Domain.multipleValues(BIGINT, ImmutableList.of(7L, 11L)));
+            }
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).containsExactlyInAnyOrderEntriesOf(expected.buildOrThrow());
+            assertThat(pages(buffer)).isEmpty();
+            assertClosed(task, buffer, pipelines);
+        }
+    }
+
     // As in Q58, the scan probing a replicated INTEGER join in a source-distributed fragment
     // consumes the join's own filter, and waits before it reads until the build delivered it,
     // here NONE for an empty build. This is the route a BIGINT key takes.

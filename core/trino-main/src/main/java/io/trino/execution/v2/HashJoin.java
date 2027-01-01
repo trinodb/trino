@@ -345,7 +345,9 @@ public final class HashJoin
     /// {@code outer}: it tracks the build rows its probes match, and emits the rest from one outer
     /// source. With a {@code sortedSearch}, the tables sort equal-key build chains on its build
     /// channel, so probes binary-search lower bounds and stop at the first failed upper bound
-    /// before running the residual filter.
+    /// before running the residual filter. With {@code keepBuildForFilters}, set when none of the
+    /// filters is consumed by this task's own probe, the build runs on for the dynamic filters once
+    /// this task's probes finish, because scans in other stages still read rows the filters prune.
     /// The filter reads compact build filter pages (channels `0..buildFilterChannels.size() - 1`)
     /// and loaded probe pages (channels `0..probeFilterChannels.size() - 1`) directly in place.
     public HashJoin(
@@ -355,6 +357,7 @@ public final class HashJoin
             List<Integer> buildJoinChannels,
             List<Integer> buildOutputChannels,
             Optional<JoinDomainCollector> collector,
+            boolean keepBuildForFilters,
             @Nullable DirectJoinFilterFunctionFactory filterFactory,
             List<Integer> buildFilterChannels,
             boolean outer,
@@ -423,8 +426,9 @@ public final class HashJoin
             endSalting();
             destroyTables();
             residentTablesReleased.set(null);
-            // An interrupted probe cannot authorize publishing an empty domain
-            if (collector.isEmpty() || !incompleteProbe) {
+            // An interrupted probe cannot authorize publishing an empty domain, and a build kept for
+            // its filters collects them from the rest of its input
+            if (collector.isEmpty() || !(incompleteProbe || keepBuildForFilters)) {
                 stopBuild.set(null);
             }
             // Last, so a failed delete skips nothing else
