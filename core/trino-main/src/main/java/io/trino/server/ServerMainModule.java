@@ -271,6 +271,8 @@ public class ServerMainModule
 
         binder.bind(SqlParser.class).in(Scopes.SINGLETON);
 
+        // ThrowableMapper gives the same answer to JSON that cannot be parsed, without quoting it
+        jaxrsBinder(binder).disableJsonExceptionMapper();
         jaxrsBinder(binder).bind(ThrowableMapper.class);
         jaxrsBinder(binder).bind(DisableHttpCacheDynamicFeature.class);
 

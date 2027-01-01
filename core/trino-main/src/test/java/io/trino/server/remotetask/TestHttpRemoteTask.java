@@ -1408,20 +1408,20 @@ public class TestHttpRemoteTask
 
     @ParameterizedTest
     @CsvSource({
-            // A status is fetched, and the response to a task update holds a task info
-            "GET,  OK,                    true",
-            "POST, OK,                    true",
-            // A worker that cannot read the update quotes it
-            "POST, BAD_REQUEST,           false",
-            "POST, INTERNAL_SERVER_ERROR, true",
+            "GET,  /status,         OK,                    true",
+            "GET,  /dynamicfilters, OK,                    true",
+            // The response to a task update holds a task info
+            "POST, '',              OK,                    true",
+            "POST, '',              BAD_REQUEST,           false",
+            "POST, '',              INTERNAL_SERVER_ERROR, true",
     })
     @Timeout(30)
-    public void testFailureDoesNotQuoteTaskResponse(String method, HttpStatus status, boolean json)
+    public void testFailureDoesNotQuoteTaskResponse(String method, String path, HttpStatus status, boolean json)
             throws Exception
     {
-        // The hot keys in a status are user data
+        // The hot keys in a status and the values of a dynamic filter are user data
         String key = "c2VjcmV0";
-        assertThat(taskFailure(request -> request.getMethod().equals(method)
+        assertThat(taskFailure(request -> request.getMethod().equals(method) && request.getUri().getPath().endsWith(path)
                 ? mockResponse(status, json ? JSON_UTF_8 : PLAIN_TEXT_UTF_8, "{\"outputSkew\": \"%s\"}".formatted(key))
                 : null))
                 .doesNotContain(key)
@@ -1443,6 +1443,8 @@ public class TestHttpRemoteTask
     {
         TestingTaskResource testingTaskResource = new TestingTaskResource(new AtomicLong(System.nanoTime()), FailureScenario.NO_FAILURE);
         testingTaskResource.setReplacedResponse(replacedResponse);
+        // A status with a new version makes the coordinator fetch the dynamic filters
+        testingTaskResource.setDynamicFilterDomains(new VersionedDynamicFilterDomains(1, ImmutableMap.of()));
         HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource);
         RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
         testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());

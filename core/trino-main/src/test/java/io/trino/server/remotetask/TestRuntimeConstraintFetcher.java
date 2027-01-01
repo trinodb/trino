@@ -36,7 +36,12 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
+import static com.google.common.base.Throwables.getStackTraceAsString;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
@@ -47,6 +52,7 @@ import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.server.InternalHeaders.TRINO_RUNTIME_CONSTRAINT_SEQUENCE_HEADER;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.lang.Math.min;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -236,6 +242,65 @@ final class TestRuntimeConstraintFetcher
             fetcher.updateSequenceAndFetchIfNecessary(5);
             assertThat(requests.get()).isEqualTo(1);
             assertThat(contributionsReceived.get()).isEqualTo(0);
+        }
+    }
+
+    @Test
+    void testInvalidResponseIsNotLogged()
+    {
+        // contributions hold values of join keys, which are user data
+        String value = "secret";
+        List<String> logged = new CopyOnWriteArrayList<>();
+        // other tests log through the same logger from their own threads
+        Thread testThread = Thread.currentThread();
+        Handler handler = new Handler()
+        {
+            @Override
+            public void publish(LogRecord record)
+            {
+                if (Thread.currentThread() != testThread) {
+                    return;
+                }
+                logged.add(record.getMessage());
+                if (record.getThrown() != null) {
+                    logged.add(getStackTraceAsString(record.getThrown()));
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        Logger logger = Logger.getLogger(RuntimeConstraintFetcher.class.getName());
+        Level level = logger.getLevel();
+        logger.setLevel(Level.ALL);
+        logger.addHandler(handler);
+        RecordingSink sink = new RecordingSink();
+        try (var errorExecutor = newSingleThreadScheduledExecutor();
+                var httpExecutor = newDirectExecutorService();
+                var client = new TestingHttpClient(
+                        _ -> new TestingResponse(OK, ImmutableListMultimap.of(CONTENT_TYPE, "application/json"), "{\"sequence\": \"%s\"}".formatted(value).getBytes(UTF_8)),
+                        httpExecutor)) {
+            RuntimeConstraintFetcher fetcher = createFetcher(
+                    directExecutor(),
+                    client,
+                    new Duration(10, SECONDS),
+                    errorExecutor,
+                    sink,
+                    () -> {});
+            fetcher.start();
+            fetcher.updateSequenceAndFetchIfNecessary(1);
+
+            assertThat(sink.undeliverable).containsExactly(TASK_ID);
+            assertThat(logged)
+                    .noneMatch(message -> message.contains(value))
+                    .anyMatch(message -> message.contains("Unable to decode"));
+        }
+        finally {
+            logger.removeHandler(handler);
+            logger.setLevel(level);
         }
     }
 
