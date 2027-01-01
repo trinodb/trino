@@ -89,6 +89,11 @@ public class RelationType
         return allFields.get(fieldIndex);
     }
 
+    public Field getVisibleFieldByIndex(int visibleFieldIndex)
+    {
+        return visibleFields.get(visibleFieldIndex);
+    }
+
     /**
      * Gets only the visible fields.
      * No assumptions should be made about the order of the fields returned from this method.

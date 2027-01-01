@@ -1732,7 +1732,7 @@ class StatementAnalyzer
                         });
                 // record the required columns for access control
                 columns.stream()
-                        .map(inputScope.getRelationType()::getFieldByIndex)
+                        .map(inputScope.getRelationType()::getVisibleFieldByIndex)
                         .forEach(this::recordColumnAccess);
             });
             Set<String> requiredInputs = ImmutableSet.copyOf(requiredColumns.keySet());
