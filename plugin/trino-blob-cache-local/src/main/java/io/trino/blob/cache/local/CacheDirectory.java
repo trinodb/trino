@@ -499,7 +499,9 @@ final class CacheDirectory
         while (!closed) {
             try {
                 sketch.ageIfNeeded();
-                long usedBytes = this.usedBytes.get();
+                // A delete and a concurrent sweep can temporarily subtract the same charge twice.
+                // Use the nonnegative total so the disk-full eviction target remains reachable.
+                long usedBytes = usedBytes();
                 if (evicting && usedBytes <= evictionTarget) {
                     evicting = false;
                     // Writes that failed in the meantime must not start another eviction
@@ -539,7 +541,7 @@ final class CacheDirectory
                 // A scheduled batch can also evict, but only the next eviction batch advances
                 // the cursor and counts toward a full pass without progress.
                 boolean evictionTurn = evictionDue && batch == nextEvictionBatch;
-                boolean scanEmptyShards = scheduled || usedBytes <= 0;
+                boolean scanEmptyShards = scheduled || usedBytes == 0;
                 long evictedBytes = sweepBatch(batch, evictionDue, scheduled, scanEmptyShards);
                 if (scheduled) {
                     lastScheduledBatchTime = System.nanoTime();
