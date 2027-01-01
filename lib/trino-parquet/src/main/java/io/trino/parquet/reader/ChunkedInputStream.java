@@ -94,6 +94,16 @@ public final class ChunkedInputStream
         return prefetch(0, soon);
     }
 
+    /**
+     * Prevents this stream from automatically prefetching subsequent chunks as earlier chunks are read.
+     * Explicit {@link #prefetchFirstChunk(boolean)} calls are unaffected.
+     */
+    public void disableNextReadPrefetch()
+    {
+        prefetchNextRead = false;
+        prefetchPosition = NO_PREFETCH;
+    }
+
     long firstChunkReadOffset()
     {
         return chunks.getFirst().getReadOffset();

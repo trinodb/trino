@@ -17,15 +17,18 @@ import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.io.ByteStreams;
+import com.google.common.io.CountingInputStream;
 import io.airlift.slice.Slice;
-import io.airlift.slice.SliceInput;
-import io.airlift.slice.Slices;
+import io.airlift.units.DataSize;
 import io.trino.memory.context.AggregatedMemoryContext;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.parquet.BloomFilterReader;
 import io.trino.parquet.DictionaryPage;
+import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
-import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.ParquetDataSource.RangeMergeOptions;
 import io.trino.parquet.ParquetEncoding;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.PrefetchedSlice;
@@ -39,6 +42,8 @@ import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.metadata.PrunedBlockMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate.BloomFilterPredicates;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate.GuardedDomain;
+import io.trino.parquet.reader.ChunkedInputStream;
+import io.trino.parquet.reader.PruningPrefetcher;
 import io.trino.parquet.reader.RowGroupInfo;
 import io.trino.parquet.reader.TrinoColumnIndexStore;
 import io.trino.parquet.reader.TrinoColumnIndexStore.ColumnIndexRequest;
@@ -50,13 +55,14 @@ import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.column.values.bloomfilter.BloomFilter;
-import org.apache.parquet.format.BlockCipher;
+import org.apache.parquet.format.BlockCipher.Decryptor;
+import org.apache.parquet.format.CompressionCodec;
 import org.apache.parquet.format.DictionaryPageHeader;
+import org.apache.parquet.format.InvalidParquetMetadataException;
 import org.apache.parquet.format.PageHeader;
 import org.apache.parquet.format.PageType;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
-import org.apache.parquet.internal.filter2.columnindex.ColumnIndexStore;
 import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.schema.MessageType;
 import org.joda.time.DateTimeZone;
@@ -79,10 +85,14 @@ import java.util.function.Predicate;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.airlift.units.DataSize.Unit.KILOBYTE;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.parquet.BloomFilterReader.hasBloomFilter;
 import static io.trino.parquet.ParquetCompressionUtils.decompress;
 import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
 import static io.trino.parquet.ParquetTypeUtils.getParquetEncoding;
+import static io.trino.parquet.ParquetValidationUtils.validateParquet;
 import static io.trino.parquet.metadata.PrunedBlockMetadata.createPrunedColumnsMetadata;
 import static io.trino.parquet.reader.TrinoColumnIndexStore.canUseColumnIndexes;
 import static io.trino.parquet.reader.TrinoColumnIndexStore.deferOffsetIndexes;
@@ -93,7 +103,6 @@ import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
-import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static org.apache.parquet.format.Util.readPageHeader;
@@ -106,6 +115,10 @@ public final class PredicateUtils
     // and when the dictionary does not eliminate a row-group, the work done to
     // decode the dictionary and match it with predicates is wasted.
     public static final int MAX_DICTIONARY_SIZE = 8096;
+
+    // Dictionaries are separated mostly by data pages. Bridge gaps up to 8 KiB even
+    // when the gaps account for most of a read, but cap the merged read at 1 MiB.
+    private static final RangeMergeOptions DICTIONARY_MERGE_OPTIONS = new RangeMergeOptions(DataSize.of(64, KILOBYTE), DataSize.of(1, MEGABYTE), DataSize.of(8, KILOBYTE));
 
     private PredicateUtils() {}
 
@@ -267,7 +280,8 @@ public final class PredicateUtils
         for (RowGroupCandidate candidate : pendingCandidates) {
             for (DisjunctCandidate disjunct : candidate.disjuncts) {
                 for (ColumnDescriptor column : disjunct.candidateColumns) {
-                    if (isOnlyDictionaryEncodingPages(candidate.columnsMetadata.getColumnChunkMetaData(column))) {
+                    ColumnChunkMetadata chunkMetadata = candidate.columnsMetadata.getColumnChunkMetaData(column);
+                    if (isOnlyDictionaryEncodingPages(chunkMetadata) && chunkMetadata.getTotalSize() > 0) {
                         disjunct.pendingDictionaryColumns.add(column);
                     }
                 }
@@ -298,24 +312,12 @@ public final class PredicateUtils
             loadOffsetIndexes(dataSource, missingOffsets, decryptionContext, prefetchedMetadata, memoryContext);
         }
 
+        filterByDictionaries(dataSource, pendingCandidates, options, decryptionContext, memoryContext);
+
         // Only surviving row groups share the lazy offset index read.
         Map<TrinoColumnIndexStore, BlockMetadata> survivingBlocks = new LinkedHashMap<>();
         for (RowGroupCandidate candidate : pendingCandidates) {
-            boolean matches = false;
-            for (DisjunctCandidate disjunct : candidate.disjuncts) {
-                if (disjunct.hasNoPendingChecks() || dictionaryPredicatesMatch(
-                        disjunct.indexPredicate,
-                        candidate.columnsMetadata,
-                        dataSource,
-                        descriptorsByPath,
-                        disjunct.pendingDictionaryColumns,
-                        Optional.ofNullable(candidate.columnIndexStore),
-                        decryptionContext)) {
-                    matches = true;
-                    break;
-                }
-            }
-            if (!matches) {
+            if (candidate.disjuncts.isEmpty()) {
                 continue;
             }
             if (candidate.columnIndexStore != null) {
@@ -438,6 +440,50 @@ public final class PredicateUtils
         }
     }
 
+    private static void filterByDictionaries(
+            ParquetDataSource dataSource,
+            List<RowGroupCandidate> pendingCandidates,
+            ParquetReaderOptions options,
+            Optional<FileDecryptionContext> decryptionContext,
+            AggregatedMemoryContext memoryContext)
+            throws IOException
+    {
+        LocalMemoryContext dictionaryMemory = memoryContext.newLocalMemoryContext(PredicateUtils.class.getSimpleName());
+        try {
+            while (true) {
+                List<PlannedDictionaryRead> reads = new ArrayList<>();
+                for (RowGroupCandidate candidate : pendingCandidates) {
+                    SelectedColumn next = selectNextColumn(
+                            candidate,
+                            disjunct -> disjunct.pendingDictionaryColumns,
+                            chunkMetadata -> new ReadPriority(false, dictionaryReadLength(candidate, chunkMetadata), chunkMetadata.getStartingPos()));
+                    if (next != null) {
+                        ColumnChunkMetadata chunkMetadata = next.metadata();
+                        reads.add(new PlannedDictionaryRead(next, new DiskRange(chunkMetadata.getStartingPos(), dictionaryReadLength(candidate, chunkMetadata))));
+                    }
+                }
+                if (reads.isEmpty()) {
+                    return;
+                }
+                PruningPrefetcher.readInOrder(dataSource, reads, PlannedDictionaryRead::range, memoryContext, DICTIONARY_MERGE_OPTIONS, (entry, stream) -> {
+                    Optional<DictionaryPage> dictionary;
+                    try {
+                        dictionary = readDictionaryPage(dataSource, stream, entry, options, decryptionContext, memoryContext, dictionaryMemory);
+                    }
+                    catch (UncheckedIOException e) {
+                        // ChunkedInputStream wraps transport failures while reading either the header or the payload.
+                        throw e.getCause();
+                    }
+                    applyDictionaryResult(entry.column(), dictionary);
+                    dictionaryMemory.setBytes(0);
+                });
+            }
+        }
+        finally {
+            dictionaryMemory.close();
+        }
+    }
+
     @Nullable
     private static SelectedColumn selectNextColumn(
             RowGroupCandidate candidate,
@@ -497,6 +543,26 @@ public final class PredicateUtils
         }
     }
 
+    private static void applyDictionaryResult(SelectedColumn selection, Optional<DictionaryPage> dictionaryPage)
+    {
+        ColumnDescriptor descriptor = selection.descriptor();
+        ColumnChunkMetadata chunkMetadata = selection.metadata();
+        Statistics<?> columnStatistics = chunkMetadata.getStatistics();
+        boolean nullAllowed = columnStatistics == null || columnStatistics.getNumNulls() != 0;
+        DictionaryDescriptor dictionaryDescriptor = new DictionaryDescriptor(descriptor, nullAllowed, dictionaryPage);
+
+        Iterator<DisjunctCandidate> iterator = selection.candidate().disjuncts.iterator();
+        while (iterator.hasNext()) {
+            DisjunctCandidate disjunct = iterator.next();
+            if (!disjunct.pendingDictionaryColumns.remove(descriptor)) {
+                continue;
+            }
+            if (!disjunct.indexPredicate.matches(dictionaryDescriptor)) {
+                iterator.remove();
+            }
+        }
+    }
+
     private static List<RowGroupInfo> collectDecidedRowGroups(RowGroupInfo[] decidedRowGroups)
     {
         ImmutableList.Builder<RowGroupInfo> builder = ImmutableList.builder();
@@ -542,149 +608,118 @@ public final class PredicateUtils
         return columnValueCounts.buildOrThrow();
     }
 
-    private static boolean dictionaryPredicatesMatch(
-            TupleDomainParquetPredicate parquetPredicate,
-            PrunedBlockMetadata columnsMetadata,
-            ParquetDataSource dataSource,
-            Map<List<String>, ColumnDescriptor> descriptorsByPath,
-            Set<ColumnDescriptor> candidateColumns,
-            Optional<ColumnIndexStore> columnIndexStore,
-            Optional<FileDecryptionContext> decryptionContext)
-            throws IOException
+    private static long dictionaryReadLength(RowGroupCandidate candidate, ColumnChunkMetadata chunkMetadata)
     {
-        for (ColumnDescriptor descriptor : descriptorsByPath.values()) {
-            ColumnChunkMetadata columnMetaData = columnsMetadata.getColumnChunkMetaData(descriptor);
-            if (!candidateColumns.contains(descriptor)) {
-                continue;
-            }
-            if (isOnlyDictionaryEncodingPages(columnMetaData)) {
-                Statistics<?> columnStatistics = columnMetaData.getStatistics();
-                boolean nullAllowed = columnStatistics == null || columnStatistics.getNumNulls() != 0;
-                //  Early abort, predicate already filters block so no more dictionaries need be read
-                if (!parquetPredicate.matches(new DictionaryDescriptor(
-                        descriptor,
-                        nullAllowed,
-                        readDictionaryPage(dataSource, columnMetaData, columnIndexStore, decryptionContext)))) {
-                    return false;
-                }
+        long explicitSize = chunkMetadata.getFirstDataPageOffset() - chunkMetadata.getStartingPos();
+        if (explicitSize > 0) {
+            return explicitSize;
+        }
+        // Pre-PARQUET-1977 files may omit dictionaryPageOffset or point firstDataPageOffset at the dictionary page;
+        // derive the dictionary page size from OffsetIndex if available, otherwise fall back to the full column chunk.
+        if (candidate.columnIndexStore != null) {
+            OffsetIndex offsetIndex = candidate.columnIndexStore.getOffsetIndex(chunkMetadata.getPath());
+            if (offsetIndex != null && chunkMetadata.getStartingPos() < offsetIndex.getOffset(0)) {
+                return offsetIndex.getOffset(0) - chunkMetadata.getStartingPos();
             }
         }
-        return true;
+        return chunkMetadata.getTotalSize();
     }
 
     private static Optional<DictionaryPage> readDictionaryPage(
             ParquetDataSource dataSource,
-            ColumnChunkMetadata columnMetaData,
-            Optional<ColumnIndexStore> columnIndexStore,
-            Optional<FileDecryptionContext> decryptionContext)
+            ChunkedInputStream stream,
+            PlannedDictionaryRead read,
+            ParquetReaderOptions options,
+            Optional<FileDecryptionContext> decryptionContext,
+            AggregatedMemoryContext memoryContext,
+            LocalMemoryContext dictionaryMemory)
             throws IOException
     {
-        int dictionaryPageSize;
-        if (columnMetaData.getDictionaryPageOffset() == 0 || columnMetaData.getFirstDataPageOffset() <= columnMetaData.getDictionaryPageOffset()) {
-            /*
-             * See org.apache.parquet.hadoop.Offsets for reference.
-             * The offsets might not contain the proper values in the below cases:
-             * - The dictionaryPageOffset might not be set; in this case 0 is returned
-             *   (0 cannot be a valid offset because of the MAGIC bytes)
-             * - The firstDataPageOffset might point to the dictionary page
-             *
-             * Such parquet files may have been produced by parquet-mr writers before PARQUET-1977.
-             * We find the dictionary page size from OffsetIndex if that exists,
-             * otherwise fallback to reading the full column chunk.
-             */
-            dictionaryPageSize = columnIndexStore.flatMap(index -> getDictionaryPageSize(index, columnMetaData))
-                    .orElseGet(() -> toIntExact(columnMetaData.getTotalSize()));
-        }
-        else {
-            dictionaryPageSize = toIntExact(columnMetaData.getFirstDataPageOffset() - columnMetaData.getDictionaryPageOffset());
-        }
-        // Get the dictionary page header and the dictionary in single read
-        Slice buffer = dataSource.readFully(columnMetaData.getStartingPos(), dictionaryPageSize);
-        return readPageHeaderWithData(buffer.getInput(), columnMetaData, decryptionContext)
-                .map(data -> decodeDictionaryPage(dataSource.getId(), data, columnMetaData, decryptionContext));
-    }
-
-    private static Optional<Integer> getDictionaryPageSize(ColumnIndexStore columnIndexStore, ColumnChunkMetadata columnMetaData)
-    {
-        OffsetIndex offsetIndex = columnIndexStore.getOffsetIndex(columnMetaData.getPath());
-        if (offsetIndex == null) {
-            return Optional.empty();
-        }
-        long rowGroupOffset = columnMetaData.getStartingPos();
-        long firstPageOffset = offsetIndex.getOffset(0);
-        if (rowGroupOffset < firstPageOffset) {
-            return Optional.of(toIntExact(firstPageOffset - rowGroupOffset));
-        }
-        return Optional.empty();
-    }
-
-    private static Optional<PageHeaderWithData> readPageHeaderWithData(SliceInput inputStream, ColumnChunkMetadata columnMetaData, Optional<FileDecryptionContext> decryptionContext)
-    {
-        Optional<ColumnDecryptionContext> columnContext = decryptionContext.flatMap(context -> context.getColumnDecryptionContext(columnMetaData.getPath()));
-        BlockCipher.Decryptor decryptor = null;
+        ColumnChunkMetadata chunkMetadata = read.column().metadata();
+        Optional<ColumnDecryptionContext> columnContext = decryptionContext.flatMap(context -> context.getColumnDecryptionContext(chunkMetadata.getPath()));
+        Decryptor decryptor = null;
         byte[] headerAad = null;
         if (columnContext.isPresent()) {
-            decryptor = columnContext.map(ColumnDecryptionContext::metadataDecryptor).orElse(null);
-            byte[] fileAad = decryptionContext.get().getFileAad();
-            headerAad = AesCipherUtils.createModuleAAD(fileAad, ModuleType.DictionaryPageHeader, columnMetaData.getRowGroupOrdinal(), columnMetaData.getColumnOrdinal(), -1);
+            decryptor = columnContext.get().metadataDecryptor();
+            headerAad = AesCipherUtils.createModuleAAD(columnContext.get().fileAad(), ModuleType.DictionaryPageHeader, chunkMetadata.getRowGroupOrdinal(), chunkMetadata.getColumnOrdinal(), -1);
         }
 
-        final PageHeader pageHeader;
+        if (read.range().length() > options.getMaxBufferSize().toBytes()) {
+            // An oversized range may include data pages after the dictionary. Stop at the dictionary payload.
+            stream.disableNextReadPrefetch();
+        }
+        CountingInputStream input = new CountingInputStream(stream);
+        PageHeader pageHeader;
         try {
-            pageHeader = readPageHeader(inputStream, decryptor, headerAad);
+            pageHeader = readPageHeader(input, decryptor, headerAad);
         }
-        catch (IOException e) {
-            throw new UncheckedIOException(e);
+        catch (InvalidParquetMetadataException e) {
+            throw new ParquetCorruptionException(e, dataSource.getId(), "Invalid dictionary header for column %s at offset %s: %s", chunkMetadata.getPath(), read.range().offset(), e.getMessage());
         }
-
-        if (pageHeader.type != PageType.DICTIONARY_PAGE) {
+        if (pageHeader.type != PageType.DICTIONARY_PAGE || pageHeader.getDictionary_page_header().getNum_values() > MAX_DICTIONARY_SIZE) {
             return Optional.empty();
         }
-        DictionaryPageHeader dictionaryHeader = pageHeader.getDictionary_page_header();
-        if (dictionaryHeader.getNum_values() > MAX_DICTIONARY_SIZE) {
-            return Optional.empty();
-        }
-        return Optional.of(new PageHeaderWithData(
-                pageHeader,
-                inputStream.readSlice(pageHeader.getCompressed_page_size())));
-    }
+        int compressedSize = pageHeader.getCompressed_page_size();
+        int uncompressedSize = pageHeader.getUncompressed_page_size();
+        long remaining = read.range().length() - input.getCount();
+        validateParquet(compressedSize >= 0 && compressedSize <= remaining,
+                dataSource.getId(),
+                "Invalid compressed dictionary size %s for column %s with %s bytes remaining",
+                compressedSize,
+                chunkMetadata.getPath(),
+                remaining);
+        validateParquet(uncompressedSize >= 0 && uncompressedSize <= options.getMaxPageReadSize().toBytes(),
+                dataSource.getId(),
+                "Invalid uncompressed dictionary size %s for column %s",
+                uncompressedSize,
+                chunkMetadata.getPath());
 
-    private static DictionaryPage decodeDictionaryPage(ParquetDataSourceId dataSourceId, PageHeaderWithData pageHeaderWithData, ColumnChunkMetadata chunkMetaData, Optional<FileDecryptionContext> decryptionContext)
-    {
-        PageHeader pageHeader = pageHeaderWithData.pageHeader();
-        DictionaryPageHeader dicHeader = pageHeader.getDictionary_page_header();
-        ParquetEncoding encoding = getParquetEncoding(Encoding.valueOf(dicHeader.getEncoding().name()));
-        int dictionarySize = dicHeader.getNum_values();
-
-        Slice compressedData = pageHeaderWithData.compressedData();
-        Slice maybeDecrypted = compressedData;
-        Optional<ColumnDecryptionContext> columnContext = decryptionContext.flatMap(context -> context.getColumnDecryptionContext(chunkMetaData.getPath()));
+        // The range reader already owns the current chunk. Charge only additional buffers through the predicate check.
+        CompressionCodec codec = chunkMetadata.getCodec().getParquetCompressionCodec();
+        long bytes = 0;
         if (columnContext.isPresent()) {
+            // The input copy and the plaintext (at most the ciphertext size) are live together during decryption.
+            bytes = 2L * compressedSize;
+        }
+        else if (compressedSize > stream.available()) {
+            bytes = compressedSize;
+        }
+        if (codec != CompressionCodec.UNCOMPRESSED) {
+            bytes += uncompressedSize;
+        }
+        if (bytes > 0) {
+            dataSource.reserveReadMemory(memoryContext, dictionaryMemory, bytes);
+        }
+
+        Slice compressedData;
+        if (columnContext.isPresent()) {
+            byte[] encrypted = new byte[compressedSize];
+            ByteStreams.readFully(stream, encrypted);
             byte[] aad = AesCipherUtils.createModuleAAD(
                     columnContext.get().fileAad(),
                     ModuleType.DictionaryPage,
-                    chunkMetaData.getRowGroupOrdinal(),
-                    chunkMetaData.getColumnOrdinal(),
+                    chunkMetadata.getRowGroupOrdinal(),
+                    chunkMetadata.getColumnOrdinal(),
                     -1);
-            byte[] plain = columnContext.get().dataDecryptor().decrypt(compressedData.getBytes(), aad);
-            maybeDecrypted = Slices.wrappedBuffer(plain);
+            compressedData = wrappedBuffer(columnContext.get().dataDecryptor().decrypt(encrypted, aad));
         }
+        else {
+            compressedData = stream.getSlice(compressedSize);
+        }
+
+        DictionaryPageHeader dictionaryHeader = pageHeader.getDictionary_page_header();
+        ParquetEncoding encoding = getParquetEncoding(Encoding.valueOf(dictionaryHeader.getEncoding().name()));
+        int dictionarySize = dictionaryHeader.getNum_values();
         try {
-            return new DictionaryPage(decompress(dataSourceId, chunkMetaData.getCodec().getParquetCompressionCodec(), maybeDecrypted, pageHeader.getUncompressed_page_size()), dictionarySize, encoding);
+            Slice data = decompress(dataSource.getId(), codec, compressedData, uncompressedSize);
+            return Optional.of(new DictionaryPage(data, dictionarySize, encoding));
         }
         catch (IOException e) {
-            throw new ParquetDecodingException("Could not decode the dictionary for " + chunkMetaData.getPath(), e);
+            throw new ParquetDecodingException("Could not decode the dictionary for " + chunkMetadata.getPath(), e);
         }
     }
 
-    private record PageHeaderWithData(PageHeader pageHeader, Slice compressedData)
-    {
-        private PageHeaderWithData(PageHeader pageHeader, Slice compressedData)
-        {
-            this.pageHeader = requireNonNull(pageHeader, "pageHeader is null");
-            this.compressedData = requireNonNull(compressedData, "compressedData is null");
-        }
-    }
+    private record PlannedDictionaryRead(SelectedColumn column, DiskRange range) {}
 
     private record SelectedColumn(RowGroupCandidate candidate, ColumnDescriptor descriptor, ColumnChunkMetadata metadata) {}
 
