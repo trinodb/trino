@@ -34,6 +34,7 @@ import io.trino.execution.QueryState;
 import io.trino.server.ExternalUriInfo;
 import io.trino.server.GoneException;
 import io.trino.server.HttpRequestSessionContextFactory;
+import io.trino.server.NodeStateManager.CurrentNodeState;
 import io.trino.server.ServerConfig;
 import io.trino.server.SessionContext;
 import io.trino.server.ha.ForwardToQueryOwner;
@@ -60,6 +61,7 @@ import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.ServiceUnavailableException;
 import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.container.Suspended;
@@ -126,6 +128,7 @@ public class QueuedStatementResource
     private final ScheduledExecutorService timeoutExecutor;
 
     private final boolean compressionEnabled;
+    private final CurrentNodeState nodeState;
     private final QueryManager queryManager;
 
     @Inject
@@ -136,7 +139,8 @@ public class QueuedStatementResource
             DispatchExecutor executor,
             QueryInfoUrlFactory queryInfoUrlTemplate,
             ServerConfig serverConfig,
-            QueryManagerConfig queryManagerConfig)
+            QueryManagerConfig queryManagerConfig,
+            CurrentNodeState nodeState)
     {
         this.sessionContextFactory = requireNonNull(sessionContextFactory, "sessionContextFactory is null");
         this.dispatchManager = requireNonNull(dispatchManager, "dispatchManager is null");
@@ -145,6 +149,7 @@ public class QueuedStatementResource
         this.timeoutExecutor = executor.getScheduledExecutor();
         this.queryInfoUrlFactory = requireNonNull(queryInfoUrlTemplate, "queryInfoUrlTemplate is null");
         this.compressionEnabled = serverConfig.isQueryResultsCompressionEnabled();
+        this.nodeState = requireNonNull(nodeState, "nodeState is null");
         queryManager = new QueryManager(queryManagerConfig.getClientTimeout());
     }
 
@@ -179,6 +184,17 @@ public class QueuedStatementResource
     {
         if (isNullOrEmpty(statement)) {
             throw new BadRequestException("SQL statement is empty");
+        }
+        boolean acceptsStatement = switch (nodeState.get()) {
+            case ACTIVE -> true;
+            // only this coordinator can finish a transaction that it started
+            case DRAINING, SHUTTING_DOWN -> sessionContextFactory.hasTransaction(requestContext.getHeaders());
+            // a drained coordinator can stop at any time
+            case DRAINED, INACTIVE, INVALID, GONE -> false;
+        };
+        if (!acceptsStatement) {
+            // clients try again, and the load balancer sends them to another coordinator
+            throw new ServiceUnavailableException("Coordinator does not accept new queries");
         }
 
         Optional<String> remoteAddress = Optional.ofNullable(servletRequest.getRemoteAddr());

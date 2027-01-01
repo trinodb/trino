@@ -51,6 +51,8 @@ public class CoordinatorHighAvailabilityModule
         // KillQueryProcedure and QuerySystemTable are bound on every node
         newOptionalBinder(binder, QueryForwarder.class);
         newOptionalBinder(binder, PeerCoordinatorClient.class);
+        // ServerInfoResource is bound on every node
+        newOptionalBinder(binder, PeerDiscovery.class);
 
         if (!buildConfigObject(CoordinatorHighAvailabilityConfig.class).isEnabled()) {
             return;

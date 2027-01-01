@@ -95,6 +95,14 @@ public class HttpRequestSessionContextFactory
         this.encoderSelector = requireNonNull(encoderSelector, "encoderSelector is null");
     }
 
+    /**
+     * Returns whether the request belongs to a transaction that the client started.
+     */
+    public boolean hasTransaction(MultivaluedMap<String, String> headers)
+    {
+        return parseTransactionId(headers.getFirst(detectProtocolHeaders(headers).requestTransactionId())).isPresent();
+    }
+
     private ProtocolHeaders detectProtocolHeaders(MultivaluedMap<String, String> headers)
     {
         // A coordinator that forwards a request adds headers, which do not tell the protocol of the client

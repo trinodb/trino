@@ -224,7 +224,7 @@ public final class CoordinatorNodeManager
         ImmutableSet.Builder<InternalNode> invalidNodesBuilder = ImmutableSet.builder();
         ImmutableSet.Builder<InternalNode> goneNodesBuilder = ImmutableSet.builder();
 
-        switch (currentNodeState.get()) {
+        switch (currentNodeState()) {
             case ACTIVE -> activeNodesBuilder.add(currentNode);
             // INVALID or GONE should never happen, but if it does, treat as INACTIVE to avoid exceptions
             case INACTIVE, INVALID, GONE -> inactiveNodesBuilder.add(currentNode);
@@ -277,6 +277,19 @@ public final class CoordinatorNodeManager
             List<Consumer<AllNodes>> listeners = ImmutableList.copyOf(this.listeners);
             nodeStateEventExecutor.submit(() -> listeners.forEach(listener -> listener.accept(allNodes)));
         }
+    }
+
+    private NodeState currentNodeState()
+    {
+        NodeState state = currentNodeState.get();
+        if (!currentNode.isCoordinator()) {
+            return state;
+        }
+        return switch (state) {
+            // a coordinator that drains still schedules coordinator tasks of its remaining queries on itself
+            case DRAINING, DRAINED, SHUTTING_DOWN -> ACTIVE;
+            case ACTIVE, INACTIVE, INVALID, GONE -> state;
+        };
     }
 
     @Override

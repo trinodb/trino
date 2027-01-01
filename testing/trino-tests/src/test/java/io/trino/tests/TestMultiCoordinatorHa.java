@@ -32,11 +32,15 @@ import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.v2.control.ForV2ControlPlane;
 import io.trino.node.Announcer;
 import io.trino.node.InternalNodeManager;
+import io.trino.node.NodeState;
+import io.trino.node.PeerCoordinator;
 import io.trino.operator.ForExchange;
 import io.trino.operator.ForScheduler;
 import io.trino.plugin.blackhole.BlackHolePlugin;
 import io.trino.plugin.tpch.TpchPlugin;
+import io.trino.server.ha.PeerDiscovery;
 import io.trino.server.testing.TestingTrinoServer;
+import io.trino.server.testing.TestingTrinoServer.TestShutdownAction;
 import io.trino.spi.QueryId;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.TestingTrinoClient;
@@ -76,7 +80,9 @@ import static io.airlift.http.client.StringResponseHandler.createStringResponseH
 import static io.airlift.json.JsonCodec.listJsonCodec;
 import static io.airlift.json.JsonCodec.mapJsonCodec;
 import static io.trino.execution.QueryState.FAILED;
+import static io.trino.execution.QueryState.RUNNING;
 import static io.trino.node.NodeState.ACTIVE;
+import static io.trino.node.NodeState.SHUTTING_DOWN;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -284,6 +290,46 @@ class TestMultiCoordinatorHa
         }
     }
 
+    @Test
+    @Timeout(120)
+    void testCoordinatorDrain()
+            throws Exception
+    {
+        try (Cluster cluster = new Cluster(ImmutableMap.of("shutdown.grace-period", "1s"))) {
+            cluster.createSlowTable(cluster.first, 100);
+            Statement statement = runUntilRunning(cluster.first, cluster.second, SLOW_QUERY);
+
+            StringResponse startTransaction = execute(inTransaction(postStatement(cluster.first, "START TRANSACTION"), "NONE"));
+            URI transactionUri = Statement.from(JSON_OBJECT_CODEC.fromJson(startTransaction.getBody())).nextUri().orElseThrow();
+            String transactionId = startedTransaction(cluster.first, transactionUri);
+
+            assertThat(get(cluster.first, "/v1/info/coordinator").getStatusCode()).isEqualTo(200);
+            cluster.first.getNodeStateManager().transitionState(SHUTTING_DOWN);
+
+            // the load balancer stops sending queries, and a query that still arrives is not admitted
+            assertThat(get(cluster.first, "/v1/info/coordinator").getStatusCode()).isEqualTo(503);
+            assertThat(execute(postStatement(cluster.first, "SELECT 1")).getStatusCode()).isEqualTo(503);
+            runToCompletion(cluster.second, cluster.second, "SELECT 1");
+            // only this coordinator can finish its transaction
+            Statement commit = finish(cluster.first, readStatement(inTransaction(postStatement(cluster.first, "COMMIT"), transactionId)));
+            assertThat(commit.error()).isEmpty();
+
+            // the running query stays visible, and finishes
+            assertEventually(() -> assertThat(cluster.peerStatesSeenBySecondCoordinator()).contains(SHUTTING_DOWN));
+            assertThat(listedQueries(cluster.second, "/v1/query")).contains(statement.queryId());
+            // a query that waits for its data is not counted as running
+            Map<String, Object> stats = JSON_OBJECT_CODEC.fromJson(get(cluster.second, "/ui/api/stats").getBody());
+            assertThat((int) stats.get("runningQueries") + (int) stats.get("blockedQueries")).isEqualTo(1);
+            assertThat(cluster.queryState(cluster.first, statement)).isEqualTo(RUNNING);
+            Statement finished = finish(cluster.second, statement);
+            assertThat(finished.error()).isEmpty();
+
+            TestShutdownAction shutdownAction = (TestShutdownAction) cluster.first.getShutdownAction();
+            shutdownAction.waitForShutdownComplete(30_000);
+            assertThat(shutdownAction.isWorkerShutdown()).isTrue();
+        }
+    }
+
     private Statement submit(TestingTrinoServer coordinator, String sql)
     {
         return readStatement(postStatement(coordinator, sql));
@@ -298,6 +344,25 @@ class TestMultiCoordinatorHa
                 .setHeader("X-Trino-Schema", "tiny")
                 .setBodyGenerator(createStaticBodyGenerator(sql, UTF_8))
                 .build();
+    }
+
+    private static Request inTransaction(Request request, String transactionId)
+    {
+        return Request.Builder.fromRequest(request)
+                .setHeader("X-Trino-Transaction-Id", transactionId)
+                .build();
+    }
+
+    private String startedTransaction(TestingTrinoServer coordinator, URI nextUri)
+    {
+        while (true) {
+            StringResponse response = execute(prepareGet().setUri(onCoordinator(coordinator, nextUri)).build());
+            String transactionId = response.getHeader("X-Trino-Started-Transaction-Id");
+            if (transactionId != null) {
+                return transactionId;
+            }
+            nextUri = Statement.from(JSON_OBJECT_CODEC.fromJson(response.getBody())).nextUri().orElseThrow();
+        }
     }
 
     private Statement poll(TestingTrinoServer coordinator, URI nextUri)
@@ -425,6 +490,7 @@ class TestMultiCoordinatorHa
                     for (TestingTrinoServer coordinator : ImmutableList.of(first, second)) {
                         coordinator.refreshNodes();
                         assertThat(coordinator.getInstance(Key.get(InternalNodeManager.class)).getNodes(ACTIVE)).hasSize(4);
+                        assertThat(coordinator.getInstance(Key.get(PeerDiscovery.class)).isReady()).isTrue();
                     }
                 });
             }
@@ -504,6 +570,13 @@ class TestMultiCoordinatorHa
         String failureMessage(TestingTrinoServer owner, Statement statement)
         {
             return requireNonNull(owner.getDispatchManager().getFullQueryInfo(new QueryId(statement.queryId())).orElseThrow().getFailureInfo()).message();
+        }
+
+        Set<NodeState> peerStatesSeenBySecondCoordinator()
+        {
+            return second.getInstance(Key.get(InternalNodeManager.class)).getPeerCoordinators().stream()
+                    .map(PeerCoordinator::state)
+                    .collect(toImmutableSet());
         }
 
         @Override
