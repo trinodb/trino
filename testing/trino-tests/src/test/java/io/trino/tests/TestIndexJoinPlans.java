@@ -16,7 +16,10 @@ package io.trino.tests;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
+import io.trino.execution.querystats.PlanOptimizersStatsCollector;
+import io.trino.execution.warnings.WarningCollector;
 import io.trino.plugin.tpch.TpchMetadata;
+import io.trino.sql.planner.Plan;
 import io.trino.sql.planner.assertions.BasePlanTest;
 import io.trino.sql.planner.plan.IndexJoinNode;
 import io.trino.testing.PlanTester;
@@ -25,8 +28,15 @@ import io.trino.testing.tpch.TpchIndexSpec;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+import java.util.Optional;
+
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
+import static io.trino.sql.planner.LogicalPlanner.Stage.OPTIMIZED_AND_VALIDATED;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
+import static io.trino.sql.planner.v2.V2OptimizerSessionProperties.V2_OPTIMIZER_ENABLED;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -104,10 +114,66 @@ public class TestIndexJoinPlans
                 .isFalse();
     }
 
+    @Test
+    public void testIndexJoinWithSubquery()
+    {
+        assertThat(hasIndexJoin("SELECT * FROM lineitem WHERE EXISTS (SELECT 1 FROM orders WHERE orders.orderkey = lineitem.orderkey AND custkey <> partkey)")).isTrue();
+        assertThat(hasIndexJoin("SELECT * FROM lineitem WHERE NOT EXISTS (SELECT 1 FROM orders WHERE orders.orderkey = lineitem.orderkey)")).isTrue();
+        assertThat(hasIndexJoin("SELECT partkey, (SELECT orderdate FROM orders WHERE orders.orderkey = lineitem.orderkey) FROM lineitem")).isTrue();
+        assertThat(hasIndexJoin("SELECT * FROM lineitem WHERE orderkey NOT IN (SELECT orderkey FROM orders)")).isFalse();
+        // The limit numbers the rows like the check for a single row above does, but the default optimizer uses no index for it
+        assertThat(hasIndexJoin("SELECT * FROM lineitem CROSS JOIN LATERAL (SELECT orderdate FROM orders WHERE orders.orderkey = lineitem.orderkey LIMIT 2)")).isFalse();
+    }
+
+    @Test
+    public void testV2OptimizerFallback()
+    {
+        @Language("SQL") String query =
+                """
+                SELECT custkey
+                FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey
+                WHERE partkey IN (SELECT partkey FROM part)
+                INTERSECT SELECT custkey FROM customer
+                """;
+        PlanOptimizersStatsCollector statistics = createPlanOptimizersStatsCollector();
+        assertThat(nodeTypes(planWithV2Optimizer(query, statistics)))
+                .contains(IndexJoinNode.class)
+                .isEqualTo(nodeTypes(plan(query, OPTIMIZED_AND_VALIDATED, false)));
+        assertThat(statistics.getV2OptimizerFallbackReason()).hasValue("Index join");
+        assertThat(statistics.getV2OptimizerStatistics()).isEmpty();
+    }
+
+    private static List<Class<?>> nodeTypes(Plan plan)
+    {
+        return searchFrom(plan.getRoot()).findAll().stream()
+                .map(Object::getClass)
+                .collect(toImmutableList());
+    }
+
     private boolean hasIndexJoin(@Language("SQL") String sql)
     {
-        return searchFrom(plan(sql).getRoot())
+        boolean hasIndexJoin = searchFrom(plan(sql).getRoot())
                 .whereIsInstanceOfAny(IndexJoinNode.class)
                 .matches();
+        // The V2 optimizer has no index joins, so it leaves exactly these queries to the default optimizer
+        PlanOptimizersStatsCollector statistics = createPlanOptimizersStatsCollector();
+        planWithV2Optimizer(sql, statistics);
+        assertThat(statistics.getV2OptimizerFallbackReason()).isEqualTo(hasIndexJoin ? Optional.of("Index join") : Optional.empty());
+        return hasIndexJoin;
+    }
+
+    private Plan planWithV2Optimizer(@Language("SQL") String sql, PlanOptimizersStatsCollector statistics)
+    {
+        PlanTester planTester = getPlanTester();
+        Session session = Session.builder(planTester.getDefaultSession())
+                .setSystemProperty(V2_OPTIMIZER_ENABLED, "true")
+                .build();
+        return planTester.inTransaction(session, transactionSession -> planTester.createPlan(
+                transactionSession,
+                sql,
+                planTester.getPlanOptimizersFactory(false).getPlanOptimizers(transactionSession),
+                OPTIMIZED_AND_VALIDATED,
+                WarningCollector.NOOP,
+                statistics));
     }
 }
