@@ -24,6 +24,8 @@ import io.trino.spi.function.AccumulatorStateMetadata;
 public interface SketchState
         extends AccumulatorState
 {
+    boolean hasSketch();
+
     Slice getSketch();
 
     int getNominalEntries();

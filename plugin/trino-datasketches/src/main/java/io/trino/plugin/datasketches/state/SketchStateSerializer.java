@@ -38,7 +38,7 @@ public class SketchStateSerializer
     @Override
     public void serialize(SketchState state, BlockBuilder out)
     {
-        if (state.getSketch() == null) {
+        if (!state.hasSketch()) {
             out.appendNull();
         }
         else {

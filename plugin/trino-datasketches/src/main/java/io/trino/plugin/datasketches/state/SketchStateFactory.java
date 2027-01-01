@@ -24,10 +24,9 @@ import org.apache.datasketches.theta.ThetaSetOperation;
 import org.apache.datasketches.theta.ThetaSketch;
 import org.apache.datasketches.theta.ThetaUnion;
 
-import java.lang.foreign.MemorySegment;
-
 import static com.google.common.base.Preconditions.checkState;
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.trino.plugin.datasketches.theta.ThetaSketches.wrapSketch;
 
 public class SketchStateFactory
         implements AccumulatorStateFactory<SketchState>
@@ -66,6 +65,12 @@ public class SketchStateFactory
         public long getEstimatedSize()
         {
             return INSTANCE_SIZE + totalUnionSize + nominalEntries.sizeOf() + seeds.sizeOf() + unions.sizeOf();
+        }
+
+        @Override
+        public boolean hasSketch()
+        {
+            return getUnion() != null;
         }
 
         @Override
@@ -137,7 +142,7 @@ public class SketchStateFactory
         @Override
         public void merge(SketchState otherState)
         {
-            if (otherState.getSketch() == null) {
+            if (!otherState.hasSketch()) {
                 return;
             }
             addSketchToUnion(otherState.getSketch(), otherState.getNominalEntries());
@@ -148,7 +153,7 @@ public class SketchStateFactory
             checkState(value != null, "sketch is null");
             checkState(nominalEntries > 0, "nominalEntries is not set");
             long seed = getSeed();
-            ThetaSketch sketch = ThetaSketch.wrap(MemorySegment.ofArray(value.getBytes()), seed);
+            ThetaSketch sketch = wrapSketch(value, seed);
             ThetaUnion groupedUnion = getUnion();
             int previousSize = groupedUnion == null ? 0 : groupedUnion.getCurrentBytes();
             if (groupedUnion == null) {
@@ -179,6 +184,12 @@ public class SketchStateFactory
         private ThetaUnion union;
         private int nominalEntries;
         private long seed;
+
+        @Override
+        public boolean hasSketch()
+        {
+            return union != null;
+        }
 
         @Override
         public Slice getSketch()
@@ -242,7 +253,7 @@ public class SketchStateFactory
         @Override
         public void merge(SketchState otherState)
         {
-            if (otherState.getSketch() == null) {
+            if (!otherState.hasSketch()) {
                 return;
             }
 
@@ -253,7 +264,7 @@ public class SketchStateFactory
         {
             checkState(value != null, "sketch is null");
             checkState(nominalEntries > 0, "nominalEntries is not set");
-            ThetaSketch sketch = ThetaSketch.wrap(MemorySegment.ofArray(value.getBytes()), seed);
+            ThetaSketch sketch = wrapSketch(value, seed);
             if (union == null) {
                 union = ThetaSetOperation.builder()
                         .setSeed(seed)
