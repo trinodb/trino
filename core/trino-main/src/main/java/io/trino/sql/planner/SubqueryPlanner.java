@@ -15,6 +15,7 @@ package io.trino.sql.planner;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.graph.SuccessorsFunction;
 import com.google.common.graph.Traverser;
 import io.trino.Session;
@@ -33,6 +34,7 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Logical;
+import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
 import io.trino.sql.planner.QueryPlanner.PlanAndMappings;
 import io.trino.sql.planner.plan.AggregationNode;
@@ -62,12 +64,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Streams.stream;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
@@ -82,6 +86,7 @@ import static io.trino.sql.planner.ScopeAware.scopeAwareKey;
 import static io.trino.sql.planner.plan.AggregationNode.globalAggregation;
 import static io.trino.sql.planner.plan.AggregationNode.singleAggregation;
 import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
+import static io.trino.sql.planner.v2.V2OptimizerSessionProperties.isV2OptimizerEnabled;
 import static java.util.Objects.requireNonNull;
 
 class SubqueryPlanner
@@ -288,7 +293,7 @@ class SubqueryPlanner
         // Plan one of the predicates from the cluster
         SubqueryExpression scalarSubquery = cluster.getRepresentative();
 
-        RelationPlan relationPlan = planSubquery(scalarSubquery, subPlan.getTranslations());
+        RelationPlan relationPlan = renameOuterColumns(planSubquery(scalarSubquery, subPlan.getTranslations()));
         PlanBuilder subqueryPlan = newPlanBuilder(
                 relationPlan,
                 analysis,
@@ -331,6 +336,71 @@ class SubqueryPlanner
                 JoinType.INNER,
                 TRUE,
                 mapAll(cluster, subPlan.getScope(), column));
+    }
+
+    private boolean usesGeneralUnnesting()
+    {
+        return isV2OptimizerEnabled(session);
+    }
+
+    /**
+     * Gives new symbols to the columns of outer queries that a subquery returns. They must be null for a row without
+     * a match, which does not work if the subquery has the same symbol for them as the outer query. The rules of the
+     * default optimizer do not support such a subquery at all.
+     */
+    public RelationPlan renameOuterColumns(RelationPlan subquery)
+    {
+        // Without an outer query, the plan defines all of its columns
+        if (!usesGeneralUnnesting() || subquery.getOuterContext().isEmpty()) {
+            return subquery;
+        }
+        Set<Symbol> outerColumns = outerColumns(subquery.getRoot());
+        if (subquery.getFieldMappings().stream().noneMatch(outerColumns::contains)) {
+            return subquery;
+        }
+        Map<Symbol, Expression> assignments = new LinkedHashMap<>();
+        ImmutableList.Builder<Symbol> fields = ImmutableList.builder();
+        for (Symbol field : subquery.getFieldMappings()) {
+            if (outerColumns.contains(field)) {
+                Symbol output = symbolAllocator.newSymbol(field);
+                assignments.put(output, field.toSymbolReference());
+                fields.add(output);
+            }
+            else {
+                assignments.put(field, field.toSymbolReference());
+                fields.add(field);
+            }
+        }
+        return new RelationPlan(
+                new ProjectNode(idAllocator.getNextId(), subquery.getRoot(), Assignments.builder().putAll(assignments).build()),
+                subquery.getScope(),
+                fields.build(),
+                subquery.getOuterContext());
+    }
+
+    /**
+     * Returns the outputs of a plan that are columns that the plan does not define, maybe under another name.
+     */
+    private static Set<Symbol> outerColumns(PlanNode plan)
+    {
+        Set<Symbol> outerInputs = plan.getSources().stream()
+                .map(SubqueryPlanner::outerColumns)
+                .flatMap(Set::stream)
+                .collect(toImmutableSet());
+        if (plan instanceof ProjectNode project) {
+            Set<Symbol> inputs = ImmutableSet.copyOf(project.getSource().getOutputSymbols());
+            return project.getAssignments().assignments().entrySet().stream()
+                    .filter(assignment -> assignment.getValue() instanceof Reference reference &&
+                            (!inputs.contains(Symbol.from(reference)) || outerInputs.contains(Symbol.from(reference))))
+                    .map(Map.Entry::getKey)
+                    .collect(toImmutableSet());
+        }
+        if (outerInputs.isEmpty()) {
+            return outerInputs;
+        }
+        return plan.getOutputSymbols().stream()
+                .filter(outerInputs::contains)
+                .collect(toImmutableSet());
     }
 
     public PlanBuilder appendCorrelatedJoin(PlanBuilder subPlan, PlanNode subquery, Query query, JoinType type, Expression filterCondition, Map<ScopeAware<io.trino.sql.tree.Expression>, Symbol> mappings)

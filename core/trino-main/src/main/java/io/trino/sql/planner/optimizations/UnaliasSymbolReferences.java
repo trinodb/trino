@@ -16,6 +16,7 @@ package io.trino.sql.planner.optimizations;
 import io.trino.sql.planner.plan.PlanNode;
 
 import static io.trino.sql.planner.rewrite.SymbolUnaliasing.unaliasSymbolsKeepingNodes;
+import static io.trino.sql.planner.v2.V2OptimizerSessionProperties.isV2OptimizerEnabled;
 
 /**
  * Re-maps symbol references that are just aliases of each other (e.g., due to projections like {@code $0 := $1})
@@ -34,6 +35,8 @@ public class UnaliasSymbolReferences
     @Override
     public PlanNode optimize(PlanNode plan, Context context)
     {
-        return unaliasSymbolsKeepingNodes(plan, false);
+        // Only for the V2 optimizer, the planner gives other names to the columns of an outer query that a subquery returns.
+        // The default optimizer still plans some of these queries.
+        return unaliasSymbolsKeepingNodes(plan, isV2OptimizerEnabled(context.session()));
     }
 }
