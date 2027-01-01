@@ -15,6 +15,7 @@ package io.trino.plugin.opensearch;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
+import com.google.inject.Provider;
 import io.airlift.bootstrap.LifeCycleManager;
 import io.trino.plugin.base.session.SessionPropertiesProvider;
 import io.trino.spi.connector.Connector;
@@ -40,7 +41,7 @@ public class OpenSearchConnector
         implements Connector
 {
     private final LifeCycleManager lifeCycleManager;
-    private final OpenSearchMetadata metadata;
+    private final Provider<OpenSearchMetadata> metadataProvider;
     private final OpenSearchSplitManager splitManager;
     private final OpenSearchPageSourceProvider pageSourceProvider;
     private final NodesSystemTable nodesSystemTable;
@@ -50,7 +51,7 @@ public class OpenSearchConnector
     @Inject
     public OpenSearchConnector(
             LifeCycleManager lifeCycleManager,
-            OpenSearchMetadata metadata,
+            Provider<OpenSearchMetadata> metadataProvider,
             OpenSearchSplitManager splitManager,
             OpenSearchPageSourceProvider pageSourceProvider,
             NodesSystemTable nodesSystemTable,
@@ -58,7 +59,7 @@ public class OpenSearchConnector
             Set<SessionPropertiesProvider> sessionPropertiesProviders)
     {
         this.lifeCycleManager = requireNonNull(lifeCycleManager, "lifeCycleManager is null");
-        this.metadata = requireNonNull(metadata, "metadata is null");
+        this.metadataProvider = requireNonNull(metadataProvider, "metadataProvider is null");
         this.splitManager = requireNonNull(splitManager, "splitManager is null");
         this.pageSourceProvider = requireNonNull(pageSourceProvider, "pageSourceProvider is null");
         this.nodesSystemTable = requireNonNull(nodesSystemTable, "nodesSystemTable is null");
@@ -78,7 +79,7 @@ public class OpenSearchConnector
     @Override
     public ConnectorMetadata getMetadata(ConnectorSession session, ConnectorTransactionHandle transactionHandle)
     {
-        return metadata;
+        return metadataProvider.get();
     }
 
     @Override
