@@ -21,7 +21,10 @@ import io.trino.spi.QueryId;
 
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
+import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
@@ -46,6 +49,7 @@ public class QueryIdGenerator
         checkState(ImmutableSet.copyOf(Chars.asList(BASE_32)).size() == 32);
     }
 
+    private static final Pattern QUERY_ID_PATTERN = Pattern.compile("[0-9]{8}_[0-9]{6}_[0-9]{5}_([a-z2-9]{5})");
     private static final DateTimeFormatter TIMESTAMP_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss").withZone(UTC);
     private static final long BASE_SYSTEM_TIME_MILLIS = System.currentTimeMillis();
     private static final long BASE_NANO_TIME = System.nanoTime();
@@ -72,6 +76,18 @@ public class QueryIdGenerator
     public String getCoordinatorId()
     {
         return coordinatorId;
+    }
+
+    /**
+     * Returns the ID of the coordinator that created the query, or empty when the query ID was not created by a coordinator.
+     */
+    public static Optional<String> extractCoordinatorId(QueryId queryId)
+    {
+        Matcher matcher = QUERY_ID_PATTERN.matcher(queryId.id());
+        if (!matcher.matches()) {
+            return Optional.empty();
+        }
+        return Optional.of(matcher.group(1));
     }
 
     /**

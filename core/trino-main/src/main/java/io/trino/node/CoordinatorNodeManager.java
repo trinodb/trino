@@ -39,6 +39,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -52,6 +53,7 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.node.NodeState.GONE;
+import static io.trino.node.NodeState.INVALID;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
@@ -279,6 +281,21 @@ public final class CoordinatorNodeManager
     public synchronized AllNodes getAllNodes()
     {
         return allNodes;
+    }
+
+    @Override
+    public Set<PeerCoordinator> getPeerCoordinators()
+    {
+        ImmutableSet.Builder<PeerCoordinator> peers = ImmutableSet.builder();
+        for (RemoteNodeState remoteNodeState : nodeStates.values()) {
+            NodeState state = remoteNodeState.getState();
+            Optional<InternalNode> node = remoteNodeState.getInternalNode();
+            Optional<String> coordinatorId = remoteNodeState.getCoordinatorId();
+            if (state != INVALID && node.isPresent() && node.get().isCoordinator() && coordinatorId.isPresent()) {
+                peers.add(new PeerCoordinator(node.get(), coordinatorId.get(), state));
+            }
+        }
+        return peers.build();
     }
 
     @Managed

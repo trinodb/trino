@@ -75,6 +75,16 @@ public class TestQueryIdGenerator
         }
     }
 
+    @Test
+    public void testExtractCoordinatorId()
+    {
+        QueryIdGenerator idGenerator = new QueryIdGenerator();
+        assertThat(QueryIdGenerator.extractCoordinatorId(idGenerator.createNextQueryId())).contains(idGenerator.getCoordinatorId());
+
+        assertThat(QueryIdGenerator.extractCoordinatorId(new QueryId("test_query"))).isEmpty();
+        assertThat(QueryIdGenerator.extractCoordinatorId(new QueryId("20010714_010203_00000_abcd"))).isEmpty();
+    }
+
     private static long epochMillis(int year, int month, int day, int hour, int minute, int second, int milli)
     {
         int nano = toIntExact(MILLISECONDS.toNanos(milli));

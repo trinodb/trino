@@ -50,6 +50,12 @@ public interface InternalNodeManager
     AllNodes getAllNodes();
 
     /**
+     * Returns the other coordinators of this cluster. A coordinator that stopped responding, or
+     * whose address refuses connections, stays in the set until the node is no longer announced.
+     */
+    Set<PeerCoordinator> getPeerCoordinators();
+
+    /**
      * Returns the given node as it is currently known. A node selected some time ago, for example
      * when a query started, may have been restarted since, and then it is known with a different
      * instance id. Returns the given node when it is no longer known.
