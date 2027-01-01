@@ -239,17 +239,18 @@ implementation is used:
   - `10MB`
 * - `iceberg.parquet-prefetch.enabled`
   - Read Parquet column data ahead of its use, so that reading from object
-    storage overlaps with processing. Only data that the query is expected to
-    need is read ahead. Files on HDFS or local file systems, and files smaller
-    than `parquet.small-file-threshold`, are not read ahead. The equivalent
-    catalog session property is `parquet_prefetch_enabled`.
+    storage overlaps with processing. This includes page indexes, Bloom filters,
+    and dictionaries used to skip row groups. Only data that the query is
+    expected to need is read ahead. Prefetching excludes files on HDFS or
+    local file systems and files smaller than `parquet.small-file-threshold`.
+    The equivalent catalog session property is `parquet_prefetch_enabled`.
   - `false`
 * - `iceberg.parquet-prefetch.max-size`
-  - Maximum size of the column data that is read ahead and not used yet, for
-    each data file or delete file being read. The data counts towards the memory
-    usage of the query. Use at least twice the value of
-    `parquet.max-buffer-size`, which is `8MB` by default, as larger reads are
-    not done ahead.
+  - Maximum size of prefetched Parquet data waiting to be used for each data
+    file or delete file. This includes column data, page indexes, Bloom filters,
+    and dictionaries. The data counts towards the memory usage of the query.
+    Use at least twice the value of `parquet.max-buffer-size`, which is
+    `8MB` by default, as larger reads are not done ahead.
   - `32MB`
 * - `iceberg.object-store-layout.enabled`
   - Set to `true` to enable Iceberg's [object store file layout](https://iceberg.apache.org/docs/latest/aws/#object-store-file-layout). 
