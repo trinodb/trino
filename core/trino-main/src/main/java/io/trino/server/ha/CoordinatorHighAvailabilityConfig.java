@@ -15,10 +15,16 @@ package io.trino.server.ha;
 
 import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
+import io.airlift.units.Duration;
+import io.airlift.units.MinDuration;
+import jakarta.validation.constraints.NotNull;
+
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class CoordinatorHighAvailabilityConfig
 {
     private boolean enabled;
+    private Duration peerRequestTimeout = new Duration(2, SECONDS);
 
     public boolean isEnabled()
     {
@@ -30,6 +36,21 @@ public class CoordinatorHighAvailabilityConfig
     public CoordinatorHighAvailabilityConfig setEnabled(boolean enabled)
     {
         this.enabled = enabled;
+        return this;
+    }
+
+    @NotNull
+    @MinDuration("100ms")
+    public Duration getPeerRequestTimeout()
+    {
+        return peerRequestTimeout;
+    }
+
+    @Config("coordinator.high-availability.peer-request-timeout")
+    @ConfigDescription("Time a cluster-wide view waits for the other coordinators, before it leaves out the ones that did not answer")
+    public CoordinatorHighAvailabilityConfig setPeerRequestTimeout(Duration peerRequestTimeout)
+    {
+        this.peerRequestTimeout = peerRequestTimeout;
         return this;
     }
 }

@@ -21,11 +21,14 @@ import io.airlift.units.Duration;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.scheduler.NodeSchedulerConfig;
 import io.trino.execution.v2.control.V2ControlPlaneConfig;
+import io.trino.server.BasicQueryInfo;
 import io.trino.server.ServerConfig;
+import io.trino.server.ui.ClusterStats;
 
 import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static io.airlift.configuration.ConfigBinder.configBinder;
 import static io.airlift.jaxrs.JaxrsBinder.jaxrsBinder;
+import static io.airlift.json.JsonCodecBinder.jsonCodecBinder;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.server.InternalCommunicationHttpClientModule.internalHttpClientModule;
@@ -45,8 +48,9 @@ public class CoordinatorHighAvailabilityModule
     @Override
     protected void setup(Binder binder)
     {
-        // KillQueryProcedure is bound on every node
+        // KillQueryProcedure and QuerySystemTable are bound on every node
         newOptionalBinder(binder, QueryForwarder.class);
+        newOptionalBinder(binder, PeerCoordinatorClient.class);
 
         if (!buildConfigObject(CoordinatorHighAvailabilityConfig.class).isEnabled()) {
             return;
@@ -74,6 +78,12 @@ public class CoordinatorHighAvailabilityModule
             binder.bind(QueryForwarder.class).in(Scopes.SINGLETON);
             jaxrsBinder(binder).bind(ForwardedRequestFilter.class);
             jaxrsBinder(binder).bind(QueryForwardingDynamicFeature.class);
+
+            binder.bind(PeerCoordinatorClient.class).in(Scopes.SINGLETON);
+            jaxrsBinder(binder).bind(PeerQueryResource.class);
+            jsonCodecBinder(binder).bindListJsonCodec(BasicQueryInfo.class);
+            jsonCodecBinder(binder).bindListJsonCodec(RuntimeQueryInfo.class);
+            jsonCodecBinder(binder).bindJsonCodec(ClusterStats.class);
         }
     }
 }

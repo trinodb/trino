@@ -14,6 +14,7 @@
 package io.trino.server.ha;
 
 import com.google.common.collect.ImmutableMap;
+import io.airlift.units.Duration;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
@@ -21,6 +22,7 @@ import java.util.Map;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 class TestCoordinatorHighAvailabilityConfig
 {
@@ -28,16 +30,21 @@ class TestCoordinatorHighAvailabilityConfig
     void testDefaults()
     {
         assertRecordedDefaults(recordDefaults(CoordinatorHighAvailabilityConfig.class)
-                .setEnabled(false));
+                .setEnabled(false)
+                .setPeerRequestTimeout(new Duration(2, SECONDS)));
     }
 
     @Test
     void testExplicitPropertyMappings()
     {
-        Map<String, String> properties = ImmutableMap.of("coordinator.high-availability.enabled", "true");
+        Map<String, String> properties = ImmutableMap.<String, String>builder()
+                .put("coordinator.high-availability.enabled", "true")
+                .put("coordinator.high-availability.peer-request-timeout", "5s")
+                .buildOrThrow();
 
         CoordinatorHighAvailabilityConfig expected = new CoordinatorHighAvailabilityConfig()
-                .setEnabled(true);
+                .setEnabled(true)
+                .setPeerRequestTimeout(new Duration(5, SECONDS));
 
         assertFullMapping(properties, expected);
     }

@@ -13,12 +13,14 @@
  */
 package io.trino.server;
 
+import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import io.trino.dispatcher.DispatchManager;
 import io.trino.execution.QueryInfo;
 import io.trino.execution.QueryState;
 import io.trino.security.AccessControl;
 import io.trino.server.ha.ForwardToQueryOwner;
+import io.trino.server.ha.PeerCoordinatorClient;
 import io.trino.server.security.ResourceSecurity;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
@@ -57,7 +59,7 @@ import static io.trino.server.security.ResourceSecurity.AccessType.AUTHENTICATED
 import static java.util.Objects.requireNonNull;
 
 /**
- * Manage queries scheduled on this node
+ * Manage queries of this coordinator, or of all coordinators when coordinator high availability is enabled
  */
 @Path("/v1/query")
 @ForwardToQueryOwner
@@ -67,13 +69,19 @@ public class QueryResource
     private final DispatchManager dispatchManager;
     private final AccessControl accessControl;
     private final HttpRequestSessionContextFactory sessionContextFactory;
+    private final Optional<PeerCoordinatorClient> peerCoordinatorClient;
 
     @Inject
-    public QueryResource(DispatchManager dispatchManager, AccessControl accessControl, HttpRequestSessionContextFactory sessionContextFactory)
+    public QueryResource(
+            DispatchManager dispatchManager,
+            AccessControl accessControl,
+            HttpRequestSessionContextFactory sessionContextFactory,
+            Optional<PeerCoordinatorClient> peerCoordinatorClient)
     {
         this.dispatchManager = requireNonNull(dispatchManager, "dispatchManager is null");
         this.accessControl = requireNonNull(accessControl, "accessControl is null");
         this.sessionContextFactory = requireNonNull(sessionContextFactory, "sessionContextFactory is null");
+        this.peerCoordinatorClient = requireNonNull(peerCoordinatorClient, "peerCoordinatorClient is null");
     }
 
     @GET
@@ -84,7 +92,10 @@ public class QueryResource
                 .map(QueryState::valueOf)
                 .collect(toImmutableSet());
 
-        List<BasicQueryInfo> queries = dispatchManager.getQueries();
+        List<BasicQueryInfo> queries = ImmutableList.<BasicQueryInfo>builder()
+                .addAll(dispatchManager.getQueries())
+                .addAll(peerCoordinatorClient.map(PeerCoordinatorClient::getQueries).orElse(ImmutableList.of()))
+                .build();
         queries = filterQueries(sessionContextFactory.extractAuthorizedIdentity(requestContext), queries, accessControl);
 
         if (expectedStates.isEmpty()) {

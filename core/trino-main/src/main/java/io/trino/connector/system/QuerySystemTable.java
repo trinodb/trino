@@ -13,15 +13,18 @@
  */
 package io.trino.connector.system;
 
+import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import io.airlift.units.Duration;
 import io.trino.FullConnectorSession;
 import io.trino.dispatcher.DispatchManager;
-import io.trino.execution.QueryInfo;
-import io.trino.execution.QueryStats;
 import io.trino.security.AccessControl;
 import io.trino.server.BasicQueryInfo;
+import io.trino.server.BasicQueryStats;
+import io.trino.server.ha.PeerCoordinatorClient;
+import io.trino.server.ha.RuntimeQueryInfo;
 import io.trino.spi.ErrorCode;
+import io.trino.spi.QueryId;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.connector.ConnectorSession;
@@ -34,17 +37,22 @@ import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SystemTable;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.resourcegroups.ResourceGroupId;
+import io.trino.spi.security.Identity;
 import io.trino.spi.type.ArrayType;
 
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.metadata.MetadataUtil.TableMetadataBuilder.tableMetadataBuilder;
 import static io.trino.security.AccessControlUtil.filterQueries;
 import static io.trino.spi.connector.SystemTable.Distribution.ALL_COORDINATORS;
+import static io.trino.spi.connector.SystemTable.Distribution.SINGLE_COORDINATOR;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
@@ -79,18 +87,24 @@ public class QuerySystemTable
             .build();
 
     private final Optional<DispatchManager> dispatchManager;
+    private final Optional<PeerCoordinatorClient> peerCoordinatorClient;
     private final AccessControl accessControl;
 
     @Inject
-    public QuerySystemTable(Optional<DispatchManager> dispatchManager, AccessControl accessControl)
+    public QuerySystemTable(Optional<DispatchManager> dispatchManager, Optional<PeerCoordinatorClient> peerCoordinatorClient, AccessControl accessControl)
     {
         this.dispatchManager = requireNonNull(dispatchManager, "dispatchManager is null");
+        this.peerCoordinatorClient = requireNonNull(peerCoordinatorClient, "peerCoordinatorClient is null");
         this.accessControl = requireNonNull(accessControl, "accessControl is null");
     }
 
     @Override
     public Distribution getDistribution()
     {
+        if (peerCoordinatorClient.isPresent()) {
+            // this coordinator reads the queries of its peers, so a peer that does not respond cannot fail the scan
+            return SINGLE_COORDINATOR;
+        }
         return ALL_COORDINATORS;
     }
 
@@ -105,16 +119,23 @@ public class QuerySystemTable
     {
         checkState(dispatchManager.isPresent(), "Query system table can return results only on coordinator");
 
-        List<BasicQueryInfo> queries = dispatchManager.get().getQueries();
-        queries = filterQueries(((FullConnectorSession) session).getSession().getIdentity(), queries, accessControl);
+        Identity identity = ((FullConnectorSession) session).getSession().getIdentity();
+        List<BasicQueryInfo> localQueries = filterQueries(identity, dispatchManager.get().getQueries(), accessControl);
+        List<RuntimeQueryInfo> peerQueries = peerCoordinatorClient.map(PeerCoordinatorClient::getRuntimeQueries).orElse(ImmutableList.of());
+        Set<QueryId> visiblePeerQueries = filterQueries(identity, peerQueries.stream().map(RuntimeQueryInfo::queryInfo).collect(toImmutableList()), accessControl).stream()
+                .map(BasicQueryInfo::getQueryId)
+                .collect(toImmutableSet());
+        List<RuntimeQueryInfo> queries = ImmutableList.<RuntimeQueryInfo>builder()
+                .addAll(RuntimeQueryInfo.localQueries(dispatchManager.get(), localQueries))
+                .addAll(peerQueries.stream()
+                        .filter(query -> visiblePeerQueries.contains(query.queryInfo().getQueryId()))
+                        .iterator())
+                .build();
 
         Builder table = InMemoryRecordSet.builder(QUERY_TABLE);
-        for (BasicQueryInfo queryInfo : queries) {
-            Optional<QueryInfo> fullQueryInfo = dispatchManager.get().getFullQueryInfo(queryInfo.getQueryId());
-            if (fullQueryInfo.isEmpty()) {
-                continue;
-            }
-            QueryStats queryStats = fullQueryInfo.get().getQueryStats();
+        for (RuntimeQueryInfo query : queries) {
+            BasicQueryInfo queryInfo = query.queryInfo();
+            BasicQueryStats queryStats = queryInfo.getQueryStats();
             table.addRow(
                     queryInfo.getQueryId().toString(),
                     queryInfo.getState().toString(),
@@ -128,8 +149,8 @@ public class QuerySystemTable
                     toMillis(queryStats.getPlanningTime()),
 
                     toTimestampWithTimeZoneMillis(queryStats.getCreateTime()),
-                    toTimestampWithTimeZoneMillis(queryStats.getExecutionStartTime()),
-                    toTimestampWithTimeZoneMillis(queryStats.getLastHeartbeat()),
+                    toTimestampWithTimeZoneMillis(query.executionStartTime().orElse(null)),
+                    toTimestampWithTimeZoneMillis(query.lastHeartbeat().orElse(null)),
                     toTimestampWithTimeZoneMillis(queryStats.getEndTime()),
 
                     Optional.ofNullable(queryInfo.getErrorType()).map(Enum::name).orElse(null),

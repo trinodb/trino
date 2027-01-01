@@ -21,13 +21,19 @@ import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.Request;
 import io.airlift.http.client.StringResponseHandler.StringResponse;
 import io.airlift.http.client.jetty.JettyHttpClient;
+import io.airlift.http.server.testing.TestingHttpServer;
 import io.airlift.json.JsonCodec;
 import io.airlift.units.Duration;
 import io.trino.Session;
 import io.trino.connector.CatalogManagerConfig.CatalogMangerKind;
 import io.trino.connector.ConnectorServicesProvider;
 import io.trino.execution.QueryState;
+import io.trino.execution.TaskManagerConfig;
+import io.trino.execution.v2.control.ForV2ControlPlane;
+import io.trino.node.Announcer;
 import io.trino.node.InternalNodeManager;
+import io.trino.operator.ForExchange;
+import io.trino.operator.ForScheduler;
 import io.trino.plugin.blackhole.BlackHolePlugin;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.server.testing.TestingTrinoServer;
@@ -38,7 +44,10 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -64,6 +73,7 @@ import static io.airlift.http.client.Request.Builder.preparePost;
 import static io.airlift.http.client.Request.Builder.preparePut;
 import static io.airlift.http.client.StaticBodyGenerator.createStaticBodyGenerator;
 import static io.airlift.http.client.StringResponseHandler.createStringResponseHandler;
+import static io.airlift.json.JsonCodec.listJsonCodec;
 import static io.airlift.json.JsonCodec.mapJsonCodec;
 import static io.trino.execution.QueryState.FAILED;
 import static io.trino.node.NodeState.ACTIVE;
@@ -86,6 +96,7 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 class TestMultiCoordinatorHa
 {
     private static final JsonCodec<Map<String, Object>> JSON_OBJECT_CODEC = mapJsonCodec(String.class, Object.class);
+    private static final JsonCodec<List<Object>> JSON_LIST_CODEC = listJsonCodec(Object.class);
 
     private static final String USER = "alice";
     private static final Session SESSION = testSessionBuilder()
@@ -199,6 +210,19 @@ class TestMultiCoordinatorHa
     }
 
     @Test
+    void testClusterWideViews()
+    {
+        String firstQuery = runToCompletion(cluster.first, cluster.first, "SELECT 1");
+        String secondQuery = runToCompletion(cluster.second, cluster.second, "SELECT 2");
+
+        for (TestingTrinoServer coordinator : ImmutableList.of(cluster.first, cluster.second)) {
+            assertThat(listedQueries(coordinator, "/v1/query")).contains(firstQuery, secondQuery).doesNotHaveDuplicates();
+            assertThat(listedQueries(coordinator, "/ui/api/query")).contains(firstQuery, secondQuery).doesNotHaveDuplicates();
+            assertThat(cluster.execute(coordinator, "SELECT query_id FROM system.runtime.queries").getOnlyColumnAsSet()).contains(firstQuery, secondQuery);
+        }
+    }
+
+    @Test
     void testRejectsForgedForwardedRequest()
     {
         StringResponse response = execute(prepareGet()
@@ -217,6 +241,47 @@ class TestMultiCoordinatorHa
                 .setCatalogMangerKind(CatalogMangerKind.DYNAMIC)
                 .build())
                 .hasMessageContaining("catalog.management=dynamic is not supported with coordinator.high-availability.enabled=true");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(120)
+    void testCoordinatorCrash(boolean v2ExecutionEnabled)
+            throws Exception
+    {
+        try (Cluster cluster = new Cluster(ImmutableMap.of("experimental.v2-execution-enabled", Boolean.toString(v2ExecutionEnabled)))) {
+            cluster.createSlowTable(cluster.first, 1_000_000);
+            Statement statement = runUntilRunning(cluster.first, cluster.second, SLOW_QUERY);
+            QueryId queryId = new QueryId(statement.queryId());
+            assertEventually(() -> assertThat(cluster.workers).anySatisfy(worker ->
+                    assertThat(worker.getLocalMemoryManager().getMemoryPool().getQueryMemoryReservation(queryId)).isPositive()));
+
+            cluster.crashFirstCoordinator();
+
+            // the client learns at once that the query is lost
+            StringResponse response = execute(prepareGet()
+                    .setUri(onCoordinator(cluster.second, statement.nextUri().orElseThrow()))
+                    .build());
+            assertThat(response.getStatusCode()).isEqualTo(410);
+            assertThat(response.getBody()).contains("COORDINATOR_UNAVAILABLE", statement.queryId());
+
+            // the surviving coordinator keeps running queries and serving cluster-wide views
+            assertThat(cluster.execute(cluster.second, JOIN_QUERY).getRowCount()).isEqualTo(5);
+            assertThat(cluster.execute(cluster.second, "SELECT query_id FROM system.runtime.queries").getOnlyColumnAsSet()).doesNotContain(statement.queryId());
+            assertThat(listedQueries(cluster.second, "/ui/api/query")).doesNotContain(statement.queryId());
+
+            // the workers free everything the lost query used
+            assertEventually(new Duration(30, SECONDS), () -> {
+                for (TestingTrinoServer worker : cluster.workers) {
+                    assertThat(worker.getTaskManager().getAllTaskInfo(true))
+                            .filteredOn(task -> task.taskStatus().taskId().queryId().equals(queryId))
+                            .allMatch(task -> task.taskStatus().state().isDone());
+                    assertThat(worker.getLocalMemoryManager().getMemoryPool().getQueryMemoryReservation(queryId)).isZero();
+                }
+                assertThat(cluster.second.getInstance(Key.get(InternalNodeManager.class)).getCoordinators()).containsExactly(cluster.second.getCurrentNode());
+            });
+            assertThat(cluster.execute(cluster.second, JOIN_QUERY).getRowCount()).isEqualTo(5);
+        }
     }
 
     private Statement submit(TestingTrinoServer coordinator, String sql)
@@ -285,6 +350,13 @@ class TestMultiCoordinatorHa
     private StringResponse execute(Request request)
     {
         return httpClient.execute(request, createStringResponseHandler());
+    }
+
+    private List<String> listedQueries(TestingTrinoServer coordinator, String path)
+    {
+        return JSON_LIST_CODEC.fromJson(get(coordinator, path).getBody()).stream()
+                .map(query -> (String) ((Map<?, ?>) query).get("queryId"))
+                .toList();
     }
 
     private static URI onCoordinator(TestingTrinoServer coordinator, URI uri)
@@ -389,6 +461,21 @@ class TestMultiCoordinatorHa
                     .setProperties(properties)
                     .setAdditionalConfiguration(loadCatalogs)
                     .build();
+        }
+
+        /**
+         * Disconnects the coordinator without letting it cancel its queries, like a process that is killed.
+         */
+        void crashFirstCoordinator()
+                throws Exception
+        {
+            first.getInstance(Key.get(Announcer.class)).stop();
+            first.getInstance(Key.get(TestingHttpServer.class)).stop();
+            first.getInstance(Key.get(HttpClient.class, ForScheduler.class)).close();
+            first.getInstance(Key.get(HttpClient.class, ForExchange.class)).close();
+            if (first.getInstance(Key.get(TaskManagerConfig.class)).isV2ExecutionEnabled()) {
+                first.getInstance(Key.get(HttpClient.class, ForV2ControlPlane.class)).close();
+            }
         }
 
         void createSlowTable(TestingTrinoServer coordinator, int pagesPerSplit)
