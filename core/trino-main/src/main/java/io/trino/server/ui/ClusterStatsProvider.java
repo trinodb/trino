@@ -18,13 +18,16 @@ import io.trino.dispatcher.DispatchManager;
 import io.trino.execution.QueryState;
 import io.trino.execution.scheduler.NodeSchedulerConfig;
 import io.trino.memory.ClusterMemoryManager;
+import io.trino.node.Cohort;
 import io.trino.node.InternalNode;
 import io.trino.node.InternalNodeManager;
 import io.trino.node.NodeState;
 import io.trino.server.BasicQueryInfo;
 import io.trino.server.ha.PeerCoordinatorClient;
 
+import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
 
 import static com.google.common.math.DoubleMath.roundToLong;
 import static java.math.RoundingMode.HALF_UP;
@@ -34,6 +37,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 public class ClusterStatsProvider
 {
     private final InternalNodeManager nodeManager;
+    private final Cohort cohort;
     private final DispatchManager dispatchManager;
     private final boolean isIncludeCoordinator;
     private final ClusterMemoryManager clusterMemoryManager;
@@ -43,12 +47,14 @@ public class ClusterStatsProvider
     public ClusterStatsProvider(
             NodeSchedulerConfig nodeSchedulerConfig,
             InternalNodeManager nodeManager,
+            Cohort cohort,
             DispatchManager dispatchManager,
             ClusterMemoryManager clusterMemoryManager,
             Optional<PeerCoordinatorClient> peerCoordinatorClient)
     {
         this.isIncludeCoordinator = nodeSchedulerConfig.isIncludeCoordinator();
         this.nodeManager = requireNonNull(nodeManager, "nodeManager is null");
+        this.cohort = requireNonNull(cohort, "cohort is null");
         this.dispatchManager = requireNonNull(dispatchManager, "dispatchManager is null");
         this.clusterMemoryManager = requireNonNull(clusterMemoryManager, "clusterMemoryManager is null");
         this.peerCoordinatorClient = requireNonNull(peerCoordinatorClient, "peerCoordinatorClient is null");
@@ -61,8 +67,13 @@ public class ClusterStatsProvider
     {
         ClusterStats stats = getLocalStats();
         if (peerCoordinatorClient.isPresent()) {
+            Set<String> countedCohorts = new HashSet<>();
+            countedCohorts.add(stats.cohort());
             for (ClusterStats peerStats : peerCoordinatorClient.get().getStats()) {
                 stats = stats.withQueriesOf(peerStats);
+                if (countedCohorts.add(peerStats.cohort())) {
+                    stats = stats.withNodesOf(peerStats);
+                }
             }
         }
         return stats;
@@ -116,6 +127,7 @@ public class ClusterStatsProvider
         }
 
         return new ClusterStats(
+                cohort.id(),
                 runningQueries,
                 blockedQueries,
                 queuedQueries,

@@ -17,10 +17,10 @@ import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.airlift.node.NodeInfo;
 import io.trino.execution.QueryIdGenerator;
+import io.trino.node.Cohort;
 import io.trino.node.NodeState;
 import io.trino.server.ha.PeerDiscovery;
 import io.trino.server.security.ResourceSecurity;
-import io.trino.spi.NodeVersion;
 import jakarta.ws.rs.BadRequestException;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.GET;
@@ -49,7 +49,7 @@ public class ServerInfoResource
 
     private final String nodeId;
     private final String instanceId;
-    private final NodeVersion version;
+    private final Cohort cohort;
     private final String environment;
     private final boolean coordinator;
     private final NodeStateManager nodeStateManager;
@@ -60,7 +60,7 @@ public class ServerInfoResource
 
     @Inject
     public ServerInfoResource(
-            NodeVersion nodeVersion,
+            Cohort cohort,
             NodeInfo nodeInfo,
             ServerConfig serverConfig,
             NodeStateManager nodeStateManager,
@@ -70,7 +70,7 @@ public class ServerInfoResource
     {
         this.nodeId = nodeInfo.getNodeId();
         this.instanceId = nodeInfo.getInstanceId();
-        this.version = requireNonNull(nodeVersion, "nodeVersion is null");
+        this.cohort = requireNonNull(cohort, "cohort is null");
         this.environment = nodeInfo.getEnvironment();
         this.coordinator = serverConfig.isCoordinator();
         this.nodeStateManager = requireNonNull(nodeStateManager, "nodeStateManager is null");
@@ -89,7 +89,8 @@ public class ServerInfoResource
                 nodeId,
                 Optional.of(instanceId),
                 nodeStateManager.getServerState(),
-                version,
+                cohort.version(),
+                cohort.label(),
                 environment,
                 coordinator,
                 queryIdGenerator.map(QueryIdGenerator::getCoordinatorId),

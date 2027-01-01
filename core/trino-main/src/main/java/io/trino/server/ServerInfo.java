@@ -27,6 +27,7 @@ public record ServerInfo(
         Optional<String> instanceId,
         NodeState state,
         NodeVersion nodeVersion,
+        Optional<String> cohort,
         String environment,
         boolean coordinator,
         Optional<String> coordinatorId,
@@ -39,6 +40,7 @@ public record ServerInfo(
         requireNonNull(instanceId, "instanceId is null");
         requireNonNull(state, "state is null");
         requireNonNull(nodeVersion, "nodeVersion is null");
+        requireNonNull(cohort, "cohort is null");
         requireNonNull(environment, "environment is null");
         requireNonNull(coordinatorId, "coordinatorId is null");
         requireNonNull(uptime, "uptime is null");

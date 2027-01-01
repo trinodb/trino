@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
@@ -33,6 +34,7 @@ import java.util.function.Consumer;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.trino.node.NodeState.ACTIVE;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
 
@@ -146,6 +148,14 @@ public class TestingInternalNodeManager
     public Set<PeerCoordinator> getPeerCoordinators()
     {
         return ImmutableSet.of();
+    }
+
+    @Override
+    public Set<CohortNode> getNodesOfAllCohorts()
+    {
+        return getAllNodes().activeNodes().stream()
+                .map(node -> new CohortNode(node, new Cohort(node.getNodeVersion(), Optional.empty()), ACTIVE))
+                .collect(toImmutableSet());
     }
 
     @Override

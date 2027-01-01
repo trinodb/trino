@@ -65,6 +65,7 @@ class TestCoordinatorNodeManager
     private static final JsonCodec<ServerInfo> SERVER_INFO_JSON_CODEC = JsonCodec.jsonCodec(ServerInfo.class);
     private static final String COORDINATOR_ID = "abcde";
     private static final String EXPECTED_ENVIRONMENT = "test_1";
+    private static final Cohort COHORT = new Cohort(new NodeVersion("1"), Optional.empty());
     private static final Duration GONE_HOST_RETENTION = new Duration(1, MINUTES);
 
     private final Set<InternalNode> activeNodes;
@@ -122,6 +123,7 @@ class TestCoordinatorNodeManager
         CoordinatorNodeManager manager = new CoordinatorNodeManager(
                 new TestingNodeInventory(),
                 copy(currentNode),
+                COHORT,
                 () -> ACTIVE,
                 EXPECTED_ENVIRONMENT,
                 testHttpClient,
@@ -169,6 +171,7 @@ class TestCoordinatorNodeManager
         CoordinatorNodeManager manager = new CoordinatorNodeManager(
                 new TestingNodeInventory(),
                 copy(currentNode),
+                COHORT,
                 () -> ACTIVE,
                 EXPECTED_ENVIRONMENT,
                 testHttpClient,
@@ -194,6 +197,7 @@ class TestCoordinatorNodeManager
         CoordinatorNodeManager manager = new CoordinatorNodeManager(
                 selector,
                 copy(currentNode),
+                COHORT,
                 () -> ACTIVE,
                 EXPECTED_ENVIRONMENT,
                 testHttpClient,
@@ -242,12 +246,13 @@ class TestCoordinatorNodeManager
             if (failure != null) {
                 throw failure;
             }
-            return serverInfoResponse(toServerInfo(node, ACTIVE, EXPECTED_ENVIRONMENT, starting.get()));
+            return serverInfoResponse(toServerInfo(node, ACTIVE, EXPECTED_ENVIRONMENT, Optional.empty(), starting.get()));
         });
         TestingTicker testingTicker = new TestingTicker();
         CoordinatorNodeManager manager = new CoordinatorNodeManager(
                 () -> ImmutableSet.of(node.getInternalUri()),
                 copy(currentNode),
+                COHORT,
                 () -> ACTIVE,
                 EXPECTED_ENVIRONMENT,
                 httpClient,
@@ -256,21 +261,21 @@ class TestCoordinatorNodeManager
         try {
             manager.refreshNodes(true);
             assertThat(manager.getAllNodes().activeNodes()).containsExactlyInAnyOrder(currentNode, node);
-            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, ACTIVE));
+            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, COHORT, ACTIVE));
             assertThat(manager.isGone(node.getHostAndPort())).isFalse();
 
             probeFailure.set(new SocketTimeoutException("Read timed out"));
             testingTicker.increment(5, SECONDS);
             manager.refreshNodes(true);
             assertThat(manager.getAllNodes().inactiveNodes()).containsExactly(node);
-            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, INACTIVE));
+            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, COHORT, INACTIVE));
             assertThat(manager.isGone(node.getHostAndPort())).isFalse();
 
             probeFailure.set(new ConnectException("Connection refused"));
             testingTicker.increment(5, SECONDS);
             manager.refreshNodes(true);
             assertThat(manager.getAllNodes().inactiveNodes()).isEmpty();
-            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, GONE));
+            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, COHORT, GONE));
             assertThat(manager.isGone(node.getHostAndPort())).isTrue();
 
             // A subsequent timeout keeps the node GONE until a process answers again
@@ -278,7 +283,7 @@ class TestCoordinatorNodeManager
             testingTicker.increment(5, SECONDS);
             manager.refreshNodes(true);
             assertThat(manager.getAllNodes().inactiveNodes()).isEmpty();
-            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, GONE));
+            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, COHORT, GONE));
             assertThat(manager.isGone(node.getHostAndPort())).isTrue();
 
             // other coordinators cannot use the process that answers again until its startup is complete
@@ -286,14 +291,54 @@ class TestCoordinatorNodeManager
             starting.set(true);
             testingTicker.increment(5, SECONDS);
             manager.refreshNodes(true);
-            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, INACTIVE));
+            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, COHORT, INACTIVE));
 
             starting.set(false);
             testingTicker.increment(5, SECONDS);
             manager.refreshNodes(true);
             assertThat(manager.getAllNodes().activeNodes()).containsExactlyInAnyOrder(currentNode, node);
-            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, ACTIVE));
+            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, COHORT, ACTIVE));
             assertThat(manager.isGone(node.getHostAndPort())).isFalse();
+        }
+        finally {
+            manager.stop();
+        }
+    }
+
+    @Test
+    void testNodesOfOtherCohort()
+    {
+        InternalNode node = new InternalNode("other", "other-instance", URI.create("https://192.0.8.1"), currentNode.getNodeVersion(), true);
+        TestingHttpClient httpClient = new TestingHttpClient(_ -> serverInfoResponse(toServerInfo(node, DRAINING, EXPECTED_ENVIRONMENT, Optional.of("new-plugins"))));
+        AtomicReference<Set<URI>> listedNodes = new AtomicReference<>(ImmutableSet.of(node.getInternalUri()));
+        TestingTicker testingTicker = new TestingTicker();
+        CoordinatorNodeManager manager = new CoordinatorNodeManager(
+                listedNodes::get,
+                copy(currentNode),
+                COHORT,
+                () -> ACTIVE,
+                EXPECTED_ENVIRONMENT,
+                httpClient,
+                GONE_HOST_RETENTION,
+                testingTicker);
+        try {
+            manager.refreshNodes(true);
+
+            // queries of this cohort cannot use the node, although it has the same version
+            assertThat(manager.getAllNodes().activeNodes()).containsExactly(currentNode);
+            assertThat(manager.getNodes(DRAINING)).isEmpty();
+
+            Cohort otherCohort = new Cohort(currentNode.getNodeVersion(), Optional.of("new-plugins"));
+            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, otherCohort, DRAINING));
+            assertThat(manager.getNodesOfAllCohorts()).containsExactlyInAnyOrder(
+                    new CohortNode(currentNode, COHORT, ACTIVE),
+                    new CohortNode(node, otherCohort, DRAINING));
+
+            // a short gap in the inventory does not remove the node
+            listedNodes.set(ImmutableSet.of());
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.getPeerCoordinators()).hasSize(1);
         }
         finally {
             manager.stop();
@@ -342,6 +387,7 @@ class TestCoordinatorNodeManager
         CoordinatorNodeManager manager = new CoordinatorNodeManager(
                 listedNodes::get,
                 copy(currentNode),
+                COHORT,
                 () -> ACTIVE,
                 EXPECTED_ENVIRONMENT,
                 httpClient,
@@ -399,6 +445,7 @@ class TestCoordinatorNodeManager
         CoordinatorNodeManager manager = new CoordinatorNodeManager(
                 listedNodes::get,
                 copy(currentNode),
+                COHORT,
                 () -> ACTIVE,
                 EXPECTED_ENVIRONMENT,
                 httpClient,
@@ -454,6 +501,7 @@ class TestCoordinatorNodeManager
         CoordinatorNodeManager manager = new CoordinatorNodeManager(
                 listedNodes::get,
                 copy(currentNode),
+                COHORT,
                 () -> ACTIVE,
                 EXPECTED_ENVIRONMENT,
                 httpClient,
@@ -497,7 +545,7 @@ class TestCoordinatorNodeManager
         InternalNode nextVersionNode = new InternalNode("restarted", "restarted-next-instance", uri, new NodeVersion("2"), false);
         AtomicReference<TestingHttpClient.Processor> probeAnswer = new AtomicReference<>();
         TestingHttpClient httpClient = new TestingHttpClient(request -> probeAnswer.get().handle(request));
-        RemoteNodeState remoteNodeState = new RemoteNodeState(uri, EXPECTED_ENVIRONMENT, currentNode.getNodeVersion(), httpClient, new TestingTicker());
+        RemoteNodeState remoteNodeState = new RemoteNodeState(uri, EXPECTED_ENVIRONMENT, COHORT, httpClient, new TestingTicker());
 
         probeAnswer.set(_ -> serverInfoResponse(toServerInfo(node, ACTIVE, EXPECTED_ENVIRONMENT)));
         getFutureValue(remoteNodeState.asyncRefresh(true));
@@ -590,10 +638,15 @@ class TestCoordinatorNodeManager
 
     private static ServerInfo toServerInfo(InternalNode inactiveNode, NodeState nodeState, String environment)
     {
-        return toServerInfo(inactiveNode, nodeState, environment, false);
+        return toServerInfo(inactiveNode, nodeState, environment, Optional.empty());
     }
 
-    private static ServerInfo toServerInfo(InternalNode inactiveNode, NodeState nodeState, String environment, boolean starting)
+    private static ServerInfo toServerInfo(InternalNode inactiveNode, NodeState nodeState, String environment, Optional<String> cohort)
+    {
+        return toServerInfo(inactiveNode, nodeState, environment, cohort, false);
+    }
+
+    private static ServerInfo toServerInfo(InternalNode inactiveNode, NodeState nodeState, String environment, Optional<String> cohort, boolean starting)
     {
         return new ServerInfo(
                 inactiveNode.getNodeIdentifier(),
@@ -601,6 +654,7 @@ class TestCoordinatorNodeManager
                 inactiveNode.getInstanceId().equals(UNKNOWN_INSTANCE_ID) ? Optional.empty() : Optional.of(inactiveNode.getInstanceId()),
                 nodeState,
                 inactiveNode.getNodeVersion(),
+                cohort,
                 environment,
                 inactiveNode.isCoordinator(),
                 Optional.of(COORDINATOR_ID).filter(_ -> inactiveNode.isCoordinator()),

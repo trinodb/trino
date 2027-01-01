@@ -22,6 +22,7 @@ import io.airlift.units.Duration;
 import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.resourcegroups.InternalResourceGroupManager;
 import io.trino.execution.resourcegroups.LegacyResourceGroupConfigurationManager;
+import io.trino.node.Cohort;
 import io.trino.node.InternalNode;
 import io.trino.node.NodeState;
 import io.trino.node.PeerCoordinator;
@@ -207,7 +208,7 @@ class TestClusterAdmissionManager
 
     private static PeerCoordinator peer(NodeState state)
     {
-        return new PeerCoordinator(new InternalNode("peer", "instance", URI.create("http://192.0.2.1"), new NodeVersion("1"), true), "peer", state);
+        return new PeerCoordinator(new InternalNode("peer", "instance", URI.create("http://192.0.2.1"), new NodeVersion("1"), true), "peer", new Cohort(new NodeVersion("1"), Optional.empty()), state);
     }
 
     private class CountingConfigurationManager
