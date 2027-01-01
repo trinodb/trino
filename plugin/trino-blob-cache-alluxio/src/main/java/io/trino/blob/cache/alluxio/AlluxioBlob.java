@@ -77,9 +77,13 @@ final class AlluxioBlob
             throw new EOFException("Read past end of file %s: position %s, length %s, file length %s".formatted(description, position, bufferLength, length));
         }
 
-        int bytesRead = helper.doCacheRead(position, buffer, offset, bufferLength);
-        cachedSize.addAndGet(bytesRead);
-        doExternalRead(position + bytesRead, buffer, offset + bytesRead, bufferLength - bytesRead);
+        // Copy every cached page before loading the missing ones. Loading a page into a full cache
+        // evicts another page, which could be one that this read still needs.
+        AlluxioInputHelper.CacheRead read = helper.doCacheRead(position, buffer, offset, bufferLength);
+        cachedSize.addAndGet(read.cachedLength());
+        for (AlluxioInputHelper.MissingRange missing : read.missingRanges()) {
+            doExternalRead(position + missing.offset(), buffer, offset + missing.offset(), missing.length());
+        }
     }
 
     @Override
@@ -97,10 +101,6 @@ final class AlluxioBlob
     private void doExternalRead(long position, byte[] buffer, int offset, int bufferLength)
             throws IOException
     {
-        if (bufferLength == 0) {
-            return;
-        }
-
         AlluxioInputHelper.PageAlignedRead aligned = helper.alignRead(position, bufferLength);
         byte[] readBuffer = new byte[aligned.length()];
         delegate.readFully(aligned.pageStart(), readBuffer, 0, readBuffer.length);
