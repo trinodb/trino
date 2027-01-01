@@ -51,7 +51,7 @@ public class RowsFraming
 
         // handle empty frame
         if (emptyFrame(frameInfo, currentPosition, rowPosition, endPosition)) {
-            return new Range(-1, -1);
+            return Range.EMPTY;
         }
 
         int frameStart;

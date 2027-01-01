@@ -16,70 +16,104 @@ package io.trino.operator.window;
 import io.trino.operator.PagesHashStrategy;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexComparator;
-
-import java.util.function.Predicate;
+import jakarta.annotation.Nullable;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.operator.PositionSearcher.findEndPosition;
+import static io.trino.operator.window.RangeFraming.Target.AFTER_BOUND;
+import static io.trino.operator.window.RangeFraming.Target.AT_OR_AFTER_BOUND;
 import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
 import static io.trino.sql.planner.plan.FrameBoundType.PRECEDING;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
 import static io.trino.sql.planner.plan.WindowFrameType.RANGE;
+import static java.lang.Math.clamp;
+import static java.lang.Math.max;
+import static java.lang.Math.min;
+import static java.util.Objects.requireNonNull;
 
 public class RangeFraming
         implements Framing
 {
     private final FrameInfo frameInfo;
+    @Nullable
     private final PagesIndexComparator startComparator;
+    @Nullable
     private final PagesIndexComparator endComparator;
     private final PagesIndex pagesIndex;
     private final PagesHashStrategy peerGroupHashStrategy;
     private final int partitionStart;
     private final int partitionEnd;
 
+    // Inclusive range of the non-null sort keys, relative to the partition start. Only set for a frame with an offset.
+    private final int nonNullStart;
+    private final int nonNullEnd;
+
     // Recently computed frame bounds.
-    // When computing frame start and frame end for a row, frame bounds for the previous row
-    // are used as the starting point. Then they are moved backward or forward based on the sort order
-    // until the matching position for a current row is found.
-    // This approach is efficient in case when frame offset values are constant. It was chosen
-    // based on the assumption that in most use cases frame offset is constant rather than
-    // row-dependent.
+    // The search for the frame bounds of a row starts at the frame bounds of the previous row, and
+    // tries the adjacent position first. Frame bounds for a constant offset are usually found there,
+    // and a bound that moved far is found in a logarithmic number of comparisons.
     private Range recentRange;
 
+    /**
+     * @param startComparator compares a sort key to the frame start in the sort order of the partition
+     * @param endComparator compares a sort key to the frame end in the sort order of the partition
+     */
     public RangeFraming(
             FrameInfo frameInfo,
             int partitionStart,
             int partitionEnd,
-            PagesIndexComparator startComparator,
-            PagesIndexComparator endComparator,
+            @Nullable PagesIndexComparator startComparator,
+            @Nullable PagesIndexComparator endComparator,
             PagesIndex pagesIndex,
             PagesHashStrategy peerGroupHashStrategy,
             Range initialRange)
     {
         checkArgument(frameInfo.getType() == RANGE, "Frame must be of type RANGE, actual: %s", frameInfo.getType());
+        checkArgument(startComparator != null || !frameInfo.hasStartOffset(), "startComparator is missing");
+        checkArgument(endComparator != null || !frameInfo.hasEndOffset(), "endComparator is missing");
 
         this.frameInfo = frameInfo;
         this.partitionStart = partitionStart;
         this.partitionEnd = partitionEnd;
         this.startComparator = startComparator;
         this.endComparator = endComparator;
-        this.pagesIndex = pagesIndex;
-        this.peerGroupHashStrategy = peerGroupHashStrategy;
-        this.recentRange = initialRange;
+        this.pagesIndex = requireNonNull(pagesIndex, "pagesIndex is null");
+        this.peerGroupHashStrategy = requireNonNull(peerGroupHashStrategy, "peerGroupHashStrategy is null");
+        this.recentRange = requireNonNull(initialRange, "initialRange is null");
+
+        int nonNullStart = 0;
+        int nonNullEnd = partitionEnd - partitionStart - 1;
+        if (frameInfo.hasStartOffset() || frameInfo.hasEndOffset()) {
+            // the nulls are all at the start or all at the end of the partition
+            int sortKeyChannel = frameInfo.getSortKeyChannel();
+            boolean nullsFirst = pagesIndex.isNull(sortKeyChannel, partitionStart);
+            if (nullsFirst != pagesIndex.isNull(sortKeyChannel, partitionEnd - 1)) {
+                int transition = findEndPosition(partitionStart, partitionEnd, (first, second) -> pagesIndex.isNull(sortKeyChannel, first) == pagesIndex.isNull(sortKeyChannel, second)) - partitionStart;
+                if (nullsFirst) {
+                    nonNullStart = transition;
+                }
+                else {
+                    nonNullEnd = transition - 1;
+                }
+            }
+            else if (nullsFirst) {
+                // all keys are null
+                nonNullStart = partitionEnd - partitionStart;
+            }
+        }
+        this.nonNullStart = nonNullStart;
+        this.nonNullEnd = nonNullEnd;
     }
 
     @Override
     public Range getRange(int currentPosition, int currentGroup, int peerGroupStart, int peerGroupEnd)
     {
-        Framing.Range range = getFrameRange(currentPosition, peerGroupStart, peerGroupEnd);
-
-        // handle empty frame. If the frame is out of partition bounds, record the nearest valid frame as the 'recentRange' for the next row.
-        if (emptyFrame(range)) {
-            recentRange = nearestValidFrame(range);
-            return new Range(-1, -1);
-        }
-
+        Range range = getFrameRange(currentPosition, peerGroupStart, peerGroupEnd);
         recentRange = range;
+        if (emptyFrame(range)) {
+            return Range.EMPTY;
+        }
         return range;
     }
 
@@ -107,225 +141,108 @@ public class RangeFraming
         // at this point, frame definition has at least one of: X PRECEDING, Y FOLLOWING
         // 1. leading or trailing nulls: frame consists of nulls peer group, possibly extended to partition start / end.
         // according to Spec, behavior of "X PRECEDING", "X FOLLOWING" frame boundaries is similar to "CURRENT ROW" for null values.
-        if (pagesIndex.isNull(frameInfo.getSortKeyChannel(), currentPosition)) {
+        int rowPosition = currentPosition - partitionStart;
+        if (rowPosition < nonNullStart || rowPosition > nonNullEnd) {
             return new Range(
                     frameInfo.getStartType() == UNBOUNDED_PRECEDING ? 0 : peerGroupStart - partitionStart,
                     frameInfo.getEndType() == UNBOUNDED_FOLLOWING ? partitionEnd - partitionStart - 1 : peerGroupEnd - partitionStart - 1);
         }
 
-        // 2. non-null value in current row. Find frame boundaries starting from recentRange
-        // Null frame bound means that the bound is out of range of its type, so it lies beyond all non-null values.
-        int frameStart;
-        if (frameInfo.getStartType() == UNBOUNDED_PRECEDING) {
-            frameStart = 0;
-        }
-        else if (frameInfo.getStartType() == CURRENT_ROW) {
-            frameStart = peerGroupStart - partitionStart;
-        }
-        else if (frameInfo.getStartType() == PRECEDING) {
-            frameStart = getFrameStartPreceding(currentPosition);
-        }
-        else {
-            // frameInfo.getStartType() == FOLLOWING
-            // note: this is the only case where frameStart might get out of partition bound
-            frameStart = getFrameStartFollowing(currentPosition);
-        }
+        // 2. non-null value in current row
+        int frameStart = switch (frameInfo.getStartType()) {
+            case UNBOUNDED_PRECEDING -> 0;
+            case CURRENT_ROW -> peerGroupStart - partitionStart;
+            case PRECEDING, FOLLOWING -> findFrameStart(currentPosition);
+            case UNBOUNDED_FOLLOWING -> throw new IllegalArgumentException("Unsupported frame start type: " + frameInfo.getStartType());
+        };
 
-        int frameEnd;
-        if (frameInfo.getEndType() == UNBOUNDED_FOLLOWING) {
-            frameEnd = partitionEnd - partitionStart - 1;
-        }
-        else if (frameInfo.getEndType() == CURRENT_ROW) {
-            frameEnd = peerGroupEnd - partitionStart - 1;
-        }
-        else if (frameInfo.getEndType() == PRECEDING) {
-            // note: this is the only case where frameEnd might get out of partition bound
-            frameEnd = getFrameEndPreceding(currentPosition);
-        }
-        else {
-            // frameInfo.getEndType() == FOLLOWING
-            frameEnd = getFrameEndFollowing(currentPosition);
-        }
+        int frameEnd = switch (frameInfo.getEndType()) {
+            case UNBOUNDED_FOLLOWING -> partitionEnd - partitionStart - 1;
+            case CURRENT_ROW -> peerGroupEnd - partitionStart - 1;
+            case PRECEDING, FOLLOWING -> findFrameEnd(currentPosition);
+            case UNBOUNDED_PRECEDING -> throw new IllegalArgumentException("Unsupported frame end type: " + frameInfo.getEndType());
+        };
 
         return new Range(frameStart, frameEnd);
     }
 
-    private int getFrameStartPreceding(int currentPosition)
+    private int findFrameStart(int currentPosition)
     {
-        int sortKeyChannel = frameInfo.getSortKeyChannelForStartComparison();
-
-        int recent = recentRange.getStart();
-
-        // If the recent frame start points at a null, it means that we are now processing first non-null position.
-        // For frame start "X PRECEDING", the frame starts at the first null for all null values, and it never includes nulls for non-null values.
-        if (pagesIndex.isNull(frameInfo.getSortKeyChannel(), partitionStart + recent)) {
-            return currentPosition - partitionStart;
-        }
-
+        // Null frame bound means that the bound is out of range of its type, so it lies beyond all non-null values.
         if (pagesIndex.isNull(frameInfo.getStartChannel(), currentPosition)) {
-            return firstNonNull(recent);
+            return frameInfo.getStartType() == PRECEDING ? nonNullStart : nonNullEnd + 1;
         }
-
-        return seek(
-                currentPosition,
-                startComparator,
-                sortKeyChannel,
-                recent,
-                -1,
-                false,
-                0,
-                _ -> false);
+        return findFirst(AT_OR_AFTER_BOUND, startComparator, currentPosition, recentRange.getStart());
     }
 
-    private int getFrameStartFollowing(int currentPosition)
+    private int findFrameEnd(int currentPosition)
     {
-        int sortKeyChannel = frameInfo.getSortKeyChannelForStartComparison();
-
-        int recent = recentRange.getStart();
-        int position = recent;
-
-        // If the recent frame start points at the beginning of partition and it is null, it means that we are now processing first non-null position.
-        // frame start for first non-null position - leave section of leading nulls
-        if (recent == 0 && pagesIndex.isNull(frameInfo.getSortKeyChannel(), partitionStart)) {
-            position = currentPosition - partitionStart;
-        }
-        // leave section of trailing nulls
-        while (pagesIndex.isNull(frameInfo.getSortKeyChannel(), partitionStart + position)) {
-            position--;
-        }
-
-        if (pagesIndex.isNull(frameInfo.getStartChannel(), currentPosition)) {
-            return lastNonNull(position) + 1;
-        }
-
-        return seek(
-                currentPosition,
-                startComparator,
-                sortKeyChannel,
-                position,
-                -1,
-                false,
-                0,
-                p -> p >= partitionEnd - partitionStart || pagesIndex.isNull(sortKeyChannel, partitionStart + p));
-    }
-
-    private int getFrameEndPreceding(int currentPosition)
-    {
-        int sortKeyChannel = frameInfo.getSortKeyChannelForEndComparison();
-
-        int position = recentRange.getEnd();
-
-        // leave section of leading nulls
-        while (pagesIndex.isNull(frameInfo.getSortKeyChannel(), partitionStart + position)) {
-            position++;
-        }
-
+        // Null frame bound means that the bound is out of range of its type, so it lies beyond all non-null values.
         if (pagesIndex.isNull(frameInfo.getEndChannel(), currentPosition)) {
-            return firstNonNull(position) - 1;
+            return frameInfo.getEndType() == PRECEDING ? nonNullStart - 1 : nonNullEnd;
         }
-
-        return seek(
-                currentPosition,
-                endComparator,
-                sortKeyChannel,
-                position,
-                1,
-                true,
-                partitionEnd - 1 - partitionStart,
-                p -> p < 0 || pagesIndex.isNull(sortKeyChannel, partitionStart + p));
+        return findFirst(AFTER_BOUND, endComparator, currentPosition, recentRange.getEnd() + 1) - 1;
     }
 
-    private int getFrameEndFollowing(int currentPosition)
+    /**
+     * Finds the first non-null sort key that is at the target with respect to the frame bound of
+     * the current row, or {@code nonNullEnd + 1} if there is none. Gallops away from the hint, and
+     * then does a binary search.
+     */
+    private int findFirst(Target target, PagesIndexComparator comparator, int currentPosition, int hint)
     {
-        int sortKeyChannel = frameInfo.getSortKeyChannelForEndComparison();
+        hint = clamp(hint, nonNullStart, nonNullEnd);
 
-        int recent = recentRange.getEnd();
-        int position = recent;
-
-        // frame end for first non-null position - leave section of leading nulls
-        if (pagesIndex.isNull(frameInfo.getSortKeyChannel(), partitionStart + recent)) {
-            position = currentPosition - partitionStart;
-        }
-
-        if (pagesIndex.isNull(frameInfo.getEndChannel(), currentPosition)) {
-            return lastNonNull(position);
-        }
-
-        return seek(
-                currentPosition,
-                endComparator,
-                sortKeyChannel,
-                position,
-                1,
-                true,
-                partitionEnd - 1 - partitionStart,
-                _ -> false);
-    }
-
-    // This method assumes that the sort key is not null at `position`
-    private int firstNonNull(int position)
-    {
-        while (position > 0 && !pagesIndex.isNull(frameInfo.getSortKeyChannel(), partitionStart + position - 1)) {
-            position--;
-        }
-        return position;
-    }
-
-    // This method assumes that the sort key is not null at `position`
-    private int lastNonNull(int position)
-    {
-        while (position < partitionEnd - partitionStart - 1 && !pagesIndex.isNull(frameInfo.getSortKeyChannel(), partitionStart + position + 1)) {
-            position++;
-        }
-        return position;
-    }
-
-    // This method assumes that `sortKeyChannel` is not null at `position`
-    private int seek(
-            int currentPosition,
-            PagesIndexComparator comparator,
-            int sortKeyChannel,
-            int position,
-            int step,
-            boolean reverse,
-            int limit,
-            Predicate<Integer> bound)
-    {
-        int comparison = compare(comparator, partitionStart + position, currentPosition, reverse);
-        while (comparison < 0) {
-            position -= step;
-
-            if (bound.test(position)) {
-                return position;
+        // the target is not reached at low, and is reached at high
+        int low;
+        int high;
+        if (!isReached(target, comparator, hint, currentPosition)) {
+            low = hint;
+            long step = 1;
+            while (true) {
+                if (low == nonNullEnd) {
+                    return nonNullEnd + 1;
+                }
+                high = (int) min(nonNullEnd, low + step);
+                if (isReached(target, comparator, high, currentPosition)) {
+                    break;
+                }
+                low = high;
+                step *= 2;
             }
-
-            comparison = compare(comparator, partitionStart + position, currentPosition, reverse);
         }
-        while (true) {
-            if (position == limit || pagesIndex.isNull(sortKeyChannel, partitionStart + position + step)) {
-                break;
+        else {
+            high = hint;
+            long step = 1;
+            while (true) {
+                if (high == nonNullStart) {
+                    return nonNullStart;
+                }
+                low = (int) max(nonNullStart, high - step);
+                if (!isReached(target, comparator, low, currentPosition)) {
+                    break;
+                }
+                high = low;
+                step *= 2;
             }
-            int newComparison = compare(comparator, partitionStart + position + step, currentPosition, reverse);
-            if (newComparison >= 0) {
-                position += step;
+        }
+
+        while (low + 1 < high) {
+            int middle = (low + high) >>> 1;
+            if (isReached(target, comparator, middle, currentPosition)) {
+                high = middle;
             }
             else {
-                break;
+                low = middle;
             }
         }
-
-        return position;
+        return high;
     }
 
-    private int compare(PagesIndexComparator comparator, int left, int right, boolean reverse)
+    private boolean isReached(Target target, PagesIndexComparator comparator, int position, int currentPosition)
     {
-        int result = comparator.compareTo(pagesIndex, left, right);
-
-        if (reverse) {
-            return -result;
-        }
-
-        return result;
+        int comparison = comparator.compareTo(pagesIndex, partitionStart + position, currentPosition);
+        return target == AFTER_BOUND ? comparison > 0 : comparison >= 0;
     }
 
     private boolean emptyFrame(Range range)
@@ -335,14 +252,9 @@ public class RangeFraming
                 range.getEnd() < 0;
     }
 
-    /**
-     * Return the nearest valid frame. A frame is valid if its start and end are within partition.
-     * Note: A valid frame might be empty i.e. its end might be before its start.
-     */
-    private Range nearestValidFrame(Range range)
+    enum Target
     {
-        return new Range(
-                Math.min(partitionEnd - partitionStart - 1, range.getStart()),
-                Math.max(0, range.getEnd()));
+        AT_OR_AFTER_BOUND,
+        AFTER_BOUND,
     }
 }
