@@ -25,6 +25,7 @@ import io.airlift.units.Duration;
 import io.trino.client.ClientSelectedRole;
 import io.trino.client.ClientSession;
 import io.trino.client.JsonResponse;
+import io.trino.client.ResultStreamFormat.Compression;
 import io.trino.client.ServerInfo;
 import io.trino.client.StatementClient;
 import io.trino.client.TrinoJsonCodec;
@@ -131,6 +132,7 @@ public class TrinoConnection
     private final Optional<String> user;
     private final boolean compressionDisabled;
     private final Optional<String> encoding;
+    private final Optional<Compression> resultStreamCompression;
     private final boolean assumeLiteralNamesInMetadataCallsForNonConformingClients;
     private final boolean assumeLiteralUnderscoreInMetadataCallsForNonConformingClients;
     private final Map<String, String> extraCredentials;
@@ -167,6 +169,7 @@ public class TrinoConnection
         this.resourceEstimates = uri.getResourceEstimates();
         this.compressionDisabled = uri.isCompressionDisabled();
         this.encoding = uri.getEncoding();
+        this.resultStreamCompression = uri.getResultStreamCompression();
         this.assumeLiteralNamesInMetadataCallsForNonConformingClients = uri.isAssumeLiteralNamesInMetadataCallsForNonConformingClients();
 
         if (this.assumeLiteralNamesInMetadataCallsForNonConformingClients) {
@@ -931,6 +934,7 @@ public class TrinoConnection
                 .clientRequestTimeout(timeout)
                 .compressionDisabled(compressionDisabled)
                 .encoding(encoding)
+                .resultStreamCompression(resultStreamCompression)
                 .build();
 
         return newStatementClient(httpCallFactory, segmentHttpCallFactory, session, sql);

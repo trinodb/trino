@@ -217,6 +217,9 @@ mode:
     80 for HTTP and Port 443 for HTTPS can be omitted. Trino server location
     defaults to `http://localhost:8080`. Can only be set if URL is not
     specified.
+* - `--result-streaming`
+  - Gets the whole result of a query in one response with a binary format, if the
+    server supports [result streaming](protocol-result-streaming).
 * - `--session`
   - Sets one or more [session properties](session-properties-definition).
     Property can be used multiple times with the format

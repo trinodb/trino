@@ -23,6 +23,7 @@ import io.airlift.units.Duration;
 import io.trino.client.ClientSelectedRole;
 import io.trino.client.ClientSession;
 import io.trino.client.DnsResolver;
+import io.trino.client.ResultStreamFormat.Compression;
 import io.trino.client.auth.external.ExternalRedirectStrategy;
 import io.trino.client.auth.external.RedirectHandler;
 import io.trino.client.uri.ConnectionProperties.SslVerificationMode;
@@ -82,6 +83,7 @@ import static io.trino.client.uri.ConnectionProperties.OAUTH2_SCOPE;
 import static io.trino.client.uri.ConnectionProperties.OAUTH2_TOKEN_ENDPOINT;
 import static io.trino.client.uri.ConnectionProperties.PASSWORD;
 import static io.trino.client.uri.ConnectionProperties.RESOURCE_ESTIMATES;
+import static io.trino.client.uri.ConnectionProperties.RESULT_STREAMING;
 import static io.trino.client.uri.ConnectionProperties.ROLES;
 import static io.trino.client.uri.ConnectionProperties.SCHEMA;
 import static io.trino.client.uri.ConnectionProperties.SESSION_PROPERTIES;
@@ -456,6 +458,20 @@ public class TrinoUri
         return resolveOptional(ASSUME_NULL_CATALOG_MEANS_CURRENT_CATALOG);
     }
 
+    /**
+     * The compression of result streams, if the client should ask for them.
+     */
+    public Optional<Compression> getResultStreamCompression()
+    {
+        if (!resolveWithDefault(RESULT_STREAMING, false)) {
+            return Optional.empty();
+        }
+        if (isCompressionDisabled()) {
+            return Optional.of(Compression.NONE);
+        }
+        return Optional.of(Compression.LZ4);
+    }
+
     public boolean isCompressionDisabled()
     {
         return resolveWithDefault(DISABLE_COMPRESSION, false);
@@ -568,7 +584,8 @@ public class TrinoUri
                 .transactionId(null)
                 .resourceEstimates(getResourceEstimates())
                 .compressionDisabled(isCompressionDisabled())
-                .encoding(getEncoding());
+                .encoding(getEncoding())
+                .resultStreamCompression(getResultStreamCompression());
     }
 
     protected static Set<ConnectionProperty<?, ?>> allProperties()
@@ -860,6 +877,11 @@ public class TrinoUri
         public Builder setDisableCompression(Boolean disableCompression)
         {
             return setProperty(DISABLE_COMPRESSION, requireNonNull(disableCompression, "disableCompression is null"));
+        }
+
+        public Builder setResultStreaming(Boolean resultStreaming)
+        {
+            return setProperty(RESULT_STREAMING, requireNonNull(resultStreaming, "resultStreaming is null"));
         }
 
         public Builder setEncoding(String encoding)

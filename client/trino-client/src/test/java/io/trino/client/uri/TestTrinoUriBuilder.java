@@ -35,6 +35,7 @@ import static io.trino.client.uri.ConnectionProperties.HTTP_PROXY;
 import static io.trino.client.uri.ConnectionProperties.LOCALE;
 import static io.trino.client.uri.ConnectionProperties.PASSWORD;
 import static io.trino.client.uri.ConnectionProperties.RESOURCE_ESTIMATES;
+import static io.trino.client.uri.ConnectionProperties.RESULT_STREAMING;
 import static io.trino.client.uri.ConnectionProperties.ROLES;
 import static io.trino.client.uri.ConnectionProperties.SESSION_PROPERTIES;
 import static io.trino.client.uri.ConnectionProperties.SESSION_USER;
@@ -66,6 +67,7 @@ public class TestTrinoUriBuilder
         assertRoundTrip(HTTP_PROXY, HostAndPort.fromParts("proxy", 443), "proxy:443");
         assertRoundTrip(APPLICATION_NAME_PREFIX, "prefix", "prefix");
         assertRoundTrip(DISABLE_COMPRESSION, true, "true");
+        assertRoundTrip(RESULT_STREAMING, true, "true");
         assertRoundTrip(ASSUME_LITERAL_NAMES_IN_METADATA_CALLS_FOR_NON_CONFORMING_CLIENTS, true, "true");
         assertRoundTrip(ASSUME_LITERAL_UNDERSCORE_IN_METADATA_CALLS_FOR_NON_CONFORMING_CLIENTS, true, "true");
         assertRoundTrip(SSL, true, "true");

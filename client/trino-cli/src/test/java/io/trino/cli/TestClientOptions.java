@@ -21,6 +21,7 @@ import io.trino.cli.ClientOptions.ClientResourceEstimate;
 import io.trino.cli.ClientOptions.ClientSessionProperty;
 import io.trino.cli.ClientOptions.OutputFormat;
 import io.trino.client.ClientSession;
+import io.trino.client.ResultStreamFormat.Compression;
 import io.trino.client.uri.TrinoUri;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -440,6 +441,13 @@ public class TestClientOptions
 
         ClientSession session = options.toClientSession(options.getTrinoUri());
         assertThat(session.isCompressionDisabled()).isTrue();
+    }
+
+    @Test
+    public void testResultStreaming()
+    {
+        ClientOptions options = createConsole("--result-streaming").clientOptions;
+        assertThat(options.toClientSession(options.getTrinoUri()).getResultStreamCompression()).hasValue(Compression.LZ4);
     }
 
     @Test

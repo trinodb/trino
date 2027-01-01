@@ -71,6 +71,7 @@ final class ConnectionProperties
     public static final ConnectionProperty<String, HostAndPort> HTTP_PROXY = new HttpProxy();
     public static final ConnectionProperty<String, String> APPLICATION_NAME_PREFIX = new ApplicationNamePrefix();
     public static final ConnectionProperty<String, Boolean> DISABLE_COMPRESSION = new DisableCompression();
+    public static final ConnectionProperty<String, Boolean> RESULT_STREAMING = new ResultStreaming();
     public static final ConnectionProperty<String, String> ENCODING = new Encoding();
     public static final ConnectionProperty<String, Boolean> ASSUME_LITERAL_NAMES_IN_METADATA_CALLS_FOR_NON_CONFORMING_CLIENTS = new AssumeLiteralNamesInMetadataCallsForNonConformingClients();
     public static final ConnectionProperty<String, Boolean> ASSUME_LITERAL_UNDERSCORE_IN_METADATA_CALLS_FOR_NON_CONFORMING_CLIENTS = new AssumeLiteralUnderscoreInMetadataCallsForNonConformingClients();
@@ -141,6 +142,7 @@ final class ConnectionProperties
             .add(DNS_RESOLVER)
             .add(DNS_RESOLVER_CONTEXT)
             .add(ENCODING)
+            .add(RESULT_STREAMING)
             .add(EXPLICIT_PREPARE)
             .add(EXTERNAL_AUTHENTICATION)
             .add(EXTERNAL_AUTHENTICATION_REDIRECT_HANDLERS)
@@ -395,6 +397,15 @@ final class ConnectionProperties
         public DisableCompression()
         {
             super(PropertyName.DISABLE_COMPRESSION, NOT_REQUIRED, ALLOWED, BOOLEAN_CONVERTER);
+        }
+    }
+
+    private static class ResultStreaming
+            extends AbstractConnectionProperty<String, Boolean>
+    {
+        public ResultStreaming()
+        {
+            super(PropertyName.RESULT_STREAMING, NOT_REQUIRED, ALLOWED, BOOLEAN_CONVERTER);
         }
     }
 

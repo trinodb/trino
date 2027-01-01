@@ -14,6 +14,7 @@
 package io.trino.client.uri;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.client.ResultStreamFormat.Compression;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
@@ -282,6 +283,14 @@ public class TestTrinoUri
 
         Properties properties = parameters.getProperties();
         assertThat(properties.getProperty(DISABLE_COMPRESSION.toString())).isEqualTo("true");
+    }
+
+    @Test
+    public void testResultStreaming()
+    {
+        assertThat(createTrinoUri("trino://localhost:8080").getResultStreamCompression()).isEmpty();
+        assertThat(createTrinoUri("trino://localhost:8080?resultStreaming=true").getResultStreamCompression()).hasValue(Compression.LZ4);
+        assertThat(createTrinoUri("trino://localhost:8080?resultStreaming=true&disableCompression=true").getResultStreamCompression()).hasValue(Compression.NONE);
     }
 
     @Test

@@ -296,6 +296,10 @@ may not be specified using both methods.
     the challenge is used.
 * - `disableCompression`
   -  Whether HTTP compression should be disabled. Defaults to `false`.
+* - `resultStreaming`
+  - Whether to get the whole result of a query in one response with a binary
+    format, if the server supports [result streaming](protocol-result-streaming).
+    Defaults to `false`.
 * - `disallowLocalRedirect`
   -  Whether client should reject redirects to localhost, link or site local
      IP addresses. Defaults to `false`.

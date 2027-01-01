@@ -76,6 +76,7 @@ import static io.trino.client.uri.PropertyName.OAUTH2_SCOPE;
 import static io.trino.client.uri.PropertyName.OAUTH2_TOKEN_ENDPOINT;
 import static io.trino.client.uri.PropertyName.PASSWORD;
 import static io.trino.client.uri.PropertyName.RESOURCE_ESTIMATES;
+import static io.trino.client.uri.PropertyName.RESULT_STREAMING;
 import static io.trino.client.uri.PropertyName.SCHEMA;
 import static io.trino.client.uri.PropertyName.SESSION_PROPERTIES;
 import static io.trino.client.uri.PropertyName.SESSION_USER;
@@ -317,6 +318,10 @@ public class ClientOptions
     @Option(names = "--disable-compression", description = "Disable compression of query results")
     public boolean disableCompression;
 
+    @PropertyMapping(RESULT_STREAMING)
+    @Option(names = "--result-streaming", description = "Get the whole result of a query in one binary response, if the server supports it")
+    public boolean resultStreaming;
+
     @PropertyMapping(ENCODING)
     @Option(names = "--encoding", paramLabel = "<encoding>", description = "Spooled encoding [available: ${ENCODINGS}] " + DEFAULT_VALUE, defaultValue = "${PREFERRED_ENCODINGS}")
     public Optional<String> encoding = Optional.empty();
@@ -490,6 +495,7 @@ public class ClientOptions
         httpProxy.ifPresent(builder::setHttpProxy);
         builder.setTimeZone(timeZone);
         builder.setDisableCompression(disableCompression);
+        builder.setResultStreaming(resultStreaming);
         builder.setTimeout(clientRequestTimeout);
         networkLogging.ifPresent(builder::setHttpLoggingLevel);
 
