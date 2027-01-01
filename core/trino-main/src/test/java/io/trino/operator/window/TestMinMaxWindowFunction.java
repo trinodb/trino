@@ -24,8 +24,12 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowIndex;
+import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.Int128;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.FrameExclusion;
 import io.trino.type.BlockTypeOperators;
@@ -45,6 +49,7 @@ import static io.trino.operator.window.WindowFunctionTestUtils.createBigintWindo
 import static io.trino.operator.window.WindowFunctionTestUtils.frames;
 import static io.trino.operator.window.WindowFunctionTestUtils.processRow;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
@@ -67,7 +72,9 @@ public class TestMinMaxWindowFunction
         int rows = 115;
         for (String name : ImmutableList.of("min", "max")) {
             assertMatchesAggregation(name, DOUBLE, doubleInputs(rows), frameSequences(rows));
-            assertMatchesAggregation(name, VARCHAR, inputs(VARCHAR, rows), frameSequences(rows));
+            for (Type type : ImmutableList.of(VARCHAR, createDecimalType(38, 2), RowType.anonymous(ImmutableList.of(DOUBLE, VARCHAR)))) {
+                assertMatchesAggregation(name, type, inputs(type, rows), frameSequences(rows));
+            }
         }
     }
 
@@ -257,6 +264,128 @@ public class TestMinMaxWindowFunction
         assertThat(allNullExcludedResult.get(peerGroupSize)).isEqualTo(42L);
     }
 
+    @Test
+    public void testSegmentTreeTieBreaking()
+    {
+        // With seven leaves the query for [1, 6] visits [5, 6] before [1, 4].
+        WindowIndex index = createDoubleWindowIndex(ImmutableList.of(0.0, 0.0, 0.0, 0.0, 0.0, -0.0, -0.0));
+        FrameSequence sequence = new FrameSequence("equal zeros", frames(7, row -> {
+            if (row == 6) {
+                return new Frame(1, 6);
+            }
+            return row % 2 == 0 ? new Frame(0, 6) : new Frame(1, 5);
+        }));
+        assertTreeSwitch(DOUBLE, index, sequence, FrameExclusion.NO_OTHERS, 1, 3);
+    }
+
+    @Test
+    public void testSwitchBeforeExcludedRows()
+    {
+        // Row 15 wins the frame but is excluded for rows 10 through 14. The range before the
+        // peers scans 10 + 9 + 10 + 9 rows starting at row 11, exceeding 32 on row 14.
+        WindowIndex index = createBigintWindowIndex(LongStream.range(0, 16).map(row -> row < 10 ? row : -row).boxed().toList());
+        FrameSequence sequence = new FrameSequence("varying start", frames(16, row -> new Frame(row >= 10 && row % 2 == 0 ? 1 : 0, 15)));
+        assertTreeSwitch(BIGINT, index, sequence, FrameExclusion.TIES, 10, 14);
+    }
+
+    @Test
+    public void testSwitchAfterExcludedRows()
+    {
+        // On odd rows the first peer is excluded. The range after the peers scans 19 + 1 + 16 + 14
+        // rows starting at row 3, exceeding 48 on row 9. The whole frame scans only 21 + 3 + 18.
+        WindowIndex index = createBigintWindowIndex(LongStream.range(0, 24).boxed().toList());
+        FrameSequence sequence = new FrameSequence("varying end", frames(24, row -> switch (row / 2) {
+            case 1 -> new Frame(2, 22);
+            case 2 -> new Frame(4, 6);
+            default -> new Frame(row - row % 2, 23);
+        }));
+        assertTreeSwitch(BIGINT, index, sequence, FrameExclusion.TIES, 2, 9);
+    }
+
+    private void assertTreeSwitch(Type type, WindowIndex index, FrameSequence sequence, FrameExclusion exclusion, int peerGroupSize, int switchRow)
+    {
+        List<Object> expected = evaluate(createAggregation("min", type), type, index, sequence, exclusion, peerGroupSize);
+        MinMaxWindowFunction function = new MinMaxWindowFunction(comparison("min", type), true);
+        function.reset(index);
+        BlockBuilder output = type.createBlockBuilder(null, index.size());
+        for (int row = 0; row < index.size(); row++) {
+            processRow(function, output, row, index.size(), sequence.frames().get(row), exclusion, peerGroupSize);
+            assertThat(function.hasSegmentTree())
+                    .describedAs("tree after row %s of %s", row, sequence.name())
+                    .isEqualTo(row >= switchRow && row < index.size() - 1);
+        }
+        Block block = output.build();
+        for (int row = 0; row < index.size(); row++) {
+            assertThat(type.getObjectValue(block, row)).describedAs("row %s of %s", row, sequence.name()).isEqualTo(expected.get(row));
+        }
+    }
+
+    @Test
+    public void testSingleBackwardJump()
+    {
+        int rows = 1_000;
+        WindowIndex index = createBigintWindowIndex(LongStream.range(0, rows).boxed().toList());
+        for (int jumpRow : new int[] {10, rows / 2}) {
+            FrameSequence sequence = new FrameSequence("single backward jump", frames(rows, row -> new Frame(0, row == jumpRow ? 0 : row)));
+            AtomicLong comparisons = new AtomicLong();
+            WindowFunction function = new MinMaxWindowFunction(countingComparison(comparison("min", BIGINT), comparisons), true);
+            List<Object> result = evaluate(function, BIGINT, index, sequence, FrameExclusion.NO_OTHERS, 1);
+            // Each growing prefix compares each new row once, starting over at the jump.
+            assertThat(comparisons.get()).isEqualTo(jumpRow - 1L + rows - 1);
+            assertThat(result).isEqualTo(evaluate(createAggregation("min", BIGINT), BIGINT, index, sequence, FrameExclusion.NO_OTHERS, 1));
+        }
+    }
+
+    @Test
+    public void testComparisonsWithBackwardMoves()
+    {
+        int rows = 2_000;
+        Random random = new Random(2026);
+        PagesIndex pagesIndex = createBigintPagesIndex(withNulls(random.longs(rows, 0, 10_000)));
+        FrameSequence varying = new FrameSequence("varying offsets", frames(rows, row ->
+                new Frame(max(0, row - random.nextInt(rows / 2)), min(rows - 1, row + random.nextInt(rows / 2)))));
+
+        // Allow two nodes per level for 11 levels, one build and five comparisons per row for tracker scans.
+        assertWorkBound(pagesIndex, varying, FrameExclusion.NO_OTHERS, 28);
+        // Allow two queries (44), two comparisons with the kept row, one build and 13 for tracker scans.
+        assertWorkBound(pagesIndex, varying, FrameExclusion.TIES, 60);
+
+        // Adversarial alternating sequences exercising every post-backward budget check in RangeBest.update:
+        //    - [0, 10], [0, rows - 1]: best stays in range (updateBest forward extension)
+        //    - [0, 0], [1, rows - 1]: disjoint jump forward (start > currentEnd)
+        //    - [0, 1], [1, rows - 1]: best leaves range (candidate queue rebuild)
+        //    - [0, 1], [1, 2], [1, rows - 1]: active candidates queue extended forward
+        PagesIndex ascendingPagesIndex = createBigintPagesIndex(LongStream.range(0, rows).boxed().toList());
+        List<FrameSequence> adversarialSequences = ImmutableList.of(
+                new FrameSequence("alternating extend", frames(rows, row -> (row & 1) == 0 ? new Frame(0, 10) : new Frame(0, rows - 1))),
+                new FrameSequence("alternating disjoint", frames(rows, row -> (row & 1) == 0 ? new Frame(0, 0) : new Frame(1, rows - 1))),
+                new FrameSequence("alternating best left", frames(rows, row -> (row & 1) == 0 ? new Frame(0, 1) : new Frame(1, rows - 1))),
+                new FrameSequence("alternating candidates", frames(rows, row -> switch (row % 3) {
+                    case 0 -> new Frame(0, 1);
+                    case 1 -> new Frame(1, 2);
+                    default -> new Frame(1, rows - 1);
+                })));
+        for (FrameSequence sequence : adversarialSequences) {
+            assertWorkBound(ascendingPagesIndex, sequence, FrameExclusion.NO_OTHERS, 28);
+        }
+    }
+
+    private void assertWorkBound(PagesIndex pagesIndex, FrameSequence sequence, FrameExclusion exclusion, int comparisonsPerRow)
+    {
+        int rows = pagesIndex.getPositionCount();
+        AtomicLong comparisons = new AtomicLong();
+        CountingWindowIndex index = new CountingWindowIndex(pagesIndex, 0);
+        WindowFunction function = new MinMaxWindowFunction(countingComparison(comparison("min", BIGINT), comparisons), true);
+        List<Object> actual = evaluate(function, BIGINT, index, sequence, exclusion, 8);
+        assertThat(comparisons.get()).describedAs("comparisons for %s, exclude %s", sequence.name(), exclusion)
+                .isLessThanOrEqualTo((long) comparisonsPerRow * rows);
+        // Two raw blocks per comparison, plus scans of nulls and the first value of each range.
+        assertThat(index.rawBlockReads()).describedAs("reads for %s, exclude %s", sequence.name(), exclusion)
+                .isLessThanOrEqualTo((2L * comparisonsPerRow + 12) * rows);
+        assertThat(actual).describedAs("%s, exclude %s", sequence.name(), exclusion)
+                .isEqualTo(evaluate(createAggregation("min", BIGINT), BIGINT, index, sequence, exclusion, 8));
+    }
+
     private static ValueBlockPositionComparison countingComparison(ValueBlockPositionComparison delegate, AtomicLong counter)
     {
         return (left, leftPosition, right, rightPosition) -> {
@@ -434,6 +563,15 @@ public class TestMinMaxWindowFunction
         }
         else if (type == DOUBLE) {
             DOUBLE.writeDouble(blockBuilder, toDouble(value, row));
+        }
+        else if (type instanceof DecimalType decimalType) {
+            decimalType.writeObject(blockBuilder, Int128.valueOf(value));
+        }
+        else if (type instanceof RowType) {
+            ((RowBlockBuilder) blockBuilder).buildEntry(fields -> {
+                DOUBLE.writeDouble(fields.get(0), toDouble(value, row));
+                VARCHAR.writeSlice(fields.get(1), utf8Slice("row " + (row % 4)));
+            });
         }
         else {
             VARCHAR.writeSlice(blockBuilder, utf8Slice("value %03d".formatted(value + 500)));
