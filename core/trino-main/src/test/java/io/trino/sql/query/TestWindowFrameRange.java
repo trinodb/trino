@@ -1026,4 +1026,52 @@ public class TestWindowFrameRange
                             (REAL '2', ARRAY[REAL '1', REAL '2'])
                         """);
     }
+
+    @Test
+    public void testInfiniteOffset()
+    {
+        // the frame bound of an infinite sort key is NaN when the offset is infinite in the opposite direction
+        assertThat(assertions.query(
+                """
+                SELECT a, array_agg(a) OVER (ORDER BY a ASC NULLS FIRST RANGE BETWEEN CURRENT ROW AND infinity() FOLLOWING)
+                FROM (VALUES null, nan(), -infinity(), 0e0, infinity()) t(a)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (CAST(null AS double), ARRAY[CAST(null AS double)]),
+                            (nan(), ARRAY[nan()]),
+                            (-infinity(), ARRAY[-infinity(), 0e0, infinity()]),
+                            (0e0, ARRAY[0e0, infinity()]),
+                            (infinity(), ARRAY[infinity()])
+                        """);
+
+        assertThat(assertions.query(
+                """
+                SELECT a, array_agg(a) OVER (ORDER BY a ASC NULLS LAST RANGE BETWEEN infinity() PRECEDING AND CURRENT ROW)
+                FROM (VALUES null, nan(), -infinity(), 0e0, infinity()) t(a)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (-infinity(), ARRAY[-infinity()]),
+                            (0e0, ARRAY[-infinity(), 0e0]),
+                            (infinity(), ARRAY[-infinity(), 0e0, infinity()]),
+                            (nan(), ARRAY[nan()]),
+                            (CAST(null AS double), ARRAY[CAST(null AS double)])
+                        """);
+
+        assertThat(assertions.query(
+                """
+                SELECT a, array_agg(a) OVER (ORDER BY a ASC NULLS FIRST RANGE BETWEEN CURRENT ROW AND CAST(infinity() AS real) FOLLOWING)
+                FROM (VALUES CAST(nan() AS real), CAST(-infinity() AS real), REAL '0') t(a)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (CAST(nan() AS real), ARRAY[CAST(nan() AS real)]),
+                            (CAST(-infinity() AS real), ARRAY[CAST(-infinity() AS real), REAL '0']),
+                            (REAL '0', ARRAY[REAL '0'])
+                        """);
+    }
 }
