@@ -3486,6 +3486,62 @@ public class TestGeoFunctions
     }
 
     @Test
+    public void testReducePrecisionWithGridFinerThanDoublePrecision()
+    {
+        assertReducePrecision("POINT (1e10 0)", "1e-10", "POINT (10000000000 0)");
+        assertReducePrecision("POINT (-1e10 -5)", "1e-10", "POINT (-10000000000 -5)");
+        assertReducePrecision("POINT (1e10 0.12345678901234)", "1e-10", "POINT (10000000000 0.123456789)");
+        assertReducePrecision("POINT (-0.12345678901234 -1e10)", "1e-10", "POINT (-0.123456789 -10000000000)");
+        assertReducePrecision("POINT Z (1e10 1 7)", "1e-10", "POINT Z (10000000000 1 7)");
+        assertReducePrecision("MULTIPOINT ((1e10 1), (-1e10 2))", "1e-10", "MULTIPOINT ((10000000000 1), (-10000000000 2))");
+
+        assertReducePrecision("LINESTRING (1e10 1e10, 2e10 2e10)", "1e-10", "LINESTRING (10000000000 10000000000, 20000000000 20000000000)");
+        assertReducePrecision("LINESTRING (-1e10 0, 1e10 0.12345678901234)", "1e-10", "LINESTRING (-10000000000 0, 10000000000 0.123456789)");
+        assertReducePrecision("LINESTRING (1e10 0, 1e10 1e-12)", "1e-10", "LINESTRING EMPTY");
+
+        assertReducePrecision("POLYGON ((1e10 0, 2e10 0, 2e10 1e10, 1e10 0))", "1e-10", "POLYGON ((20000000000 10000000000, 20000000000 0, 10000000000 0, 20000000000 10000000000))");
+        assertReducePrecision("POLYGON ((-2e10 0, -1e10 0, -1e10 0.12345678901234, -2e10 0))", "1e-10", "POLYGON ((-10000000000 0.123456789, -10000000000 0, -20000000000 0, -10000000000 0.123456789))");
+        assertReducePrecision("POLYGON ((1e10 -1e10, -1e10 1e10, 25e8 -1e10, 1e10 -1e10))", "1e-10", "POLYGON ((2500000000 -10000000000, -10000000000 10000000000, 10000000000 -10000000000, 2500000000 -10000000000))");
+        assertReducePrecision(
+                "GEOMETRYCOLLECTION (POINT (1e10 1), LINESTRING (1e10 0, 2e10 1), POLYGON ((1e10 0, 2e10 0, 2e10 1e10, 1e10 0)))",
+                "1e-10",
+                "GEOMETRYCOLLECTION (POINT (10000000000 1), LINESTRING (10000000000 0, 20000000000 1), POLYGON ((20000000000 10000000000, 20000000000 0, 10000000000 0, 20000000000 10000000000)))");
+
+        assertThat(assertions.expression("ST_Y(ST_ReducePrecision(ST_Point(nan(), 1e10), 1e-10))"))
+                .isEqualTo(1e10);
+        assertReducePrecision("LINESTRING (NaN 0, 1e10 1e10, 2e10 2e10)", "1e-10", "LINESTRING (NaN 0, 10000000000 10000000000, 20000000000 20000000000)");
+
+        assertReducePrecision("POINT (1 -2)", "1e-320", "POINT (1 -2)");
+        assertReducePrecision("POINT (1 0)", "1e-320", "POINT (1 0)");
+        assertReducePrecision("LINESTRING (1 2, 3 4)", "1e-320", "LINESTRING (1 2, 3 4)");
+        assertReducePrecision("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))", "1e-320", "POLYGON ((0 4, 4 4, 4 0, 0 0, 0 4))");
+        assertReducePrecision("POINT EMPTY", "1e-320", "POINT EMPTY");
+        assertReducePrecision("POLYGON EMPTY", "1e-320", "POLYGON EMPTY");
+
+        assertTrinoExceptionThrownBy(assertions.function(
+                "ST_ReducePrecision",
+                "ST_GeometryFromText('POLYGON ((5e9 0.25e-9, 7.5e9 -1e-9, 1e10 0.75e-9, -2.5e9 -0.5e-9, 5e9 0.25e-9))')",
+                "1e-10")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Cannot reduce geometry precision with gridSize 1.0E-10");
+    }
+
+    @Test
+    public void testReducePrecisionOfSelfIntersectingPolygon()
+    {
+        assertTrinoExceptionThrownBy(assertions.function("ST_ReducePrecision", "ST_GeometryFromText('POLYGON ((0 0, 2 2, 2 0, 0 2, 0 0))')", "1e0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Cannot reduce geometry precision with gridSize 1.0");
+    }
+
+    private void assertReducePrecision(String wkt, String gridSize, String expectedWkt)
+    {
+        assertThat(assertions.function("ST_AsText", "ST_ReducePrecision(ST_GeometryFromText('%s'), %s)".formatted(wkt, gridSize)))
+                .hasType(VARCHAR)
+                .isEqualTo(expectedWkt);
+    }
+
+    @Test
     public void testAccessorSridAndZPropagation()
     {
         assertThat(assertions.function("ST_AsEWKT", "ST_GeometryN(ST_SetSRID(ST_GeometryFromText('MULTIPOINT Z ((1 2 3), (4 5 6))'), 4326), 2)"))
