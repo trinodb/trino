@@ -447,7 +447,6 @@ public class OrcPageSourceFactory
 
             Optional<OrcDeletedRows> deletedRows = acidInfo.map(info ->
                     new OrcDeletedRows(
-                            path.fileName(),
                             new OrcDeleteDeltaPageSourceFactory(options, stats),
                             session.getIdentity(),
                             fileSystemFactory,

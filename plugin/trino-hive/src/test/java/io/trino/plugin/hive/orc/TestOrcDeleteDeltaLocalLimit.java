@@ -131,12 +131,13 @@ final class TestOrcDeleteDeltaLocalLimit
         Location original = table.appendPath("000000_0");
         Location delta = table.appendPath(deleteDeltaSubdir(1, 0));
         Path data = directory.resolve(original.path());
-        Path deletes = directory.resolve(bucketFileName(delta, 0).path());
+        Location deleteDeltaFile = bucketFileName(delta, 0);
+        Path deletes = directory.resolve(deleteDeltaFile.path());
         long length = write(data, false);
         write(deletes, true);
         AcidInfo acid = AcidInfo.builder(table)
                 .addOriginalFile(original, length, 0)
-                .addDeleteDelta(delta)
+                .addDeleteDeltaFile(deleteDeltaFile, 0)
                 .buildWithRequiredOriginalFiles(0);
         var split = new Split(TEST_CATALOG_HANDLE, new HiveSplit(
                 "",

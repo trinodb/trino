@@ -36,6 +36,7 @@ import java.util.Set;
 import static com.google.common.io.Resources.getResource;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_FACTORY;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.plugin.hive.util.AcidTables.bucketFileName;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.testing.MaterializedResult.resultBuilder;
@@ -67,7 +68,7 @@ public class TestOrcDeletedRows
         addDeleteDelta(acidInfoBuilder, 4L, 4L, OptionalInt.of(0), partitionDirectory);
         addDeleteDelta(acidInfoBuilder, 7L, 7L, OptionalInt.of(0), partitionDirectory);
 
-        OrcDeletedRows deletedRows = createOrcDeletedRows(acidInfoBuilder.build().orElseThrow(), "bucket_00000");
+        OrcDeletedRows deletedRows = createOrcDeletedRows(acidInfoBuilder.build(0).orElseThrow());
 
         // page with deleted rows
         Page testPage = createTestPage(0, 10);
@@ -96,7 +97,7 @@ public class TestOrcDeletedRows
         acidInfoBuilder.addOriginalFile(path.appendPath("000000_0"), 743, 0);
         acidInfoBuilder.addOriginalFile(path.appendPath("000001_0"), 730, 0);
 
-        OrcDeletedRows deletedRows = createOrcDeletedRows(acidInfoBuilder.buildWithRequiredOriginalFiles(0), "000000_0");
+        OrcDeletedRows deletedRows = createOrcDeletedRows(acidInfoBuilder.buildWithRequiredOriginalFiles(0));
 
         // page with deleted rows
         Page testPage = createTestPage(0, 8);
@@ -115,7 +116,7 @@ public class TestOrcDeletedRows
         assertThat(block.getPositionCount()).isEqualTo(4);
 
         // delete deltas refer to statement 0, so rows of another statement survive
-        OrcDeletedRows otherStatement = createOrcDeletedRows(acidInfoBuilder.buildWithRequiredOriginalFiles(0), "000000_0", new SyntheticRowIdPrefix(0, 0, 3));
+        OrcDeletedRows otherStatement = createOrcDeletedRows(acidInfoBuilder.buildWithRequiredOriginalFiles(0), new SyntheticRowIdPrefix(0, 0, 3));
         block = otherStatement.maskPage(SourcePage.create(createTestPage(0, 8)), OptionalLong.of(0L)).getBlock(0);
         assertThat(block.getPositionCount()).isEqualTo(8);
     }
@@ -126,7 +127,7 @@ public class TestOrcDeletedRows
         AcidInfo.Builder acidInfoBuilder = AcidInfo.builder(partitionDirectory);
         addDeleteDelta(acidInfoBuilder, 4L, 4L, OptionalInt.empty(), partitionDirectory);
 
-        OrcDeletedRows deletedRows = createOrcDeletedRows(acidInfoBuilder.build().orElseThrow(), "bucket_00000");
+        OrcDeletedRows deletedRows = createOrcDeletedRows(acidInfoBuilder.build(0).orElseThrow());
 
         // page with deleted rows
         Page testPage = createTestPage(0, 10);
@@ -151,22 +152,21 @@ public class TestOrcDeletedRows
                 .mapToObj(id -> AcidUtils.deleteDeltaSubdir(minWriteId, maxWriteId, id))
                 .findFirst()
                 .orElseGet(() -> AcidUtils.deleteDeltaSubdir(minWriteId, maxWriteId));
-        acidInfoBuilder.addDeleteDelta(path.appendPath(subdir));
+        acidInfoBuilder.addDeleteDeltaFile(bucketFileName(path.appendPath(subdir), 0), 0);
     }
 
-    private static OrcDeletedRows createOrcDeletedRows(AcidInfo acidInfo, String sourceFileName)
+    private static OrcDeletedRows createOrcDeletedRows(AcidInfo acidInfo)
     {
-        return createOrcDeletedRows(acidInfo, sourceFileName, new SyntheticRowIdPrefix(0, 0, 0));
+        return createOrcDeletedRows(acidInfo, new SyntheticRowIdPrefix(0, 0, 0));
     }
 
-    private static OrcDeletedRows createOrcDeletedRows(AcidInfo acidInfo, String sourceFileName, SyntheticRowIdPrefix syntheticRowIdPrefix)
+    private static OrcDeletedRows createOrcDeletedRows(AcidInfo acidInfo, SyntheticRowIdPrefix syntheticRowIdPrefix)
     {
         OrcDeleteDeltaPageSourceFactory pageSourceFactory = new OrcDeleteDeltaPageSourceFactory(
                 new OrcReaderOptions(),
                 new FileFormatDataSourceStats());
 
         OrcDeletedRows deletedRows = new OrcDeletedRows(
-                sourceFileName,
                 pageSourceFactory,
                 ConnectorIdentity.ofUser("test"),
                 HDFS_FILE_SYSTEM_FACTORY,

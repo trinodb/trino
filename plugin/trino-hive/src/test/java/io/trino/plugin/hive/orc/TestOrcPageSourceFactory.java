@@ -239,9 +239,9 @@ public class TestOrcPageSourceFactory
         Location deleteFile3 = copyResource(fileSystemFactory, "nation_delete_deltas/delete_delta_0000003_0000003_0000/bucket_00000");
         Location deleteFile4 = copyResource(fileSystemFactory, "nation_delete_deltas/delete_delta_0000004_0000004_0000/bucket_00000");
         Optional<AcidInfo> acidInfo = AcidInfo.builder(deleteFile3.parentDirectory().parentDirectory())
-                .addDeleteDelta(deleteFile3.parentDirectory())
-                .addDeleteDelta(deleteFile4.parentDirectory())
-                .build();
+                .addDeleteDeltaFile(deleteFile3, 0)
+                .addDeleteDeltaFile(deleteFile4, 0)
+                .build(0);
 
         List<Nation> actual = readFile(fileSystemFactory, ALL_COLUMNS, OptionalLong.empty(), acidInfo, fileLocation, fileLength);
 
@@ -258,7 +258,7 @@ public class TestOrcPageSourceFactory
 
         Optional<AcidInfo> acidInfo = AcidInfo.builder(fileLocation.parentDirectory())
                 .setOrcAcidVersionValidated(false)
-                .build();
+                .build(0);
 
         List<Nation> result = readFile(fileSystemFactory, Map.of(), OptionalLong.empty(), acidInfo, fileLocation, 625);
         assertThat(result).hasSize(1);
@@ -273,7 +273,7 @@ public class TestOrcPageSourceFactory
 
         Optional<AcidInfo> acidInfo = AcidInfo.builder(fileLocation.parentDirectory())
                 .setOrcAcidVersionValidated(false)
-                .build();
+                .build(0);
 
         assertThatThrownBy(() -> readFile(fileSystemFactory, Map.of(), OptionalLong.empty(), acidInfo, fileLocation, 730))
                 .hasMessageMatching("Hive transactional tables are supported since Hive 3.0. Expected `hive.acid.version` in ORC metadata" +
@@ -291,7 +291,7 @@ public class TestOrcPageSourceFactory
         Location tablePath = fileLocation.parentDirectory();
 
         AcidInfo acidInfo = AcidInfo.builder(tablePath)
-                .addDeleteDelta(deleteDeltaLocation.parentDirectory())
+                .addDeleteDeltaFile(deleteDeltaLocation, 0)
                 .addOriginalFile(fileLocation, 1780, 0)
                 .setOrcAcidVersionValidated(true)
                 .buildWithRequiredOriginalFiles(0);
