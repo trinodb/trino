@@ -38,6 +38,7 @@ import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
@@ -48,6 +49,7 @@ import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.TestingIr;
+import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.DomainTranslator.ExtractionResult;
 import io.trino.tracing.TracingMetadata;
 import io.trino.type.CharVarcharCoercion;
@@ -112,6 +114,7 @@ import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
+import static io.trino.sql.ir.IrExpressions.ifExpression;
 import static io.trino.sql.ir.IrUtils.and;
 import static io.trino.sql.ir.IrUtils.or;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
@@ -814,6 +817,33 @@ public class TestDomainTranslator
         assertPredicateTranslates(
                 not(isDistinctFrom(C_COLOR, colorLiteral(COLOR_VALUE_1))),
                 tupleDomain(C_COLOR, Domain.create(ValueSet.of(COLOR, COLOR_VALUE_1), false)));
+    }
+
+    @Test
+    public void testBooleanCase()
+    {
+        Expression condition = C_BOOLEAN.toSymbolReference();
+        Expression result = equal(C_BIGINT, bigintLiteral(2L));
+        Domain conditionTrue = Domain.singleValue(BOOLEAN, true);
+        Domain resultTrue = Domain.singleValue(BIGINT, 2L);
+        assertPredicateDerives(
+                ifExpression(condition, result, FALSE),
+                tupleDomain(C_BOOLEAN, conditionTrue, C_BIGINT, resultTrue));
+        assertPredicateDerives(
+                not(ifExpression(condition, result, TRUE)),
+                tupleDomain(C_BOOLEAN, conditionTrue, C_BIGINT, Domain.create(ValueSet.of(BIGINT, 2L).complement(), false)));
+
+        // Keep the entire CASE even when only one side yields a constraint.
+        assertPredicateDerives(ifExpression(condition, unprocessableExpression1(C_BIGINT), FALSE), tupleDomain(C_BOOLEAN, conditionTrue));
+        assertPredicateDerives(ifExpression(unprocessableExpression1(C_BIGINT_1), result, FALSE), tupleDomain(C_BIGINT, resultTrue));
+
+        // The default can satisfy the predicate, including when the condition is null.
+        assertUnsupportedPredicate(ifExpression(condition, result, TRUE));
+        assertUnsupportedPredicate(not(ifExpression(condition, result, FALSE)));
+        assertUnsupportedPredicate(ifExpression(condition, TRUE));
+        assertUnsupportedPredicate(new Case(
+                ImmutableList.of(new WhenClause(condition, result), new WhenClause(C_BOOLEAN_1.toSymbolReference(), TRUE)),
+                FALSE));
     }
 
     @Test

@@ -55,6 +55,40 @@ public class TestPredicatePushdown
     }
 
     @Test
+    public void testBooleanCaseGuardsAggregationResults()
+    {
+        // Moving the result below the aggregation would evaluate it for groups rejected by the condition.
+        assertThat(assertions.query(
+                """
+                SELECT x FROM (VALUES 0, 1, 1) t(x) GROUP BY x
+                HAVING IF(count(*) > 1, 1 / x > 0, false)
+                """))
+                .matches("VALUES 1");
+
+        assertThat(assertions.query(
+                """
+                SELECT k, cnt
+                FROM (
+                    SELECT k, cnt, CAST(k AS integer) AS n
+                    FROM (SELECT k, count(*) AS cnt FROM (VALUES '1', '1', 'x') t(k) GROUP BY k))
+                WHERE IF(cnt > 1, n > 0, false)
+                """))
+                .matches("VALUES ('1', BIGINT '2')");
+
+        assertThat(assertions.query(
+                """
+                SELECT d
+                FROM (VALUES
+                    (DATE '5881580-07-11', TIMESTAMP '2000-01-01 00:00:00'),
+                    (DATE '2001-01-01', TIMESTAMP '2002-01-01 00:00:00'),
+                    (DATE '2001-01-01', TIMESTAMP '2002-01-01 00:00:00')) t(d, ts)
+                GROUP BY d, ts
+                HAVING IF(count(*) > 1, CAST(d AS timestamp(6)) < ts, false)
+                """))
+                .matches("VALUES DATE '2001-01-01'");
+    }
+
+    @Test
     public void testConditionalExpressionWithFailingExpression()
     {
         assertThat(assertions.query("" +

@@ -41,6 +41,7 @@ import io.trino.spi.type.VarcharType;
 import io.trino.sql.InterpretedFunctionInvoker;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
@@ -55,6 +56,7 @@ import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.WhenClause;
 import io.trino.type.CharVarcharCoercion;
 import io.trino.type.LikeFunctions;
 import io.trino.type.LikePattern;
@@ -282,6 +284,22 @@ public final class DomainTranslator
                 return new ExtractionResult(TupleDomain.all(), complementIfNecessary(node, complement));
             }
             return result;
+        }
+
+        @Override
+        protected ExtractionResult visitCase(Case node, Boolean complement)
+        {
+            // IF(c, r, false) and NOT IF(c, r, true) can only pass when c is true.
+            if (node.whenClauses().size() != 1 || !node.defaultValue().equals(complement ? TRUE : FALSE)) {
+                return visitExpression(node, complement);
+            }
+
+            WhenClause clause = node.whenClauses().getFirst();
+            TupleDomain<Symbol> condition = process(clause.operand(), false).tupleDomain();
+            TupleDomain<Symbol> result = process(clause.result(), complement).tupleDomain();
+
+            // Keep the CASE intact so the result is never evaluated outside its guard.
+            return new ExtractionResult(condition.intersect(result), complementIfNecessary(node, complement));
         }
 
         @Override
