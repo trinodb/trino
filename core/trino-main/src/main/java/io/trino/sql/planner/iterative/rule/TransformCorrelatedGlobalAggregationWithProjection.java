@@ -51,11 +51,13 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.IrUtils.and;
+import static io.trino.sql.planner.iterative.rule.AggregationDecorrelation.extractCorrelatedProjection;
 import static io.trino.sql.planner.iterative.rule.AggregationDecorrelation.isDistinctOperator;
 import static io.trino.sql.planner.iterative.rule.AggregationDecorrelation.isNullRowInsensitiveAggregation;
+import static io.trino.sql.planner.iterative.rule.AggregationDecorrelation.restoreCorrelatedProjection;
 import static io.trino.sql.planner.iterative.rule.AggregationDecorrelation.restoreDistinctAggregation;
+import static io.trino.sql.planner.iterative.rule.AggregationDecorrelation.restoreGlobalAggregation;
 import static io.trino.sql.planner.iterative.rule.AggregationDecorrelation.rewriteWithMasks;
-import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static io.trino.sql.planner.plan.Patterns.Aggregation.groupingColumns;
@@ -72,6 +74,7 @@ import static java.util.Objects.requireNonNull;
  * - single global aggregation, or
  * - global aggregation over distinct operator (grouped aggregation with no aggregation assignments),
  * in case when the distinct operator cannot be de-correlated by PlanNodeDecorrelator
+ * A projection using the correlation directly under the aggregation is applied after the join.
  * <p>
  * In the case of single aggregation, it transforms:
  * <pre>{@code
@@ -159,6 +162,12 @@ public class TransformCorrelatedGlobalAggregationWithProjection
         // if there is another aggregation below the AggregationNode, handle both
         PlanNode source = captures.get(SOURCE);
 
+        // A projection using the correlation is applied after the join, where the correlation is available
+        Optional<ProjectNode> correlatedProjection = extractCorrelatedProjection(source, correlatedJoinNode.getCorrelation());
+        if (correlatedProjection.isPresent()) {
+            source = context.getLookup().resolve(correlatedProjection.get().getSource());
+        }
+
         // if we fail to decorrelate the nested plan, and it contains a distinct operator, we can extract and special-handle the distinct operator
         AggregationNode distinct = null;
 
@@ -185,7 +194,7 @@ public class TransformCorrelatedGlobalAggregationWithProjection
         // single row with all input arguments being null.
         // For example, count(*) needs a mask as otherwise it would return 0 for an empty input before decorrelation and 1 after decorrelation.
         // On the other hand, min, max, bool_or, and few others do not need a mask symbol.
-        if (!isNullRowInsensitiveAggregation(globalAggregation)) {
+        if (correlatedProjection.isPresent() || !isNullRowInsensitiveAggregation(globalAggregation)) {
             rightMatched = Optional.of(context.getSymbolAllocator().newSymbol("right_matched", BOOLEAN));
             source = new ProjectNode(
                     context.getIdAllocator().getNextId(),
@@ -232,6 +241,10 @@ public class TransformCorrelatedGlobalAggregationWithProjection
                     distinctSymbols.build());
         }
 
+        if (correlatedProjection.isPresent()) {
+            root = restoreCorrelatedProjection(correlatedProjection.get(), root, rightMatched.orElseThrow(), context.getIdAllocator());
+        }
+
         Map<Symbol, Aggregation> aggregations = globalAggregation.getAggregations();
         if (rightMatched.isPresent()) {
             // prepare mask symbols for aggregations
@@ -269,23 +282,19 @@ public class TransformCorrelatedGlobalAggregationWithProjection
             aggregations = rewriteWithMasks(globalAggregation.getAggregations(), masksBuilder.buildOrThrow());
         }
 
-        // restore global aggregation
-        globalAggregation = new AggregationNode(
-                globalAggregation.getId(),
+        PlanNode aggregation = restoreGlobalAggregation(
+                plannerContext.getMetadata(),
+                getCharVarcharCoercion(context.getSession()),
+                context.getIdAllocator(),
+                context.getSymbolAllocator(),
+                globalAggregation,
                 root,
                 aggregations,
-                singleGroupingSet(ImmutableList.<Symbol>builder()
-                        .addAll(join.getLeftOutputSymbols())
-                        .addAll(globalAggregation.getGroupingKeys())
-                        .build()),
-                ImmutableList.of(),
-                globalAggregation.getStep(),
-                Optional.empty(),
-                Optional.empty());
+                join.getLeftOutputSymbols());
 
         // restrict outputs and apply projection
         Set<Symbol> outputSymbols = new HashSet<>(correlatedJoinNode.getOutputSymbols());
-        List<Symbol> expectedAggregationOutputs = globalAggregation.getOutputSymbols().stream()
+        List<Symbol> expectedAggregationOutputs = aggregation.getOutputSymbols().stream()
                 .filter(outputSymbols::contains)
                 .collect(toImmutableList());
 
@@ -296,7 +305,7 @@ public class TransformCorrelatedGlobalAggregationWithProjection
 
         return Result.ofPlanNode(new ProjectNode(
                 context.getIdAllocator().getNextId(),
-                globalAggregation,
+                aggregation,
                 assignments));
     }
 }
