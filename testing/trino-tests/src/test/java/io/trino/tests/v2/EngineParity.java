@@ -215,11 +215,12 @@ public final class EngineParity
     }
 
     /**
-     * The operators of {@link QualificationCase#runsOnV2()} a V2 driver must have bound. A failed
-     * query can abort before any task of the stage that runs an operator binds, so there the
-     * operator is required only when a task of its stage bound operators on V2. Its stage is that of
-     * the tasks whose statistics list it; a task that ended before any of its drivers started lists
-     * no operators. A failed query with any task on stock or with a fallback still requires them all.
+     * The operators of {@link QualificationCase#runsOnV2()} a V2 driver must have bound. A V2 driver
+     * lists each operator as it creates it, but binds its pipeline only once it created them all, so
+     * a failed query can stop a driver while it binds, such as the table finish of a failed write,
+     * leaving operators listed but unbound. There an operator is required only when a pipeline that
+     * lists it bound operators in some task of its stage. A failed query with any task on stock or
+     * with a fallback still requires them all.
      */
     private static Set<String> requiredOnV2(QualificationCase testCase, Outcome v2)
     {
@@ -227,7 +228,7 @@ public final class EngineParity
             return testCase.runsOnV2();
         }
         return testCase.runsOnV2().stream()
-                .filter(operatorType -> boundInStage(v2.route(), operatorType))
+                .filter(operatorType -> boundInPipeline(v2.route(), operatorType))
                 .collect(toImmutableSet());
     }
 
@@ -237,18 +238,21 @@ public final class EngineParity
         return task.fallback().isPresent() || task.engine().filter(engine -> !engine.equals("v2")).isPresent();
     }
 
-    // Whether a task of a stage whose statistics list the operator bound operators on V2
-    private static boolean boundInStage(ExecutionRoute route, String operatorType)
+    // Whether a pipeline that lists the operator bound operators in some task of its stage
+    private static boolean boundInPipeline(ExecutionRoute route, String operatorType)
     {
-        Set<Integer> stages = route.tasks().stream()
-                .filter(task -> task.pipelines().stream()
-                        .flatMap(pipeline -> pipeline.operators().stream())
-                        .anyMatch(operator -> operator.operatorType().equals(operatorType)))
-                .map(TaskRoute::stage)
-                .collect(toImmutableSet());
         return route.tasks().stream()
-                .filter(task -> stages.contains(task.stage()))
-                .anyMatch(task -> task.pipelines().stream().anyMatch(pipeline -> pipeline.nativeOperators().isPresent()));
+                .collect(groupingBy(TaskRoute::stage))
+                .values().stream()
+                .anyMatch(tasks -> {
+                    Map<Integer, Boolean> bound = tasks.stream()
+                            .flatMap(task -> task.pipelines().stream())
+                            .collect(toImmutableMap(PipelineRoute::pipelineId, pipeline -> pipeline.nativeOperators().isPresent(), Boolean::logicalOr));
+                    return tasks.stream()
+                            .flatMap(task -> task.pipelines().stream())
+                            .filter(pipeline -> pipeline.operators().stream().anyMatch(operator -> operator.operatorType().equals(operatorType)))
+                            .anyMatch(pipeline -> bound.get(pipeline.pipelineId()));
+                });
     }
 
     private static void assertDrawnFrom(QualificationCase testCase, MaterializedResult legal, Outcome stock, Outcome v2)
