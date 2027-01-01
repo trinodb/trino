@@ -305,6 +305,7 @@ public class FailedDispatchQuery
                 false,
                 OptionalDouble.empty(),
                 OptionalDouble.empty(),
+                Optional.empty(),
                 succinctDuration(0, MILLISECONDS),
                 succinctDuration(0, MILLISECONDS),
                 succinctDuration(0, MILLISECONDS),

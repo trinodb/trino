@@ -14,12 +14,14 @@
 package io.trino.client;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.errorprone.annotations.Immutable;
 import jakarta.annotation.Nullable;
 
 import java.util.OptionalDouble;
 
+import static com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL;
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static java.util.Objects.requireNonNull;
 
@@ -52,6 +54,8 @@ public class StatementStats
     private final long peakMemoryBytes;
     private final long spilledBytes;
     private final StageStats rootStage;
+    @Nullable
+    private final ProgressEstimate progressEstimate;
 
     @JsonCreator
     public StatementStats(
@@ -80,7 +84,8 @@ public class StatementStats
             @JsonProperty("internalNetworkInputBytes") long internalNetworkInputBytes,
             @JsonProperty("peakMemoryBytes") long peakMemoryBytes,
             @JsonProperty("spilledBytes") long spilledBytes,
-            @JsonProperty("rootStage") StageStats rootStage)
+            @JsonProperty("rootStage") StageStats rootStage,
+            @JsonProperty("progressEstimate") @Nullable ProgressEstimate progressEstimate)
     {
         this.state = requireNonNull(state, "state is null");
         this.queued = queued;
@@ -108,6 +113,7 @@ public class StatementStats
         this.peakMemoryBytes = peakMemoryBytes;
         this.spilledBytes = spilledBytes;
         this.rootStage = rootStage;
+        this.progressEstimate = progressEstimate;
     }
 
     @JsonProperty
@@ -138,6 +144,17 @@ public class StatementStats
     public OptionalDouble getRunningPercentage()
     {
         return runningPercentage;
+    }
+
+    /**
+     * Returns null if the query is done, if it only changes metadata, or if the server does not estimate the progress of queries.
+     */
+    @Nullable
+    @JsonProperty
+    @JsonInclude(NON_NULL)
+    public ProgressEstimate getProgressEstimate()
+    {
+        return progressEstimate;
     }
 
     @JsonProperty
@@ -297,6 +314,7 @@ public class StatementStats
                 .add("peakMemoryBytes", peakMemoryBytes)
                 .add("spilledBytes", spilledBytes)
                 .add("rootStage", rootStage)
+                .add("progressEstimate", progressEstimate)
                 .toString();
     }
 
@@ -333,6 +351,7 @@ public class StatementStats
         private long peakMemoryBytes;
         private long spilledBytes;
         private StageStats rootStage;
+        private ProgressEstimate progressEstimate;
 
         private Builder() {}
 
@@ -492,6 +511,12 @@ public class StatementStats
             return this;
         }
 
+        public Builder setProgressEstimate(@Nullable ProgressEstimate progressEstimate)
+        {
+            this.progressEstimate = progressEstimate;
+            return this;
+        }
+
         public StatementStats build()
         {
             return new StatementStats(
@@ -520,7 +545,8 @@ public class StatementStats
                     internalNetworkInputBytes,
                     peakMemoryBytes,
                     spilledBytes,
-                    rootStage);
+                    rootStage,
+                    progressEstimate);
         }
     }
 }

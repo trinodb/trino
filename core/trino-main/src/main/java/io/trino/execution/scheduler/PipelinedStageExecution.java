@@ -283,6 +283,7 @@ public class PipelinedStageExecution
         for (PlanNodeId partitionedSource : stage.getFragment().getPartitionedSources()) {
             schedulingComplete(partitionedSource);
         }
+        stage.setAllSplitsAssigned();
     }
 
     @Override
@@ -299,6 +300,7 @@ public class PipelinedStageExecution
     {
         // Only send tasks a cancel command if the stage is successfully cancelled and not already failed
         if (stateMachine.transitionToCanceled()) {
+            stage.setCanceled(attempt);
             tasks.values().forEach(RemoteTask::cancel);
             abandonSharedSources();
         }

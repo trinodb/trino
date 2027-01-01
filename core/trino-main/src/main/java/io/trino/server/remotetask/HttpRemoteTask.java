@@ -234,6 +234,8 @@ public final class HttpRemoteTask
     @GuardedBy("this")
     private volatile long pendingSourceSplitsWeight;
     @GuardedBy("this")
+    private volatile long assignedPartitionedSplitsWeight;
+    @GuardedBy("this")
     // The keys of this map represent all plan nodes that have "no more splits".
     // The boolean value of each entry represents whether the "no more splits" notification is pending delivery to workers.
     private final Map<PlanNodeId, Boolean> noMoreSplits = new HashMap<>();
@@ -398,6 +400,7 @@ public final class HttpRemoteTask
             }
             this.pendingSourceSplitCount = pendingSourceSplitCount;
             this.pendingSourceSplitsWeight = pendingSourceSplitsWeight;
+            this.assignedPartitionedSplitsWeight = pendingSourceSplitsWeight;
 
             Optional<List<PipelinedBufferInfo>> pipelinedBufferStates = Optional.empty();
             if (outputBuffers instanceof PipelinedOutputBuffers buffers) {
@@ -609,6 +612,7 @@ public final class HttpRemoteTask
             if (isPartitionedSource) {
                 pendingSourceSplitCount += added;
                 pendingSourceSplitsWeight = addExact(pendingSourceSplitsWeight, addedWeight);
+                assignedPartitionedSplitsWeight = addExact(assignedPartitionedSplitsWeight, addedWeight);
                 partitionedSplitCountTracker.setPartitionedSplits(getPartitionedSplitsInfo());
             }
             needsUpdate = true;
@@ -785,6 +789,13 @@ public final class HttpRemoteTask
             return 0;
         }
         return getPendingSourceSplitsWeight() + taskStatus.queuedPartitionedSplitsWeight();
+    }
+
+    @SuppressWarnings("FieldAccessNotGuarded")
+    @Override
+    public long getAssignedPartitionedSplitsWeight()
+    {
+        return assignedPartitionedSplitsWeight;
     }
 
     @SuppressWarnings("FieldAccessNotGuarded")

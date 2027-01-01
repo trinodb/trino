@@ -94,6 +94,7 @@ public class TestBasicQueryInfo
                                 true,
                                 OptionalDouble.of(100),
                                 OptionalDouble.of(0),
+                                Optional.empty(),
                                 new Duration(32, MINUTES),
                                 new Duration(33, MINUTES),
                                 new Duration(34, MINUTES),

@@ -146,6 +146,7 @@ public class TestQueryStateInfo
                         true,
                         OptionalDouble.of(8.88),
                         OptionalDouble.of(0),
+                        Optional.empty(),
                         new Duration(23, MINUTES),
                         new Duration(24, MINUTES),
                         new Duration(25, MINUTES),

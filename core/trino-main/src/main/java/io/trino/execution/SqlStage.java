@@ -13,6 +13,7 @@
  */
 package io.trino.execution;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Multimap;
 import com.google.errorprone.annotations.ThreadSafe;
@@ -25,6 +26,9 @@ import io.opentelemetry.context.Context;
 import io.trino.Session;
 import io.trino.execution.StateMachine.StateChangeListener;
 import io.trino.execution.buffer.OutputBuffers;
+import io.trino.execution.progress.StageProgress;
+import io.trino.execution.progress.StageProgress.TaskProgress;
+import io.trino.execution.progress.StageWorkPlan;
 import io.trino.execution.scheduler.SplitSchedulerStats;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.Split;
@@ -44,12 +48,14 @@ import io.trino.sql.planner.plan.SimplePlanRewriter;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
@@ -57,6 +63,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Suppliers.memoize;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.server.DynamicFilterService.getOutboundDynamicFilters;
+import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -82,6 +89,9 @@ public final class SqlStage
     private final Set<DynamicFilterId> outboundDynamicFilterIds;
     private final LocalExchangeBucketCountProvider bucketCountProvider;
 
+    private final Supplier<StageWorkPlan> workPlan = memoize(() -> StageWorkPlan.create(getFragment()));
+    private volatile boolean allSplitsAssigned;
+    private volatile OptionalInt canceledAttempt = OptionalInt.empty();
     private final Map<TaskId, RemoteTask> tasks = new ConcurrentHashMap<>();
     @GuardedBy("this")
     private final Set<TaskId> allTasks = new HashSet<>();
@@ -281,6 +291,49 @@ public final class SqlStage
         return bytes;
     }
 
+    /**
+     * Called when no task of this stage gets another split of a table
+     */
+    public void setAllSplitsAssigned()
+    {
+        allSplitsAssigned = true;
+    }
+
+    /**
+     * Called when nobody needs the rest of the output of this stage, which ends only together with the query
+     *
+     * @param attempt the attempt to run the query, because the next one starts this stage again
+     */
+    public void setCanceled(int attempt)
+    {
+        canceledAttempt = OptionalInt.of(attempt);
+    }
+
+    /**
+     * @param attemptFilter the attempts of tasks whose work counts, which excludes earlier attempts to run the query
+     */
+    public StageProgress getStageProgress(IntPredicate attemptFilter)
+    {
+        OptionalInt canceledAttempt = this.canceledAttempt;
+        boolean canceled = canceledAttempt.isPresent() && attemptFilter.test(canceledAttempt.orElseThrow());
+        ImmutableList.Builder<TaskProgress> taskProgress = ImmutableList.builder();
+        for (Entry<TaskId, RemoteTask> entry : tasks.entrySet()) {
+            if (!attemptFilter.test(entry.getKey().attemptId())) {
+                continue;
+            }
+            RemoteTask task = entry.getValue();
+            TaskStatus status = task.getTaskStatus();
+            long runningSplitWeight = status.runningPartitionedSplitsWeight();
+            taskProgress.add(new TaskProgress(
+                    status.state(),
+                    task.getTaskInfo().stats(),
+                    task.getAssignedPartitionedSplitsWeight(),
+                    runningSplitWeight,
+                    max(0, task.getPartitionedSplitsInfo().getWeightSum() - runningSplitWeight)));
+        }
+        return StageProgress.create(stateMachine.getStageId().id(), workPlan.get(), allSplitsAssigned, canceled || stateMachine.getState().isDone(), taskProgress.build());
+    }
+
     public BasicStageStats getBasicStageStats()
     {
         return stateMachine.getBasicStageStats(this::getAllTaskInfo);
@@ -340,6 +393,7 @@ public final class SqlStage
         TaskId taskId = new TaskId(stateMachine.getStageId(), partition, attempt);
         checkArgument(!tasks.containsKey(taskId), "A task with id %s already exists", taskId);
 
+        allSplitsAssigned = false;
         stateMachine.transitionToScheduling();
 
         // The node may have been selected long before the task is created, and the worker may have been restarted since.

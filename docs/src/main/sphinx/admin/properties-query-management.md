@@ -242,6 +242,25 @@ is removed from the query history buffer and no longer available in the
 To store query events and therefore information about more queries in an
 external system you must use [an event listener](admin-event-listeners).
 
+## `query.progress-estimator.enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `false`
+
+Estimates the progress and the remaining time of running queries. The
+coordinator compares the expected amount of work of each stage, which comes from
+the table statistics and the query plan, with the rows that the stage has
+processed and the CPU time that it has used. The remaining time is a range that
+is intended to contain the actual value with a confidence of 95%, and is wider
+when the statistics are missing or wrong. It is omitted until the query has made
+some progress, while it is too wide to be useful, and when the query makes no
+progress.
+
+The actual time is outside of the range more often when a query spills and when
+the cluster gets busy, because nothing announces that in advance. Flags tell
+when a query is queued, spills, is planned again, or is retried. Except for
+queued queries, the progress can go back when that happens.
+
 ## `query.remote-task.enable-adaptive-request-size`
 
 - **Type:** {ref}`prop-type-boolean`

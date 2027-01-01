@@ -13,6 +13,7 @@
  */
 package io.trino.execution;
 
+import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
@@ -32,6 +33,8 @@ import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.exchange.ExchangeMetricsCollector;
 import io.trino.execution.QueryPreparer.PreparedQuery;
 import io.trino.execution.StateMachine.StateChangeListener;
+import io.trino.execution.progress.QueryProgressEstimate;
+import io.trino.execution.progress.QueryProgressEstimator;
 import io.trino.execution.querystats.PlanOptimizersStatsCollector;
 import io.trino.execution.scheduler.ExchangeConsumers;
 import io.trino.execution.scheduler.NodeScheduler;
@@ -104,6 +107,7 @@ import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
 import static io.trino.execution.ParameterExtractor.bindParameters;
 import static io.trino.execution.QueryState.FAILED;
 import static io.trino.execution.QueryState.PLANNING;
+import static io.trino.execution.QueryState.QUEUED;
 import static io.trino.operator.join.JoinUtils.hasBloomFilterJoin;
 import static io.trino.operator.join.JoinUtils.isBloomFilterJoinEnabled;
 import static io.trino.spi.StandardErrorCode.STACK_OVERFLOW;
@@ -157,6 +161,7 @@ public class SqlQueryExecution
     private final EventDrivenTaskSourceFactory eventDrivenTaskSourceFactory;
     private final TaskDescriptorStorage taskDescriptorStorage;
     private final Optional<V2ControlPlane> v2ControlPlane;
+    private final boolean progressEstimatorEnabled;
     private final PlanOptimizersStatsCollector planOptimizersStatsCollector;
 
     private SqlQueryExecution(
@@ -198,7 +203,8 @@ public class SqlQueryExecution
             ExchangeMetricsCollector exchangeMetricsCollector,
             EventDrivenTaskSourceFactory eventDrivenTaskSourceFactory,
             TaskDescriptorStorage taskDescriptorStorage,
-            Optional<V2ControlPlane> v2ControlPlane)
+            Optional<V2ControlPlane> v2ControlPlane,
+            boolean progressEstimatorEnabled)
     {
         try (SetThreadName _ = new SetThreadName("Query-" + stateMachine.getQueryId())) {
             this.slug = requireNonNull(slug, "slug is null");
@@ -258,6 +264,10 @@ public class SqlQueryExecution
             this.eventDrivenTaskSourceFactory = requireNonNull(eventDrivenTaskSourceFactory, "taskSourceFactory is null");
             this.taskDescriptorStorage = requireNonNull(taskDescriptorStorage, "taskDescriptorStorage is null");
             this.v2ControlPlane = requireNonNull(v2ControlPlane, "v2ControlPlane is null");
+            this.progressEstimatorEnabled = progressEstimatorEnabled;
+            if (progressEstimatorEnabled) {
+                stateMachine.setProgressEstimateSupplier(() -> Optional.of(QueryProgressEstimate.notStarted(stateMachine.getQueryState() == QUEUED)));
+            }
             this.planOptimizersStatsCollector = requireNonNull(planOptimizersStatsCollector, "planOptimizersStatsCollector is null");
         }
     }
@@ -705,6 +715,12 @@ public class SqlQueryExecution
         };
 
         queryScheduler.set(scheduler);
+        if (progressEstimatorEnabled) {
+            // the time that the query was queued and planned says nothing about its speed
+            QueryProgressEstimator progressEstimator = new QueryProgressEstimator(Ticker.systemTicker());
+            stateMachine.setProgressEstimateSupplier(() -> Optional.ofNullable(queryScheduler.get())
+                    .map(currentScheduler -> progressEstimator.estimate(currentScheduler.getAttempt(), currentScheduler::getStageProgress)));
+        }
         stateMachine.addQueryInfoStateChangeListener(queryInfo -> {
             if (queryInfo.isFinalQueryInfo()) {
                 queryScheduler.set(null);
@@ -956,6 +972,7 @@ public class SqlQueryExecution
         private final EventDrivenTaskSourceFactory eventDrivenTaskSourceFactory;
         private final TaskDescriptorStorage taskDescriptorStorage;
         private final Optional<V2ControlPlane> v2ControlPlane;
+        private final boolean progressEstimatorEnabled;
 
         @Inject
         SqlQueryExecutionFactory(
@@ -1028,6 +1045,7 @@ public class SqlQueryExecution
             this.eventDrivenTaskSourceFactory = requireNonNull(eventDrivenTaskSourceFactory, "eventDrivenTaskSourceFactory is null");
             this.taskDescriptorStorage = requireNonNull(taskDescriptorStorage, "taskDescriptorStorage is null");
             this.v2ControlPlane = requireNonNull(v2ControlPlane, "v2ControlPlane is null");
+            this.progressEstimatorEnabled = config.isProgressEstimatorEnabled();
         }
 
         @Override
@@ -1081,7 +1099,8 @@ public class SqlQueryExecution
                     exchangeMetricsCollector,
                     eventDrivenTaskSourceFactory,
                     taskDescriptorStorage,
-                    v2ControlPlane);
+                    v2ControlPlane,
+                    progressEstimatorEnabled);
         }
     }
 }

@@ -52,6 +52,7 @@ import io.trino.execution.TableExecuteContextManager;
 import io.trino.execution.TaskFailureListener;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskStatus;
+import io.trino.execution.progress.StageProgress;
 import io.trino.execution.scheduler.policy.ExecutionPolicy;
 import io.trino.execution.scheduler.policy.ExecutionSchedule;
 import io.trino.execution.scheduler.policy.StagesScheduleResult;
@@ -490,6 +491,18 @@ public class PipelinedQueryScheduler
     public BasicStageStats getBasicStageStats()
     {
         return stageManager.getBasicStageStats();
+    }
+
+    @Override
+    public List<StageProgress> getStageProgress()
+    {
+        return stageManager.getStageProgress(currentAttempt.get());
+    }
+
+    @Override
+    public int getAttempt()
+    {
+        return currentAttempt.get();
     }
 
     @Override

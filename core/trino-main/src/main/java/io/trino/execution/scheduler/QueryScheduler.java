@@ -19,6 +19,9 @@ import io.trino.execution.BasicStagesInfo;
 import io.trino.execution.StageId;
 import io.trino.execution.StagesInfo;
 import io.trino.execution.TaskId;
+import io.trino.execution.progress.StageProgress;
+
+import java.util.List;
 
 public interface QueryScheduler
 {
@@ -29,6 +32,19 @@ public interface QueryScheduler
     void failTask(TaskId taskId, Throwable failureCause);
 
     BasicStageStats getBasicStageStats();
+
+    /**
+     * Returns the progress of all stages of the current plan, including those that have not started
+     */
+    List<StageProgress> getStageProgress();
+
+    /**
+     * Returns how many times the whole query has started again after a failure
+     */
+    default int getAttempt()
+    {
+        return 0;
+    }
 
     BasicStagesInfo getBasicStagesInfo();
 

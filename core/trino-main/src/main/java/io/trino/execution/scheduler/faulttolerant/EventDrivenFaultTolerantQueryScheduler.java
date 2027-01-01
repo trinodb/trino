@@ -68,6 +68,8 @@ import io.trino.execution.TaskStatus;
 import io.trino.execution.buffer.OutputBufferStatus;
 import io.trino.execution.buffer.SpoolingOutputBuffers;
 import io.trino.execution.buffer.SpoolingOutputStats;
+import io.trino.execution.progress.StageProgress;
+import io.trino.execution.progress.StageWorkPlan;
 import io.trino.execution.resourcegroups.IndexedPriorityQueue;
 import io.trino.execution.scheduler.OutputDataSizeEstimate;
 import io.trino.execution.scheduler.QueryScheduler;
@@ -192,6 +194,7 @@ import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.sql.planner.TopologicalOrderSubPlanVisitor.sortPlanInTopologicalOrder;
 import static io.trino.tracing.TrinoAttributes.FAILURE_MESSAGE;
 import static io.trino.util.Failures.toFailure;
+import static java.lang.Integer.parseInt;
 import static java.lang.Math.clamp;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
@@ -422,6 +425,12 @@ public class EventDrivenFaultTolerantQueryScheduler
     }
 
     @Override
+    public List<StageProgress> getStageProgress()
+    {
+        return stageRegistry.getStageProgress();
+    }
+
+    @Override
     public BasicStagesInfo getBasicStagesInfo()
     {
         return new BasicStagesInfo(stageRegistry.getStages());
@@ -478,6 +487,7 @@ public class EventDrivenFaultTolerantQueryScheduler
         private final AtomicReference<SubPlan> plan;
         private final Map<StageId, SqlStage> stages = new ConcurrentHashMap<>();
         private final Map<PlanFragmentId, Map<PlanNodeId, TableInfo>> tables = new ConcurrentHashMap<>();
+        private final Map<PlanFragment, StageWorkPlan> workPlans = new ConcurrentHashMap<>();
 
         public StageRegistry(QueryStateMachine queryStateMachine, Metadata metadata, SubPlan plan)
         {
@@ -588,6 +598,16 @@ public class EventDrivenFaultTolerantQueryScheduler
                     .map(SqlStage::getBasicStageStats)
                     .collect(toImmutableList());
             return aggregateFaultTolerantBasicStageStats(stageStats, plan.get().getAllFragments().size());
+        }
+
+        public List<StageProgress> getStageProgress()
+        {
+            Map<PlanFragmentId, StageProgress> startedStages = stages.values().stream()
+                    .collect(toImmutableMap(stage -> stage.getFragment().getId(), stage -> stage.getStageProgress(_ -> true)));
+            return plan.get().getAllFragments().stream()
+                    .map(fragment -> Optional.ofNullable(startedStages.get(fragment.getId()))
+                            .orElseGet(() -> StageProgress.notStarted(parseInt(fragment.getId().toString()), workPlans.computeIfAbsent(fragment, StageWorkPlan::create))))
+                    .collect(toImmutableList());
         }
 
         public long getUserMemoryReservation()
