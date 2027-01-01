@@ -42,6 +42,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.locks.LockSupport;
@@ -60,6 +61,7 @@ import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.HOURS;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 /**
@@ -74,10 +76,10 @@ import static java.util.concurrent.TimeUnit.SECONDS;
  * The files are the only index of the cache. A read opens the file its page would have, without
  * taking a lock, and any failure to do so is a miss.
  * <p>
- * A single thread sweeps the shards round-robin, for as long as the directory is open. Sweeping a
- * shard deletes its expired pages, corrects the accounting, and evicts the least popular pages
- * when the directory or its disk is nearly full. Reads and writes never wait for it: when it falls
- * behind, writes are declined.
+ * A single thread visits every shard once per scheduled sweep to delete expired pages and
+ * correct the accounting. When the directory or its disk is nearly full, it also evicts the
+ * least popular pages. Extra eviction passes keep their own place and skip shards last found
+ * empty. Reads and writes never wait for the sweeper: when it falls behind, writes are declined.
  */
 @ThreadSafe
 final class CacheDirectory
@@ -95,7 +97,7 @@ final class CacheDirectory
     // Larger pages mostly hold files that are smaller than the page
     private static final int TYPICAL_PAGE_SIZE = 1024 * 1024;
     private static final int MIN_PAGES_PER_BATCH = 256;
-    private static final long SWEEP_INTERVAL_NANOS = HOURS.toNanos(1);
+    private static final Duration SWEEP_INTERVAL = new Duration(1, HOURS);
     private static final long MAX_PAUSE_NANOS = MINUTES.toNanos(1);
     private static final long MIN_RETRY_DELAY_NANOS = SECONDS.toNanos(1);
 
@@ -124,6 +126,11 @@ final class CacheDirectory
     private final AtomicLongArray shardBytes = new AtomicLongArray(SHARD_COUNT);
     private final AtomicLong usedBytes = new AtomicLong();
 
+    // The sweeper sets 1 before listing a shard. Publishing a page, a failed listing or
+    // finding any pages clears the hint.
+    private final AtomicIntegerArray emptyShards = new AtomicIntegerArray(SHARD_COUNT);
+
+    private final long sweepIntervalNanos;
     private final Thread sweeper;
     private final int batchCount;
     private final int shardsPerBatch;
@@ -132,7 +139,6 @@ final class CacheDirectory
     // Only accessed by the sweeper
     private long evictionTarget;
     private long nextDiskFullLogTime = System.nanoTime();
-    private int nextBatch;
     private int failedShards;
     private boolean failedShardsLogged;
     private boolean failedSaveLogged;
@@ -140,6 +146,13 @@ final class CacheDirectory
     private volatile boolean closed;
 
     CacheDirectory(Path root, long maxBytes, int pageSize, Duration ttl, PageProtection protection, DiskStats stats)
+            throws IOException
+    {
+        this(root, maxBytes, pageSize, ttl, protection, stats, SWEEP_INTERVAL);
+    }
+
+    @VisibleForTesting
+    CacheDirectory(Path root, long maxBytes, int pageSize, Duration ttl, PageProtection protection, DiskStats stats, Duration sweepInterval)
             throws IOException
     {
         checkArgument(maxBytes > 0, "maxBytes is not positive");
@@ -151,6 +164,7 @@ final class CacheDirectory
         this.highWatermark = max(0, min((long) (maxBytes * 0.95), maxBytes - maxPageCharge));
         this.lowWatermark = min((long) (maxBytes * 0.9), highWatermark);
         this.ttlMillis = ttl.toMillis();
+        this.sweepIntervalNanos = sweepInterval.roundTo(NANOSECONDS);
         this.stats = requireNonNull(stats, "stats is null");
 
         // Independent of the version of the page files, which are counted and evicted regardless of it
@@ -390,7 +404,9 @@ final class CacheDirectory
             // Unlike a move, creating a link fails when another read published the page first
             Files.createLink(path(page), temporary);
             added = true;
-            shardBytes.addAndGet(shard(page), charge);
+            int shard = shard(page);
+            emptyShards.set(shard, 0);
+            shardBytes.addAndGet(shard, charge);
             stats.recordWrite();
         }
         catch (FileAlreadyExistsException _) {
@@ -404,8 +420,7 @@ final class CacheDirectory
             log.debug(e, "Failed to write page %s in %s", page, directory);
             stats.recordFailedWrite();
             if (isDiskFull(charge)) {
-                diskFull = true;
-                LockSupport.unpark(sweeper);
+                signalDiskFull();
             }
             return false;
         }
@@ -419,6 +434,13 @@ final class CacheDirectory
             LockSupport.unpark(sweeper);
         }
         return true;
+    }
+
+    @VisibleForTesting
+    void signalDiskFull()
+    {
+        diskFull = true;
+        LockSupport.unpark(sweeper);
     }
 
     private boolean isDiskFull(long requiredBytes)
@@ -467,11 +489,13 @@ final class CacheDirectory
 
     private void sweep()
     {
+        int nextScheduledBatch = 0;
+        int nextEvictionBatch = 0;
         boolean evicting = false;
         int fruitlessBatches = 0;
         long retryDelay = MIN_RETRY_DELAY_NANOS;
         long evictionRetryTime = System.nanoTime();
-        long lastBatchTime = System.nanoTime();
+        long lastScheduledBatchTime = System.nanoTime();
         while (!closed) {
             try {
                 sketch.ageIfNeeded();
@@ -495,63 +519,80 @@ final class CacheDirectory
                     evictionRetryTime = System.nanoTime();
                     retryDelay = MIN_RETRY_DELAY_NANOS;
                 }
-                boolean evict = evicting && System.nanoTime() - evictionRetryTime >= 0;
+                boolean evictionDue = evicting && System.nanoTime() - evictionRetryTime >= 0;
 
                 // The first pass runs without pauses, as it finds out how much space is available
-                if (completedBatches >= batchCount && !evict) {
-                    long pause = SWEEP_INTERVAL_NANOS / batchCount - (System.nanoTime() - lastBatchTime);
-                    if (pause > 0) {
-                        pause = min(pause, MAX_PAUSE_NANOS);
-                        if (evicting) {
-                            pause = min(pause, max(1, evictionRetryTime - System.nanoTime()));
-                        }
-                        LockSupport.parkNanos(this, pause);
-                        continue;
+                long pause = sweepIntervalNanos / batchCount - (System.nanoTime() - lastScheduledBatchTime);
+                boolean initializing = completedBatches < batchCount;
+                boolean scheduled = initializing || pause <= 0;
+                if (!scheduled && !evictionDue) {
+                    pause = min(pause, MAX_PAUSE_NANOS);
+                    if (evicting) {
+                        pause = min(pause, max(1, evictionRetryTime - System.nanoTime()));
                     }
+                    LockSupport.parkNanos(this, pause);
+                    continue;
                 }
 
-                long evictedBytes = sweepBatch(evict);
-                lastBatchTime = System.nanoTime();
+                // Keep the hourly sweep independent of extra eviction passes, even under continuous pressure.
+                int batch = scheduled ? nextScheduledBatch : nextEvictionBatch;
+                // A scheduled batch can also evict, but only the next eviction batch advances
+                // the cursor and counts toward a full pass without progress.
+                boolean evictionTurn = evictionDue && batch == nextEvictionBatch;
+                boolean scanEmptyShards = scheduled || usedBytes <= 0;
+                long evictedBytes = sweepBatch(batch, evictionDue, scheduled, scanEmptyShards);
+                if (scheduled) {
+                    lastScheduledBatchTime = System.nanoTime();
+                    nextScheduledBatch = (nextScheduledBatch + 1) % batchCount;
+                    completedBatches = min(completedBatches + 1, batchCount);
+                }
+                if (initializing || evictionTurn) {
+                    nextEvictionBatch = (batch + 1) % batchCount;
+                }
                 if (evictedBytes > 0) {
                     fruitlessBatches = 0;
                     retryDelay = MIN_RETRY_DELAY_NANOS;
                 }
-                else if (evict) {
+                else if (evictionTurn) {
                     fruitlessBatches++;
                 }
                 if (fruitlessBatches > batchCount) {
                     // Every batch is within its limit or fails to delete pages, so do not spin
                     fruitlessBatches = 0;
                     evictionRetryTime = System.nanoTime() + retryDelay;
-                    retryDelay = min(retryDelay * 2, SWEEP_INTERVAL_NANOS);
+                    retryDelay = min(retryDelay * 2, SWEEP_INTERVAL.roundTo(NANOSECONDS));
                 }
 
-                if (nextBatch == 0) {
-                    logFailedShards();
+                if (batch == batchCount - 1) {
+                    if (scheduled) {
+                        logFailedShards();
+                    }
                     saveSketch();
                 }
             }
             catch (Throwable e) {
                 log.error(e, "Failed to sweep cache directory %s", directory);
-                lastBatchTime = System.nanoTime();
+                lastScheduledBatchTime = System.nanoTime();
                 LockSupport.parkNanos(this, MAX_PAUSE_NANOS);
             }
         }
     }
 
     /**
-     * Sweeps the next batch of shards and returns the number of bytes evicted.
+     * Sweeps a batch of shards and returns the number of bytes evicted.
      */
-    private long sweepBatch(boolean evict)
+    private long sweepBatch(int batch, boolean evict, boolean scheduled, boolean scanEmptyShards)
     {
         List<StoredPage> pages = new ArrayList<>();
-        int firstShard = nextBatch * shardsPerBatch;
+        int firstShard = batch * shardsPerBatch;
         for (int shard = firstShard; shard < firstShard + shardsPerBatch && !closed; shard++) {
-            sweepShard(shard, pages);
+            // Only skip shards observed empty on disk with no accounted bytes. A zero balance alone
+            // can be the result of a concurrent delete. Scheduled sweeps also find external changes.
+            if (scanEmptyShards || emptyShards.get(shard) == 0 || shardBytes.get(shard) != 0) {
+                sweepShard(shard, pages, scheduled);
+            }
         }
-        nextBatch = (nextBatch + 1) % batchCount;
-        completedBatches = min(completedBatches + 1, batchCount);
-        if (!evict) {
+        if (!evict || pages.isEmpty()) {
             return 0;
         }
 
@@ -576,10 +617,14 @@ final class CacheDirectory
     }
 
     /**
-     * Deletes the expired and unreadable pages of a shard, corrects its accounting, and adds the remaining pages to the list.
+     * Deletes the expired and unreadable pages of a shard, corrects its accounting,
+     * records whether it is empty and adds the remaining pages to the list.
      */
-    private void sweepShard(int shard, List<StoredPage> pages)
+    private void sweepShard(int shard, List<StoredPage> pages, boolean scheduled)
     {
+        // Set the hint before listing so a concurrent publication can clear it even when the
+        // directory stream misses the new link and a concurrent delete cancels its charge.
+        emptyShards.set(shard, 1);
         long accountedBytes = shardBytes.get(shard);
         long actualBytes = 0;
         List<StoredPage> expired = new ArrayList<>();
@@ -612,10 +657,17 @@ final class CacheDirectory
             }
         }
         catch (IOException | DirectoryIteratorException e) {
+            emptyShards.set(shard, 0);
             log.debug(e, "Failed to list cache directory %s", shards.get(shard));
-            failedShards++;
+            // Only scheduled sweeps count toward the warning, so eviction passes do not count a directory twice.
+            if (scheduled) {
+                failedShards++;
+            }
             stats.recordFailedScan();
             return;
+        }
+        if (actualBytes != 0) {
+            emptyShards.set(shard, 0);
         }
         // Pages added or deleted while listing may be counted twice or not at all. That is all the
         // error that remains, as the next sweep removes it again.
@@ -636,7 +688,7 @@ final class CacheDirectory
         if (System.nanoTime() - nextDiskFullLogTime < 0) {
             return;
         }
-        nextDiskFullLogTime = System.nanoTime() + SWEEP_INTERVAL_NANOS;
+        nextDiskFullLogTime = System.nanoTime() + SWEEP_INTERVAL.roundTo(NANOSECONDS);
         log.warn(
                 "The disk of cache directory %s is full, although the cache uses only %s of its maximum size %s. Evicting pages to make space.",
                 directory,

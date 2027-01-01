@@ -592,6 +592,108 @@ final class TestLocalBlobCache
     }
 
     @Test
+    void testDiskPressureFindsUnaccountedPages()
+            throws IOException
+    {
+        DiskStats stats = new DiskStats();
+        try (CacheDirectory cache = openDirectory(100, stats)) {
+            awaitInitialized(cache);
+            Path file = Files.createFile(cache.path(new PageId(1, 2, 0)));
+            cache.signalDiskFull();
+            assertEventually(() -> assertThat(stats.getEvictedPages()).isEqualTo(1));
+            assertThat(file).doesNotExist();
+            assertThat(cache.usedBytes()).isZero();
+        }
+    }
+
+    @Test
+    void testPublicationInvalidatesEmptyShard()
+            throws IOException
+    {
+        DiskStats stats = new DiskStats();
+        try (CacheDirectory cache = openDirectory(100, stats)) {
+            awaitInitialized(cache);
+            PageId page = new PageId(1, 2, 0);
+            // Keep the total positive so disk pressure does not force a scan of all empty shards.
+            PageId other = new PageId(2, 3, 0);
+            BlobMetadata metadata = new BlobMetadata(1, 0, false);
+            assertThat(cache.write(page, metadata, new byte[1], 0, 1)).isTrue();
+            assertThat(cache.write(other, metadata, new byte[1], 0, 1)).isTrue();
+
+            // Reproduce the zero balance left when a concurrent delete is counted twice.
+            PageId deleted = new PageId(1, 1, 1);
+            assertThat(cache.path(deleted).getParent()).isEqualTo(cache.path(page).getParent());
+            assertThat(cache.path(other).getParent()).isNotEqualTo(cache.path(page).getParent());
+            Files.createFile(cache.path(deleted));
+            cache.delete(deleted);
+            assertThat(cache.usedBytes()).isEqualTo(CacheDirectory.charge(Files.size(cache.path(other))));
+
+            cache.signalDiskFull();
+            assertEventually(() -> assertThat(stats.getEvictedPages()).isEqualTo(2));
+            assertThat(cache.usedBytes()).isZero();
+        }
+    }
+
+    @Test
+    void testEvictionTakesBatchesInTurn()
+            throws IOException
+    {
+        DiskStats stats = new DiskStats();
+        try (CacheDirectory cache = openDirectory(800, stats)) {
+            awaitInitialized(cache);
+            // At this capacity there are two batches, selected by the high bit of the hash.
+            PageId first = new PageId(0, 0, 0);
+            PageId second = new PageId(2, 0, 0);
+            assertThat(first.hash()).isNotNegative();
+            assertThat(second.hash()).isNegative();
+            BlobMetadata metadata = new BlobMetadata(1, 0, false);
+            assertThat(cache.write(first, metadata, new byte[1], 0, 1)).isTrue();
+            assertThat(cache.write(second, metadata, new byte[1], 0, 1)).isTrue();
+            cache.signalDiskFull();
+            assertEventually(() -> assertThat(stats.getEvictedPages()).isPositive());
+            assertThat(stats.getEvictedPages()).isEqualTo(1);
+            assertThat(cache.path(first)).doesNotExist();
+            assertThat(cache.path(second)).exists();
+
+            assertThat(cache.write(first, metadata, new byte[1], 0, 1)).isTrue();
+            cache.signalDiskFull();
+            assertEventually(() -> assertThat(stats.getEvictedPages()).isGreaterThan(1));
+            assertThat(stats.getEvictedPages()).isEqualTo(2);
+            assertThat(cache.path(first)).exists();
+            assertThat(cache.path(second)).doesNotExist();
+        }
+    }
+
+    @Test
+    void testSweepRechecksEmptyShards()
+            throws IOException
+    {
+        try (CacheDirectory cache = new CacheDirectory(directory, 100L * PAGE_SIZE, PAGE_SIZE, Duration.valueOf("7d"), new PositionProtection(), new DiskStats(), Duration.valueOf("100ms"))) {
+            PageId page = new PageId(1, 2, 0);
+            PageId other = new PageId(2, 3, 0);
+            assertThat(cache.path(other).getParent()).isNotEqualTo(cache.path(page).getParent());
+            awaitInitialized(cache);
+            assertThat(cache.write(other, new BlobMetadata(1, 0, false), new byte[1], 0, 1)).isTrue();
+            long charge = CacheDirectory.charge(Files.size(cache.path(other)));
+            Path file = Files.createFile(cache.path(page));
+            assertEventually(() -> assertThat(cache.usedBytes()).isEqualTo(charge + CacheDirectory.charge(0)));
+            Files.delete(file);
+            assertEventually(() -> assertThat(cache.usedBytes()).isEqualTo(charge));
+        }
+    }
+
+    private CacheDirectory openDirectory(int pages, DiskStats stats)
+            throws IOException
+    {
+        return new CacheDirectory(directory, (long) pages * PAGE_SIZE, PAGE_SIZE, Duration.valueOf("7d"), new PositionProtection(), stats);
+    }
+
+    private static void awaitInitialized(CacheDirectory cache)
+    {
+        assertEventually(() -> assertThat(cache.isInitialized()).isTrue());
+    }
+
+    @Test
     void testEvictionKeepsPopularPages()
             throws IOException
     {
