@@ -17,6 +17,7 @@ import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.trino.Session;
 import io.trino.execution.QueryManager;
+import io.trino.execution.QueryManagerConfig;
 import io.trino.spi.QueryId;
 import jakarta.annotation.PreDestroy;
 import jakarta.ws.rs.NotFoundException;
@@ -32,6 +33,7 @@ import static io.trino.server.protocol.Slug.Context.EXECUTING_QUERY;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 /// The dispatched queries whose results a client has started to fetch.
 public class ExecutingQueries
@@ -44,10 +46,11 @@ public class ExecutingQueries
     private final ScheduledExecutorService queryPurger = newSingleThreadScheduledExecutor(threadsNamed("execution-query-purger"));
 
     @Inject
-    public ExecutingQueries(QueryManager queryManager, ProtocolQueryFactory queryFactory)
+    public ExecutingQueries(QueryManager queryManager, ProtocolQueryFactory queryFactory, QueryManagerConfig config)
     {
         this.queryManager = requireNonNull(queryManager, "queryManager is null");
         this.queryFactory = requireNonNull(queryFactory, "queryFactory is null");
+        long clientTimeoutNanos = config.getClientTimeout().roundTo(NANOSECONDS);
 
         queryPurger.scheduleWithFixedDelay(
                 () -> {
@@ -73,6 +76,15 @@ public class ExecutingQueries
                     }
                     catch (Throwable e) {
                         log.warn(e, "Error marking results consumed");
+                    }
+
+                    try {
+                        for (Query query : queries.values()) {
+                            query.releaseExpiredMessages(clientTimeoutNanos);
+                        }
+                    }
+                    catch (Throwable e) {
+                        log.warn(e, "Error releasing result stream messages");
                     }
                 },
                 200,

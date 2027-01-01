@@ -33,6 +33,7 @@ import static io.trino.client.ProtocolHeaders.Headers.REQUEST_ROLE;
 import static io.trino.client.ProtocolHeaders.Headers.REQUEST_SCHEMA;
 import static io.trino.client.ProtocolHeaders.Headers.REQUEST_SESSION;
 import static io.trino.client.ProtocolHeaders.Headers.REQUEST_SOURCE;
+import static io.trino.client.ProtocolHeaders.Headers.REQUEST_STATEMENT_KEY;
 import static io.trino.client.ProtocolHeaders.Headers.REQUEST_TIME_ZONE;
 import static io.trino.client.ProtocolHeaders.Headers.REQUEST_TRACE_TOKEN;
 import static io.trino.client.ProtocolHeaders.Headers.REQUEST_TRANSACTION_ID;
@@ -80,6 +81,7 @@ public final class ProtocolHeaders
         REQUEST_RESOURCE_ESTIMATE("Resource-Estimate"),
         REQUEST_EXTRA_CREDENTIAL("Extra-Credential"),
         REQUEST_QUERY_DATA_ENCODING("Query-Data-Encoding"),
+        REQUEST_STATEMENT_KEY("Statement-Key"),
         RESPONSE_SET_CATALOG("Set-Catalog"),
         RESPONSE_SET_SCHEMA("Set-Schema"),
         RESPONSE_SET_PATH("Set-Path"),
@@ -129,6 +131,7 @@ public final class ProtocolHeaders
     private final String requestResourceEstimate;
     private final String requestExtraCredential;
     private final String requestQueryDataEncoding;
+    private final String requestStatementKey;
     private final String responseSetCatalog;
     private final String responseSetSchema;
     private final String responseSetPath;
@@ -178,6 +181,7 @@ public final class ProtocolHeaders
         requestResourceEstimate = REQUEST_RESOURCE_ESTIMATE.withProtocolName(name);
         requestExtraCredential = REQUEST_EXTRA_CREDENTIAL.withProtocolName(name);
         requestQueryDataEncoding = REQUEST_QUERY_DATA_ENCODING.withProtocolName(name);
+        requestStatementKey = REQUEST_STATEMENT_KEY.withProtocolName(name);
         responseSetCatalog = RESPONSE_SET_CATALOG.withProtocolName(name);
         responseSetSchema = RESPONSE_SET_SCHEMA.withProtocolName(name);
         responseSetPath = RESPONSE_SET_PATH.withProtocolName(name);
@@ -307,6 +311,15 @@ public final class ProtocolHeaders
     public String requestQueryDataEncoding()
     {
         return requestQueryDataEncoding;
+    }
+
+    /**
+     * Identifies a statement among the statements of a user. A client that repeats a request with the same key gets the
+     * result of the query it already started.
+     */
+    public String requestStatementKey()
+    {
+        return requestStatementKey;
     }
 
     public String responseSetCatalog()

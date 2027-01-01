@@ -160,6 +160,23 @@ characteristics, compared to the spooling protocol:
 Use of the direct protocol requires no configuration.
 Find optional configuration properties in [](prop-protocol-shared).
 
+(protocol-result-streaming)=
+## Result streaming
+
+A client can ask the coordinator for the whole result of a query in the response
+to the request that starts it. The client does not have to request each part of
+the result, which matters most for short queries over a network with a high
+latency. The rows are sent in a binary columnar format that takes less CPU time
+to create and to read than JSON, and can be compressed with LZ4 or Zstandard.
+
+Result streaming needs no configuration on the cluster. A client that asks for it
+on a cluster that does not support it uses the direct protocol.
+
+If the connection is lost, the client continues where the stream ended. Proxies
+between the client and the coordinator must pass on parts of a response as they
+arrive, and allow a response to take as long as the query. Results of queries
+that use the spooling protocol are still retrieved from object storage.
+
 ## Development and reference information
 
 Further technical details about the client protocol, including information

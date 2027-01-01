@@ -14,6 +14,7 @@
 package io.trino.client;
 
 import com.google.common.annotations.VisibleForTesting;
+import io.trino.client.columnar.ColumnarDecoder;
 import io.trino.client.spooling.DataAttributes;
 import io.trino.client.spooling.EncodedQueryData;
 import io.trino.client.spooling.SegmentLoader;
@@ -41,6 +42,7 @@ public class ResultRowsDecoder
     private final SegmentLoader loader;
     private final boolean supportsVariantBinary;
     private QueryDataDecoder decoder;
+    private ColumnarDecoder columnarDecoder;
 
     @VisibleForTesting
     public ResultRowsDecoder()
@@ -74,6 +76,14 @@ public class ResultRowsDecoder
         }
 
         return toRows(results.getColumns(), results.getData());
+    }
+
+    ResultRows toRows(List<Column> columns, ResultStreamReader.Rows rows)
+    {
+        if (columnarDecoder == null) {
+            columnarDecoder = new ColumnarDecoder(columns, supportsVariantBinary);
+        }
+        return wrapIterator(columnarDecoder.decode(rows.getData(), rows.getData().length), rows.getCount());
     }
 
     public ResultRows toRows(List<Column> columns, QueryData data)

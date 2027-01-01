@@ -18,6 +18,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.inject.Inject;
 import io.airlift.concurrent.BoundedExecutor;
 import io.airlift.units.Duration;
+import io.trino.client.ResultStreamFormat.Compression;
 import io.trino.execution.QueryManager;
 import io.trino.server.ExternalUriInfo;
 import io.trino.server.ForStatementResource;
@@ -34,6 +35,8 @@ import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.container.Suspended;
+import jakarta.ws.rs.core.Context;
+import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.Response.ResponseBuilder;
@@ -44,6 +47,8 @@ import java.util.Optional;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.jaxrs.AsyncResponseHandler.bindAsyncResponse;
 import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
+import static io.trino.server.protocol.ResultStreams.PRODUCES_RESULT_STREAM;
+import static io.trino.server.protocol.ResultStreams.acceptedCompression;
 import static io.trino.server.protocol.Slug.Context.EXECUTING_QUERY;
 import static io.trino.server.security.ResourceSecurity.AccessType.PUBLIC;
 import static java.util.Objects.requireNonNull;
@@ -56,6 +61,7 @@ public class ExecutingStatementResource
     private static final Duration MAX_WAIT_TIME = new Duration(1, SECONDS);
     private final QueryManager queryManager;
     private final ExecutingQueries queries;
+    private final ResultStreams resultStreams;
     private final ResultsHeaders resultsHeaders;
     private final BoundedExecutor responseExecutor;
     private final boolean compressionEnabled;
@@ -64,12 +70,14 @@ public class ExecutingStatementResource
     public ExecutingStatementResource(
             QueryManager queryManager,
             ExecutingQueries queries,
+            ResultStreams resultStreams,
             ResultsHeaders resultsHeaders,
             @ForStatementResource BoundedExecutor responseExecutor,
             ServerConfig serverConfig)
     {
         this.queryManager = requireNonNull(queryManager, "queryManager is null");
         this.queries = requireNonNull(queries, "queries is null");
+        this.resultStreams = requireNonNull(resultStreams, "resultStreams is null");
         this.resultsHeaders = requireNonNull(resultsHeaders, "resultsHeaders is null");
         this.responseExecutor = requireNonNull(responseExecutor, "responseExecutor is null");
         this.compressionEnabled = serverConfig.isQueryResultsCompressionEnabled();
@@ -87,6 +95,27 @@ public class ExecutingStatementResource
     {
         Query query = queries.getQuery(queryId, slug, token);
         asyncQueryResults(query, token, externalUriInfo, asyncResponse);
+    }
+
+    @GET
+    @Path("{queryId}/{slug}/{token}")
+    @Produces(PRODUCES_RESULT_STREAM)
+    public void streamQueryResults(
+            @PathParam("queryId") QueryId queryId,
+            @PathParam("slug") String slug,
+            @PathParam("token") long token,
+            @BeanParam ExternalUriInfo externalUriInfo,
+            @Context HttpHeaders httpHeaders,
+            @Suspended AsyncResponse asyncResponse)
+    {
+        Query query = queries.getQuery(queryId, slug, token);
+        Optional<Compression> compression = acceptedCompression(httpHeaders);
+        if (compression.isEmpty()) {
+            asyncQueryResults(query, token, externalUriInfo, asyncResponse);
+            return;
+        }
+        resultStreams.getMessages(query, compression.get()).checkAvailable(token);
+        resultStreams.respond(asyncResponse, output -> resultStreams.writeResults(query, token, compression.get(), externalUriInfo, output));
     }
 
     @HEAD
@@ -117,7 +146,7 @@ public class ExecutingStatementResource
 
     private Response toResponse(QueryResultsResponse resultsResponse)
     {
-        ResponseBuilder response = Response.ok(resultsResponse.queryResults());
+        ResponseBuilder response = Response.ok(resultsResponse.queryResults(), MediaType.APPLICATION_JSON_TYPE);
 
         resultsHeaders.get(resultsResponse).forEach(response::header);
 

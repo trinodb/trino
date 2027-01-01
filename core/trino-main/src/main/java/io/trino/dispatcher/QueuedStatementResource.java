@@ -15,6 +15,7 @@ package io.trino.dispatcher;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.FluentFuture;
+import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
@@ -27,6 +28,7 @@ import io.opentelemetry.api.trace.Tracer;
 import io.trino.client.QueryData;
 import io.trino.client.QueryError;
 import io.trino.client.QueryResults;
+import io.trino.client.ResultStreamFormat.Compression;
 import io.trino.client.StatementStats;
 import io.trino.execution.ExecutionFailureInfo;
 import io.trino.execution.QueryManagerConfig;
@@ -37,6 +39,8 @@ import io.trino.server.HttpRequestSessionContextFactory;
 import io.trino.server.ServerConfig;
 import io.trino.server.SessionContext;
 import io.trino.server.protocol.QueryInfoUrlFactory;
+import io.trino.server.protocol.ResultStreamOutput;
+import io.trino.server.protocol.ResultStreams;
 import io.trino.server.protocol.Slug;
 import io.trino.server.security.InternalPrincipal;
 import io.trino.server.security.ResourceSecurity;
@@ -63,9 +67,11 @@ import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.container.Suspended;
 import jakarta.ws.rs.core.Context;
+import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.Response;
 
+import java.io.IOException;
 import java.net.URI;
 import java.util.Optional;
 import java.util.OptionalDouble;
@@ -77,11 +83,13 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Strings.isNullOrEmpty;
 import static com.google.common.util.concurrent.Futures.nonCancellationPropagating;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static io.airlift.concurrent.MoreFutures.tryGetFutureValue;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.jaxrs.AsyncResponseHandler.bindAsyncResponse;
 import static io.airlift.units.Duration.succinctDuration;
@@ -94,12 +102,16 @@ import static io.trino.execution.QueryState.QUEUED;
 import static io.trino.server.ServletSecurityUtils.authenticatedIdentity;
 import static io.trino.server.ServletSecurityUtils.clearAuthenticatedIdentity;
 import static io.trino.server.protocol.QueryInfoUrlFactory.getQueryInfoUri;
+import static io.trino.server.protocol.ResultStreams.PRODUCES_RESULT_STREAM;
+import static io.trino.server.protocol.ResultStreams.acceptedCompression;
 import static io.trino.server.protocol.Slug.Context.EXECUTING_QUERY;
 import static io.trino.server.protocol.Slug.Context.QUEUED_QUERY;
 import static io.trino.server.security.ResourceSecurity.AccessType.AUTHENTICATED_USER;
 import static io.trino.server.security.ResourceSecurity.AccessType.PUBLIC;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
+import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON_TYPE;
+import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
@@ -123,6 +135,7 @@ public class QueuedStatementResource
     private final Executor responseExecutor;
     private final ScheduledExecutorService timeoutExecutor;
 
+    private final ResultStreams resultStreams;
     private final boolean compressionEnabled;
     private final QueryManager queryManager;
 
@@ -133,6 +146,7 @@ public class QueuedStatementResource
             Tracer tracer,
             DispatchExecutor executor,
             QueryInfoUrlFactory queryInfoUrlTemplate,
+            ResultStreams resultStreams,
             ServerConfig serverConfig,
             QueryManagerConfig queryManagerConfig)
     {
@@ -142,6 +156,7 @@ public class QueuedStatementResource
         this.responseExecutor = executor.getExecutor();
         this.timeoutExecutor = executor.getScheduledExecutor();
         this.queryInfoUrlFactory = requireNonNull(queryInfoUrlTemplate, "queryInfoUrlTemplate is null");
+        this.resultStreams = requireNonNull(resultStreams, "resultStreams is null");
         this.compressionEnabled = serverConfig.isQueryResultsCompressionEnabled();
         queryManager = new QueryManager(queryManagerConfig.getClientTimeout());
     }
@@ -184,7 +199,43 @@ public class QueuedStatementResource
         return createQueryResultsResponse(query.getQueryResults(query.getLastToken(), externalUriInfo), query.sessionContext.getQueryDataEncoding());
     }
 
+    /// Submits the query at once, and sends its whole result in this response.
+    @ResourceSecurity(AUTHENTICATED_USER)
+    @POST
+    @Produces(PRODUCES_RESULT_STREAM)
+    public void streamStatement(
+            String statement,
+            @Context HttpServletRequest servletRequest,
+            @Context ContainerRequestContext requestContext,
+            @Context HttpHeaders httpHeaders,
+            @BeanParam ExternalUriInfo externalUriInfo,
+            @Suspended AsyncResponse asyncResponse)
+    {
+        Optional<Compression> compression = acceptedCompression(httpHeaders);
+        if (compression.isEmpty()) {
+            asyncResponse.resume(postStatement(statement, servletRequest, requestContext, externalUriInfo));
+            return;
+        }
+        if (isNullOrEmpty(statement)) {
+            throw new BadRequestException("SQL statement is empty");
+        }
+
+        // The JSON protocol does not submit a query before the client has its URI, so a client can send a statement again
+        // when it does not get the response. Here, the key of the statement keeps it from running twice.
+        Optional<StatementKey> key = Optional.ofNullable(httpHeaders.getHeaderString(TRINO_HEADERS.requestStatementKey()))
+                .map(value -> new StatementKey(authenticatedIdentity(requestContext).map(Identity::getUser), value));
+        Query query = queryManager.getOrRegisterQuery(key, () -> createQuery(statement, key, Optional.ofNullable(servletRequest.getRemoteAddr()), requestContext));
+        resultStreams.respond(asyncResponse, output -> streamResults(query, query.getLastToken(), compression.get(), externalUriInfo, output));
+    }
+
     private Query registerQuery(String statement, Optional<String> remoteAddress, ContainerRequestContext requestContext)
+    {
+        Query query = createQuery(statement, Optional.empty(), remoteAddress, requestContext);
+        queryManager.registerQuery(query);
+        return query;
+    }
+
+    private Query createQuery(String statement, Optional<StatementKey> key, Optional<String> remoteAddress, ContainerRequestContext requestContext)
     {
         Optional<Identity> identity = authenticatedIdentity(requestContext);
         if (identity.flatMap(Identity::getPrincipal).map(InternalPrincipal.class::isInstance).orElse(false)) {
@@ -194,8 +245,7 @@ public class QueuedStatementResource
         MultivaluedMap<String, String> headers = requestContext.getHeaders();
 
         SessionContext sessionContext = sessionContextFactory.createSessionContext(headers, remoteAddress, identity);
-        Query query = new Query(statement, sessionContext, dispatchManager, queryInfoUrlFactory, tracer);
-        queryManager.registerQuery(query);
+        Query query = new Query(statement, key, sessionContext, dispatchManager, queryInfoUrlFactory, tracer);
 
         // the query now owns the identity, so the response filter must not destroy it
         clearAuthenticatedIdentity(requestContext);
@@ -218,6 +268,58 @@ public class QueuedStatementResource
 
         ListenableFuture<Response> future = getStatus(query, token, externalUriInfo);
         bindAsyncResponse(asyncResponse, future, responseExecutor);
+    }
+
+    @ResourceSecurity(PUBLIC)
+    @GET
+    @Path("queued/{queryId}/{slug}/{token}")
+    @Produces(PRODUCES_RESULT_STREAM)
+    public void streamStatus(
+            @PathParam("queryId") QueryId queryId,
+            @PathParam("slug") String slug,
+            @PathParam("token") long token,
+            @Context HttpHeaders httpHeaders,
+            @BeanParam ExternalUriInfo externalUriInfo,
+            @Suspended AsyncResponse asyncResponse)
+    {
+        Optional<Compression> compression = acceptedCompression(httpHeaders);
+        if (compression.isEmpty()) {
+            getStatus(queryId, slug, token, externalUriInfo, asyncResponse);
+            return;
+        }
+        Query query = getQuery(queryId, slug, token);
+        query.checkToken(token);
+        resultStreams.respond(asyncResponse, output -> streamResults(query, token, compression.get(), externalUriInfo, output));
+    }
+
+    private void streamResults(Query query, long token, Compression compression, ExternalUriInfo externalUriInfo, ResultStreamOutput output)
+            throws IOException
+    {
+        while (true) {
+            boolean stateChanged = tryGetFutureValue(
+                    Futures.transform(query.waitForDispatched(), _ -> true, directExecutor()),
+                    toIntExact(output.statusWait().toMillis()),
+                    MILLISECONDS)
+                    .isPresent();
+            Optional<CoordinatorLocation> coordinator = query.getCoordinatorLocation();
+            if (coordinator.filter(LocalCoordinatorLocation.class::isInstance).isPresent()) {
+                if (!resultStreams.writeResults(query.getQueryId(), query.getSlug(), compression, externalUriInfo, output)) {
+                    // the client gets the error when it requests the first result
+                    resultStreams.writeStatus(query.getQueryResults(token, externalUriInfo), output);
+                }
+                return;
+            }
+            // The token stays the same, so the client can come back for any of the statuses
+            QueryResults results = query.getQueryResults(token, externalUriInfo);
+            // when another coordinator has the query, the client continues there
+            boolean endOfStream = results.getNextUri() == null || coordinator.isPresent();
+            if (endOfStream || !stateChanged) {
+                resultStreams.writeStatus(results, output);
+            }
+            if (endOfStream) {
+                return;
+            }
+        }
     }
 
     private ListenableFuture<Response> getStatus(Query query, long token, ExternalUriInfo externalUriInfo)
@@ -256,7 +358,7 @@ public class QueuedStatementResource
 
     private Response createQueryResultsResponse(QueryResults results, Optional<String> queryDataEncoding)
     {
-        Response.ResponseBuilder builder = Response.ok(results);
+        Response.ResponseBuilder builder = Response.ok(results, APPLICATION_JSON_TYPE);
         if (!compressionEnabled) {
             builder.encoding("identity");
         }
@@ -305,6 +407,15 @@ public class QueuedStatementResource
                 OptionalLong.empty());
     }
 
+    private record StatementKey(Optional<String> user, String key)
+    {
+        private StatementKey
+        {
+            requireNonNull(user, "user is null");
+            requireNonNull(key, "key is null");
+        }
+    }
+
     enum SubmissionState
     {
         NOT_SUBMITTED,
@@ -315,6 +426,7 @@ public class QueuedStatementResource
     private static final class Query
     {
         private final String query;
+        private final Optional<StatementKey> key;
         private final SessionContext sessionContext;
         private final DispatchManager dispatchManager;
         private final QueryId queryId;
@@ -327,9 +439,10 @@ public class QueuedStatementResource
         private final AtomicReference<SubmissionState> submissionGate = new AtomicReference<>(NOT_SUBMITTED);
         private final SettableFuture<Void> creationFuture = SettableFuture.create();
 
-        public Query(String query, SessionContext sessionContext, DispatchManager dispatchManager, QueryInfoUrlFactory queryInfoUrlFactory, Tracer tracer)
+        public Query(String query, Optional<StatementKey> key, SessionContext sessionContext, DispatchManager dispatchManager, QueryInfoUrlFactory queryInfoUrlFactory, Tracer tracer)
         {
             this.query = requireNonNull(query, "query is null");
+            this.key = requireNonNull(key, "key is null");
             this.sessionContext = requireNonNull(sessionContext, "sessionContext is null");
             this.dispatchManager = requireNonNull(dispatchManager, "dispatchManager is null");
             this.queryId = dispatchManager.createQueryId();
@@ -344,6 +457,11 @@ public class QueuedStatementResource
         public QueryId getQueryId()
         {
             return queryId;
+        }
+
+        public Optional<StatementKey> getKey()
+        {
+            return key;
         }
 
         public Slug getSlug()
@@ -389,15 +507,20 @@ public class QueuedStatementResource
             }
         }
 
-        public QueryResults getQueryResults(long token, ExternalUriInfo externalUriInfo)
+        public void checkToken(long token)
         {
             long lastToken = this.lastToken.get();
             // token should be the last token or the next token
             if (token != lastToken && token != lastToken + 1) {
                 throw new GoneException("Invalid token");
             }
+        }
+
+        public QueryResults getQueryResults(long token, ExternalUriInfo externalUriInfo)
+        {
+            checkToken(token);
             // advance (or stay at) the token
-            this.lastToken.compareAndSet(lastToken, token);
+            this.lastToken.accumulateAndGet(token, Math::max);
 
             // if query submission has not finished, return simple empty result
             if (!creationFuture.isDone()) {
@@ -412,6 +535,16 @@ public class QueuedStatementResource
                     .orElseThrow(NotFoundException::new);
 
             return createQueryResults(token + 1, externalUriInfo, dispatchInfo);
+        }
+
+        /// The coordinator that executes the query, once it is dispatched.
+        public Optional<CoordinatorLocation> getCoordinatorLocation()
+        {
+            if (!creationFuture.isDone()) {
+                return Optional.empty();
+            }
+            return dispatchManager.getDispatchInfo(queryId)
+                    .flatMap(DispatchInfo::getCoordinatorLocation);
         }
 
         public void cancel()
@@ -490,6 +623,7 @@ public class QueuedStatementResource
     private static class QueryManager
     {
         private final ConcurrentMap<QueryId, Query> queries = new ConcurrentHashMap<>();
+        private final ConcurrentMap<StatementKey, Query> keyedQueries = new ConcurrentHashMap<>();
         private final ScheduledExecutorService scheduledExecutorService = newSingleThreadScheduledExecutor(daemonThreadsNamed("drain-state-query-manager"));
 
         private final long querySubmissionTimeoutNanos;
@@ -542,8 +676,11 @@ public class QueuedStatementResource
 
         private void removeQuery(QueryId queryId)
         {
-            Optional.ofNullable(queries.remove(queryId))
-                    .ifPresent(QueryManager::destroyQuietly);
+            Query query = queries.remove(queryId);
+            if (query != null) {
+                query.getKey().ifPresent(keyedQueries::remove);
+                destroyQuietly(query);
+            }
         }
 
         private static void destroyQuietly(Query query)
@@ -554,6 +691,20 @@ public class QueuedStatementResource
             catch (Throwable t) {
                 log.error(t, "Error destroying query");
             }
+        }
+
+        public Query getOrRegisterQuery(Optional<StatementKey> key, Supplier<Query> factory)
+        {
+            if (key.isEmpty()) {
+                Query query = factory.get();
+                registerQuery(query);
+                return query;
+            }
+            return keyedQueries.computeIfAbsent(key.get(), _ -> {
+                Query query = factory.get();
+                registerQuery(query);
+                return query;
+            });
         }
 
         public void registerQuery(Query query)

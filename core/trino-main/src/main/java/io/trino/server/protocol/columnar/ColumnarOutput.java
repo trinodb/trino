@@ -42,6 +42,12 @@ public final class ColumnarOutput
         slice = Slices.wrappedBuffer(bytes);
     }
 
+    /// Starts over with the same buffer.
+    public void reset()
+    {
+        size = 0;
+    }
+
     public int size()
     {
         return size;

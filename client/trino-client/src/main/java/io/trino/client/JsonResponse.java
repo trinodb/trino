@@ -113,7 +113,20 @@ public final class JsonResponse<T>
 
     public static <T> JsonResponse<T> execute(TrinoJsonCodec<T> codec, Call.Factory client, Request request)
     {
-        try (Response response = client.newCall(request).execute()) {
+        try {
+            return read(codec, client.newCall(request).execute());
+        }
+        catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * Reads and closes the response.
+     */
+    static <T> JsonResponse<T> read(TrinoJsonCodec<T> codec, Response openResponse)
+    {
+        try (Response response = openResponse) {
             ResponseBody responseBody = requireNonNull(response.body());
             if (isJson(responseBody.contentType())) {
                 MaterializingInputStream stream = new MaterializingInputStream(responseBody.byteStream(), MATERIALIZED_BUFFER_SIZE);

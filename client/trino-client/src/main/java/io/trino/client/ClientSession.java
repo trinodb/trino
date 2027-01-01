@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.units.Duration;
+import io.trino.client.ResultStreamFormat.Compression;
 
 import java.net.URI;
 import java.nio.charset.CharsetEncoder;
@@ -60,6 +61,7 @@ public class ClientSession
     private final Duration clientRequestTimeout;
     private final boolean compressionDisabled;
     private final Optional<String> encoding;
+    private final Optional<Compression> resultStreamCompression;
     private final Duration heartbeatInterval;
 
     public static Builder builder()
@@ -104,6 +106,7 @@ public class ClientSession
             Duration clientRequestTimeout,
             boolean compressionDisabled,
             Optional<String> encoding,
+            Optional<Compression> resultStreamCompression,
             Duration heartbeatInterval)
     {
         this.server = requireNonNull(server, "server is null");
@@ -130,6 +133,7 @@ public class ClientSession
         this.clientRequestTimeout = clientRequestTimeout;
         this.compressionDisabled = compressionDisabled;
         this.encoding = requireNonNull(encoding, "encoding is null");
+        this.resultStreamCompression = requireNonNull(resultStreamCompression, "resultStreamCompression is null");
         this.heartbeatInterval = requireNonNull(heartbeatInterval, "heartbeatInterval is null");
 
         for (String clientTag : clientTags) {
@@ -289,6 +293,14 @@ public class ClientSession
         return encoding;
     }
 
+    /**
+     * The compression of a result stream. When empty, the client uses the JSON protocol.
+     */
+    public Optional<Compression> getResultStreamCompression()
+    {
+        return resultStreamCompression;
+    }
+
     public Duration getHeartbeatInterval()
     {
         return heartbeatInterval;
@@ -318,6 +330,7 @@ public class ClientSession
                 .add("clientRequestTimeout", clientRequestTimeout)
                 .add("compressionDisabled", compressionDisabled)
                 .add("encoding", encoding)
+                .add("resultStreamCompression", resultStreamCompression)
                 .add("heartbeatInterval", heartbeatInterval)
                 .omitNullValues()
                 .toString();
@@ -349,6 +362,7 @@ public class ClientSession
         private Duration clientRequestTimeout;
         private boolean compressionDisabled;
         private Optional<String> encoding = Optional.empty();
+        private Optional<Compression> resultStreamCompression = Optional.empty();
         private Duration heartbeatInterval = new Duration(30, SECONDS);
 
         private Builder() {}
@@ -380,6 +394,7 @@ public class ClientSession
             clientRequestTimeout = clientSession.getClientRequestTimeout();
             compressionDisabled = clientSession.isCompressionDisabled();
             encoding = clientSession.getEncoding();
+            resultStreamCompression = clientSession.getResultStreamCompression();
         }
 
         public Builder server(URI server)
@@ -526,6 +541,16 @@ public class ClientSession
             return this;
         }
 
+        /**
+         * Asks the server to send the whole result of a query in the response to the request that starts it. The client
+         * uses the JSON protocol when this is empty, and with a server that does not support result streams.
+         */
+        public Builder resultStreamCompression(Optional<Compression> resultStreamCompression)
+        {
+            this.resultStreamCompression = resultStreamCompression;
+            return this;
+        }
+
         public Builder heartbeatInterval(Duration heartbeatInterval)
         {
             this.heartbeatInterval = heartbeatInterval;
@@ -559,6 +584,7 @@ public class ClientSession
                     clientRequestTimeout,
                     compressionDisabled,
                     encoding,
+                    resultStreamCompression,
                     heartbeatInterval);
         }
     }

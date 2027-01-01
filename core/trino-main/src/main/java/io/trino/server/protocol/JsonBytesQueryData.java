@@ -42,6 +42,11 @@ public class JsonBytesQueryData
         this.pages = ImmutableList.copyOf(pages);
     }
 
+    public List<Page> getPages()
+    {
+        return pages;
+    }
+
     public void writeTo(JsonGenerator generator)
     {
         writePagesToJsonGenerator(exceptionHandler, generator, typeEncoders, sourcePageChannels, pages);

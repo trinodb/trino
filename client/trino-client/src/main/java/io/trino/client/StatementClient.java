@@ -41,7 +41,7 @@ public interface StatementClient
 
     QueryStatusInfo currentStatusInfo();
 
-    // For backward compatibility and migration path
+    // For backward compatibility and migration path. Does not have the rows of a result stream.
     QueryData currentData();
 
     ResultRows currentRows();

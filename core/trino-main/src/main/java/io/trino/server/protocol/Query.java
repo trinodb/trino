@@ -81,10 +81,14 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.getCausalChain;
 import static com.google.common.base.Verify.verify;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
@@ -213,6 +217,8 @@ class Query
     @GuardedBy("this")
     private OptionalLong updateCount = OptionalLong.empty();
 
+    private final AtomicReference<ResultStreamMessages> messages = new AtomicReference<>();
+
     public static Query create(
             Session session,
             Slug slug,
@@ -310,6 +316,36 @@ class Query
     public QueryId getQueryId()
     {
         return queryId;
+    }
+
+    Session getSession()
+    {
+        return session;
+    }
+
+    synchronized List<OutputColumn> getOutputColumns()
+    {
+        verify(columns != null, "Columns are not known yet");
+        return IntStream.range(0, columns.size())
+                .mapToObj(channel -> new OutputColumn(channel, columns.get(channel).getName(), types.get(channel)))
+                .collect(toImmutableList());
+    }
+
+    /// The messages of the result stream. They are encoded as the first client asked for them.
+    ResultStreamMessages getMessages(Supplier<ResultStreamMessages> factory)
+    {
+        if (messages.get() == null) {
+            messages.compareAndSet(null, factory.get());
+        }
+        return messages.get();
+    }
+
+    void releaseExpiredMessages(long clientTimeoutNanos)
+    {
+        ResultStreamMessages messages = this.messages.get();
+        if (messages != null) {
+            messages.releaseExpired(clientTimeoutNanos);
+        }
     }
 
     public boolean isSlugValid(String slug, long token)
@@ -718,7 +754,7 @@ class Query
         }
     }
 
-    private synchronized void handleSerializationException(Throwable exception)
+    synchronized void handleSerializationException(Throwable exception)
     {
         if (clientDisconnected(exception)) {
             // Allow client to retry nextURI call

@@ -22,6 +22,7 @@ import com.google.common.collect.Iterators;
 import com.google.common.io.Closeables;
 import com.google.errorprone.annotations.ThreadSafe;
 import io.airlift.units.Duration;
+import io.trino.client.ResultStreamReader.Message;
 import jakarta.annotation.Nullable;
 import okhttp3.Call;
 import okhttp3.Callback;
@@ -32,6 +33,7 @@ import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
@@ -59,10 +61,12 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.getCausalChain;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.net.HttpHeaders.ACCEPT;
 import static com.google.common.net.HttpHeaders.ACCEPT_ENCODING;
 import static io.trino.client.HttpStatusCodes.shouldRetry;
 import static io.trino.client.OkHttpUtil.excludeCredentials;
 import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
+import static io.trino.client.ResultStreamReader.isResultStream;
 import static io.trino.client.TrinoJsonCodec.singlePassQueryResultsCodec;
 import static java.lang.String.format;
 import static java.net.HttpURLConnection.HTTP_BAD_METHOD;
@@ -70,6 +74,7 @@ import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
 import static java.net.HttpURLConnection.HTTP_OK;
 import static java.net.HttpURLConnection.HTTP_UNAUTHORIZED;
 import static java.util.Objects.requireNonNull;
+import static java.util.UUID.randomUUID;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 @ThreadSafe
@@ -114,6 +119,12 @@ class StatementClientV1
     // Data accessor for raw and encoded data
     private final ResultRowsDecoder resultRowsDecoder;
 
+    // Accept header for a result stream, when the client wants one
+    private final Optional<String> resultStreamAccept;
+    private final AtomicReference<Call> currentCall = new AtomicReference<>();
+    // Open while the server sends results without being asked for each of them
+    private final AtomicReference<ResultStreamReader> resultStream = new AtomicReference<>();
+
     public StatementClientV1(Call.Factory httpCallFactory, Call.Factory segmentHttpCallFactory, ClientSession session, String query, Optional<Set<String>> clientCapabilities)
     {
         requireNonNull(httpCallFactory, "httpCallFactory is null");
@@ -138,6 +149,8 @@ class StatementClientV1
                 .collect(toImmutableSet()));
         this.clientCapabilities = Joiner.on(",").join(effectiveClientCapabilities);
         this.compressionDisabled = session.isCompressionDisabled();
+        this.resultStreamAccept = session.getResultStreamCompression()
+                .map(ResultStreamReader::acceptHeader);
         this.heartbeatInterval = session.getHeartbeatInterval().toMillis() * 1_000_000;
 
         boolean supportsVariantBinary = effectiveClientCapabilities.contains(ClientCapabilities.VARIANT_BINARY.toString());
@@ -217,6 +230,12 @@ class StatementClientV1
         builder.addHeader(TRINO_HEADERS.requestClientCapabilities(), clientCapabilities);
 
         requestedEncoding.ifPresent(encoding -> builder.addHeader(TRINO_HEADERS.requestQueryDataEncoding(), encoding));
+
+        resultStreamAccept.ifPresent(accept -> {
+            builder.header(ACCEPT, accept);
+            // The request starts the query, so the server has to recognize it if it is sent again
+            builder.header(TRINO_HEADERS.requestStatementKey(), randomUUID().toString());
+        });
 
         return builder.build();
     }
@@ -412,8 +431,82 @@ class StatementClientV1
             return false;
         }
 
-        Request request = prepareServerUriRequest(nextUri).build();
-        return executeRequest(request, "fetching next", e -> true);
+        if (advanceResultStream()) {
+            return true;
+        }
+        if (isClientAborted()) {
+            return false;
+        }
+
+        Request.Builder request = prepareServerUriRequest(nextUri);
+        resultStreamAccept.ifPresent(accept -> request.header(ACCEPT, accept));
+        return executeRequest(request.build(), "fetching next", e -> true);
+    }
+
+    /**
+     * Returns false when there is no stream to read from, and the next result has to be requested.
+     */
+    private boolean advanceResultStream()
+    {
+        ResultStreamReader stream = resultStream.get();
+        if (stream == null) {
+            return false;
+        }
+        try {
+            Optional<Message> message = stream.next();
+            if (message.isPresent()) {
+                processMessage(message.get());
+                return true;
+            }
+        }
+        catch (IOException ignored) {
+            // the connection was lost, but the query is still there
+            abandonResultStream();
+            return false;
+        }
+        catch (RuntimeException e) {
+            // reading fails in many ways when another thread closes the client
+            abandonResultStream();
+            if (!isClientAborted()) {
+                throw e;
+            }
+        }
+        closeResultStream();
+        return false;
+    }
+
+    /**
+     * Closes a stream that has more messages. Without cancelling the call first, closing it reads on for a while, and the
+     * server would lose track of what the client has.
+     */
+    private void abandonResultStream()
+    {
+        if (resultStream.get() != null) {
+            currentCall.get().cancel();
+        }
+        closeResultStream();
+    }
+
+    private void closeResultStream()
+    {
+        ResultStreamReader stream = resultStream.getAndSet(null);
+        if (stream != null) {
+            stream.close();
+        }
+    }
+
+    private void processMessage(Message message)
+    {
+        nextHeartbeat.set(System.nanoTime() + heartbeatInterval);
+        QueryResults results = message.getResults();
+        if (results.getNextUri() == null) {
+            // nothing follows, so the connection can be used again
+            closeResultStream();
+        }
+        ResultRows rows = message.getRows()
+                .map(streamedRows -> resultRowsDecoder.toRows(results.getColumns(), streamedRows))
+                .orElseGet(() -> resultRowsDecoder.toRows(results));
+        processResponse(message.getHeaders(), results, rows);
     }
 
     public void heartbeat()
@@ -505,10 +598,36 @@ class StatementClientV1
 
             JsonResponse<QueryResults> response;
             try {
-                response = JsonResponse.execute(queryResultsCodec, httpCallFactory, request);
+                Call call = httpCallFactory.newCall(request);
+                currentCall.set(call);
+                Response httpResponse = call.execute();
+                if (isResultStream(httpResponse)) {
+                    ResultStreamReader stream = new ResultStreamReader(httpResponse, queryResultsCodec);
+                    resultStream.set(stream);
+                    if (isClientAborted()) {
+                        // the client was closed before there was a stream to close
+                        abandonResultStream();
+                        return false;
+                    }
+                    processMessage(stream.next().orElseThrow(() -> new EOFException("Result stream has no messages")));
+                    return true;
+                }
+                response = JsonResponse.read(queryResultsCodec, httpResponse);
                 nextHeartbeat.set(System.nanoTime() + heartbeatInterval);
             }
+            catch (IOException e) {
+                // The server has the request when it started to respond, and it will continue with the same query
+                boolean responding = resultStream.get() != null;
+                abandonResultStream();
+                UncheckedIOException exception = new UncheckedIOException(e);
+                if (!responding && !isRetryable.apply(exception)) {
+                    throw exception;
+                }
+                cause = exception;
+                continue;
+            }
             catch (RuntimeException e) {
+                abandonResultStream();
                 if (!isRetryable.apply(e)) {
                     throw e;
                 }
@@ -530,7 +649,7 @@ class StatementClientV1
                 continue;
             }
 
-            processResponse(response.getHeaders(), response.getValue());
+            processResponse(response.getHeaders(), response.getValue(), resultRowsDecoder.toRows(response.getValue()));
             return true;
         }
     }
@@ -543,7 +662,7 @@ class StatementClientV1
                         || e instanceof SocketTimeoutException));
     }
 
-    private void processResponse(Headers headers, QueryResults results)
+    private void processResponse(Headers headers, QueryResults results, ResultRows rows)
     {
         setCatalog.set(headers.get(TRINO_HEADERS.responseSetCatalog()));
         setSchema.set(headers.get(TRINO_HEADERS.responseSetSchema()));
@@ -600,7 +719,7 @@ class StatementClientV1
         }
 
         currentResults.set(results);
-        ResultRows previous = currentRows.getAndSet(new HeartbeatingResultRows(resultRowsDecoder.toRows(results), this::heartbeat));
+        ResultRows previous = currentRows.getAndSet(new HeartbeatingResultRows(rows, this::heartbeat));
         if (previous != null) {
             try {
                 previous.close();
@@ -651,6 +770,8 @@ class StatementClientV1
     {
         // If the query is not done, abort the query.
         if (state.compareAndSet(State.RUNNING, State.CLIENT_ABORTED)) {
+            // Stop waiting for a result stream, which can take as long as the query
+            abandonResultStream();
             if (currentStatusInfo() != null) {
                 URI uri = currentStatusInfo().getNextUri();
                 if (uri != null) {
