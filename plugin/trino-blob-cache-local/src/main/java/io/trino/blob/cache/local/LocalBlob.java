@@ -13,6 +13,7 @@
  */
 package io.trino.blob.cache.local;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.errorprone.annotations.ThreadSafe;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
@@ -28,6 +29,8 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.nio.channels.ClosedByInterruptException;
 import java.util.BitSet;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -79,7 +82,7 @@ final class LocalBlob
     // Keeps small sequential reads from loading the same page again when it could not be stored
     private volatile UnstoredPage unstoredPage;
     // Pages this blob has read or loaded, so it counts as at most one access of each page
-    private final BitSet accessedPages = new BitSet();
+    private final AccessedPages accessedPages = new AccessedPages();
 
     LocalBlob(
             Tracer tracer,
@@ -195,7 +198,7 @@ final class LocalBlob
             throw e;
         }
         releasePage(file);
-        if (markAccessed(page)) {
+        if (accessedPages.add(page.index())) {
             directory.recordAccess(page);
         }
         return true;
@@ -220,18 +223,6 @@ final class LocalBlob
         }
     }
 
-    private boolean markAccessed(PageId page)
-    {
-        int index = toIntExact(page.index());
-        synchronized (accessedPages) {
-            if (accessedPages.get(index)) {
-                return false;
-            }
-            accessedPages.set(index);
-            return true;
-        }
-    }
-
     /**
      * Loads the page containing the position, along with directly following pages that the read also
      * needs and that are not cached. Returns the number of bytes of the read this covers.
@@ -248,10 +239,10 @@ final class LocalBlob
         }
 
         long loadStart = firstIndex * pageSize;
-        long loadEnd = min(endIndex * pageSize, length());
-        int loadLength = toIntExact(loadEnd - loadStart);
-        int read = toIntExact(min(readLength, loadEnd - position));
-        if (loadStart == position && loadLength == read) {
+        int loadLength = toIntExact(min((endIndex - firstIndex) * pageSize, length() - loadStart));
+        int loadOffset = toIntExact(position - loadStart);
+        int read = min(readLength, loadLength - loadOffset);
+        if (loadOffset == 0 && loadLength == read) {
             readSource(loadStart, buffer, offset, loadLength);
             store(firstIndex, buffer, offset, loadLength, false);
         }
@@ -259,7 +250,7 @@ final class LocalBlob
             byte[] loaded = new byte[loadLength];
             readSource(loadStart, loaded, 0, loadLength);
             store(firstIndex, loaded, 0, loadLength, true);
-            System.arraycopy(loaded, toIntExact(position - loadStart), buffer, offset, read);
+            System.arraycopy(loaded, loadOffset, buffer, offset, read);
         }
         statistics.recordExternalRead(loadLength);
         loadedSize.addAndGet(loadLength);
@@ -303,7 +294,7 @@ final class LocalBlob
                 int pageLength = min(pageSize, dataLength - position);
                 // Counted like a hit, even when the page is not stored. Otherwise new pages would always rank
                 // below old ones that were hit, and a new working set could never replace the old one.
-                if (markAccessed(page)) {
+                if (accessedPages.add(page.index())) {
                     cache.directory(page).recordAccess(page);
                 }
                 boolean stored = cache.directory(page).write(page, metadata, data, offset + position, pageLength);
@@ -362,6 +353,44 @@ final class LocalBlob
         }
         finally {
             sourceLock.unlock();
+        }
+    }
+
+    // Track page indexes in chunks of 2,048 bits (256 bytes covering 2 GiB at the default 1 MiB page size).
+    // Grow the first bitmap on demand for small blobs. Only create the map when a second chunk is touched,
+    // and allocate subsequent bitmaps at full size to avoid repeated growth during sequential reads.
+    @VisibleForTesting
+    @ThreadSafe
+    static final class AccessedPages
+    {
+        private static final int PAGES_PER_CHUNK = 2048;
+
+        private long currentChunkIndex;
+        private BitSet currentChunk;
+        private Map<Long, BitSet> chunks;
+
+        public synchronized boolean add(long pageIndex)
+        {
+            long chunkIndex = pageIndex / PAGES_PER_CHUNK;
+            if (currentChunk == null) {
+                currentChunk = new BitSet();
+                currentChunkIndex = chunkIndex;
+            }
+            else if (chunkIndex != currentChunkIndex) {
+                if (chunks == null) {
+                    chunks = new HashMap<>();
+                    chunks.put(currentChunkIndex, currentChunk);
+                }
+                currentChunk = chunks.computeIfAbsent(chunkIndex, _ -> new BitSet(PAGES_PER_CHUNK));
+                currentChunkIndex = chunkIndex;
+            }
+
+            int bitIndex = (int) (pageIndex % PAGES_PER_CHUNK);
+            if (currentChunk.get(bitIndex)) {
+                return false;
+            }
+            currentChunk.set(bitIndex);
+            return true;
         }
     }
 
