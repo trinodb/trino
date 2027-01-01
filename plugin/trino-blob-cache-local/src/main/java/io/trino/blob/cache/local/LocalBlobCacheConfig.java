@@ -47,6 +47,7 @@ public class LocalBlobCacheConfig
     private List<Integer> maxCacheDiskUsagePercentages = ImmutableList.of();
     private Duration cacheTtl = Duration.valueOf("7d");
     private DataSize cachePageSize = DataSize.valueOf("1MB");
+    private int maxMappedPages;
     private PageProtectionMode pageProtection = PageProtectionMode.NONE;
     private Optional<SecretKey> encryptionKey = Optional.empty();
 
@@ -118,6 +119,21 @@ public class LocalBlobCacheConfig
     public LocalBlobCacheConfig setCachePageSize(DataSize cachePageSize)
     {
         this.cachePageSize = cachePageSize;
+        return this;
+    }
+
+    @Min(0)
+    @Max(65536)
+    public int getMaxMappedPages()
+    {
+        return maxMappedPages;
+    }
+
+    @Config("fs.cache.max-mapped-pages")
+    @ConfigDescription("Maximum number of unencrypted pages to keep memory mapped per directory, or zero to disable mapping")
+    public LocalBlobCacheConfig setMaxMappedPages(int maxMappedPages)
+    {
+        this.maxMappedPages = maxMappedPages;
         return this;
     }
 

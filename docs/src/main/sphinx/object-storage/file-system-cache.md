@@ -202,6 +202,13 @@ The `local` cache manager uses the same properties and default values as the
 * The cache does not give space back to spilling, and is not limited by
   [`spiller-max-used-space-threshold`](/admin/properties-spilling). Use a
   different disk than the spill directories.
+* `fs.cache.max-mapped-pages` sets the maximum number of frequently opened
+  page files to keep memory mapped in each directory. It defaults to `0`
+  (disabled) and accepts values up to `65536`. Reusing read-only mappings can
+  reduce the cost of small random reads. Each mapping covers at most one
+  cache page plus its block metadata. When pages compete for a mapping,
+  Trino keeps the current page mapped while it is frequently read and uses
+  file reads for the others. Encrypted pages always use file reads.
 * The additional property `fs.cache.page-protection` selects how cached data is
   protected on the disks:
   * `NONE`, the default, detects most, but not all, data that was lost in a power

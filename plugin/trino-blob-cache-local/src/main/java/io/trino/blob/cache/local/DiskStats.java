@@ -25,6 +25,8 @@ import java.util.concurrent.atomic.LongAdder;
 public class DiskStats
 {
     private final LongAdder writtenPages = new LongAdder();
+    private final LongAdder pageMappings = new LongAdder();
+    private final LongAdder mappedReads = new LongAdder();
     private final LongAdder duplicateWrites = new LongAdder();
     private final LongAdder declinedWrites = new LongAdder();
     private final LongAdder failedWrites = new LongAdder();
@@ -40,6 +42,21 @@ public class DiskStats
     public long getWrittenPages()
     {
         return writtenPages.sum();
+    }
+
+    /**
+     * Number of mappings created, including replacements.
+     */
+    @Managed
+    public long getPageMappings()
+    {
+        return pageMappings.sum();
+    }
+
+    @Managed
+    public long getMappedReads()
+    {
+        return mappedReads.sum();
     }
 
     /**
@@ -111,6 +128,16 @@ public class DiskStats
     void recordWrite()
     {
         writtenPages.increment();
+    }
+
+    void recordPageMapping()
+    {
+        pageMappings.increment();
+    }
+
+    void recordMappedRead()
+    {
+        mappedReads.increment();
     }
 
     void recordDuplicateWrite()

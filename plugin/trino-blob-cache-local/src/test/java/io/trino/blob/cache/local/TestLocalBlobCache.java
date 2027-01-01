@@ -33,13 +33,16 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.management.MalformedObjectNameException;
 import javax.management.ObjectName;
 
 import java.io.EOFException;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.channels.ClosedByInterruptException;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
@@ -72,6 +75,7 @@ import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.lang.management.ManagementFactory.getPlatformMBeanServer;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
+import static java.nio.file.StandardOpenOption.WRITE;
 import static java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -427,12 +431,76 @@ final class TestLocalBlobCache
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(PageProtectionMode.class)
+    void testMappingReuse(PageProtectionMode protection)
+            throws IOException
+    {
+        try (TestingCache cache = new TestingCache(config().setMaxMappedPages(1).setPageProtection(protection))) {
+            TestingSource source = new TestingSource("blob", PAGE_SIZE + 123, true);
+            DiskStats stats = cache.cache.getDiskStats();
+            cache.assertRead(source, 0, PAGE_SIZE);
+            assertThat(stats.getPageMappings()).isZero();
+            source.takeLoads();
+            cache.assertRead(source, 4079, 10000);
+            cache.assertRead(source, 4095, PAGE_SIZE - 4095);
+            assertThat(source.takeLoads()).isEmpty();
+            assertThat(stats.getPageMappings()).isEqualTo(protection == ENCRYPTED ? 0 : 1);
+            assertThat(stats.getMappedReads()).isEqualTo(protection == ENCRYPTED ? 0 : 2);
+
+            // Both pages compete for one slot. Short bursts of opens of the final page
+            // should not displace the first page while it is still in use.
+            int bursts = 16;
+            for (int i = 0; i < bursts; i++) {
+                cache.assertRead(source, PAGE_SIZE, 123);
+                cache.assertRead(source, PAGE_SIZE + 1, 122);
+                cache.assertRead(source, 0, 100);
+            }
+            assertThat(stats.getPageMappings()).isEqualTo(protection == ENCRYPTED ? 0 : 1);
+            assertThat(stats.getMappedReads()).isEqualTo(protection == ENCRYPTED ? 0 : 2 + bursts);
+
+            // Once the first page goes cold, replace it with the short final page.
+            for (int i = 0; i < 32; i++) {
+                cache.assertRead(source, PAGE_SIZE + 1, 122);
+            }
+            assertThat(stats.getPageMappings()).isEqualTo(protection == ENCRYPTED ? 0 : 2);
+            assertThat(source.takeLoads()).containsExactly(new Load(PAGE_SIZE, 123));
+            assertThat(source.lengthCalls).hasValue(1);
+            cache.cache.tryInvalidate(source.key, cache.salt);
+            cache.assertRead(source, PAGE_SIZE, 123);
+            assertThat(source.takeLoads()).containsExactly(new Load(PAGE_SIZE, 123));
+        }
+    }
+
     @Test
-    void testInterruptedReadDoesNotDamageCache()
+    void testDamagedMappedPage()
+            throws IOException
+    {
+        try (TestingCache cache = new TestingCache(config().setMaxMappedPages(1).setPageProtection(CHECKSUM))) {
+            TestingSource source = new TestingSource("blob", PAGE_SIZE);
+            cache.assertRead(source, 0, PAGE_SIZE);
+            cache.assertRead(source, 0, PAGE_SIZE);
+            assertThat(cache.cache.getDiskStats().getMappedReads()).isOne();
+            source.takeLoads();
+            try (FileChannel channel = FileChannel.open(cache.path(source, 0), WRITE)) {
+                channel.write(ByteBuffer.wrap(new byte[] {(byte) ~source.content[0]}), 0);
+            }
+            cache.assertRead(source, 0, PAGE_SIZE);
+            assertThat(source.takeLoads()).containsExactly(new Load(0, PAGE_SIZE));
+            assertThat(cache.cache.getDiskStats().getCorruptPages()).isOne();
+            cache.assertRead(source, 0, PAGE_SIZE);
+            assertThat(source.takeLoads()).isEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void testInterruptedReadDoesNotDamageCache(int maxMappedPages)
             throws IOException
     {
         TestingSource source = new TestingSource("blob", PAGE_SIZE);
-        try (TestingCache cache = open()) {
+        try (TestingCache cache = new TestingCache(config().setMaxMappedPages(maxMappedPages))) {
+            cache.assertRead(source, 0, PAGE_SIZE);
             cache.assertRead(source, 0, PAGE_SIZE);
             source.takeLoads();
             try (Blob blob = cache.get(source)) {
@@ -473,7 +541,7 @@ final class TestLocalBlobCache
         }
 
         // Expired pages are not served before they are deleted
-        try (TestingCache cache = new TestingCache(config().setCacheTtl(Duration.valueOf("1s")))) {
+        try (TestingCache cache = new TestingCache(config().setCacheTtl(Duration.valueOf("1s")).setMaxMappedPages(1))) {
             TestingSource source = new TestingSource("new", 10);
             cache.assertRead(source, 0, 10);
             assertEventually(() -> {
@@ -698,12 +766,17 @@ final class TestLocalBlobCache
         open().close();
     }
 
-    @Test
-    void testConcurrentReadsOfSamePages()
+    @ParameterizedTest
+    @ValueSource(ints = {0, 16})
+    void testConcurrentReadsOfSamePages(int maxMappedPages)
             throws Exception
     {
         int threads = 16;
-        try (TestingCache cache = open();
+        LocalBlobCacheConfig config = config().setMaxMappedPages(maxMappedPages);
+        if (maxMappedPages > 0) {
+            config.setPageProtection(CHECKSUM);
+        }
+        try (TestingCache cache = new TestingCache(config);
                 ExecutorService executor = newVirtualThreadPerTaskExecutor()) {
             cache.awaitInitialized();
             for (int round = 0; round < 20; round++) {
@@ -750,12 +823,13 @@ final class TestLocalBlobCache
         }
     }
 
-    @Test
-    void testConcurrentReadsDuringEviction()
+    @ParameterizedTest
+    @ValueSource(ints = {0, 8})
+    void testConcurrentReadsDuringEviction(int maxMappedPages)
             throws Exception
     {
         List<TestingSource> sources = sources(200);
-        try (TestingCache cache = new TestingCache(config().setMaxCacheSizes(ImmutableList.of(DataSize.ofBytes(50L * PAGE_SIZE))));
+        try (TestingCache cache = new TestingCache(config().setMaxMappedPages(maxMappedPages).setMaxCacheSizes(ImmutableList.of(DataSize.ofBytes(50L * PAGE_SIZE))));
                 ExecutorService executor = newVirtualThreadPerTaskExecutor()) {
             List<Future<?>> futures = new ArrayList<>();
             for (int thread = 0; thread < 16; thread++) {

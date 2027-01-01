@@ -51,6 +51,7 @@ final class TestLocalBlobCacheConfig
                 .setMaxCacheDiskUsagePercentages(ImmutableList.of())
                 .setCacheTtl(Duration.valueOf("7d"))
                 .setCachePageSize(DataSize.valueOf("1MB"))
+                .setMaxMappedPages(0)
                 .setPageProtection(NONE)
                 .setEncryptionKey(null));
     }
@@ -63,6 +64,7 @@ final class TestLocalBlobCacheConfig
                 .put("fs.cache.max-sizes", "1GB,2GB")
                 .put("fs.cache.ttl", "1d")
                 .put("fs.cache.page-size", "7MB")
+                .put("fs.cache.max-mapped-pages", "1024")
                 .put("fs.cache.page-protection", "ENCRYPTED")
                 .put("fs.cache.encryption-key", KEY)
                 .buildOrThrow();
@@ -72,6 +74,7 @@ final class TestLocalBlobCacheConfig
                 .setMaxCacheSizes(ImmutableList.of(DataSize.valueOf("1GB"), DataSize.valueOf("2GB")))
                 .setCacheTtl(Duration.valueOf("1d"))
                 .setCachePageSize(DataSize.valueOf("7MB"))
+                .setMaxMappedPages(1024)
                 .setPageProtection(ENCRYPTED)
                 .setEncryptionKey(KEY);
 
@@ -93,6 +96,7 @@ final class TestLocalBlobCacheConfig
                 "fs.cache.max-sizes",
                 "fs.cache.ttl",
                 "fs.cache.page-size",
+                "fs.cache.max-mapped-pages",
                 "fs.cache.page-protection",
                 "fs.cache.encryption-key"));
     }

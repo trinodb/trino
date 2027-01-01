@@ -22,6 +22,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Verify.verify;
 import static java.lang.Math.ceilDiv;
@@ -58,16 +59,19 @@ final class PageFile
 
     private final PageId page;
     private final FileChannel channel;
+    private final PageMapping mapping;
     private final BlockOpener opener;
     private final int trailerSize;
     private final int fullBlockPayload;
     private final long blobLength;
     private final int payloadLength;
+    private boolean closed;
 
-    private PageFile(PageProtection protection, PageId page, FileChannel channel, int pageSize, long blobLength)
+    private PageFile(PageProtection protection, PageId page, FileChannel channel, PageMapping mapping, int pageSize, long blobLength)
     {
         this.page = requireNonNull(page, "page is null");
-        this.channel = requireNonNull(channel, "channel is null");
+        this.channel = channel;
+        this.mapping = mapping;
         this.opener = protection.opener(page);
         this.trailerSize = trailerSize(protection);
         this.fullBlockPayload = BLOCK_SIZE - trailerSize;
@@ -78,10 +82,13 @@ final class PageFile
     /**
      * Opens the file of a page of a blob of the given length. The content is not checked until it is read.
      */
-    static PageFile open(PageProtection protection, Path path, PageId page, int pageSize, long blobLength)
+    static PageFile open(PageProtection protection, Supplier<Path> path, PageId page, int pageSize, long blobLength, PageMapping mapping)
             throws IOException
     {
-        return new PageFile(protection, page, FileChannel.open(path, READ, NOFOLLOW_LINKS), pageSize, blobLength);
+        if (mapping != null && mapping.tryAcquire(page, path, fileSize(protection, payloadLength(page, pageSize, blobLength)))) {
+            return new PageFile(protection, page, null, mapping, pageSize, blobLength);
+        }
+        return new PageFile(protection, page, FileChannel.open(path.get(), READ, NOFOLLOW_LINKS), null, pageSize, blobLength);
     }
 
     /**
@@ -161,6 +168,11 @@ final class PageFile
         return page;
     }
 
+    boolean isMapped()
+    {
+        return mapping != null;
+    }
+
     /**
      * Reads a range of the page and returns the timestamp used for expiry, in seconds since the epoch.
      * This is the write time or, for a remembered length on page zero, the length lookup time.
@@ -171,18 +183,23 @@ final class PageFile
     long read(int position, byte[] buffer, int offset, int length)
             throws IOException
     {
+        verify(!closed, "Page %s is closed", page);
         verify(position >= 0 && length > 0 && length <= payloadLength - position, "Read outside of page %s", page);
         int end = position + length;
         int endBlock = ceilDiv(end, fullBlockPayload);
         long timestampSeconds = 0;
-        ByteBuffer blocks = BUFFERS.take();
+        ByteBuffer blocks = isMapped() ? mapping.buffer() : BUFFERS.take();
         try {
             int block = position / fullBlockPayload;
             while (block < endBlock) {
-                int firstBlock = block;
-                int batchEnd = min(endBlock, firstBlock + blocks.capacity() / BLOCK_SIZE);
-                int size = (batchEnd - firstBlock - 1) * BLOCK_SIZE + blockPayload(batchEnd - 1) + trailerSize;
-                readFully(channel, blocks.clear().limit(size), (long) firstBlock * BLOCK_SIZE);
+                int firstBlock = 0;
+                int batchEnd = endBlock;
+                if (!isMapped()) {
+                    firstBlock = block;
+                    batchEnd = min(endBlock, firstBlock + blocks.capacity() / BLOCK_SIZE);
+                    int size = (batchEnd - firstBlock - 1) * BLOCK_SIZE + blockPayload(batchEnd - 1) + trailerSize;
+                    readFully(channel, blocks.clear().limit(size), (long) firstBlock * BLOCK_SIZE);
+                }
                 for (; block < batchEnd; block++) {
                     int blockStart = (block - firstBlock) * BLOCK_SIZE;
                     int payload = blockPayload(block);
@@ -201,7 +218,9 @@ final class PageFile
             }
         }
         finally {
-            BUFFERS.release(blocks);
+            if (!isMapped()) {
+                BUFFERS.release(blocks);
+            }
         }
         return timestampSeconds;
     }
@@ -247,7 +266,16 @@ final class PageFile
     public void close()
             throws IOException
     {
-        channel.close();
+        if (closed) {
+            return;
+        }
+        closed = true;
+        if (isMapped()) {
+            mapping.release();
+        }
+        else {
+            channel.close();
+        }
     }
 
     record BlobMetadata(long length, long timestampSeconds, boolean canRememberLength) {}

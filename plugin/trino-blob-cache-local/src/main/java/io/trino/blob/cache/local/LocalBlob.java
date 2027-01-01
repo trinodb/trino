@@ -203,6 +203,11 @@ final class LocalBlob
 
     private void releasePage(PageFile file)
     {
+        // The directory keeps the mapping open. Do not pin it between reads.
+        if (file.isMapped()) {
+            CacheDirectory.closeQuietly(file);
+            return;
+        }
         PageFile previous = openPage.getAndSet(file);
         if (previous != null) {
             CacheDirectory.closeQuietly(previous);

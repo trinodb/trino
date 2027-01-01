@@ -79,7 +79,9 @@ public final class LocalBlobCache
                     .orElseGet(EncryptionProtection::withRandomKey);
         };
         List<Long> maxSizes = maxSizes(config);
-        this.directories = openDirectories(config.getCacheDirectories(), maxSizes, pageSize, config.getCacheTtl(), protection, diskStats);
+        // Decryption needs a writable buffer for each reader.
+        int maxMappedPages = config.getPageProtection() == PageProtectionMode.ENCRYPTED ? 0 : config.getMaxMappedPages();
+        this.directories = openDirectories(config.getCacheDirectories(), maxSizes, pageSize, config.getCacheTtl(), protection, diskStats, maxMappedPages);
         this.maxBytes = directories.stream().mapToLong(CacheDirectory::maxBytes).sum();
     }
 
@@ -102,13 +104,13 @@ public final class LocalBlobCache
         return sizes.build();
     }
 
-    private static List<CacheDirectory> openDirectories(List<String> paths, List<Long> maxSizes, int pageSize, Duration ttl, PageProtection protection, DiskStats stats)
+    private static List<CacheDirectory> openDirectories(List<String> paths, List<Long> maxSizes, int pageSize, Duration ttl, PageProtection protection, DiskStats stats, int maxMappedPages)
             throws IOException
     {
         List<CacheDirectory> directories = new ArrayList<>();
         try {
             for (int i = 0; i < paths.size(); i++) {
-                directories.add(new CacheDirectory(Path.of(paths.get(i)), maxSizes.get(i), pageSize, ttl, protection, stats));
+                directories.add(new CacheDirectory(Path.of(paths.get(i)), maxSizes.get(i), pageSize, ttl, protection, stats, maxMappedPages));
             }
         }
         catch (Throwable e) {

@@ -34,6 +34,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
@@ -71,8 +72,8 @@ import static java.util.concurrent.TimeUnit.SECONDS;
  * v1/tmp/                pages being written, emptied at startup
  * v1/data/000 .. fff/    one immutable file per page, see {@link PageFile}
  * </pre>
- * The files are the only index of the cache. A read opens the file its page would have, without
- * taking a lock, and any failure to do so is a miss.
+ * The files are the only index of the cache. A read reuses a mapping or opens the file its page
+ * would have, and any failure to do so is a miss.
  * <p>
  * A single thread sweeps the shards round-robin, for as long as the directory is open. Sweeping a
  * shard deletes its expired pages, corrects the accounting, and evicts the least popular pages
@@ -118,6 +119,7 @@ final class CacheDirectory
     private final Path sketchFile;
     private final List<Path> shards;
     private final AccessSketch sketch;
+    private final PageMapping[] mappings;
 
     // Every page is charged to its shard and to the total. The two are updated one after the other,
     // so a sweep can be off by a concurrent write or delete, which the next sweep corrects.
@@ -139,7 +141,7 @@ final class CacheDirectory
     private volatile int completedBatches;
     private volatile boolean closed;
 
-    CacheDirectory(Path root, long maxBytes, int pageSize, Duration ttl, PageProtection protection, DiskStats stats)
+    CacheDirectory(Path root, long maxBytes, int pageSize, Duration ttl, PageProtection protection, DiskStats stats, int maxMappedPages)
             throws IOException
     {
         checkArgument(maxBytes > 0, "maxBytes is not positive");
@@ -152,6 +154,8 @@ final class CacheDirectory
         this.lowWatermark = min((long) (maxBytes * 0.9), highWatermark);
         this.ttlMillis = ttl.toMillis();
         this.stats = requireNonNull(stats, "stats is null");
+        this.mappings = new PageMapping[maxMappedPages];
+        Arrays.setAll(mappings, _ -> new PageMapping(stats));
 
         // Independent of the version of the page files, which are counted and evicted regardless of it
         this.directory = root.resolve("v1");
@@ -274,7 +278,8 @@ final class CacheDirectory
             throws ClosedByInterruptException
     {
         try {
-            return Optional.of(PageFile.open(protection, path(page), page, pageSize, blobLength));
+            PageMapping mapping = mappings.length == 0 ? null : mapping(page);
+            return Optional.of(PageFile.open(protection, () -> path(page), page, pageSize, blobLength, mapping));
         }
         catch (NoSuchFileException _) {
             return Optional.empty();
@@ -295,6 +300,9 @@ final class CacheDirectory
         if (isExpired(SECONDS.toMillis(timestampSeconds))) {
             delete(file.page());
             return false;
+        }
+        if (file.isMapped()) {
+            stats.recordMappedRead();
         }
         return true;
     }
@@ -445,7 +453,16 @@ final class CacheDirectory
 
     private boolean delete(PageId page, long charge)
     {
-        return delete(path(page), shard(page), charge);
+        boolean deleted = delete(path(page), shard(page), charge);
+        if (mappings.length > 0) {
+            mapping(page).invalidate(page);
+        }
+        return deleted;
+    }
+
+    private PageMapping mapping(PageId page)
+    {
+        return mappings[Math.floorMod(page.hash(), mappings.length)];
     }
 
     private boolean delete(Path file, int shard, long charge)
@@ -709,6 +726,9 @@ final class CacheDirectory
             return;
         }
         closed = true;
+        for (PageMapping mapping : mappings) {
+            mapping.close();
+        }
         LockSupport.unpark(sweeper);
         try (lock) {
             // The lock must not be released while the sweeper still deletes pages
