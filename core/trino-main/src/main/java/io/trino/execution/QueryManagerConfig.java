@@ -27,6 +27,7 @@ import io.airlift.units.MinRatio;
 import io.airlift.units.Ratio;
 import io.trino.operator.RetryPolicy;
 import io.trino.plugin.base.configuration.ThreadCountParser;
+import io.trino.sql.planner.CheckpointMode;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Max;
@@ -124,6 +125,10 @@ public class QueryManagerConfig
     private Duration retryInitialDelay = new Duration(10, SECONDS);
     private Duration retryMaxDelay = new Duration(1, MINUTES);
     private double retryDelayScaleFactor = 2.0;
+
+    private CheckpointMode checkpointMode = CheckpointMode.OFF;
+    private Optional<DataSize> checkpointMinWork = Optional.empty();
+    private Optional<Double> checkpointMaxWriteRatio = Optional.empty();
 
     private int maxTasksWaitingForExecutionPerQuery = 10;
     private int maxTasksWaitingForNodePerQuery = 50;
@@ -767,6 +772,48 @@ public class QueryManagerConfig
     {
         checkArgument(retryDelayScaleFactor >= 1.0, "retry-delay-scale-factor must be greater than or equal to 1");
         this.retryDelayScaleFactor = retryDelayScaleFactor;
+        return this;
+    }
+
+    @NotNull
+    public CheckpointMode getCheckpointMode()
+    {
+        return checkpointMode;
+    }
+
+    @Config("query.checkpoints.mode")
+    @ConfigDescription("Which intermediate results of a query with retry policy QUERY to store, so that a failure only repeats the work after them")
+    public QueryManagerConfig setCheckpointMode(CheckpointMode checkpointMode)
+    {
+        this.checkpointMode = checkpointMode;
+        return this;
+    }
+
+    @NotNull
+    public Optional<DataSize> getCheckpointMinWork()
+    {
+        return checkpointMinWork;
+    }
+
+    @Config("query.checkpoints.min-work")
+    @ConfigDescription("Estimated amount of data that operators must process after one checkpoint before the next one is worthwhile. By default the mode decides")
+    public QueryManagerConfig setCheckpointMinWork(DataSize checkpointMinWork)
+    {
+        this.checkpointMinWork = Optional.ofNullable(checkpointMinWork);
+        return this;
+    }
+
+    @NotNull
+    public Optional<@DecimalMin("0.0") Double> getCheckpointMaxWriteRatio()
+    {
+        return checkpointMaxWriteRatio;
+    }
+
+    @Config("query.checkpoints.max-write-ratio")
+    @ConfigDescription("Largest estimated size of a checkpoint, relative to the work before it and to the work after it. By default the mode decides")
+    public QueryManagerConfig setCheckpointMaxWriteRatio(Double checkpointMaxWriteRatio)
+    {
+        this.checkpointMaxWriteRatio = Optional.ofNullable(checkpointMaxWriteRatio);
         return this;
     }
 

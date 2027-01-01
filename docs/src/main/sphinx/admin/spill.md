@@ -92,7 +92,8 @@ configured `spiller-spill-path`, they write to object storage directly.
 With `spill.tier.enabled=true`, task output that several consumers read uses object
 storage in the same way, whatever the values of `experimental.v2-execution-enabled`
 and `spill-enabled` are. See `spillable-output-buffer.enabled` in
-{doc}`properties-exchange`.
+{doc}`properties-exchange`. Intermediate results that
+[](prop-query-checkpoints-mode) stores go to object storage too.
 
 All other parts of a query only spill to local disk. When they have to spill on a
 worker without `spiller-spill-path`, the query fails with the error

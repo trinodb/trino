@@ -1,5 +1,69 @@
 # Query management properties
 
+(prop-query-checkpoints-mode)=
+## `query.checkpoints.mode`
+
+- **Type:** {ref}`prop-type-string`
+- **Allowed values:** `OFF`, `LIGHT`, `BALANCED`, `EXTENSIVE`
+- **Default value:** `OFF`
+- **Session property:** `query_checkpoint_mode`
+
+Store intermediate results of queries that use the `QUERY` {ref}`retry policy
+<fte-retry-policy>`. A query that loses a worker then continues from the last
+stored results instead of starting over, and `query-retry-attempts` applies to
+each part of the query between two stored results. The property has no effect with
+other retry policies.
+
+The results are encrypted and go to the object storage that is configured for
+[spill](spill-object-storage), so `spill.tier.enabled` must be `true` on all nodes.
+Otherwise, queries that would store a result fail. Results that are in object
+storage do not count against the limits for spill. Trino deletes them when the
+query ends. Some can remain when a node is lost, so configure the object storage to
+[expire them](spill-object-storage-cleanup).
+
+Storing a result takes time, and the stages that read it only start when it is
+complete. The mode decides which results are worth it, from the estimated amount
+of data that the operators of the query process. Nothing is stored when there is
+no estimate.
+
+- `OFF` stores nothing.
+- `LIGHT` stores a result after at least 1TB of work if it is a hundred times
+  smaller than the work before it. Unless the result goes to a table, it must also
+  be a hundred times smaller than the work after it. Use this for queries that run
+  for a long time on a reliable cluster.
+- `BALANCED` does the same after at least 100GB of work, for results that are ten
+  times smaller. It also stores the rows that a query writes to a table, however
+  many there are, and rows that could be different the next time, for example the
+  result of `LIMIT` or `random()`.
+- `EXTENSIVE` does the same as `BALANCED` after at least 10GB of work, for results
+  that are not larger than the work. Use this for a cluster that often loses
+  workers.
+
+Some results are never stored: the inputs of a `UNION`, sorted rows that are
+merged, rows that the connector distributes, for example for a table that is
+bucketed, and results of a part of the query that needs a [dynamic
+filter](/admin/dynamic-filtering) from a later part.
+
+## `query.checkpoints.min-work`
+
+- **Type:** {ref}`prop-type-data-size`
+- **Session property:** `query_checkpoint_min_work`
+
+The estimated amount of data that the operators of a query must process since the
+last stored result before `query.checkpoints.mode` stores another one. The mode
+decides if this is not set.
+
+## `query.checkpoints.max-write-ratio`
+
+- **Type:** {ref}`prop-type-double`
+- **Minimum value:** `0`
+- **Session property:** `query_checkpoint_max_write_ratio`
+
+The largest result that `query.checkpoints.mode` stores, relative to the estimated
+work before it and to the work after it. The mode decides if this is not set. With
+`BALANCED` and `EXTENSIVE`, this does not limit the rows that a query writes to a
+table, and those that could be different the next time.
+
 ## `query.client.timeout`
 
 - **Type:** {ref}`prop-type-duration`
@@ -314,4 +378,5 @@ The {ref}`retry policy <fte-retry-policy>` to use for
 - `NONE` - Disable fault-tolerant execution.
 - `TASK` - Retry individual tasks within a query in the event of failure.
   Requires configuration of an {ref}`exchange manager <fte-exchange-manager>`.
-- `QUERY` - Retry the whole query in the event of failure.
+- `QUERY` - Retry the whole query in the event of failure, or only the work after
+  the last [stored results](prop-query-checkpoints-mode).

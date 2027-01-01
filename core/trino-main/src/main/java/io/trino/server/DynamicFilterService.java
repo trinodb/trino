@@ -739,7 +739,7 @@ public class DynamicFilterService
         };
     }
 
-    private static Set<DynamicFilterId> getConsumedDynamicFilters(PlanNode planNode)
+    public static Set<DynamicFilterId> getConsumedDynamicFilters(PlanNode planNode)
     {
         return extractExpressions(planNode).stream()
                 .flatMap(expression -> extractDynamicFilters(expression).dynamicConjuncts().stream())

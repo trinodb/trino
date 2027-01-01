@@ -30,6 +30,8 @@ import io.trino.operator.RetryPolicy;
 import io.trino.server.protocol.spooling.SpoolingEnabledConfig;
 import io.trino.spi.TrinoException;
 import io.trino.spi.session.PropertyMetadata;
+import io.trino.sql.planner.CheckpointMode;
+import io.trino.sql.planner.CheckpointPolicy;
 import io.trino.sql.planner.OptimizerConfig;
 import io.trino.sql.planner.OptimizerConfig.DistinctAggregationsStrategy;
 import io.trino.sql.planner.OptimizerConfig.JoinDistributionType;
@@ -62,6 +64,7 @@ import static io.trino.type.CharVarcharCoercion.LEGACY;
 import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 import static java.lang.Math.min;
 import static java.lang.String.format;
+import static java.util.Objects.requireNonNullElse;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 public final class SystemSessionProperties
@@ -186,6 +189,9 @@ public final class SystemSessionProperties
     public static final String RETRY_INITIAL_DELAY = "retry_initial_delay";
     public static final String RETRY_MAX_DELAY = "retry_max_delay";
     public static final String RETRY_DELAY_SCALE_FACTOR = "retry_delay_scale_factor";
+    public static final String QUERY_CHECKPOINT_MODE = "query_checkpoint_mode";
+    public static final String QUERY_CHECKPOINT_MIN_WORK = "query_checkpoint_min_work";
+    public static final String QUERY_CHECKPOINT_MAX_WRITE_RATIO = "query_checkpoint_max_write_ratio";
     public static final String HIDE_INACCESSIBLE_COLUMNS = "hide_inaccessible_columns";
     public static final String FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_COMPUTE_TASK_TARGET_SIZE_GROWTH_PERIOD = "fault_tolerant_execution_arbitrary_distribution_compute_task_target_size_growth_period";
     public static final String FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_COMPUTE_TASK_TARGET_SIZE_GROWTH_FACTOR = "fault_tolerant_execution_arbitrary_distribution_compute_task_target_size_growth_factor";
@@ -920,6 +926,23 @@ public final class SystemSessionProperties
                         "Factor by which retry delay is scaled on subsequent failures",
                         queryManagerConfig.getRetryDelayScaleFactor(),
                         value -> validateDoubleMinimum(value, RETRY_DELAY_SCALE_FACTOR, 1.0),
+                        false),
+                enumProperty(
+                        QUERY_CHECKPOINT_MODE,
+                        "Which intermediate results of a query with retry policy QUERY to store, so that a failure only repeats the work after them",
+                        CheckpointMode.class,
+                        queryManagerConfig.getCheckpointMode(),
+                        false),
+                dataSizeProperty(
+                        QUERY_CHECKPOINT_MIN_WORK,
+                        "Estimated amount of data that operators must process after one checkpoint before the next one is worthwhile. By default the mode decides",
+                        queryManagerConfig.getCheckpointMinWork().orElse(null),
+                        false),
+                doubleProperty(
+                        QUERY_CHECKPOINT_MAX_WRITE_RATIO,
+                        "Largest estimated size of a checkpoint, relative to the work before it and to the work after it. By default the mode decides",
+                        queryManagerConfig.getCheckpointMaxWriteRatio().orElse(null),
+                        value -> validateDoubleMinimum(value, QUERY_CHECKPOINT_MAX_WRITE_RATIO, 0.0),
                         false),
                 booleanProperty(
                         HIDE_INACCESSIBLE_COLUMNS,
@@ -1953,6 +1976,23 @@ public final class SystemSessionProperties
     public static double getRetryDelayScaleFactor(Session session)
     {
         return session.getSystemProperty(RETRY_DELAY_SCALE_FACTOR, Double.class);
+    }
+
+    /**
+     * Returns empty if the query gets no checkpoints. Only a query that is retried as a whole can continue from one. With task
+     * retries, the exchange already stores the output of every stage.
+     */
+    public static Optional<CheckpointPolicy> getCheckpointPolicy(Session session)
+    {
+        if (getRetryPolicy(session) != RetryPolicy.QUERY) {
+            return Optional.empty();
+        }
+        return session.getSystemProperty(QUERY_CHECKPOINT_MODE, CheckpointMode.class).getPolicy()
+                .map(policy -> new CheckpointPolicy(
+                        requireNonNullElse(session.getSystemProperty(QUERY_CHECKPOINT_MIN_WORK, DataSize.class), policy.minWork()),
+                        requireNonNullElse(session.getSystemProperty(QUERY_CHECKPOINT_MAX_WRITE_RATIO, Double.class), policy.maxWriteRatio()),
+                        policy.alwaysStoresWriterInput(),
+                        policy.alwaysStoresUnrepeatableRows()));
     }
 
     public static boolean isHideInaccessibleColumns(Session session)

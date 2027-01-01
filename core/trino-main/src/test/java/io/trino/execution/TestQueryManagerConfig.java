@@ -20,6 +20,7 @@ import io.airlift.units.MaxRatio;
 import io.airlift.units.MinRatio;
 import io.airlift.units.Ratio;
 import io.trino.operator.RetryPolicy;
+import io.trino.sql.planner.CheckpointMode;
 import jakarta.validation.constraints.AssertTrue;
 import org.junit.jupiter.api.Test;
 
@@ -93,6 +94,9 @@ public class TestQueryManagerConfig
                 .setRetryInitialDelay(new Duration(10, SECONDS))
                 .setRetryMaxDelay(new Duration(1, MINUTES))
                 .setRetryDelayScaleFactor(2.0)
+                .setCheckpointMode(CheckpointMode.OFF)
+                .setCheckpointMinWork(null)
+                .setCheckpointMaxWriteRatio(null)
                 .setMaxTasksWaitingForExecutionPerQuery(10)
                 .setMaxTasksWaitingForNodePerQuery(50)
                 .setEnabledAdaptiveTaskRequestSize(true)
@@ -183,6 +187,9 @@ public class TestQueryManagerConfig
                 .put("retry-initial-delay", "1m")
                 .put("retry-max-delay", "1h")
                 .put("retry-delay-scale-factor", "2.3")
+                .put("query.checkpoints.mode", "LIGHT")
+                .put("query.checkpoints.min-work", "5GB")
+                .put("query.checkpoints.max-write-ratio", "0.5")
                 .put("max-tasks-waiting-for-execution-per-query", "22")
                 .put("max-tasks-waiting-for-node-per-query", "3")
                 .put("query.remote-task.enable-adaptive-request-size", "false")
@@ -270,6 +277,9 @@ public class TestQueryManagerConfig
                 .setRetryInitialDelay(new Duration(1, MINUTES))
                 .setRetryMaxDelay(new Duration(1, HOURS))
                 .setRetryDelayScaleFactor(2.3)
+                .setCheckpointMode(CheckpointMode.LIGHT)
+                .setCheckpointMinWork(DataSize.of(5, GIGABYTE))
+                .setCheckpointMaxWriteRatio(0.5)
                 .setMaxTasksWaitingForExecutionPerQuery(22)
                 .setMaxTasksWaitingForNodePerQuery(3)
                 .setEnabledAdaptiveTaskRequestSize(false)
