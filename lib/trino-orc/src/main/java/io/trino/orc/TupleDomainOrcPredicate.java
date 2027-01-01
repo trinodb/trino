@@ -92,6 +92,17 @@ public class TupleDomainOrcPredicate
         this.orcBloomFiltersEnabled = orcBloomFiltersEnabled;
     }
 
+    Set<OrcColumnId> getPredicateColumns()
+    {
+        ImmutableSet.Builder<OrcColumnId> columns = ImmutableSet.builderWithExpectedSize(columnDomains.size());
+        for (ColumnDomain column : columnDomains) {
+            if (!column.domain().isAll()) {
+                columns.add(column.columnId());
+            }
+        }
+        return columns.build();
+    }
+
     Set<OrcColumnId> getBloomFilterColumns()
     {
         if (!orcBloomFiltersEnabled) {
