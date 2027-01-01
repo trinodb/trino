@@ -25,9 +25,9 @@ import static java.util.Objects.requireNonNull;
 /// [#SHORT_CIRCUIT_MIN_ROWS] rows and passed more than [#SHORT_CIRCUIT_PASS_RATE] of them, it stops testing. Once every
 /// partition stopped, including those whose filter passes every key, the filter detaches and the output partitions rows
 /// as if it had none. The counts are the task's, not one partitioner's: a task runs a partitioner per concurrent driver,
-/// and each alone may never test enough rows to stop. A partitioner adds its rows to the task's counts once it tested
-/// [#PUBLISH_ROWS] rows of a partition, so the drivers of a task contend on the counts once per that many rows rather than
-/// once per page.
+/// and each alone may never test enough rows to stop. A partitioner adds a partition's rows to the task's counts after
+/// the first page that brings them to at least [#PUBLISH_ROWS] since it last added them, so the drivers of a task
+/// contend on the counts about once per that many rows, and a partition that stops testing stops from the next page.
 final class AppliedBloomFilter
 {
     static final long SHORT_CIRCUIT_MIN_ROWS = 65_536;
