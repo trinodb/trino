@@ -21,12 +21,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.net.HostAndPort;
 import io.airlift.units.Duration;
-import io.trino.client.ClientSession;
-import io.trino.client.auth.external.ExternalRedirectStrategy;
-import io.trino.client.uri.LoggingLevel;
-import io.trino.client.uri.PropertyName;
-import io.trino.client.uri.RestrictedPropertyException;
-import io.trino.client.uri.TrinoUri;
+import io.trino.jdbc.TrinoConnectionProperty;
 import org.jline.reader.LineReader;
 import org.jline.reader.LineReaderBuilder;
 import picocli.CommandLine;
@@ -47,55 +42,53 @@ import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Strings.emptyToNull;
 import static com.google.common.base.Strings.nullToEmpty;
 import static io.trino.cli.TerminalUtils.getTerminal;
-import static io.trino.client.KerberosUtil.defaultCredentialCachePath;
-import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
-import static io.trino.client.uri.PropertyName.ACCESS_TOKEN;
-import static io.trino.client.uri.PropertyName.CATALOG;
-import static io.trino.client.uri.PropertyName.CLIENT_INFO;
-import static io.trino.client.uri.PropertyName.CLIENT_TAGS;
-import static io.trino.client.uri.PropertyName.DISABLE_COMPRESSION;
-import static io.trino.client.uri.PropertyName.ENCODING;
-import static io.trino.client.uri.PropertyName.EXTERNAL_AUTHENTICATION;
-import static io.trino.client.uri.PropertyName.EXTERNAL_AUTHENTICATION_REDIRECT_HANDLERS;
-import static io.trino.client.uri.PropertyName.EXTRA_CREDENTIALS;
-import static io.trino.client.uri.PropertyName.EXTRA_HEADERS;
-import static io.trino.client.uri.PropertyName.HTTP_LOGGING_LEVEL;
-import static io.trino.client.uri.PropertyName.HTTP_PROXY;
-import static io.trino.client.uri.PropertyName.KERBEROS_CONFIG_PATH;
-import static io.trino.client.uri.PropertyName.KERBEROS_CREDENTIAL_CACHE_PATH;
-import static io.trino.client.uri.PropertyName.KERBEROS_KEYTAB_PATH;
-import static io.trino.client.uri.PropertyName.KERBEROS_PRINCIPAL;
-import static io.trino.client.uri.PropertyName.KERBEROS_REMOTE_SERVICE_NAME;
-import static io.trino.client.uri.PropertyName.KERBEROS_SERVICE_PRINCIPAL_PATTERN;
-import static io.trino.client.uri.PropertyName.KERBEROS_USE_CANONICAL_HOSTNAME;
-import static io.trino.client.uri.PropertyName.OAUTH2_CLIENT_ID;
-import static io.trino.client.uri.PropertyName.OAUTH2_CLIENT_SECRET;
-import static io.trino.client.uri.PropertyName.OAUTH2_SCOPE;
-import static io.trino.client.uri.PropertyName.OAUTH2_TOKEN_ENDPOINT;
-import static io.trino.client.uri.PropertyName.PASSWORD;
-import static io.trino.client.uri.PropertyName.RESOURCE_ESTIMATES;
-import static io.trino.client.uri.PropertyName.SCHEMA;
-import static io.trino.client.uri.PropertyName.SESSION_PROPERTIES;
-import static io.trino.client.uri.PropertyName.SESSION_USER;
-import static io.trino.client.uri.PropertyName.SOCKS_PROXY;
-import static io.trino.client.uri.PropertyName.SOURCE;
-import static io.trino.client.uri.PropertyName.SQL_PATH;
-import static io.trino.client.uri.PropertyName.SSL_KEY_STORE_PASSWORD;
-import static io.trino.client.uri.PropertyName.SSL_KEY_STORE_PATH;
-import static io.trino.client.uri.PropertyName.SSL_KEY_STORE_TYPE;
-import static io.trino.client.uri.PropertyName.SSL_TRUST_STORE_PASSWORD;
-import static io.trino.client.uri.PropertyName.SSL_TRUST_STORE_PATH;
-import static io.trino.client.uri.PropertyName.SSL_TRUST_STORE_TYPE;
-import static io.trino.client.uri.PropertyName.SSL_USE_SYSTEM_KEY_STORE;
-import static io.trino.client.uri.PropertyName.SSL_USE_SYSTEM_TRUST_STORE;
-import static io.trino.client.uri.PropertyName.SSL_VERIFICATION;
-import static io.trino.client.uri.PropertyName.TIMEOUT;
-import static io.trino.client.uri.PropertyName.TIMEZONE;
-import static io.trino.client.uri.PropertyName.TRACE_TOKEN;
-import static io.trino.client.uri.PropertyName.USER;
-import static java.lang.String.format;
+import static io.trino.jdbc.TrinoConnectionProperty.ACCESS_TOKEN;
+import static io.trino.jdbc.TrinoConnectionProperty.CATALOG;
+import static io.trino.jdbc.TrinoConnectionProperty.CLIENT_INFO;
+import static io.trino.jdbc.TrinoConnectionProperty.CLIENT_TAGS;
+import static io.trino.jdbc.TrinoConnectionProperty.DISABLE_COMPRESSION;
+import static io.trino.jdbc.TrinoConnectionProperty.ENCODING;
+import static io.trino.jdbc.TrinoConnectionProperty.EXTERNAL_AUTHENTICATION;
+import static io.trino.jdbc.TrinoConnectionProperty.EXTERNAL_AUTHENTICATION_REDIRECT_HANDLERS;
+import static io.trino.jdbc.TrinoConnectionProperty.EXTRA_CREDENTIALS;
+import static io.trino.jdbc.TrinoConnectionProperty.EXTRA_HEADERS;
+import static io.trino.jdbc.TrinoConnectionProperty.HTTP_LOGGING_LEVEL;
+import static io.trino.jdbc.TrinoConnectionProperty.HTTP_PROXY;
+import static io.trino.jdbc.TrinoConnectionProperty.KERBEROS_CONFIG_PATH;
+import static io.trino.jdbc.TrinoConnectionProperty.KERBEROS_CREDENTIAL_CACHE_PATH;
+import static io.trino.jdbc.TrinoConnectionProperty.KERBEROS_KEYTAB_PATH;
+import static io.trino.jdbc.TrinoConnectionProperty.KERBEROS_PRINCIPAL;
+import static io.trino.jdbc.TrinoConnectionProperty.KERBEROS_REMOTE_SERVICE_NAME;
+import static io.trino.jdbc.TrinoConnectionProperty.KERBEROS_SERVICE_PRINCIPAL_PATTERN;
+import static io.trino.jdbc.TrinoConnectionProperty.KERBEROS_USE_CANONICAL_HOSTNAME;
+import static io.trino.jdbc.TrinoConnectionProperty.OAUTH2_CLIENT_ID;
+import static io.trino.jdbc.TrinoConnectionProperty.OAUTH2_CLIENT_SECRET;
+import static io.trino.jdbc.TrinoConnectionProperty.OAUTH2_SCOPE;
+import static io.trino.jdbc.TrinoConnectionProperty.OAUTH2_TOKEN_ENDPOINT;
+import static io.trino.jdbc.TrinoConnectionProperty.PASSWORD;
+import static io.trino.jdbc.TrinoConnectionProperty.RESOURCE_ESTIMATES;
+import static io.trino.jdbc.TrinoConnectionProperty.SCHEMA;
+import static io.trino.jdbc.TrinoConnectionProperty.SESSION_PROPERTIES;
+import static io.trino.jdbc.TrinoConnectionProperty.SESSION_USER;
+import static io.trino.jdbc.TrinoConnectionProperty.SOCKS_PROXY;
+import static io.trino.jdbc.TrinoConnectionProperty.SOURCE;
+import static io.trino.jdbc.TrinoConnectionProperty.SQL_PATH;
+import static io.trino.jdbc.TrinoConnectionProperty.SSL_KEY_STORE_PASSWORD;
+import static io.trino.jdbc.TrinoConnectionProperty.SSL_KEY_STORE_PATH;
+import static io.trino.jdbc.TrinoConnectionProperty.SSL_KEY_STORE_TYPE;
+import static io.trino.jdbc.TrinoConnectionProperty.SSL_TRUST_STORE_PASSWORD;
+import static io.trino.jdbc.TrinoConnectionProperty.SSL_TRUST_STORE_PATH;
+import static io.trino.jdbc.TrinoConnectionProperty.SSL_TRUST_STORE_TYPE;
+import static io.trino.jdbc.TrinoConnectionProperty.SSL_USE_SYSTEM_KEY_STORE;
+import static io.trino.jdbc.TrinoConnectionProperty.SSL_USE_SYSTEM_TRUST_STORE;
+import static io.trino.jdbc.TrinoConnectionProperty.SSL_VERIFICATION;
+import static io.trino.jdbc.TrinoConnectionProperty.TIMEOUT;
+import static io.trino.jdbc.TrinoConnectionProperty.TIMEZONE;
+import static io.trino.jdbc.TrinoConnectionProperty.TRACE_TOKEN;
+import static io.trino.jdbc.TrinoConnectionProperty.USER;
 import static java.lang.annotation.RetentionPolicy.RUNTIME;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
@@ -106,13 +99,15 @@ public class ClientOptions
     private static final CharMatcher PRINTABLE_ASCII = CharMatcher.inRange((char) 0x21, (char) 0x7E); // spaces are not allowed
     private static final String DEFAULT_VALUE = "(default: ${DEFAULT-VALUE})";
     private static final String SERVER_DEFAULT = "localhost:8080";
-    private static final String SOURCE_DEFAULT = "trino-cli";
+    static final String SOURCE_DEFAULT = "trino-cli";
+    private static final String JDBC_URL_PREFIX = "jdbc:";
+    static final String TRINO_JDBC_URL_PREFIX = "jdbc:trino:";
     static final String DEBUG_OPTION_NAME = "--debug";
 
-    @Parameters(paramLabel = "URL", description = "Trino server URL", arity = "0..1")
+    @Parameters(paramLabel = "URL", description = "Trino server URL, or a JDBC URL for a driver available on the class path", arity = "0..1")
     public Optional<String> url;
 
-    @Option(names = "--server", paramLabel = "<server>", description = "Trino server location (default: " + SERVER_DEFAULT + ")")
+    @Option(names = "--server", paramLabel = "<server>", description = "Trino server location, or a JDBC URL for a driver available on the class path (default: " + SERVER_DEFAULT + ")")
     public Optional<String> server;
 
     @PropertyMapping(KERBEROS_SERVICE_PRINCIPAL_PATTERN)
@@ -133,7 +128,7 @@ public class ClientOptions
 
     @PropertyMapping(KERBEROS_CREDENTIAL_CACHE_PATH)
     @Option(names = "--krb5-credential-cache-path", paramLabel = "<path>", description = "Kerberos credential cache path")
-    public Optional<String> krb5CredentialCachePath = defaultCredentialCachePath();
+    public Optional<String> krb5CredentialCachePath = defaultKerberosCredentialCachePath();
 
     @PropertyMapping(KERBEROS_PRINCIPAL)
     @Option(names = "--krb5-principal", paramLabel = "<principal>", description = "Kerberos principal to be used")
@@ -197,7 +192,7 @@ public class ClientOptions
 
     @PropertyMapping(EXTERNAL_AUTHENTICATION_REDIRECT_HANDLERS)
     @Option(names = "--external-authentication-redirect-handler", paramLabel = "<externalAuthenticationRedirectHandler>", description = "External authentication redirect handlers: ${COMPLETION-CANDIDATES} " + DEFAULT_VALUE, defaultValue = "ALL")
-    public List<ExternalRedirectStrategy> externalAuthenticationRedirectHandler = new ArrayList<>();
+    public List<ExternalAuthenticationRedirectHandler> externalAuthenticationRedirectHandler = new ArrayList<>();
 
     @PropertyMapping(OAUTH2_CLIENT_ID)
     @Option(names = "--oauth2-client-id", paramLabel = "<clientId>", description = "OAuth2 client ID for client credentials authentication")
@@ -258,7 +253,7 @@ public class ClientOptions
 
     @PropertyMapping(HTTP_LOGGING_LEVEL)
     @Option(names = "--network-logging", paramLabel = "<level>", defaultValue = "NONE", description = "Network logging level [${COMPLETION-CANDIDATES}] " + DEFAULT_VALUE)
-    public Optional<LoggingLevel> networkLogging;
+    public Optional<NetworkLogging> networkLogging;
 
     @Option(names = "--progress", paramLabel = "<progress>", description = "Show query progress", negatable = true)
     public Optional<Boolean> progress;
@@ -368,7 +363,27 @@ public class ClientOptions
     @Retention(RUNTIME)
     @interface PropertyMapping
     {
-        PropertyName value();
+        /**
+         * Name of the connection property of the Trino JDBC driver
+         */
+        TrinoConnectionProperty value();
+    }
+
+    public enum ExternalAuthenticationRedirectHandler
+    {
+        DESKTOP_OPEN,
+        SYSTEM_OPEN,
+        PRINT,
+        OPEN,
+        ALL,
+    }
+
+    public enum NetworkLogging
+    {
+        NONE,
+        BASIC,
+        HEADERS,
+        BODY,
     }
 
     public enum EditingMode
@@ -389,132 +404,47 @@ public class ClientOptions
         }
     }
 
-    public ClientSession toClientSession(TrinoUri uri)
+    public ConnectionFactory createConnectionFactory(Map<String, String> restrictedProperties)
     {
-        return uri
-                .toClientSessionBuilder()
-                .source(uri.getSource().orElse(SOURCE_DEFAULT))
-                .encoding(encoding)
-                .build();
+        Optional<String> jdbcUrl = url.or(() -> server)
+                .filter(ClientOptions::isNonTrinoJdbcUrl);
+        if (jdbcUrl.isPresent()) {
+            if (url.isPresent() && server.isPresent()) {
+                throw new IllegalArgumentException("Using both the URL parameter and the --server option is not allowed");
+            }
+            return DriverManagerConnectionFactory.create(this, jdbcUrl.get(), restrictedProperties);
+        }
+
+        return TrinoConnectionFactory.create(this, restrictedProperties);
     }
 
-    public TrinoUri getTrinoUri()
+    private static boolean isNonTrinoJdbcUrl(String url)
     {
-        return getTrinoUri(ImmutableMap.of());
+        String lowerUrl = url.toLowerCase(ENGLISH);
+        return lowerUrl.startsWith(JDBC_URL_PREFIX) && !lowerUrl.startsWith(TRINO_JDBC_URL_PREFIX);
     }
 
-    public TrinoUri getTrinoUri(Map<PropertyName, String> restrictedProperties)
+    URI getServerUri()
     {
-        URI uri;
         if (url.isPresent()) {
             if (server.isPresent()) {
                 throw new IllegalArgumentException("Using both the URL parameter and the --server option is not allowed");
             }
-            uri = parseServer(url.get());
+            return parseServer(url.get());
         }
-        else {
-            uri = parseServer(server.orElse(SERVER_DEFAULT));
-        }
-        List<PropertyName> bannedProperties = ImmutableList.<PropertyName>builder()
-                .addAll(restrictedProperties.keySet())
-                .add(PASSWORD)
-                .add(OAUTH2_CLIENT_SECRET)
-                .build();
-        TrinoUri.Builder builder = TrinoUri.builder()
-                .setUri(uri)
-                .setRestrictedProperties(bannedProperties);
-        catalog.ifPresent(builder::setCatalog);
-        schema.ifPresent(builder::setSchema);
-        user.ifPresent(builder::setUser);
-        sessionUser.ifPresent(builder::setSessionUser);
-        if (!path.isEmpty()) {
-            builder.setPath(path);
-        }
-        if (password) {
-            builder.setPassword(getPassword());
-        }
-        krb5RemoteServiceName.ifPresent(builder::setKerberosRemoteServiceName);
-        krb5ServicePrincipalPattern.ifPresent(builder::setKerberosServicePrincipalPattern);
-        if (krb5RemoteServiceName.isPresent()) {
-            krb5ConfigPath.ifPresent(builder::setKerberosConfigPath);
-            krb5KeytabPath.ifPresent(builder::setKerberosKeytabPath);
-            krb5CredentialCachePath.ifPresent(builder::setKerberosCredentialCachePath);
-        }
-        krb5Principal.ifPresent(builder::setKerberosPrincipal);
-        if (krb5DisableRemoteServiceHostnameCanonicalization) {
-            builder.setKerberosUseCanonicalHostname(false);
-        }
-        if (insecure) {
-            builder.setSslVerificationNone();
-        }
-        keystorePath.ifPresent(builder::setSslKeyStorePath);
-        keystorePassword.ifPresent(builder::setSslKeyStorePassword);
-        keystoreType.ifPresent(builder::setSslKeyStoreType);
-        if (useSystemKeystore) {
-            builder.setSslUseSystemKeyStore(true);
-        }
-        truststorePath.ifPresent(builder::setSslTrustStorePath);
-        truststorePassword.ifPresent(builder::setSslTrustStorePassword);
-        truststoreType.ifPresent(builder::setSslTrustStoreType);
-        if (useSystemTruststore) {
-            builder.setSslUseSystemTrustStore(true);
-        }
-        accessToken.ifPresent(builder::setAccessToken);
-        if (!extraCredentials.isEmpty()) {
-            builder.setExtraCredentials(toExtraCredentials(extraCredentials));
-        }
-        if (!sessionProperties.isEmpty()) {
-            builder.setSessionProperties(toProperties(sessionProperties));
-        }
-        if (!extraHeaders.isEmpty()) {
-            builder.setExtraHeaders(toExtraHeaders(extraHeaders));
-        }
-        if (!resourceEstimates.isEmpty()) {
-            builder.setResourceEstimates(toResourceEstimates(resourceEstimates));
-        }
-        builder.setExternalAuthentication(externalAuthentication);
-        if (!externalAuthenticationRedirectHandler.isEmpty()) {
-            builder.setExternalAuthenticationRedirectHandlers(externalAuthenticationRedirectHandler);
-        }
-        oauth2ClientId.ifPresent(builder::setOauth2ClientId);
-        if (oauth2ClientSecret) {
-            builder.setOauth2ClientSecret(getClientSecret());
-        }
-        oauth2TokenEndpoint.ifPresent(builder::setOauth2TokenEndpoint);
-        oauth2Scope.ifPresent(builder::setOauth2Scope);
-        source.ifPresent(builder::setSource);
-        clientInfo.ifPresent(builder::setClientInfo);
-        clientTags.ifPresent(builder::setClientTags);
-        traceToken.ifPresent(builder::setTraceToken);
-        socksProxy.ifPresent(builder::setSocksProxy);
-        httpProxy.ifPresent(builder::setHttpProxy);
-        builder.setTimeZone(timeZone);
-        builder.setDisableCompression(disableCompression);
-        builder.setTimeout(clientRequestTimeout);
-        networkLogging.ifPresent(builder::setHttpLoggingLevel);
-
-        try {
-            return builder.build();
-        }
-        catch (RestrictedPropertyException e) {
-            if (e.getPropertyName() == PropertyName.PASSWORD) {
-                throw new IllegalArgumentException(
-                        "Setting the password in the URL parameter is not allowed, " +
-                                "use the `--password` option or the `TRINO_PASSWORD` environment variable");
-            }
-            if (e.getPropertyName() == PropertyName.OAUTH2_CLIENT_SECRET) {
-                throw new IllegalArgumentException(
-                        "Setting the OAuth2 client secret in the URL parameter is not allowed, " +
-                                "use the `--oauth2-client-secret` option or the `TRINO_OAUTH2_CLIENT_SECRET` environment variable");
-            }
-            throw new IllegalArgumentException(format(
-                    "Connection property '%s' cannot be set in the URL when option '%s' is set",
-                    e.getPropertyName(),
-                    restrictedProperties.get(e.getPropertyName())), e);
-        }
+        return parseServer(server.orElse(SERVER_DEFAULT));
     }
 
-    private String getClientSecret()
+    private static Optional<String> defaultKerberosCredentialCachePath()
+    {
+        String value = nullToEmpty(System.getenv("KRB5CCNAME"));
+        if (value.startsWith("FILE:")) {
+            value = value.substring("FILE:".length());
+        }
+        return Optional.ofNullable(emptyToNull(value));
+    }
+
+    String getClientSecret()
     {
         checkState(oauth2ClientId.isPresent() && !oauth2ClientId.get().isEmpty(), "Both client ID and client secret must be specified");
         String defaultSecret = System.getenv("TRINO_OAUTH2_CLIENT_SECRET");
@@ -535,7 +465,7 @@ public class ClientOptions
         return reader.readLine("OAuth2 client secret: ", (char) 0);
     }
 
-    private String getPassword()
+    String getPassword()
     {
         checkState(user.isPresent() && !user.get().isEmpty(), "Both username and password must be specified");
         String defaultPassword = System.getenv("TRINO_PASSWORD");
@@ -559,6 +489,9 @@ public class ClientOptions
     public static URI parseServer(String server)
     {
         String lowerServer = server.toLowerCase(ENGLISH);
+        if (lowerServer.startsWith(TRINO_JDBC_URL_PREFIX)) {
+            return URI.create(server.substring(JDBC_URL_PREFIX.length()));
+        }
         if (lowerServer.startsWith("http://") || lowerServer.startsWith("https://") || lowerServer.startsWith("trino://")) {
             return URI.create(server);
         }
@@ -583,7 +516,7 @@ public class ClientOptions
         return builder.buildOrThrow();
     }
 
-    private static Map<String, String> toProperties(List<ClientSessionProperty> sessionProperties)
+    static Map<String, String> toProperties(List<ClientSessionProperty> sessionProperties)
     {
         ImmutableMap.Builder<String, String> builder = ImmutableMap.builder();
         for (ClientSessionProperty sessionProperty : sessionProperties) {
@@ -702,7 +635,6 @@ public class ClientOptions
             this.header = nameValue.get(0);
             this.value = nameValue.get(1);
 
-            checkArgument(!TRINO_HEADERS.isProtocolHeader(header), "Header '%s' is a protocol header and cannot be set as an extra header", header);
             checkArgument(!header.isEmpty(), "Header name is empty");
             checkArgument(!value.isEmpty(), "Header value is empty");
         }

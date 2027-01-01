@@ -406,6 +406,7 @@ final class ConnectionProperties
             super(PropertyName.ENCODING, NOT_REQUIRED, Encoding::areEncodingsValid, STRING_CONVERTER);
         }
 
+        // A comma-separated list of encodings is not a single choice. The driver exposes the supported encodings in preference order.
         public static Optional<String> areEncodingsValid(Properties properties)
         {
             List<String> supportedEncodings = Splitter.on(",").trimResults().omitEmptyStrings()

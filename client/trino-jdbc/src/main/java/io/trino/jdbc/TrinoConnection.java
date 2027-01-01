@@ -348,6 +348,17 @@ public class TrinoConnection
         return autoCommit.get();
     }
 
+    /**
+     * Returns whether a transaction is open on this connection. Unlike {@link #getAutoCommit()},
+     * this includes transactions started with {@code START TRANSACTION}.
+     */
+    public boolean isInTransaction()
+            throws SQLException
+    {
+        checkOpen();
+        return transactionId.get() != null;
+    }
+
     @Override
     public void commit()
             throws SQLException

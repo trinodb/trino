@@ -118,6 +118,26 @@ public class TestUpdateResults
     }
 
     @Test
+    public void testRawUpdateRows()
+            throws SQLException
+    {
+        ClientTypeSignature timestamp = new ClientTypeSignature(StandardTypes.TIMESTAMP, ImmutableList.of(ClientTypeSignatureParameter.ofLong(12)));
+        Column column = new Column("timestamps", "array(timestamp(12))", new ClientTypeSignature(StandardTypes.ARRAY, ImmutableList.of(ClientTypeSignatureParameter.ofType(timestamp))));
+        String value = "2020-01-02 03:04:05.123456789123";
+        enqueue(ImmutableList.of(column), ImmutableList.of(ImmutableList.of(ImmutableList.of(value))), "INSERT");
+
+        try (Connection connection = createConnection(server);
+                Statement statement = connection.createStatement()) {
+            assertThat(statement.execute("INSERT INTO test VALUES 1")).isFalse();
+            assertThat(statement.getMoreResults()).isTrue();
+            try (ResultSet resultSet = statement.getResultSet()) {
+                assertThat(resultSet.next()).isTrue();
+                assertThat(resultSet.unwrap(TrinoRawResultSet.class).getRawObject(1)).isEqualTo(ImmutableList.of(value));
+            }
+        }
+    }
+
+    @Test
     public void testSupportsMultipleResultSets()
             throws SQLException
     {

@@ -17,18 +17,15 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpServer;
-import io.airlift.units.Duration;
 import io.trino.cli.ClientOptions.OutputFormat;
-import io.trino.client.ClientSession;
 import io.trino.client.ClientTypeSignature;
+import io.trino.client.ClientTypeSignatureParameter;
 import io.trino.client.Column;
 import io.trino.client.QueryError;
 import io.trino.client.QueryResults;
 import io.trino.client.StatementStats;
 import io.trino.client.TrinoJsonCodec;
 import io.trino.client.TypedQueryData;
-import io.trino.client.uri.PropertyName;
-import io.trino.client.uri.TrinoUri;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -41,13 +38,11 @@ import java.io.OutputStream;
 import java.io.PrintStream;
 import java.net.InetSocketAddress;
 import java.net.URI;
-import java.time.ZoneId;
-import java.util.Locale;
+import java.sql.SQLException;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
-import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -61,11 +56,10 @@ import static io.trino.cli.ClientOptions.OutputFormat.JSON;
 import static io.trino.cli.TerminalUtils.getTerminal;
 import static io.trino.cli.TestQueryRunner.createQueryRunner;
 import static io.trino.client.ClientStandardTypes.BIGINT;
+import static io.trino.client.ClientStandardTypes.BOOLEAN;
 import static io.trino.client.ClientStandardTypes.VARCHAR;
 import static io.trino.client.TrinoJsonCodec.jsonCodec;
-import static io.trino.client.auth.external.ExternalRedirectStrategy.PRINT;
 import static java.nio.charset.StandardCharsets.UTF_8;
-import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
@@ -140,6 +134,7 @@ final class TestConsole
 
     @Test
     void testEmptyStatements()
+            throws SQLException
     {
         ExecutionResult result = execute(";  ; /* empty */;", CSV, false);
 
@@ -151,6 +146,7 @@ final class TestConsole
 
     @Test
     void testNonTerminatedStatement()
+            throws SQLException
     {
         ExecutionResult result = execute("SELECT 1", CSV, false);
 
@@ -203,22 +199,22 @@ final class TestConsole
                         CONTENT_TYPE, "application/json",
                         "X-Trino-Set-Catalog", "tpch",
                         "X-Trino-Set-Schema", "tiny"),
-                createEmptyResult("USE")));
+                createUpdateResult("USE")));
         enqueue(new StubResponse(
                 ImmutableMap.of(
                         CONTENT_TYPE, "application/json",
                         "X-Trino-Set-Session", "join_distribution_type=BROADCAST"),
-                createEmptyResult("SET SESSION")));
+                createUpdateResult("SET SESSION")));
         enqueue(new StubResponse(
                 ImmutableMap.of(
                         CONTENT_TYPE, "application/json",
                         "X-Trino-Started-Transaction-Id", transactionId),
-                createEmptyResult("START TRANSACTION")));
+                createUpdateResult("START TRANSACTION")));
         enqueue(new StubResponse(
                 ImmutableMap.of(
                         CONTENT_TYPE, "application/json",
                         "X-Trino-Clear-Transaction-Id", "true"),
-                createEmptyResult("COMMIT")));
+                createUpdateResult("COMMIT")));
         enqueue(jsonResponse(createResults(2)));
 
         ExecutionResult result = execute("USE tpch.tiny; SET SESSION join_distribution_type = 'BROADCAST'; START TRANSACTION; COMMIT; SELECT 2;", CSV, false);
@@ -261,12 +257,12 @@ final class TestConsole
                 ImmutableMap.of(
                         CONTENT_TYPE, "application/json",
                         "X-Trino-Set-Role", "hive=ROLE%7Badmin%7D"),
-                createEmptyResult("SET ROLE")));
+                createUpdateResult("SET ROLE")));
         enqueue(new StubResponse(
                 ImmutableMap.of(
                         CONTENT_TYPE, "application/json",
                         "X-Trino-Set-Role", "hive=NONE"),
-                createEmptyResult("SET ROLE")));
+                createUpdateResult("SET ROLE")));
         enqueue(jsonResponse(createResults(1)));
 
         ExecutionResult result = execute("SET ROLE admin IN hive; SET ROLE NONE IN hive; SELECT 1;", CSV, false);
@@ -294,13 +290,13 @@ final class TestConsole
                 ImmutableMap.of(
                         CONTENT_TYPE, "application/json",
                         "X-Trino-Started-Transaction-Id", transactionId),
-                createEmptyResult("START TRANSACTION")));
+                createUpdateResult("START TRANSACTION")));
         enqueue(jsonResponse(createTableNotFoundError("Table does not exist")));
         enqueue(new StubResponse(
                 ImmutableMap.of(
                         CONTENT_TYPE, "application/json",
                         "X-Trino-Clear-Transaction-Id", "true"),
-                createEmptyResult("ROLLBACK")));
+                createUpdateResult("ROLLBACK")));
         enqueue(jsonResponse(createResults(7)));
 
         ExecutionResult result = execute("START TRANSACTION; SELECT * FROM missing; ROLLBACK; SELECT 7;", CSV, true);
@@ -332,25 +328,22 @@ final class TestConsole
         ExecutionResult result = execute("EXPLAIN ANALYZE INSERT INTO t VALUES 1;", CSV, false);
 
         assertThat(result.success()).isTrue();
-        assertThat(result.stdout()).isEmpty();
-        assertThat(result.stderr())
-                .contains("INSERT")
-                .contains("Fragment 0 [SINGLE]")
-                .contains("TableCommit");
+        assertThat(result.stdout()).contains("Fragment 0 [SINGLE]", "TableCommit");
+        assertThat(result.stderr()).isEqualTo("INSERT\n");
         assertThat(takeRequestBody()).isEqualTo("EXPLAIN ANALYZE INSERT INTO t VALUES 1");
     }
 
     @Test
     void testInteractiveDiagnosticsStayOnSeparateCliErrorChannel()
+            throws SQLException
     {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         ByteArrayOutputStream cliErr = new ByteArrayOutputStream();
-        try (QueryRunner queryRunner = createQueryRunner(createTrinoUri(), createClientSession())) {
+        try (QueryRunner queryRunner = createQueryRunner(createConnectionFactory())) {
             boolean success = Console.process(
                     queryRunner,
                     "SELECT 1",
                     CSV,
-                    () -> {},
                     Optional.of(""),
                     false,
                     false,
@@ -369,10 +362,11 @@ final class TestConsole
     }
 
     private ExecutionResult execute(String sql, OutputFormat format, boolean ignoreErrors)
+            throws SQLException
     {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         ByteArrayOutputStream err = new ByteArrayOutputStream();
-        try (QueryRunner queryRunner = createQueryRunner(createTrinoUri(), createClientSession())) {
+        try (QueryRunner queryRunner = createQueryRunner(createConnectionFactory())) {
             boolean success = Console.executeCommand(
                     queryRunner,
                     new AtomicBoolean(),
@@ -388,28 +382,11 @@ final class TestConsole
         }
     }
 
-    private TrinoUri createTrinoUri()
+    private ConnectionFactory createConnectionFactory()
     {
-        Properties properties = new Properties();
-        properties.setProperty(PropertyName.EXTERNAL_AUTHENTICATION_REDIRECT_HANDLERS.toString(), PRINT.name());
-        return TrinoUri.create(serverUri, properties);
-    }
-
-    private ClientSession createClientSession()
-    {
-        return ClientSession.builder()
-                .server(serverUri)
-                .user(Optional.of("user"))
-                .source("source")
-                .clientInfo("clientInfo")
-                .catalog("catalog")
-                .schema("schema")
-                .timeZone(ZoneId.of("America/Los_Angeles"))
-                .locale(Locale.ENGLISH)
-                .transactionId(null)
-                .clientRequestTimeout(new Duration(2, MINUTES))
-                .compressionDisabled(true)
-                .build();
+        Console console = new Console();
+        Trino.createCommandLineWithoutConfig(console).parseArgs("--server", serverUri.toString(), "--user", "user", "--catalog", "catalog", "--schema", "schema");
+        return console.clientOptions.createConnectionFactory(ImmutableMap.of());
     }
 
     private void enqueue(StubResponse response)
@@ -456,15 +433,15 @@ final class TestConsole
                 OptionalLong.empty()));
     }
 
-    private String createEmptyResult(String updateType)
+    private String createUpdateResult(String updateType)
     {
         return QUERY_RESULTS_CODEC.toJson(new QueryResults(
                 "20160128_214710_00012_rk68b",
                 serverUri.resolve("/query.html?20160128_214710_00012_rk68b"),
                 null,
                 null,
-                null,
-                null,
+                ImmutableList.of(new Column("result", BOOLEAN, new ClientTypeSignature(BOOLEAN))),
+                TypedQueryData.of(ImmutableList.of(ImmutableList.of(true))),
                 StatementStats.builder()
                         .setState("FINISHED")
                         .setProgressPercentage(OptionalDouble.empty())
@@ -483,7 +460,7 @@ final class TestConsole
                 serverUri.resolve("/query.html?20160128_214710_00012_rk68b"),
                 null,
                 null,
-                ImmutableList.of(new Column("Query Plan", VARCHAR, new ClientTypeSignature(VARCHAR))),
+                ImmutableList.of(new Column("Query Plan", VARCHAR, new ClientTypeSignature(VARCHAR, ImmutableList.of(ClientTypeSignatureParameter.ofLong(Integer.MAX_VALUE))))),
                 TypedQueryData.of(ImmutableList.of(ImmutableList.of(queryPlan))),
                 StatementStats.builder()
                         .setState("FINISHED")

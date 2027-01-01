@@ -782,10 +782,11 @@ In agent mode, the CLI behaves as follows:
   (1500 rows, showing the first 400 and last 332, --agent-max-rows 0 --agent-max-bytes 0 for all, hash: be16aa0ebf60a6ed)
   ```
 
-* Errors are printed to the standard error as one line of JSON. A query failure
-  has the query ID, the error name, type and code, the SQL state, the message,
-  and the location of the error in the query. Other errors, such as a server
-  that is not reachable, only have a message. Warnings are not changed. Errors
+* The CLI prints each error to standard error as one line of JSON with a message.
+  Trino query errors include the query ID and error code, including code zero.
+  The CLI includes the error name, type, SQL state and location when available.
+  For other JDBC errors, the CLI includes the SQL state when available and
+  omits the vendor code if it is zero. Warnings are not changed. Errors
   in the command line options, such as an unknown option, are reported before
   agent mode is known and keep their regular text message.
 
