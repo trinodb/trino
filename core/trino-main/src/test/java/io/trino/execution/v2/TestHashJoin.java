@@ -3006,7 +3006,9 @@ final class TestHashJoin
         // Probe 1 runs with less free pool memory than its diverted slice: direct spill under headroom writes 1 run with 0 buffered bytes
         int runsAfterFirst = bufferAtProbeCreateRun.size();
         var pool = spilling.task.getQueryContext().getMemoryPool();
-        held.setBytes(pool.getFreeBytes() - DataSize.of(48, KILOBYTE).toBytes());
+        // Sized on the scheduler's one slot, so it never sees the second probe's lease grant half made
+        scheduler.submit(scheduler.createGroup("held"), 0, _ -> held.setBytes(pool.getFreeBytes() - DataSize.of(48, KILOBYTE).toBytes()))
+                .get(10, SECONDS);
         secondStart.set(null);
 
         firstDriver.awaitSuccess();
@@ -5419,7 +5421,10 @@ final class TestHashJoin
         List<V2OperatorStats> builds = new ArrayList<>();
         for (int partition = 0; partition < partitions.size(); partition++) {
             if (trigger == SpillTrigger.FULL_POOL && partition == firstSpilled) {
-                ballast.setBytes(spilling.task.getQueryContext().getMemoryPool().getFreeBytes() - SPILL_SLACK_BYTES);
+                // Every driver here makes and publishes its lease grants only while holding the scheduler's
+                // one slot, so a ballast sized and reserved on that slot never sees a grant half made
+                scheduler.submit(scheduler.createGroup("ballast"), 0, _ -> ballast.setBytes(spilling.task.getQueryContext().getMemoryPool().getFreeBytes() - SPILL_SLACK_BYTES))
+                        .get(10, SECONDS);
             }
             Iterator<Page> pages = partitions.get(partition).iterator();
             // The page at which a partition the budget spills waits for the rest of its input
