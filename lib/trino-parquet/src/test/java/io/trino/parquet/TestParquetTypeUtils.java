@@ -209,6 +209,35 @@ public class TestParquetTypeUtils
     }
 
     @Test
+    public void testMapWithoutValueFieldWithRowKey()
+            throws ParquetCorruptionException
+    {
+        MessageType schema = MessageTypeParser.parseMessageType(
+                """
+                message schema {
+                  optional group test (MAP) {
+                    repeated group key_value {
+                      required group key {
+                        required int32 a;
+                        required int32 b;
+                      }
+                    }
+                  }
+                }
+                """);
+        RowType keyType = rowType(field("a", INTEGER), field("b", INTEGER));
+        MapType mapType = new MapType(keyType, INTEGER, new TypeOperators());
+
+        GroupField map = (GroupField) constructField(DATA_SOURCE_ID, mapType, columnIO(schema)).orElseThrow();
+
+        assertThat(map.getChildren().get(0).orElseThrow().getType()).isEqualTo(keyType);
+        assertThat(map.getChildren().get(1)).isEmpty();
+
+        MapType missingKey = new MapType(rowType(field("missing", INTEGER)), INTEGER, new TypeOperators());
+        assertThat(constructField(DATA_SOURCE_ID, missingKey, columnIO(schema))).isEmpty();
+    }
+
+    @Test
     public void testSingleLevelSchemaArrayOfMap()
             throws ParquetCorruptionException
     {

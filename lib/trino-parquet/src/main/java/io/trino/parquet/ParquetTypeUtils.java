@@ -46,6 +46,7 @@ import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.String.format;
 import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.apache.parquet.schema.Type.Repetition.REPEATED;
+import static org.apache.parquet.schema.Type.Repetition.REQUIRED;
 
 public final class ParquetTypeUtils
 {
@@ -310,15 +311,28 @@ public final class ParquetTypeUtils
         }
         if (type instanceof MapType mapType) {
             GroupColumnIO groupColumnIO = (GroupColumnIO) columnIO;
-            GroupColumnIO keyValueColumnIO = getMapKeyValueColumn(groupColumnIO);
-            if (keyValueColumnIO.getChildrenCount() != 2) {
-                return Optional.empty();
+            GroupColumnIO keyValueColumnIO;
+            // A repeated key_value group may contain only a key. The key itself may be a group.
+            if (groupColumnIO.getChildrenCount() == 1 &&
+                    groupColumnIO.getChild(0) instanceof GroupColumnIO entries &&
+                    entries.getType().isRepetition(REPEATED) &&
+                    entries.getChildrenCount() == 1 &&
+                    entries.getChild(0).getType().isRepetition(REQUIRED)) {
+                keyValueColumnIO = entries;
+            }
+            else {
+                keyValueColumnIO = getMapKeyValueColumn(groupColumnIO);
+                if (keyValueColumnIO.getChildrenCount() != 2) {
+                    return Optional.empty();
+                }
             }
             Optional<Field> keyField = constructField(dataSourceId, mapType.getKeyType(), keyValueColumnIO.getChild(0), false);
             if (keyField.isEmpty()) {
                 return Optional.empty();
             }
-            Optional<Field> valueField = constructField(dataSourceId, mapType.getValueType(), keyValueColumnIO.getChild(1), false);
+            Optional<Field> valueField = keyValueColumnIO.getChildrenCount() == 1
+                    ? Optional.empty()
+                    : constructField(dataSourceId, mapType.getValueType(), keyValueColumnIO.getChild(1), false);
             return Optional.of(new GroupField(type, repetitionLevel, definitionLevel, required, ImmutableList.of(keyField, valueField)));
         }
         if (type instanceof ArrayType arrayType) {
