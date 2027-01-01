@@ -1325,6 +1325,8 @@ public class IcebergMetadata
                     .map(IcebergColumnHandle::getId)
                     .forEach(columnsWithPredicates::add);
             table.getUnenforcedPredicate().getDomains().ifPresent(domain -> domain.keySet().stream()
+                    // Metadata column ids may collide with the ids of partition source columns
+                    .filter(column -> !column.isMetadataColumn())
                     .map(IcebergColumnHandle::getId)
                     .forEach(columnsWithPredicates::add));
             Set<Integer> partitionColumns = partitionSpec.get().fields().stream()
@@ -3913,7 +3915,8 @@ public class IcebergMetadata
         }
 
         TupleDomain<IcebergColumnHandle> dataColumnPredicate = table.getEnforcedPredicate().filter((column, _) -> !column.isMetadataColumn());
-        TupleDomain<IcebergColumnHandle> effectivePredicate = dataColumnPredicate.intersect(table.getUnenforcedPredicate());
+        TupleDomain<IcebergColumnHandle> effectivePredicate = dataColumnPredicate.intersect(
+                table.getUnenforcedPredicate().filter((column, _) -> !column.isMetadataColumn()));
         effectivePredicate = effectivePredicate.intersect(domainCollector.domains());
         effectivePredicate = effectivePredicate.filter((_, domain) -> isConvertibleToIcebergExpression(domain));
 
@@ -4225,6 +4228,11 @@ public class IcebergMetadata
                     if (columnHandle.isPartitionField() || columnHandle.isPathColumn() || columnHandle.isFileModifiedTimeColumn()
                             || (columnHandle.isPartitionColumn() && canEnforcePartitionRowDomain(domain))) {
                         newEnforced.put(columnHandle, domain);
+                    }
+                    else if (columnHandle.isLastUpdatedSequenceNumberColumn()) {
+                        // DataFile.dataSequenceNumber() is an upper bound for $last_updated_sequence_number, so the split
+                        // source can prune files whose sequence number is below the predicate while keeping row-level filtering
+                        newUnenforced.put(columnHandle, domain);
                     }
                     else {
                         unsupported.put(columnHandle, domain);
