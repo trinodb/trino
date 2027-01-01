@@ -149,7 +149,7 @@ public final class TrinoColumnIndexStore
             Set<ColumnPath> columnsRead,
             ParquetReaderOptions options,
             Optional<FileDecryptionContext> decryptionContext,
-            Optional<PrefetchedSlice> prefetchedPageIndexes,
+            Optional<PrefetchedSlice> prefetchedMetadata,
             AggregatedMemoryContext memoryContext)
     {
         ImmutableList.Builder<TrinoColumnIndexStore> stores = ImmutableList.builderWithExpectedSize(requests.size());
@@ -166,10 +166,10 @@ public final class TrinoColumnIndexStore
                 }
                 IndexReference columnIndex = column.getColumnIndexReference();
                 if (columnIndex != null && request.columnsFiltered().contains(path) && isMinMaxStatsSupported(column.getPrimitiveType())) {
-                    columnIndexReads.add(store, column, ModuleType.ColumnIndex, columnIndex, prefetchedPageIndexes);
+                    columnIndexReads.add(store, column, ModuleType.ColumnIndex, columnIndex, prefetchedMetadata);
                 }
                 if (columnsRead.contains(path) && column.getOffsetIndexReference() != null) {
-                    offsetIndexReads.add(store, column, ModuleType.OffsetIndex, column.getOffsetIndexReference(), prefetchedPageIndexes);
+                    offsetIndexReads.add(store, column, ModuleType.OffsetIndex, column.getOffsetIndexReference(), prefetchedMetadata);
                 }
             }
         }
@@ -187,13 +187,13 @@ public final class TrinoColumnIndexStore
             ParquetDataSource dataSource,
             Multimap<TrinoColumnIndexStore, ColumnChunkMetadata> columns,
             Optional<FileDecryptionContext> decryptionContext,
-            Optional<PrefetchedSlice> prefetchedPageIndexes,
+            Optional<PrefetchedSlice> prefetchedMetadata,
             AggregatedMemoryContext memoryContext)
     {
         IndexReads reads = new IndexReads();
         for (var entry : columns.entries()) {
             ColumnChunkMetadata column = entry.getValue();
-            reads.add(entry.getKey(), column, ModuleType.OffsetIndex, column.getOffsetIndexReference(), prefetchedPageIndexes);
+            reads.add(entry.getKey(), column, ModuleType.OffsetIndex, column.getOffsetIndexReference(), prefetchedMetadata);
         }
         reads.read(dataSource, decryptionContext, memoryContext);
     }
@@ -207,12 +207,12 @@ public final class TrinoColumnIndexStore
             Map<TrinoColumnIndexStore, BlockMetadata> survivingBlocks,
             Set<ColumnPath> columnsRead,
             Optional<FileDecryptionContext> decryptionContext,
-            Optional<PrefetchedSlice> prefetchedPageIndexes,
+            Optional<PrefetchedSlice> prefetchedMetadata,
             AggregatedMemoryContext memoryContext)
     {
         IndexReads reads = new IndexReads();
         for (var entry : survivingBlocks.entrySet()) {
-            entry.getKey().addMissingOffsets(entry.getValue(), columnsRead, prefetchedPageIndexes, reads);
+            entry.getKey().addMissingOffsets(entry.getValue(), columnsRead, prefetchedMetadata, reads);
         }
         if (!reads.isEmpty()) {
             OffsetIndexLoader loader = new OffsetIndexLoader(() -> reads.read(dataSource, decryptionContext, memoryContext));
@@ -222,13 +222,13 @@ public final class TrinoColumnIndexStore
         }
     }
 
-    private void addMissingOffsets(BlockMetadata block, Set<ColumnPath> columnsRead, Optional<PrefetchedSlice> prefetchedPageIndexes, IndexReads reads)
+    private void addMissingOffsets(BlockMetadata block, Set<ColumnPath> columnsRead, Optional<PrefetchedSlice> prefetchedMetadata, IndexReads reads)
     {
         Set<ColumnPath> seenPaths = new HashSet<>();
         for (ColumnChunkMetadata column : block.columns()) {
             ColumnPath path = column.getPath();
             if (seenPaths.add(path) && columnsRead.contains(path) && !offsetIndexes.containsKey(path) && column.getOffsetIndexReference() != null) {
-                reads.add(this, column, ModuleType.OffsetIndex, column.getOffsetIndexReference(), prefetchedPageIndexes);
+                reads.add(this, column, ModuleType.OffsetIndex, column.getOffsetIndexReference(), prefetchedMetadata);
             }
         }
     }

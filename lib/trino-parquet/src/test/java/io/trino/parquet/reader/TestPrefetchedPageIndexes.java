@@ -104,7 +104,7 @@ public class TestPrefetchedPageIndexes
         TrackingParquetDataSource dataSource = new TrackingParquetDataSource(parquetFile, options);
 
         ParquetMetadata metadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty());
-        assertThat(metadata.getPrefetchedPageIndexes()).isPresent();
+        assertThat(metadata.getPrefetchedMetadata()).isPresent();
         assertThat(dataSource.getTailReads()).hasSize(1);
         assertThat(dataSource.getRangeReads()).isEmpty();
 
@@ -136,7 +136,7 @@ public class TestPrefetchedPageIndexes
         TrackingParquetDataSource missDataSource = new TrackingParquetDataSource(parquetFile, options);
         ParquetMetadata missMetadata = MetadataReader.readFooter(missDataSource, options, Optional.empty(), Optional.empty(), cache, cacheKey);
         assertThat(missDataSource.getTailReads()).hasSize(1);
-        assertThat(missMetadata.getPrefetchedPageIndexes()).isPresent();
+        assertThat(missMetadata.getPrefetchedMetadata()).isPresent();
         assertThat(readFilteredValues(missDataSource, missMetadata, options, 5_000L)).containsExactly(5_000L);
         assertThat(missDataSource.getRangeReads()).hasSize(1);
         assertThat(missDataSource.getRangeReads().getFirst().end())
@@ -150,7 +150,7 @@ public class TestPrefetchedPageIndexes
         TrackingParquetDataSource hitDataSource = new TrackingParquetDataSource(parquetFile, options);
         ParquetMetadata hitMetadata = MetadataReader.readFooter(hitDataSource, options, Optional.empty(), Optional.empty(), cache, cacheKey);
         assertThat(hitDataSource.getTailReads()).isEmpty();
-        assertThat(hitMetadata.getPrefetchedPageIndexes()).isEmpty();
+        assertThat(hitMetadata.getPrefetchedMetadata()).isEmpty();
         assertThat(readFilteredValues(hitDataSource, hitMetadata, options, 5_000L)).containsExactly(5_000L);
         assertThat(hitDataSource.getRangeReads()).hasSize(2);
     }
@@ -171,7 +171,7 @@ public class TestPrefetchedPageIndexes
         TrackingParquetDataSource dataSource = new TrackingParquetDataSource(parquetFile, options);
 
         ParquetMetadata metadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty());
-        assertThat(metadata.getPrefetchedPageIndexes()).isEmpty();
+        assertThat(metadata.getPrefetchedMetadata()).isEmpty();
 
         List<Long> values = readFilteredValues(dataSource, metadata, options, 5_000L);
         assertThat(values).containsExactly(5_000L);
@@ -204,8 +204,8 @@ public class TestPrefetchedPageIndexes
         TrackingParquetDataSource dataSource = new TrackingParquetDataSource(parquetFile, options);
 
         ParquetMetadata metadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty());
-        assertThat(metadata.getPrefetchedPageIndexes()).isPresent();
-        assertThat(metadata.getPrefetchedPageIndexes().orElseThrow().offset()).isEqualTo(offsetIndexStart);
+        assertThat(metadata.getPrefetchedMetadata()).isPresent();
+        assertThat(metadata.getPrefetchedMetadata().orElseThrow().offset()).isEqualTo(offsetIndexStart);
 
         List<Long> values = readFilteredValues(dataSource, metadata, options, 5_000L);
         assertThat(values).containsExactly(5_000L);
@@ -224,7 +224,7 @@ public class TestPrefetchedPageIndexes
         TrackingParquetDataSource dataSource = new TrackingParquetDataSource(parquetFile, options);
 
         ParquetMetadata metadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty());
-        assertThat(metadata.getPrefetchedPageIndexes()).isEmpty();
+        assertThat(metadata.getPrefetchedMetadata()).isEmpty();
     }
 
     @Test
@@ -240,7 +240,7 @@ public class TestPrefetchedPageIndexes
 
             ParquetMetadata metadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty());
             // Tail offsets do not match metadataIndex, so prefetched page indexes are rejected.
-            assertThat(metadata.getPrefetchedPageIndexes()).isEmpty();
+            assertThat(metadata.getPrefetchedMetadata()).isEmpty();
 
             List<Long> values = readFilteredValues(dataSource, metadata, options, 5_000L);
             assertThat(values).containsExactly(5_000L);
@@ -273,7 +273,7 @@ public class TestPrefetchedPageIndexes
                 .max()
                 .orElseThrow();
         assertThat(maxBloomFilterEnd).isGreaterThan(maxPageIndexEnd);
-        assertThat(metadata.getPrefetchedPageIndexes()).isPresent();
+        assertThat(metadata.getPrefetchedMetadata()).isPresent();
 
         List<Long> values = readFilteredValues(dataSource, metadata, options, 1_000L);
         assertThat(values).containsExactly(1_000L);
@@ -308,7 +308,7 @@ public class TestPrefetchedPageIndexes
         TrackingParquetDataSource dataSource = new TrackingParquetDataSource(rewrittenFile, shortEstimatedSize, options);
 
         ParquetMetadata metadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty());
-        assertThat(metadata.getPrefetchedPageIndexes()).isEmpty();
+        assertThat(metadata.getPrefetchedMetadata()).isEmpty();
 
         List<Long> values = readFilteredValues(dataSource, metadata, options, 1_000L);
         assertThat(values).containsExactly(1_000L);

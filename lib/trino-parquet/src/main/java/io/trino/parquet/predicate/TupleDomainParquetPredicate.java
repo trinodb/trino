@@ -19,7 +19,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
-import io.trino.parquet.BloomFilterStore;
+import io.trino.parquet.BloomFilterReader;
 import io.trino.parquet.DictionaryPage;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSourceId;
@@ -65,11 +65,14 @@ import java.io.Serializable;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
@@ -305,55 +308,26 @@ public class TupleDomainParquetPredicate
         return true;
     }
 
-    /**
-     * Should the Parquet Reader process a file section with the specified bloomfilter Store
-     *
-     * @param bloomFilterStore bloomfilter Store
-     */
-    public boolean matches(BloomFilterStore bloomFilterStore, int domainCompactionThreshold)
+    private static Optional<Predicate<BloomFilter>> bloomFilterPredicate(ColumnDescriptor column, Domain domain, int domainCompactionThreshold)
     {
-        requireNonNull(bloomFilterStore, "bloomFilterStore is null");
-
-        if (getEffectivePredicate().isNone()) {
-            return false;
+        // the bloom filter bitset contains only non-null values so isn't helpful
+        if (domain.isNullAllowed()) {
+            return Optional.empty();
         }
-        Map<ColumnDescriptor, Domain> effectivePredicateDomains = getEffectivePredicate().getDomains()
-                .orElseThrow(() -> new IllegalStateException("Effective predicate other than none should have domains"));
 
-        for (ColumnDescriptor column : columns) {
-            Domain effectivePredicateDomain = effectivePredicateDomains.get(column);
-
-            // the bloom filter bitset contains only non-null values so isn't helpful
-            if (effectivePredicateDomain == null || effectivePredicateDomain.isNullAllowed()) {
-                continue;
-            }
-
-            // NaN payloads may hash differently, so the bloom filter cannot eliminate this overlap.
-            if (effectivePredicateDomain.getValues() instanceof FloatingPointValueSet floatingPoint && floatingPoint.isNaNAllowed()) {
-                continue;
-            }
-
-            // the filter holds hashes of the stored values, so only a lookup hashing the same bytes can rule a value out
-            if (!isBloomFilterSupported(effectivePredicateDomain.getType(), column.getPrimitiveType())) {
-                continue;
-            }
-
-            Optional<Collection<Object>> discreteValues = extractDiscreteValues(domainCompactionThreshold, effectivePredicateDomain.getValues());
-            // values are not discrete, so bloom filter isn't helpful
-            if (discreteValues.isEmpty()) {
-                continue;
-            }
-
-            Optional<BloomFilter> bloomFilterOptional = bloomFilterStore.getBloomFilter(ColumnPath.get(column.getPath()));
-            if (bloomFilterOptional.isEmpty()) {
-                continue;
-            }
-            BloomFilter bloomFilter = bloomFilterOptional.get();
-            if (discreteValues.get().stream().noneMatch(value -> checkInBloomFilter(bloomFilter, value, effectivePredicateDomain.getType()))) {
-                return false;
-            }
+        // NaN payloads may hash differently, so the bloom filter cannot eliminate this overlap.
+        if (domain.getValues() instanceof FloatingPointValueSet floatingPoint && floatingPoint.isNaNAllowed()) {
+            return Optional.empty();
         }
-        return true;
+
+        // the filter holds hashes of the stored values, so only a lookup hashing the same bytes can rule a value out
+        if (!isBloomFilterSupported(domain.getType(), column.getPrimitiveType())) {
+            return Optional.empty();
+        }
+
+        // Use only discrete values and ranges small enough to expand.
+        return extractDiscreteValues(domainCompactionThreshold, domain.getValues())
+                .map(values -> filter -> values.stream().anyMatch(value -> checkInBloomFilter(filter, value, domain.getType())));
     }
 
     public static Optional<FilterPredicate> toParquetFilter(List<TupleDomainParquetPredicate> disjuncts, Set<ColumnPath> projectedPaths)
@@ -880,7 +854,7 @@ public class TupleDomainParquetPredicate
         }
         else if (sqlType instanceof VarcharType || sqlType instanceof VarbinaryType || sqlType instanceof UuidType) {
             Slice value = (Slice) predicateValue;
-            return bloomFilter.findHash(BloomFilterStore.hash(value, 0, value.length()));
+            return bloomFilter.findHash(BloomFilterReader.hash(value, 0, value.length()));
         }
 
         return true;
@@ -950,6 +924,53 @@ public class TupleDomainParquetPredicate
         }
 
         return filter;
+    }
+
+    /**
+     * Share discrete value expansions across row groups with the same domain instance.
+     */
+    public static final class BloomFilterPredicates
+    {
+        private final int domainCompactionThreshold;
+        private final Map<ColumnDescriptor, IdentityHashMap<Domain, Optional<Predicate<BloomFilter>>>> cache = new HashMap<>();
+
+        public BloomFilterPredicates(int domainCompactionThreshold)
+        {
+            this.domainCompactionThreshold = domainCompactionThreshold;
+        }
+
+        /**
+         * The caller owns the returned map and removes columns as their filters are evaluated.
+         */
+        public Map<ColumnDescriptor, Predicate<BloomFilter>> forRowGroup(TupleDomainParquetPredicate predicate, BloomFilterAvailability available)
+                throws ParquetCorruptionException
+        {
+            Map<ColumnDescriptor, Domain> domains = predicate.getEffectivePredicate().getDomains()
+                    .orElseThrow(() -> new IllegalArgumentException("Row groups with a none predicate must be pruned by statistics"));
+            Map<ColumnDescriptor, Predicate<BloomFilter>> result = null;
+            for (ColumnDescriptor column : predicate.columns) {
+                Domain domain = domains.get(column);
+                if (domain == null || !available.hasBloomFilter(column)) {
+                    continue;
+                }
+                Optional<Predicate<BloomFilter>> bloomPredicate = cache.computeIfAbsent(column, _ -> new IdentityHashMap<>())
+                        .computeIfAbsent(domain, value -> bloomFilterPredicate(column, value, domainCompactionThreshold));
+                if (bloomPredicate.isPresent()) {
+                    if (result == null) {
+                        result = new HashMap<>();
+                    }
+                    result.put(column, bloomPredicate.get());
+                }
+            }
+            return result == null ? ImmutableMap.of() : result;
+        }
+    }
+
+    @FunctionalInterface
+    public interface BloomFilterAvailability
+    {
+        boolean hasBloomFilter(ColumnDescriptor column)
+                throws ParquetCorruptionException;
     }
 
     /**

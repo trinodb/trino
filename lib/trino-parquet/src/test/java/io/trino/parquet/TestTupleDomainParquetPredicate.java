@@ -25,8 +25,8 @@ import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.PrunedBlockMetadata;
 import io.trino.parquet.predicate.DictionaryDescriptor;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
+import io.trino.parquet.predicate.TupleDomainParquetPredicate.BloomFilterPredicates;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate.GuardedDomain;
-import io.trino.parquet.reader.TestingParquetDataSource;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
@@ -74,6 +74,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
+import java.util.function.Predicate;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.log.Level.ERROR;
@@ -218,18 +219,17 @@ public class TestTupleDomainParquetPredicate
             Domain domain = create(ValueSet.copyOf(type, values), false);
             ColumnDescriptor nanColumn = new ColumnDescriptor(new String[] {"nan"}, Types.required(type.equals(DOUBLE) ? PrimitiveTypeName.DOUBLE : FLOAT).named("nan"), 0, 0);
             ColumnDescriptor otherColumn = new ColumnDescriptor(new String[] {"other"}, Types.required(INT64).named("other"), 0, 0);
-            List<ColumnPath> requested = new ArrayList<>();
-            BloomFilterStore store = recordingBloomFilterStore(requested, new BlockSplitBloomFilter(1024));
+            BloomFilterPredicates predicates = new BloomFilterPredicates(256);
             TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(
                     withColumnDomains(ImmutableMap.of(nanColumn, domain)), List.of(nanColumn), UTC);
-            assertThat(predicate.matches(store, 256)).isTrue();
-            assertThat(requested).isEmpty();
+            assertThat(predicates.forRowGroup(predicate, _ -> true)).isEmpty();
 
             // A skipped NaN column must not prevent another column's bloom filter from pruning.
             predicate = new TupleDomainParquetPredicate(
                     withColumnDomains(ImmutableMap.of(nanColumn, domain, otherColumn, singleValue(BIGINT, 42L))), List.of(nanColumn, otherColumn), UTC);
-            assertThat(predicate.matches(store, 256)).isFalse();
-            assertThat(requested).containsExactly(ColumnPath.get(otherColumn.getPath()));
+            Map<ColumnDescriptor, Predicate<BloomFilter>> filters = predicates.forRowGroup(predicate, _ -> true);
+            assertThat(filters).containsOnlyKeys(otherColumn);
+            assertThat(filters.get(otherColumn).test(new BlockSplitBloomFilter(1024))).isFalse();
         }
     }
 
@@ -240,10 +240,11 @@ public class TestTupleDomainParquetPredicate
         ColumnDescriptor column = new ColumnDescriptor(new String[] {"date"}, Types.required(INT32).named("date"), 0, 0);
         TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(
                 withColumnDomains(ImmutableMap.of(column, create(ValueSet.ofRanges(range(DATE, 10L, true, 12L, true)), false))), ImmutableList.of(column), UTC);
-        List<ColumnPath> requested = new ArrayList<>();
-        assertThat(predicate.matches(recordingBloomFilterStore(requested, intBloomFilter(11)), 256)).isTrue();
-        assertThat(predicate.matches(recordingBloomFilterStore(requested, intBloomFilter(20)), 256)).isFalse();
-        assertThat(requested).hasSize(2);
+        var filters = new BloomFilterPredicates(256).forRowGroup(predicate, _ -> true);
+        assertThat(filters).containsOnlyKeys(column);
+        Predicate<BloomFilter> matches = filters.get(column);
+        assertThat(matches.test(intBloomFilter(11))).isTrue();
+        assertThat(matches.test(intBloomFilter(20))).isFalse();
     }
 
     @Test
@@ -256,11 +257,9 @@ public class TestTupleDomainParquetPredicate
                 singleValue(TIME_MICROS, 42_000_000L),
                 singleValue(createDecimalType(10, 2), 42L),
                 singleValue(BOOLEAN, true))) {
-            List<ColumnPath> requested = new ArrayList<>();
             TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(
                     withColumnDomains(ImmutableMap.of(column, domain)), ImmutableList.of(column), UTC);
-            assertThat(predicate.matches(recordingBloomFilterStore(requested, new BlockSplitBloomFilter(1024)), 256)).isTrue();
-            assertThat(requested).isEmpty();
+            assertThat(new BloomFilterPredicates(256).forRowGroup(predicate, _ -> true)).isEmpty();
         }
     }
 
@@ -269,61 +268,38 @@ public class TestTupleDomainParquetPredicate
             throws Exception
     {
         // The reader widens these columns, so a lookup hashes other bytes than the writer hashed for the stored value
-        BloomFilter hasher = new BlockSplitBloomFilter(1024);
-        assertSkipsBloomFilter(Types.required(INT32).named("column"), singleValue(BIGINT, 1L), hasher.hash(1));
+        assertSkipsBloomFilter(Types.required(INT32).named("column"), singleValue(BIGINT, 1L));
         for (Type type : ImmutableList.of(TINYINT, SMALLINT, INTEGER)) {
-            assertSkipsBloomFilter(Types.required(INT64).named("column"), singleValue(type, 1L), hasher.hash(1L));
+            assertSkipsBloomFilter(Types.required(INT64).named("column"), singleValue(type, 1L));
         }
-        assertSkipsBloomFilter(Types.required(INT32).named("column"), singleValue(DOUBLE, 1.0), hasher.hash(1));
-        assertSkipsBloomFilter(Types.required(INT32).named("column"), singleValue(VARCHAR, utf8Slice("1")), hasher.hash(1));
-        assertSkipsBloomFilter(Types.required(FLOAT).named("column"), singleValue(DOUBLE, 1.5), hasher.hash(1.5f));
+        assertSkipsBloomFilter(Types.required(INT32).named("column"), singleValue(DOUBLE, 1.0));
+        assertSkipsBloomFilter(Types.required(INT32).named("column"), singleValue(VARCHAR, utf8Slice("1")));
+        assertSkipsBloomFilter(Types.required(FLOAT).named("column"), singleValue(DOUBLE, 1.5));
         assertSkipsBloomFilter(
                 Types.required(BINARY).as(decimalType(0, 10)).named("column"),
-                singleValue(BIGINT, 1L),
-                hasher.hash(Binary.fromConstantByteArray(new byte[] {1})));
+                singleValue(BIGINT, 1L));
         assertSkipsBloomFilter(
                 Types.required(BINARY).as(decimalType(0, 10)).named("column"),
-                singleValue(VARCHAR, utf8Slice("1")),
-                hasher.hash(Binary.fromConstantByteArray(new byte[] {1})));
+                singleValue(VARCHAR, utf8Slice("1")));
     }
 
-    private static void assertSkipsBloomFilter(PrimitiveType parquetType, Domain domain, long storedValueHash)
+    private static void assertSkipsBloomFilter(PrimitiveType parquetType, Domain domain)
             throws IOException
     {
         BloomFilter bloomFilter = new BlockSplitBloomFilter(1024);
-        bloomFilter.insertHash(storedValueHash);
         ColumnDescriptor column = new ColumnDescriptor(new String[] {"column"}, parquetType, 0, 0);
-        List<ColumnPath> requested = new ArrayList<>();
-        BloomFilterStore store = recordingBloomFilterStore(requested, bloomFilter);
+        BloomFilterPredicates predicates = new BloomFilterPredicates(256);
         TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(
                 withColumnDomains(ImmutableMap.of(column, domain)), ImmutableList.of(column), UTC);
-        assertThat(predicate.matches(store, 256)).isTrue();
-        assertThat(requested).isEmpty();
+        assertThat(predicates.forRowGroup(predicate, _ -> true)).isEmpty();
 
         // A skipped column must not prevent the filter of a column read as stored from pruning
         ColumnDescriptor otherColumn = new ColumnDescriptor(new String[] {"other"}, Types.required(INT64).named("other"), 0, 0);
         predicate = new TupleDomainParquetPredicate(
                 withColumnDomains(ImmutableMap.of(column, domain, otherColumn, singleValue(BIGINT, 42L))), ImmutableList.of(column, otherColumn), UTC);
-        assertThat(predicate.matches(store, 256)).isFalse();
-        assertThat(requested).containsExactly(ColumnPath.get(otherColumn.getPath()));
-    }
-
-    private static BloomFilterStore recordingBloomFilterStore(List<ColumnPath> requested, BloomFilter bloomFilter)
-            throws IOException
-    {
-        return new BloomFilterStore(
-                new TestingParquetDataSource(EMPTY_SLICE, ParquetReaderOptions.defaultOptions()),
-                new BlockMetadata(0, 10, ImmutableList.of()),
-                ImmutableSet.of(),
-                Optional.empty())
-        {
-            @Override
-            public Optional<BloomFilter> getBloomFilter(ColumnPath columnPath)
-            {
-                requested.add(columnPath);
-                return Optional.of(bloomFilter);
-            }
-        };
+        Map<ColumnDescriptor, Predicate<BloomFilter>> filters = predicates.forRowGroup(predicate, _ -> true);
+        assertThat(filters).containsOnlyKeys(otherColumn);
+        assertThat(filters.get(otherColumn).test(bloomFilter)).isFalse();
     }
 
     private static BloomFilter intBloomFilter(int value)

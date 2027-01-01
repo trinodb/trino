@@ -26,7 +26,6 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.SliceInput;
 import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
-import io.trino.parquet.BloomFilterStore;
 import io.trino.parquet.DataPage;
 import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetCorruptionException;
@@ -140,7 +139,7 @@ import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.block.ShreddedVariantTesting.shred;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
-import static io.trino.parquet.BloomFilterStore.hasBloomFilter;
+import static io.trino.parquet.BloomFilterReader.hasBloomFilter;
 import static io.trino.parquet.ParquetCompressionUtils.decompress;
 import static io.trino.parquet.ParquetTestUtils.createArrayBlock;
 import static io.trino.parquet.ParquetTestUtils.createMapBlock;
@@ -149,6 +148,7 @@ import static io.trino.parquet.ParquetTestUtils.createParquetWriter;
 import static io.trino.parquet.ParquetTestUtils.createRowBlock;
 import static io.trino.parquet.ParquetTestUtils.createVariantGroup;
 import static io.trino.parquet.ParquetTestUtils.generateInputPages;
+import static io.trino.parquet.ParquetTestUtils.readBloomFilter;
 import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
 import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
 import static io.trino.parquet.metadata.HiddenColumnChunkMetadata.isHiddenColumn;
@@ -1466,41 +1466,38 @@ public class TestParquetWriter
 
         // The header and the bitset are fetched together when the length is recorded
         reads.set(0);
-        byte[] bitset = readBloomFilterBitset(dataSource, block);
+        byte[] bitset = readBloomFilterBitset(dataSource, chunkMetadata);
         assertThat(reads.get()).isEqualTo(1);
 
         // Files without the length need a read for the header and a read for the bitset
         chunkMetadata.setBloomFilterLength(-1);
         reads.set(0);
-        assertThat(readBloomFilterBitset(dataSource, block)).isEqualTo(bitset);
+        assertThat(readBloomFilterBitset(dataSource, chunkMetadata)).isEqualTo(bitset);
         assertThat(reads.get()).isEqualTo(2);
 
         // A length that does not cover the bitset is not trusted
         chunkMetadata.setBloomFilterLength(recordedLength - 1);
         reads.set(0);
-        assertThat(readBloomFilterBitset(dataSource, block)).isEqualTo(bitset);
+        assertThat(readBloomFilterBitset(dataSource, chunkMetadata)).isEqualTo(bitset);
         assertThat(reads.get()).isEqualTo(2);
 
         // A length shorter than the header is ignored
         chunkMetadata.setBloomFilterLength(1);
         reads.set(0);
-        assertThat(readBloomFilterBitset(dataSource, block)).isEqualTo(bitset);
+        assertThat(readBloomFilterBitset(dataSource, chunkMetadata)).isEqualTo(bitset);
         assertThat(reads.get()).isEqualTo(2);
 
         // Neither is a length beyond the maximum size of a Bloom filter
         chunkMetadata.setBloomFilterLength(Integer.MAX_VALUE);
         reads.set(0);
-        assertThat(readBloomFilterBitset(dataSource, block)).isEqualTo(bitset);
+        assertThat(readBloomFilterBitset(dataSource, chunkMetadata)).isEqualTo(bitset);
         assertThat(reads.get()).isEqualTo(2);
     }
 
-    private static byte[] readBloomFilterBitset(ParquetDataSource dataSource, BlockMetadata block)
+    private static byte[] readBloomFilterBitset(ParquetDataSource dataSource, ColumnChunkMetadata chunkMetadata)
             throws IOException
     {
-        ColumnPath path = getOnlyElement(block.columns()).getPath();
-        BloomFilter bloomFilter = new BloomFilterStore(dataSource, block, ImmutableSet.of(path), Optional.empty())
-                .getBloomFilter(path)
-                .orElseThrow();
+        BloomFilter bloomFilter = readBloomFilter(dataSource, chunkMetadata, Optional.empty()).orElseThrow();
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         bloomFilter.writeTo(out);
         return out.toByteArray();

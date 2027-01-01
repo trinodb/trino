@@ -285,16 +285,16 @@ public final class MetadataReader
             }
         }
 
-        Optional<PrefetchedSlice> prefetchedPageIndexes = Optional.empty();
+        Optional<PrefetchedSlice> prefetchedMetadata = Optional.empty();
         // Verify the trailing metadata ends at metadataIndex so a wrong estimatedFileSize
         // (e.g. a stale manifest size paired with an S3 suffix read) falls back to planRead.
         if (footerBytes.length() > completeFooterSize && footerBytes.length() <= estimatedFileSize && trailingSectionsEnd(fileMetaData) == metadataIndex) {
-            prefetchedPageIndexes = Optional.of(new PrefetchedSlice(
+            prefetchedMetadata = Optional.of(new PrefetchedSlice(
                     estimatedFileSize - footerBytes.length(),
                     footerBytes.slice(0, footerBytes.length() - completeFooterSize)));
         }
 
-        ParquetMetadata parquetMetadata = new ParquetMetadata(fileMetaData, dataSourceId, decryptionContext, prefetchedPageIndexes);
+        ParquetMetadata parquetMetadata = new ParquetMetadata(fileMetaData, dataSourceId, decryptionContext, prefetchedMetadata);
         validateFileMetadata(dataSourceId, parquetMetadata.getFileMetaData(), parquetWriteValidation);
         return parquetMetadata;
     }

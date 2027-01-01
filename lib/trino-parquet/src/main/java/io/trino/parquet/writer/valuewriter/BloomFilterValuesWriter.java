@@ -22,7 +22,7 @@ import org.apache.parquet.column.values.bloomfilter.BloomFilter;
 
 import java.util.Optional;
 
-import static io.trino.parquet.BloomFilterStore.hash;
+import static io.trino.parquet.BloomFilterReader.hash;
 
 public class BloomFilterValuesWriter
         extends ValuesWriter
