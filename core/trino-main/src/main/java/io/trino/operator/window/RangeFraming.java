@@ -16,20 +16,25 @@ package io.trino.operator.window;
 import io.trino.operator.PagesHashStrategy;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexComparator;
+import io.trino.spi.type.Type;
 import jakarta.annotation.Nullable;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.operator.PositionSearcher.findEndPosition;
 import static io.trino.operator.window.RangeFraming.Target.AFTER_BOUND;
 import static io.trino.operator.window.RangeFraming.Target.AT_OR_AFTER_BOUND;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.RealType.REAL;
 import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
 import static io.trino.sql.planner.plan.FrameBoundType.PRECEDING;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
 import static io.trino.sql.planner.plan.WindowFrameType.RANGE;
+import static java.lang.Float.intBitsToFloat;
 import static java.lang.Math.clamp;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
+import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
 public class RangeFraming
@@ -172,6 +177,11 @@ public class RangeFraming
         if (pagesIndex.isNull(frameInfo.getStartChannel(), currentPosition)) {
             return frameInfo.getStartType() == PRECEDING ? nonNullStart : nonNullEnd + 1;
         }
+        if (isUndefinedBound(frameInfo.getStartChannel(), frameInfo.getSortKeyChannelForStartComparison(), currentPosition)) {
+            // first key that is not NaN
+            int first = findFirst(AFTER_BOUND, startComparator, currentPosition, recentRange.getStart());
+            return first > nonNullEnd ? nonNullStart : first;
+        }
         return findFirst(AT_OR_AFTER_BOUND, startComparator, currentPosition, recentRange.getStart());
     }
 
@@ -181,7 +191,34 @@ public class RangeFraming
         if (pagesIndex.isNull(frameInfo.getEndChannel(), currentPosition)) {
             return frameInfo.getEndType() == PRECEDING ? nonNullStart - 1 : nonNullEnd;
         }
+        if (isUndefinedBound(frameInfo.getEndChannel(), frameInfo.getSortKeyChannelForEndComparison(), currentPosition)) {
+            // last key that is not NaN
+            int first = findFirst(AT_OR_AFTER_BOUND, endComparator, currentPosition, recentRange.getEnd() + 1);
+            return first == nonNullStart ? nonNullEnd : first - 1;
+        }
         return findFirst(AFTER_BOUND, endComparator, currentPosition, recentRange.getEnd() + 1) - 1;
+    }
+
+    /**
+     * Returns true if the bound is NaN while the sort key is not. This is the case for an infinite
+     * offset and an infinite sort key of the opposite direction, such as {@code -infinity() + infinity()}.
+     * As in PostgreSQL, all finite and infinite keys are within such a bound.
+     */
+    private boolean isUndefinedBound(int boundChannel, int sortKeyChannel, int position)
+    {
+        return isNan(boundChannel, position) && !isNan(sortKeyChannel, position);
+    }
+
+    private boolean isNan(int channel, int position)
+    {
+        Type type = pagesIndex.getType(channel);
+        if (type.equals(DOUBLE)) {
+            return Double.isNaN(pagesIndex.getDouble(channel, position));
+        }
+        if (type.equals(REAL)) {
+            return Float.isNaN(intBitsToFloat(toIntExact(pagesIndex.getLong(channel, position))));
+        }
+        return false;
     }
 
     /**

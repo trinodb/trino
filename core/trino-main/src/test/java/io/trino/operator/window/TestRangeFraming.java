@@ -52,6 +52,7 @@ import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
 import static io.trino.sql.planner.plan.WindowFrameType.RANGE;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
+import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestRangeFraming
@@ -155,6 +156,24 @@ public class TestRangeFraming
         for (SortOrder sortOrder : SortOrder.values()) {
             for (FrameBounds bounds : FRAME_BOUNDS) {
                 assertFrames(DOUBLE, keys, startOffsets, endOffsets, sortOrder, bounds, 0);
+            }
+        }
+    }
+
+    @Test
+    public void testInfiniteOffsets()
+    {
+        List<List<Double>> partitions = ImmutableList.of(
+                Arrays.asList(null, Double.NEGATIVE_INFINITY, Double.NEGATIVE_INFINITY, 0.0, 1.0, Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, Double.NaN, Double.NaN),
+                Arrays.asList(Double.NEGATIVE_INFINITY, 0.0, Double.POSITIVE_INFINITY),
+                Arrays.asList(Double.NEGATIVE_INFINITY, Double.NaN),
+                Arrays.asList(null, Double.POSITIVE_INFINITY));
+        for (List<Double> keys : partitions) {
+            List<Number> offsets = nCopies(keys.size(), Double.POSITIVE_INFINITY);
+            for (SortOrder sortOrder : SortOrder.values()) {
+                for (FrameBounds bounds : FRAME_BOUNDS) {
+                    assertFrames(DOUBLE, keys, offsets, offsets, sortOrder, bounds, 0);
+                }
             }
         }
     }
@@ -409,6 +428,10 @@ public class TestRangeFraming
                             yield !sortOrder.isNullsFirst();
                         }
                         Number bound = readValue(type, pagesIndex, START_CHANNEL, position);
+                        if (isNan(bound) && !isNan(key)) {
+                            // all finite and infinite keys are in the frame
+                            yield !isNan(candidateKey) || compare(Double.NaN, 0.0, sortOrder) > 0;
+                        }
                         yield bound == null ? bounds.startType() == PRECEDING : compare(candidateKey, bound, sortOrder) >= 0;
                     }
                     case UNBOUNDED_FOLLOWING -> throw new AssertionError();
@@ -424,6 +447,10 @@ public class TestRangeFraming
                             yield sortOrder.isNullsFirst();
                         }
                         Number bound = readValue(type, pagesIndex, END_CHANNEL, position);
+                        if (isNan(bound) && !isNan(key)) {
+                            // all finite and infinite keys are in the frame
+                            yield !isNan(candidateKey) || compare(Double.NaN, 0.0, sortOrder) < 0;
+                        }
                         yield bound == null ? bounds.endType() == FOLLOWING : compare(candidateKey, bound, sortOrder) <= 0;
                     }
                     case UNBOUNDED_PRECEDING -> throw new AssertionError();
@@ -436,6 +463,11 @@ public class TestRangeFraming
             ranges.add(start > end ? Framing.Range.EMPTY : new Framing.Range(start, end));
         }
         return ranges;
+    }
+
+    private static boolean isNan(Number value)
+    {
+        return value instanceof Double doubleValue && doubleValue.isNaN();
     }
 
     private static int compare(Number left, Number right, SortOrder sortOrder)
