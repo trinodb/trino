@@ -302,7 +302,6 @@ public class HashAggregationOperator
     private Work<?> unfinishedWork;
     private long aggregationInputBytesProcessed;
     private long aggregationInputRowsProcessed;
-    private long aggregationUniqueRowsProduced;
 
     private HashAggregationOperator(
             OperatorContext operatorContext,
@@ -543,6 +542,8 @@ public class HashAggregationOperator
                 return null;
             }
 
+            // report the flush as it starts, since a blocked next operator holds back the rest of its pages
+            reportFlush();
             outputPages = aggregationBuilder.buildResult();
         }
 
@@ -555,14 +556,13 @@ public class HashAggregationOperator
             return null;
         }
 
-        Page result = outputPages.getResult();
-        aggregationUniqueRowsProduced += result.getPositionCount();
-        return result;
+        return outputPages.getResult();
     }
 
     @Override
     public void close()
     {
+        // input that never started a flush, such as when a limit closes the operator early, is not reported
         closeAggregationBuilder();
     }
 
@@ -572,19 +572,23 @@ public class HashAggregationOperator
         return aggregationBuilder;
     }
 
-    private void closeAggregationBuilder()
+    private void reportFlush()
     {
         if (aggregationBuilder instanceof SkipAggregationBuilder) {
             aggregationMetrics.recordInputRowsProcessedWithPartialAggregationDisabled(aggregationInputRowsProcessed);
             partialAggregationController.ifPresent(controller -> controller.onFlush(aggregationInputBytesProcessed, aggregationInputRowsProcessed, OptionalLong.empty()));
         }
-        else {
-            partialAggregationController.ifPresent(controller -> controller.onFlush(aggregationInputBytesProcessed, aggregationInputRowsProcessed, OptionalLong.of(aggregationUniqueRowsProduced)));
+        else if (partialAggregationController.isPresent()) {
+            // a partial aggregation runs in memory and outputs one row per group
+            long groupCount = ((InMemoryHashAggregationBuilder) aggregationBuilder).getGroupCount();
+            partialAggregationController.orElseThrow().onFlush(aggregationInputBytesProcessed, aggregationInputRowsProcessed, OptionalLong.of(groupCount));
         }
         aggregationInputBytesProcessed = 0;
         aggregationInputRowsProcessed = 0;
-        aggregationUniqueRowsProduced = 0;
+    }
 
+    private void closeAggregationBuilder()
+    {
         operatorContext.setLatestMetrics(aggregationMetrics.getMetrics());
 
         outputPages = null;
