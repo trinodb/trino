@@ -10247,6 +10247,9 @@ public abstract class BaseIcebergConnectorTest
                 .describedAs("Manifest list file should not exist")
                 .isFalse();
 
+        // Assert queries fail cleanly
+        assertQueryFails("TABLE " + tableName, "Metadata not found in metadata location for table " + getSession().getSchema().orElseThrow() + "." + tableName);
+
         // try to drop table
         assertUpdate("DROP TABLE " + tableName);
         assertThat(getQueryRunner().tableExists(getSession(), tableName)).isFalse();
