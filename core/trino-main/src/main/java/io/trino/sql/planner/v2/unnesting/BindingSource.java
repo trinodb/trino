@@ -58,6 +58,7 @@ import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static io.trino.sql.planner.plan.JoinType.RIGHT;
 import static io.trino.sql.planner.v2.analysis.RepeatablePlans.findUnrepeatable;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.isSecurityBarrier;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -92,6 +93,7 @@ final class BindingSource
     {
         return switch (node) {
             case ProjectNode project -> findInProject(project, columns, exact);
+            case FilterNode filter when isSecurityBarrier(filter) -> findRepeatable(filter, columns);
             case FilterNode filter -> findInFilter(filter, columns, exact);
             case JoinNode join -> findInJoin(join, columns, exact);
             case UnionNode union -> findInUnion(union, columns, exact);

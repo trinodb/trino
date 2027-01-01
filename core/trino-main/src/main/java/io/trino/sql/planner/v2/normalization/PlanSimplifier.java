@@ -62,6 +62,7 @@ import static io.trino.SystemSessionProperties.isPreAggregateCaseAggregationsEna
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.planner.plan.ChildReplacer.replaceChildren;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.isSecurityBarrier;
 import static io.trino.sql.planner.v2.normalization.PlanSimplifier.Phase.AFTER_UNNESTING;
 import static io.trino.sql.planner.v2.normalization.PlanSimplifier.Phase.BEFORE_UNNESTING;
 import static java.util.Collections.newSetFromMap;
@@ -239,6 +240,8 @@ final class PlanSimplifier
                     new ValuesNode(filter.getId(), filter.getOutputSymbols()));
         }
         return switch (filter.getSource()) {
+            // What can move through a security barrier has done so already
+            case FilterNode source when isSecurityBarrier(filter) || isSecurityBarrier(source) -> Optional.empty();
             case FilterNode source -> Optional.of(new FilterNode(filter.getId(), source.getSource(), combineConjuncts(source.getPredicate(), predicate)));
             case ValuesNode values when values.getRowCount() == 0 -> Optional.of(values);
             case ValuesNode values when phase == AFTER_UNNESTING -> FilterRewrites.pushIntoValues(filter, values, context.plannerContext(), context.session(), context.symbolAllocator());

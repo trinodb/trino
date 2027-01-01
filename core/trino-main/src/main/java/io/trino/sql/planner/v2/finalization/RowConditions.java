@@ -23,6 +23,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Predicate;
+
+import static com.google.common.collect.ImmutableList.toImmutableList;
 
 /**
  * What is true for all rows that the operators above a plan need.
@@ -77,6 +80,15 @@ record RowConditions<T extends ColumnCondition<T>>(List<T> columnConditions, Set
     RowConditions<T> onlyFor(Collection<Symbol> columns)
     {
         return translate(column -> columns.contains(column) ? Optional.of(column) : Optional.empty());
+    }
+
+    RowConditions<T> filter(Predicate<T> predicate)
+    {
+        return new RowConditions<>(
+                columnConditions.stream()
+                        .filter(predicate)
+                        .collect(toImmutableList()),
+                matches);
     }
 
     RowConditions<T> with(List<T> additionalConditions)

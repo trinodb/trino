@@ -293,3 +293,29 @@ A value of `0` disables this optimization.
 
 When enabled the cost based optimizer is used to determine if repartitioning the output of an
 already partitioned stage is necessary.
+
+## `v2-optimizer.row-filter-security-barrier-enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `false`
+- **Session property:** `v2_optimizer_row_filter_security_barrier_enabled`
+
+Evaluate the expressions of a query only for the rows that the row filters of the
+access control select. Otherwise, an expression such as `1 / (salary - 1000)` can
+fail for a row that the user is not allowed to see, and the failure tells the user
+about the value in that row.
+
+Queries of tables and views with row filters then need both the experimental V2
+optimizer and the experimental V2 execution engine, which are enabled with
+`v2-optimizer.enabled` and `experimental.v2-execution-enabled`. They fail if one of
+the two is disabled or does not support the query.
+
+Predicates that only compare columns with constants or other columns of the same
+type are still used to skip partitions, files, and row groups. This includes
+comparisons, `BETWEEN`, `IN`, and `IS NULL`, and dynamic filters. All other
+predicates, and optimizations such as aggregation pushdown, do not apply to the
+scan of a table with row filters, which can make queries of such tables slower.
+Tables without row filters are not affected.
+
+If the configuration property is `true`, users cannot disable it with the session
+property.

@@ -62,6 +62,7 @@ import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.isUnsafePushdownAllowed;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
@@ -73,6 +74,7 @@ import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.sql.ir.IrUtils.preOrder;
 import static io.trino.sql.planner.ExpressionExtractor.extractExpressionsNonRecursive;
 import static io.trino.sql.planner.optimizations.QueryCardinalityUtil.extractTotalCardinality;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.isSecurityBarrier;
 
 /**
  * Knows which expressions, and which plans with them, could fail the query if they are evaluated for additional rows,
@@ -156,6 +158,9 @@ public final class ExpressionFailure
      */
     public static boolean mayFail(PlannerContext plannerContext, Session session, PlanNode node)
     {
+        if (isSecurityBarrier(node)) {
+            return mayFail(plannerContext, session, getOnlyElement(node.getSources()));
+        }
         boolean mayFail = switch (node) {
             case EnforceSingleRowNode enforce -> !extractTotalCardinality(enforce.getSource()).isAtMostScalar();
             case AggregationNode aggregation -> aggregation.getAggregations().values().stream()

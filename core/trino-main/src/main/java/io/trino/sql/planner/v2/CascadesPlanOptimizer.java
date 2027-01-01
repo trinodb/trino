@@ -20,6 +20,7 @@ import io.trino.Session;
 import io.trino.cost.StatsCalculator;
 import io.trino.cost.TaskCountEstimator;
 import io.trino.operator.index.IndexManager;
+import io.trino.spi.TrinoException;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.planner.NodePartitioningManager;
 import io.trino.sql.planner.optimizations.IndexJoinOptimizer;
@@ -38,9 +39,12 @@ import java.util.List;
 import java.util.function.BooleanSupplier;
 
 import static io.trino.SystemSessionProperties.getQueryMaxMemoryPerNode;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.sql.planner.LogicalPlanner.optimizerSpan;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.v2.V2OptimizerSessionProperties.getV2OptimizerTimeout;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.checkSecurityBarriers;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.containsSecurityBarrier;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
@@ -104,7 +108,9 @@ public class CascadesPlanOptimizer
                 context,
                 timeout(getV2OptimizerTimeout(session)));
         recordSearch(result.statistics(), context);
-        return stages.finalizer().optimize(result.plan(), context);
+        PlanNode optimizedPlan = stages.finalizer().optimize(result.plan(), context);
+        checkSecurityBarriers(plan, optimizedPlan, plannerContext.getMetadata(), session);
+        return optimizedPlan;
     }
 
     /**
@@ -147,6 +153,9 @@ public class CascadesPlanOptimizer
 
     private PlanNode fallBack(PlanNode plan, String reason, Context context)
     {
+        if (containsSecurityBarrier(plan)) {
+            throw new TrinoException(NOT_SUPPORTED, "The V2 optimizer does not support this query, and the security barrier for row filters needs it: " + reason);
+        }
         recordFallback(reason, context);
         PlanNode result = plan;
         for (PlanOptimizer defaultOptimizer : defaultOptimizers) {

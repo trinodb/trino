@@ -65,6 +65,7 @@ import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.planner.plan.ChildReplacer.replaceChildren;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.REMOTE;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.isSecurityBarrier;
 import static io.trino.sql.planner.v2.finalization.ProbeComparison.probeComparisons;
 import static java.util.Objects.requireNonNull;
 
@@ -132,7 +133,7 @@ final class DynamicFilterWiring
     {
         return switch (node) {
             case TableScanNode scan -> placeAbove(scan, Optional.empty(), conditions);
-            case FilterNode filter when filter.getSource() instanceof TableScanNode scan -> placeAbove(scan, Optional.of(filter), conditions);
+            case FilterNode filter when !isSecurityBarrier(filter) && filter.getSource() instanceof TableScanNode scan -> placeAbove(scan, Optional.of(filter), conditions);
             // A join without equal columns has its comparisons in a filter above
             case FilterNode filter when filter.getSource() instanceof JoinNode join && join.isCrossJoin() -> replaceChildren(filter, ImmutableList.of(
                     wireJoin(join, getOnlyElement(conditionPushDown.forSources(filter, conditions)), extractConjuncts(filter.getPredicate()))));

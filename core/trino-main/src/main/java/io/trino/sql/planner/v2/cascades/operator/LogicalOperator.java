@@ -36,6 +36,7 @@ public sealed interface LogicalOperator
                 LogicalOpaqueLeaf,
                 LogicalOutput,
                 LogicalProject,
+                LogicalSecurityBarrier,
                 LogicalSpatialJoin,
                 LogicalTableScan,
                 LogicalTableWriter,

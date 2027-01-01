@@ -45,6 +45,7 @@ import io.trino.sql.planner.v2.cascades.operator.LogicalOpaqueLeaf;
 import io.trino.sql.planner.v2.cascades.operator.LogicalOperator;
 import io.trino.sql.planner.v2.cascades.operator.LogicalOutput;
 import io.trino.sql.planner.v2.cascades.operator.LogicalProject;
+import io.trino.sql.planner.v2.cascades.operator.LogicalSecurityBarrier;
 import io.trino.sql.planner.v2.cascades.operator.LogicalSpatialJoin;
 import io.trino.sql.planner.v2.cascades.operator.LogicalTableScan;
 import io.trino.sql.planner.v2.cascades.operator.LogicalTableWriter;
@@ -192,7 +193,7 @@ public final class GroupStatsEstimator
                 groupCountEstimator.addProjection(assignments);
                 yield estimateOther(node, inputs, ESTIMATED);
             }
-            case LogicalMarkIn _, LogicalTopN _, LogicalLimit _, LogicalDistinctLimit _, LogicalUnion _, LogicalOutput _, LogicalTableWriter _, LogicalOpaque _ -> estimateOther(node, inputs, ESTIMATED);
+            case LogicalSecurityBarrier _, LogicalMarkIn _, LogicalTopN _, LogicalLimit _, LogicalDistinctLimit _, LogicalUnion _, LogicalOutput _, LogicalTableWriter _, LogicalOpaque _ -> estimateOther(node, inputs, ESTIMATED);
         };
 
         PlanNodeStatsEstimate stats = estimate.stats();

@@ -47,6 +47,8 @@ import java.util.stream.IntStream;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
+import static io.trino.sql.planner.v2.analysis.LeakproofExpressions.isLeakproofDynamicFilterInput;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.isSecurityBarrier;
 import static io.trino.type.TypeUtils.equalValuesAreIndistinguishable;
 import static java.util.Objects.requireNonNull;
 
@@ -70,6 +72,8 @@ final class ConditionPushDown
     <T extends ColumnCondition<T>> List<RowConditions<T>> forSources(PlanNode node, RowConditions<T> conditions)
     {
         return switch (node) {
+            // The table scan would also compare the values of the rows that the barrier hides
+            case FilterNode filter when isSecurityBarrier(filter) -> ImmutableList.of(conditions.filter(condition -> isLeakproofDynamicFilterInput(condition.input())));
             case FilterNode filter -> ImmutableList.of(conditions.withMatches(extractConjuncts(filter.getPredicate()).stream()
                     .filter(Reference.class::isInstance)
                     .map(Symbol::from)

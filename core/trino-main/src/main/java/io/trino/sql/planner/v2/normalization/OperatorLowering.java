@@ -64,6 +64,7 @@ import static io.trino.sql.planner.plan.ChildReplacer.replaceChildren;
 import static io.trino.sql.planner.plan.SampleNode.Type.SYSTEM;
 import static io.trino.sql.planner.v2.V2OptimizerSessionProperties.isLimitAggregationInput;
 import static io.trino.sql.planner.v2.V2OptimizerSessionProperties.isTopNLateMaterializationEnabled;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.isSecurityBarrier;
 import static java.util.Collections.newSetFromMap;
 import static java.util.Objects.requireNonNull;
 
@@ -126,7 +127,7 @@ final class OperatorLowering
     {
         return replaceChildren(node, node.getSources().stream()
                 // The filter on a table is offered to the connector before the table is redirected
-                .map(source -> node instanceof FilterNode && source instanceof TableScanNode ? source : lower(source))
+                .map(source -> node instanceof FilterNode && !isSecurityBarrier(node) && source instanceof TableScanNode ? source : lower(source))
                 .collect(toImmutableList()));
     }
 
@@ -134,6 +135,7 @@ final class OperatorLowering
     {
         return switch (node) {
             case TableScanNode tableScan -> redirectTable(tableScan);
+            case FilterNode filter when isSecurityBarrier(filter) -> Optional.empty();
             case FilterNode filter -> lowerFilter(filter);
             case ProjectNode project -> lowerProject(project);
             case AggregationNode aggregation -> lowerAggregation(aggregation);

@@ -95,6 +95,8 @@ import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.RIGHT;
 import static io.trino.sql.planner.plan.SampleNode.Type.BERNOULLI;
 import static io.trino.sql.planner.rewrite.JoinPredicateSplitter.comparesJoinSides;
+import static io.trino.sql.planner.v2.analysis.LeakproofExpressions.isLeakproof;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.isSecurityBarrier;
 import static io.trino.sql.planner.v2.analysis.ValueIdentity.anyValue;
 import static io.trino.util.MoreLists.filteredCopy;
 import static java.util.Objects.requireNonNull;
@@ -168,6 +170,8 @@ final class PredicatePlacement
     private PlanNode place(PlanNode node, Expression inheritedPredicate)
     {
         return switch (node) {
+            // A predicate that could fail for a row that the barrier hides would tell about this row
+            case FilterNode filter when isSecurityBarrier(filter) -> placeSplit(filter, inheritedPredicate, conjunct -> isLeakproof(plannerContext, session, conjunct), Function.identity());
             case FilterNode filter -> placeFilter(filter, inheritedPredicate);
             case ProjectNode project -> placeProject(project, inheritedPredicate);
             case JoinNode join -> placeJoin(join, inheritedPredicate);
@@ -248,7 +252,7 @@ final class PredicatePlacement
             return pushAggregationThroughOuterJoin(simplified).orElse(simplified);
         }
         PlanNode result = simplifier.simplify(new FilterNode(context.nextId(), simplified, predicate));
-        if (!(result instanceof FilterNode filter)) {
+        if (!(result instanceof FilterNode filter) || isSecurityBarrier(filter)) {
             return result;
         }
         // Each of these moves a part of the predicate that has just come to rest further down

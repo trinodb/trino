@@ -35,6 +35,7 @@ import java.util.function.UnaryOperator;
 
 import static io.trino.SystemSessionProperties.isAllowPushdownIntoConnectors;
 import static io.trino.sql.planner.plan.SampleNode.Type.SYSTEM;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.isSecurityBarrier;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -68,7 +69,8 @@ final class ConnectorPushdown
      */
     Optional<PlanNode> deriveConstraint(FilterNode filter)
     {
-        if (!allowed) {
+        // The connector would evaluate the expressions of the projection for the rows that a security barrier below it hides
+        if (!allowed || (filter.getSource() instanceof ProjectNode project && isSecurityBarrier(project.getSource()))) {
             return Optional.empty();
         }
         return PredicateIntoTableScan.deriveConstraint(

@@ -18,12 +18,15 @@ import com.google.inject.Inject;
 import io.airlift.units.Duration;
 import io.trino.Session;
 import io.trino.SystemSessionPropertiesProvider;
+import io.trino.spi.TrinoException;
 import io.trino.spi.session.PropertyMetadata;
 
 import java.util.List;
 
 import static io.trino.plugin.base.session.PropertyMetadataUtil.durationProperty;
+import static io.trino.spi.StandardErrorCode.INVALID_SESSION_PROPERTY;
 import static io.trino.spi.session.PropertyMetadata.booleanProperty;
+import static java.lang.String.format;
 
 /**
  * Session properties of the V2 optimizer. Only a cluster that enables V2 has them.
@@ -37,6 +40,7 @@ public final class V2OptimizerSessionProperties
     public static final String LIMIT_AGGREGATION_INPUT = "limit_aggregation_input";
     public static final String CORRELATED_AGGREGATION_WINDOWS_ENABLED = "correlated_aggregation_windows_enabled";
     public static final String TOPN_LATE_MATERIALIZATION_ENABLED = "topn_late_materialization_enabled";
+    public static final String V2_OPTIMIZER_ROW_FILTER_SECURITY_BARRIER_ENABLED = "v2_optimizer_row_filter_security_barrier_enabled";
 
     private final List<PropertyMetadata<?>> sessionProperties;
 
@@ -73,17 +77,42 @@ public final class V2OptimizerSessionProperties
                         TOPN_LATE_MATERIALIZATION_ENABLED,
                         "Find the rows of a TopN query first, then read the remaining columns of only those rows",
                         config.isTopNLateMaterializationEnabled(),
-                        true));
+                        true),
+                booleanProperty(
+                        V2_OPTIMIZER_ROW_FILTER_SECURITY_BARRIER_ENABLED,
+                        "Do not evaluate an expression of a query that could fail for rows that the row filters of a table or view hide. Queries of tables with row filters need V2",
+                        config.isRowFilterSecurityBarrierEnabled(),
+                        value -> {
+                            // The user that the row filters apply to must not be able to get around them
+                            if (!value && config.isRowFilterSecurityBarrierEnabled()) {
+                                throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s cannot be disabled, because it is enabled in the server configuration", V2_OPTIMIZER_ROW_FILTER_SECURITY_BARRIER_ENABLED));
+                            }
+                        },
+                        false));
     }
 
     /**
-     * Returns whether the V2 optimizer plans a query. This is the only property that can be read in a cluster without V2,
-     * where the default optimizer plans all queries.
+     * Returns whether the V2 optimizer plans a query. This can be read in a cluster without V2, where the default optimizer
+     * plans all queries.
      */
     public static boolean isV2OptimizerEnabled(Session session)
     {
-        return session.getSessionPropertyManager().getSystemSessionPropertyMetadata(V2_OPTIMIZER_ENABLED).isPresent() &&
-                session.getSystemProperty(V2_OPTIMIZER_ENABLED, Boolean.class);
+        return isEnabled(session, V2_OPTIMIZER_ENABLED);
+    }
+
+    /**
+     * Returns whether the row filters of tables and views must have a security barrier above them, which only V2 supports. This
+     * can be read in a cluster without V2, where row filters have no such barrier.
+     */
+    public static boolean isRowFilterSecurityBarrierEnabled(Session session)
+    {
+        return isEnabled(session, V2_OPTIMIZER_ROW_FILTER_SECURITY_BARRIER_ENABLED);
+    }
+
+    private static boolean isEnabled(Session session, String property)
+    {
+        return session.getSessionPropertyManager().getSystemSessionPropertyMetadata(property).isPresent() &&
+                session.getSystemProperty(property, Boolean.class);
     }
 
     static Duration getV2OptimizerTimeout(Session session)

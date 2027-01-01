@@ -32,6 +32,7 @@ public class V2OptimizerConfig
     private boolean limitAggregationInput = true;
     private boolean correlatedAggregationWindowsEnabled = true;
     private boolean topNLateMaterializationEnabled = true;
+    private boolean rowFilterSecurityBarrierEnabled;
 
     public boolean isEnabled()
     {
@@ -115,6 +116,19 @@ public class V2OptimizerConfig
     public V2OptimizerConfig setTopNLateMaterializationEnabled(boolean topNLateMaterializationEnabled)
     {
         this.topNLateMaterializationEnabled = topNLateMaterializationEnabled;
+        return this;
+    }
+
+    public boolean isRowFilterSecurityBarrierEnabled()
+    {
+        return rowFilterSecurityBarrierEnabled;
+    }
+
+    @Config("v2-optimizer.row-filter-security-barrier-enabled")
+    @ConfigDescription("Do not evaluate an expression of a query that could fail for rows that the row filters of a table or view hide. Queries of tables with row filters need V2")
+    public V2OptimizerConfig setRowFilterSecurityBarrierEnabled(boolean rowFilterSecurityBarrierEnabled)
+    {
+        this.rowFilterSecurityBarrierEnabled = rowFilterSecurityBarrierEnabled;
         return this;
     }
 }

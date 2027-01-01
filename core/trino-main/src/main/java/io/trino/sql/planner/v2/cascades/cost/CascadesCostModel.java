@@ -39,6 +39,7 @@ import io.trino.sql.planner.v2.cascades.operator.PhysicalOpaqueLeaf;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalOperator;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalOutput;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalProject;
+import io.trino.sql.planner.v2.cascades.operator.PhysicalSecurityBarrier;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalSort;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalSpatialJoin;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalTableScan;
@@ -171,7 +172,7 @@ public final class CascadesCostModel
             case PhysicalProject _ -> perRow(PROJECT_ROW, inputGoals, context);
             case PhysicalTopN _ -> perRow(COMPARE_ROW, inputGoals, context);
             case PhysicalTopNRanking(LogicalTopNRanking ranking) -> topNRankingCost(ranking, inputGoals, context);
-            case PhysicalGroupId _, PhysicalDistinctLimit _ -> readAndReturnRowsCost(inputGoals, context);
+            case PhysicalSecurityBarrier _, PhysicalGroupId _, PhysicalDistinctLimit _ -> readAndReturnRowsCost(inputGoals, context);
             case PhysicalOpaque(LogicalOpaque opaque) -> opaqueCost(opaque, inputGoals, context);
             case PhysicalHashJoin(LogicalJoin join) -> joinCost(comparisonCpu(join, context.input(0), context.input(1), context.output()), inputGoals, context)
                     .plus(isReplicated(inputGoals) ? replicationRiskCost(replicationRisk(join, context.input(1), context.settings()), context.input(1), context.settings()) : LocalCost.ZERO);

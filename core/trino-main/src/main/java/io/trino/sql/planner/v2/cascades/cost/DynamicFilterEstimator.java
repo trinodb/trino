@@ -29,6 +29,7 @@ import io.trino.sql.planner.v2.cascades.operator.LogicalOpaqueLeaf;
 import io.trino.sql.planner.v2.cascades.operator.LogicalOperator;
 import io.trino.sql.planner.v2.cascades.operator.LogicalOutput;
 import io.trino.sql.planner.v2.cascades.operator.LogicalProject;
+import io.trino.sql.planner.v2.cascades.operator.LogicalSecurityBarrier;
 import io.trino.sql.planner.v2.cascades.operator.LogicalSpatialJoin;
 import io.trino.sql.planner.v2.cascades.operator.LogicalTableScan;
 import io.trino.sql.planner.v2.cascades.operator.LogicalTableWriter;
@@ -125,7 +126,7 @@ public final class DynamicFilterEstimator
     {
         return switch (operator) {
             case LogicalTableScan(TableScanNode node) -> tableWork(node);
-            case LogicalFilter _ -> getOnlyElement(context.filterableWork());
+            case LogicalFilter _, LogicalSecurityBarrier _ -> getOnlyElement(context.filterableWork());
             case LogicalProject(Assignments assignments) -> projectedWork(assignments, getOnlyElement(context.filterableWork()));
             case LogicalJoin join -> joinedWork(join, context);
             case LogicalMarkIn _, LogicalSpatialJoin _ -> addedWork(context.input(0).outputSymbols().stream(), weights.apply(probeCost(context.input(0).outputRowCount())), context);

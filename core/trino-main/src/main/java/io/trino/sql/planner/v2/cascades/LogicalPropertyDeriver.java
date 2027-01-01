@@ -37,6 +37,7 @@ import io.trino.sql.planner.v2.cascades.operator.LogicalOpaqueLeaf;
 import io.trino.sql.planner.v2.cascades.operator.LogicalOperator;
 import io.trino.sql.planner.v2.cascades.operator.LogicalOutput;
 import io.trino.sql.planner.v2.cascades.operator.LogicalProject;
+import io.trino.sql.planner.v2.cascades.operator.LogicalSecurityBarrier;
 import io.trino.sql.planner.v2.cascades.operator.LogicalSpatialJoin;
 import io.trino.sql.planner.v2.cascades.operator.LogicalTableScan;
 import io.trino.sql.planner.v2.cascades.operator.LogicalTableWriter;
@@ -100,7 +101,7 @@ final class LogicalPropertyDeriver
             case LogicalValues(ValuesNode node) -> symbols.set(node.getOutputSymbols());
             case LogicalOpaqueLeaf leaf -> symbols.set(leaf.node().getOutputSymbols());
             case LogicalTableWriter writer -> symbols.set(writer.node().getOutputSymbols());
-            case LogicalFilter _, LogicalTopN _, LogicalLimit _ -> getOnlyElement(inputs).outputSymbols();
+            case LogicalFilter _, LogicalSecurityBarrier _, LogicalTopN _, LogicalLimit _ -> getOnlyElement(inputs).outputSymbols();
             case LogicalProject(Assignments assignments) -> symbols.set(assignments.outputs());
             case LogicalJoin join -> join.outputSymbols();
             case LogicalMarkIn(_, _, int match) -> inputs.getFirst().outputSymbols().union(SymbolSet.of(match));
@@ -128,7 +129,7 @@ final class LogicalPropertyDeriver
             case LogicalValues(ValuesNode node) -> RowConstraints.none().withNonNull(symbols.set(nonNullValues(node)));
             // What holds for the rows of each input of a union does not have to hold across inputs, except that no input has a null
             case LogicalUnion union -> RowConstraints.none().withNonNull(nonNullUnionOutputs(union, inputs));
-            case LogicalTopN _, LogicalTopNRanking _, LogicalLimit _, LogicalDistinctLimit _, LogicalOutput _ -> getOnlyElement(inputs).constraints();
+            case LogicalSecurityBarrier _, LogicalTopN _, LogicalTopNRanking _, LogicalLimit _, LogicalDistinctLimit _, LogicalOutput _ -> getOnlyElement(inputs).constraints();
             case LogicalFilter(Expression predicate) -> filterConstraints(predicate, getOnlyElement(inputs).constraints());
             case LogicalProject(Assignments assignments) -> projectConstraints(assignments, getOnlyElement(inputs).constraints());
             case LogicalJoin join -> joinConstraints(join, inputs.get(0), inputs.get(1));
@@ -158,7 +159,7 @@ final class LogicalPropertyDeriver
         return switch (operator) {
             case LogicalTableScan _, LogicalOpaqueLeaf _, LogicalTableWriter _, LogicalUnion _, LogicalGroupId _ -> false;
             case LogicalValues(ValuesNode node) -> node.getRowCount() <= 1;
-            case LogicalFilter _, LogicalProject _, LogicalTopNRanking _, LogicalDistinctLimit _ -> getOnlyElement(inputs).atMostOneRow();
+            case LogicalFilter _, LogicalSecurityBarrier _, LogicalProject _, LogicalTopNRanking _, LogicalDistinctLimit _ -> getOnlyElement(inputs).atMostOneRow();
             case LogicalMarkIn _ -> inputs.getFirst().atMostOneRow();
             case LogicalJoin join -> switch (join.type()) {
                 case INNER, LEFT, RIGHT -> inputs.stream().allMatch(LogicalProperties::atMostOneRow);

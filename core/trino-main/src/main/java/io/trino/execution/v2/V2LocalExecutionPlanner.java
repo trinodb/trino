@@ -274,6 +274,7 @@ import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.RANK;
 import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.ROW_NUMBER;
 import static io.trino.sql.planner.plan.WindowFrameType.RANGE;
 import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.isSecurityBarrier;
 import static io.trino.util.SpatialJoinUtils.findSpatialRelationship;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
@@ -994,6 +995,10 @@ public final class V2LocalExecutionPlanner
                 // predicate declines the whole task before registration.
                 case TableScanNode scan when hasDistinctSymbols(scan.getOutputSymbols()) -> scan(scan, required, binding -> binding.batchScan(scan, DynamicFilter.EMPTY));
                 case TableFunctionProcessorNode function when function.getSource().isEmpty() && hasDistinctSymbols(function.getOutputSymbols()) -> scan(function, required, binding -> binding.leafTableFunction(function));
+                case FilterNode filter when isSecurityBarrier(filter) -> append(
+                        filter.getSource(),
+                        required,
+                        (_, input) -> input.builder.add(SecurityBarrierOperator.createOperatorFactory(input.nextOperatorId++, filter.getId())));
                 case FilterNode filter when filter.getPredicate().type().equals(BOOLEAN) && filter.getSource() instanceof TableScanNode scan &&
                         hasDistinctSymbols(scan.getOutputSymbols()) && !conjuncts(filter).dynamicConjuncts().isEmpty() -> filterBatchScan(filter, scan, required);
                 case FilterNode filter when filter.getPredicate().type().equals(BOOLEAN) &&

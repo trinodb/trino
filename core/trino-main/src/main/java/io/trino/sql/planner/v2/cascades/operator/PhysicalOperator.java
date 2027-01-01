@@ -32,6 +32,7 @@ public sealed interface PhysicalOperator
                 PhysicalOpaqueLeaf,
                 PhysicalOutput,
                 PhysicalProject,
+                PhysicalSecurityBarrier,
                 PhysicalSpatialJoin,
                 PhysicalTableScan,
                 PhysicalTableWriter,

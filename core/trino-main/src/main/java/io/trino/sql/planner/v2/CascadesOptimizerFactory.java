@@ -28,6 +28,7 @@ import io.trino.sql.planner.NodePartitioningManager;
 import io.trino.sql.planner.OptimizerTuning;
 import io.trino.sql.planner.optimizations.BeginTableWrite;
 import io.trino.sql.planner.optimizations.PlanOptimizer;
+import io.trino.sql.planner.v2.analysis.SecurityBarrierStatsCalculator;
 import io.trino.sql.planner.v2.cascades.CascadesRules;
 import io.trino.sql.planner.v2.cascades.rule.DefaultCascadesRules;
 import io.trino.sql.planner.v2.finalization.PlanFinalizer;
@@ -76,7 +77,7 @@ public class CascadesOptimizerFactory
         this.taskManagerConfig = requireNonNull(taskManagerConfig, "taskManagerConfig is null");
         this.splitManager = requireNonNull(splitManager, "splitManager is null");
         this.pageSourceManager = requireNonNull(pageSourceManager, "pageSourceManager is null");
-        this.statsCalculator = requireNonNull(statsCalculator, "statsCalculator is null");
+        this.statsCalculator = new SecurityBarrierStatsCalculator(statsCalculator);
         this.scalarStatsCalculator = requireNonNull(scalarStatsCalculator, "scalarStatsCalculator is null");
         this.taskCountEstimator = requireNonNull(taskCountEstimator, "taskCountEstimator is null");
         this.nodePartitioningManager = requireNonNull(nodePartitioningManager, "nodePartitioningManager is null");

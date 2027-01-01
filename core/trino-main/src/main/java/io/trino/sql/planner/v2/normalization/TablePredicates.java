@@ -48,6 +48,7 @@ import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.ChildReplacer.replaceChildren;
 import static io.trino.sql.planner.rewrite.PredicateIntoTableScan.EnginePredicate.NONE;
 import static io.trino.sql.planner.rewrite.PredicateIntoTableScan.EnginePredicate.REMAINING;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.isSecurityBarrier;
 
 /**
  * Uses what a connector knows about the rows of one table to filter the tables that are joined with it.
@@ -124,7 +125,7 @@ public final class TablePredicates
 
     private static PlanNode pushFilters(PlanNode node, NormalizationContext context)
     {
-        if (node instanceof FilterNode filter && filter.getSource() instanceof TableScanNode tableScan) {
+        if (node instanceof FilterNode filter && !isSecurityBarrier(filter) && filter.getSource() instanceof TableScanNode tableScan) {
             return pushFilter(filter, tableScan, context).orElse(filter);
         }
         return replaceChildren(node, node.getSources().stream()

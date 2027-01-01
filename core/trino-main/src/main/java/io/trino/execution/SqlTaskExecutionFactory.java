@@ -29,6 +29,7 @@ import io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode;
 import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
 import io.trino.memory.QueryContext;
 import io.trino.operator.TaskContext;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.sql.planner.LocalExecutionPlanner;
 import io.trino.sql.planner.LocalExecutionPlanner.LocalExecutionPlan;
@@ -44,6 +45,8 @@ import java.util.concurrent.Executor;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static io.trino.SystemSessionProperties.isSpillEnabled;
 import static io.trino.execution.v2.V2SessionProperties.isV2ExecutionEnabled;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.containsSecurityBarrier;
 import static io.trino.tracing.ScopedSpan.scopedSpan;
 import static java.util.Objects.requireNonNull;
 
@@ -114,6 +117,9 @@ public class SqlTaskExecutionFactory
                     partitionedSourceOrder = bound.plan().partitionedSourceOrder();
                 }
                 else {
+                    if (containsSecurityBarrier(fragment.getRoot())) {
+                        throw new TrinoException(NOT_SUPPORTED, "The security barrier for row filters needs V2 execution");
+                    }
                     if (v2) {
                         // The fragment falls back to the stock engine
                         taskContext = addStockTaskContext(session, queryContext, taskStateMachine, tableCredentials, notifyStatusChanged);
@@ -256,6 +262,7 @@ public class SqlTaskExecutionFactory
     {
         return switch (preparation(session, fragment)) {
             case Prepared prepared -> Optional.of(prepared);
+            case Declined(String reason) when containsSecurityBarrier(fragment.getRoot()) -> throw new TrinoException(NOT_SUPPORTED, "V2 execution does not support this query, and the security barrier for row filters needs it: " + reason);
             case Declined(String reason) -> {
                 taskSpan.setAttribute(TrinoAttributes.EXECUTION_FALLBACK, reason);
                 yield Optional.empty();

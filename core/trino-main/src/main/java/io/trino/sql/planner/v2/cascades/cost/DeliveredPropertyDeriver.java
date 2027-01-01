@@ -41,6 +41,7 @@ import io.trino.sql.planner.v2.cascades.operator.PhysicalOpaqueLeaf;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalOperator;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalOutput;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalProject;
+import io.trino.sql.planner.v2.cascades.operator.PhysicalSecurityBarrier;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalSort;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalSpatialJoin;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalTableScan;
@@ -89,7 +90,7 @@ public final class DeliveredPropertyDeriver
         return switch (operator) {
             case PhysicalTableScan(_, DistributionSpec distribution) -> properties.properties(distribution);
             case PhysicalValues _ -> properties.properties(new Single());
-            case PhysicalFilter _, PhysicalProject _, PhysicalLimit _ -> getOnlyElement(inputs);
+            case PhysicalFilter _, PhysicalSecurityBarrier _, PhysicalProject _, PhysicalLimit _ -> getOnlyElement(inputs);
             // A partial step has several drivers per task, whose outputs are not merged
             case PhysicalTopN(LogicalTopN topN) when topN.isPartial() -> properties.properties(getOnlyElement(inputs).distribution());
             case PhysicalTopN(LogicalTopN topN) -> properties.properties(getOnlyElement(inputs).distribution(), topN.ordering());

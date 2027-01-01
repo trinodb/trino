@@ -36,7 +36,8 @@ class TestV2OptimizerConfig
                 .setRemoveDerivedGroupingKeys(true)
                 .setLimitAggregationInput(true)
                 .setCorrelatedAggregationWindowsEnabled(true)
-                .setTopNLateMaterializationEnabled(true));
+                .setTopNLateMaterializationEnabled(true)
+                .setRowFilterSecurityBarrierEnabled(false));
     }
 
     @Test
@@ -49,6 +50,7 @@ class TestV2OptimizerConfig
                 .put("v2-optimizer.limit-aggregation-input", "false")
                 .put("v2-optimizer.correlated-aggregation-windows.enabled", "false")
                 .put("v2-optimizer.topn-late-materialization.enabled", "false")
+                .put("v2-optimizer.row-filter-security-barrier-enabled", "true")
                 .buildOrThrow();
 
         V2OptimizerConfig expected = new V2OptimizerConfig()
@@ -57,7 +59,8 @@ class TestV2OptimizerConfig
                 .setRemoveDerivedGroupingKeys(false)
                 .setLimitAggregationInput(false)
                 .setCorrelatedAggregationWindowsEnabled(false)
-                .setTopNLateMaterializationEnabled(false);
+                .setTopNLateMaterializationEnabled(false)
+                .setRowFilterSecurityBarrierEnabled(true);
 
         assertFullMapping(properties, expected);
     }

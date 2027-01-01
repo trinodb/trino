@@ -37,6 +37,7 @@ import io.trino.sql.planner.v2.cascades.operator.LogicalOpaqueLeaf;
 import io.trino.sql.planner.v2.cascades.operator.LogicalOperator;
 import io.trino.sql.planner.v2.cascades.operator.LogicalOutput;
 import io.trino.sql.planner.v2.cascades.operator.LogicalProject;
+import io.trino.sql.planner.v2.cascades.operator.LogicalSecurityBarrier;
 import io.trino.sql.planner.v2.cascades.operator.LogicalSpatialJoin;
 import io.trino.sql.planner.v2.cascades.operator.LogicalTableScan;
 import io.trino.sql.planner.v2.cascades.operator.LogicalTableWriter;
@@ -167,7 +168,7 @@ public final class PartitionedScans
             case LogicalTopNRanking ranking when !ranking.partial() && !ranking.partitionBy().isEmpty() -> ImmutableList.of(ranking.partitionBy());
             case LogicalOpaque opaque -> opaque.taskInput() instanceof WholeGroups(IntImmutableList keys) ? ImmutableList.of(keys) : ImmutableList.of();
             case LogicalTableWriter writer -> writer.acceptedDistribution().stream().map(Hash::keys).collect(toImmutableList());
-            case LogicalTableScan _, LogicalValues _, LogicalOpaqueLeaf _, LogicalFilter _, LogicalProject _, LogicalSpatialJoin _, LogicalTopN _, LogicalLimit _, LogicalUnion _, LogicalOutput _, LogicalGroupId _, LogicalTopNRanking _, LogicalDistinctLimit _ -> ImmutableList.of();
+            case LogicalTableScan _, LogicalValues _, LogicalOpaqueLeaf _, LogicalFilter _, LogicalSecurityBarrier _, LogicalProject _, LogicalSpatialJoin _, LogicalTopN _, LogicalLimit _, LogicalUnion _, LogicalOutput _, LogicalGroupId _, LogicalTopNRanking _, LogicalDistinctLimit _ -> ImmutableList.of();
         };
     }
 

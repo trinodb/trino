@@ -50,6 +50,7 @@ import io.trino.sql.planner.v2.cascades.operator.PhysicalOpaqueLeaf;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalOperator;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalOutput;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalProject;
+import io.trino.sql.planner.v2.cascades.operator.PhysicalSecurityBarrier;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalSort;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalSpatialJoin;
 import io.trino.sql.planner.v2.cascades.operator.PhysicalTableScan;
@@ -121,7 +122,7 @@ public final class InputGoalDeriver
             // The drivers of a task exchange or return the rows in any order
             case PhysicalHashJoin _, PhysicalMarkIn _, PhysicalSpatialJoin _, PhysicalAggregation _, PhysicalUnion _ when !required.isArbitraryOrder() -> ImmutableList.of();
             case PhysicalTableScan _, PhysicalValues _, PhysicalOpaqueLeaf _ -> only(InputGoals.none());
-            case PhysicalFilter _, PhysicalProject _ -> passThrough(required, context);
+            case PhysicalFilter _, PhysicalSecurityBarrier _, PhysicalProject _ -> passThrough(required, context);
             case PhysicalLimit(LogicalLimit limit) when limit.partial() -> passThrough(required, context);
             case PhysicalLimit(LogicalLimit limit) -> only(context.inputGoal(0, new Single(), limit.inputOrdering(), new Ungrouped()));
             case PhysicalTopN(LogicalTopN topN) when topN.isPartial() -> passThroughUnordered(required, context);

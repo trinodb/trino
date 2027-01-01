@@ -67,6 +67,7 @@ import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.ROW_NUMBER;
 import static io.trino.sql.planner.plan.WindowNode.Frame.DEFAULT_FRAME;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.isSecurityBarrier;
 import static io.trino.sql.planner.v2.analysis.ValueIdentity.areEqualValuesIdentical;
 
 /**
@@ -118,6 +119,7 @@ public final class RepeatablePlans
             // The tables of internal catalogs show the state of the cluster. A table that the query changes must only be read once.
             case TableScanNode scan -> !scan.getTable().catalogHandle().getType().isInternal() && !scan.isUpdateTarget();
             case ValuesNode values -> values.getRows().stream().flatMap(List::stream).allMatch(DeterminismEvaluator::isDeterministic);
+            case FilterNode filter when isSecurityBarrier(filter) -> true;
             case FilterNode filter -> addInputs(required, ImmutableList.of(filter.getPredicate()), uniqueIds);
             case ProjectNode project -> {
                 Assignments assignments = project.getAssignments().filter(columns);

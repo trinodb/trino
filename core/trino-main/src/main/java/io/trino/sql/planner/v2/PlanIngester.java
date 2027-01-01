@@ -65,6 +65,7 @@ import io.trino.sql.planner.v2.cascades.operator.LogicalOperator;
 import io.trino.sql.planner.v2.cascades.operator.LogicalOutput;
 import io.trino.sql.planner.v2.cascades.operator.LogicalOutput.Consumer;
 import io.trino.sql.planner.v2.cascades.operator.LogicalProject;
+import io.trino.sql.planner.v2.cascades.operator.LogicalSecurityBarrier;
 import io.trino.sql.planner.v2.cascades.operator.LogicalSpatialJoin;
 import io.trino.sql.planner.v2.cascades.operator.LogicalTableScan;
 import io.trino.sql.planner.v2.cascades.operator.LogicalTableWriter;
@@ -92,6 +93,7 @@ import static io.trino.SystemSessionProperties.isScaleWriters;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.optimizations.WriterPartitioning.writerExchangePartitioning;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.isSecurityBarrier;
 import static io.trino.sql.planner.v2.cascades.operator.LogicalOpaque.Trait.KEEPS_ORDER;
 import static java.util.Objects.requireNonNull;
 
@@ -152,6 +154,7 @@ public final class PlanIngester
         return switch (node) {
             case TableScanNode scan -> unordered(memo.group(new LogicalTableScan(scan)));
             case ValuesNode values -> unordered(memo.group(new LogicalValues(values)));
+            case FilterNode filter when isSecurityBarrier(filter) -> ingestKeepingOrder(new LogicalSecurityBarrier(filter.getPredicate()), filter.getSource());
             case FilterNode filter -> ingestKeepingOrder(new LogicalFilter(filter.getPredicate()), filter.getSource());
             case ProjectNode project -> ingestKeepingOrder(new LogicalProject(project.getAssignments()), project.getSource());
             case JoinNode join -> unordered(memo.group(toLogicalJoin(join), ingest(join.getLeft()), ingest(join.getRight())));

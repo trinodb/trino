@@ -184,6 +184,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.SystemSessionProperties.QUERY_MAX_INITIAL_PLAN_NODES;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.getQueryMaxInitialPlanNodes;
+import static io.trino.execution.v2.V2SessionProperties.isV2ExecutionEnabled;
 import static io.trino.spi.StandardErrorCode.CONSTRAINT_VIOLATION;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.QUERY_PLAN_TOO_LARGE;
@@ -214,6 +215,9 @@ import static io.trino.sql.planner.QueryPlanner.pruneInvisibleFields;
 import static io.trino.sql.planner.QueryPlanner.translateOrderingScheme;
 import static io.trino.sql.planner.plan.AggregationNode.singleAggregation;
 import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
+import static io.trino.sql.planner.v2.V2OptimizerSessionProperties.isRowFilterSecurityBarrierEnabled;
+import static io.trino.sql.planner.v2.V2OptimizerSessionProperties.isV2OptimizerEnabled;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.securityBarrier;
 import static io.trino.sql.tree.Join.Type.CROSS;
 import static io.trino.sql.tree.Join.Type.FULL;
 import static io.trino.sql.tree.Join.Type.IMPLICIT;
@@ -418,7 +422,18 @@ class RelationPlanner
 
     private RelationPlan addRowFilters(Table node, RelationPlan plan)
     {
-        return addRowFilters(node, plan, Function.identity());
+        RelationPlan filtered = addRowFilters(node, plan, Function.identity());
+        if (filtered == plan || !isRowFilterSecurityBarrierEnabled(session)) {
+            return filtered;
+        }
+        if (!isV2OptimizerEnabled(session) || !isV2ExecutionEnabled(session)) {
+            throw new TrinoException(NOT_SUPPORTED, "A table or view with row filters can only be queried with the V2 optimizer and V2 execution, because the security barrier for row filters is enabled");
+        }
+        return new RelationPlan(
+                securityBarrier(idAllocator.getNextId(), filtered.getRoot(), plannerContext.getMetadata(), session),
+                filtered.getScope(),
+                filtered.getFieldMappings(),
+                outerContext);
     }
 
     public RelationPlan addRowFilters(Table node, RelationPlan plan, Function<Expression, Expression> predicateTransformation)
