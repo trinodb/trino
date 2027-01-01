@@ -48,6 +48,15 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
 @SequentialMethods
 public class TestProgressMonitor
 {
+    private static final io.trino.client.ProgressEstimate PROGRESS_ESTIMATE = new io.trino.client.ProgressEstimate(
+            "RUNNING",
+            41.5,
+            0.95,
+            OptionalLong.of(70_000),
+            OptionalLong.of(100_000),
+            OptionalLong.of(140_000),
+            ImmutableList.of("SPILLING"));
+
     @StartStop
     private final MockWebServer server = new MockWebServer();
 
@@ -57,13 +66,18 @@ public class TestProgressMonitor
         return ImmutableList.<QueryResults>builder()
                 .add(newQueryResults(null, 1, null, null, "QUEUED"))
                 .add(newQueryResults(1, 2, columns, null, "RUNNING"))
-                .add(newQueryResults(1, 3, columns, null, "RUNNING"))
+                .add(newQueryResults(1, 3, columns, null, "RUNNING", PROGRESS_ESTIMATE))
                 .add(newQueryResults(0, 4, columns, ImmutableList.of(ImmutableList.of(253161)), "RUNNING"))
                 .add(newQueryResults(null, null, columns, null, "FINISHED"))
                 .build();
     }
 
     private QueryResults newQueryResults(Integer partialCancelId, Integer nextUriId, List<Column> responseColumns, List<List<Object>> data, String state)
+    {
+        return newQueryResults(partialCancelId, nextUriId, responseColumns, data, state, null);
+    }
+
+    private QueryResults newQueryResults(Integer partialCancelId, Integer nextUriId, List<Column> responseColumns, List<List<Object>> data, String state, io.trino.client.ProgressEstimate progressEstimate)
     {
         String queryId = "20160128_214710_00012_rk68b";
         return new QueryResults(
@@ -73,7 +87,7 @@ public class TestProgressMonitor
                 nextUriId == null ? null : server.url(format("/v1/statement/%s/%s", queryId, nextUriId)).uri(),
                 responseColumns,
                 data == null ? QueryData.NULL : TypedQueryData.of(data),
-                new StatementStats(state, state.equals("QUEUED"), true, OptionalDouble.of(0), OptionalDouble.of(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null),
+                new StatementStats(state, state.equals("QUEUED"), true, OptionalDouble.of(0), OptionalDouble.of(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, progressEstimate),
                 null,
                 ImmutableList.of(),
                 null,
@@ -110,6 +124,13 @@ public class TestProgressMonitor
                 assertThat(queryStatsList).hasSizeGreaterThanOrEqualTo(5); // duplicate stats is possible
                 assertThat(queryStatsList.get(0).getState()).isEqualTo("QUEUED");
                 assertThat(queryStatsList.get(queryStatsList.size() - 1).getState()).isEqualTo("FINISHED");
+
+                assertThat(queryStatsList.get(0).getProgressEstimate()).isEmpty();
+                ProgressEstimate estimate = queryStatsList.stream()
+                        .flatMap(stats -> stats.getProgressEstimate().stream())
+                        .findFirst()
+                        .orElseThrow();
+                assertThat(estimate).usingRecursiveComparison().isEqualTo(PROGRESS_ESTIMATE);
             }
         }
     }

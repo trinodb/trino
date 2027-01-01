@@ -47,6 +47,7 @@ public final class QueryStats
     private final long physicalWrittenBytes;
     private final long internalNetworkInputBytes;
     private final Optional<StageStats> rootStage;
+    private final Optional<ProgressEstimate> progressEstimate;
 
     public QueryStats(
             String queryId,
@@ -75,6 +76,62 @@ public final class QueryStats
             long internalNetworkInputBytes,
             Optional<StageStats> rootStage)
     {
+        this(queryId,
+                state,
+                queued,
+                scheduled,
+                progressPercentage,
+                nodes,
+                totalSplits,
+                queuedSplits,
+                runningSplits,
+                completedSplits,
+                planningTimeMillis,
+                analysisTimeMillis,
+                cpuTimeMillis,
+                wallTimeMillis,
+                queuedTimeMillis,
+                elapsedTimeMillis,
+                finishingTimeMillis,
+                physicalInputTimeMillis,
+                processedRows,
+                processedBytes,
+                peakMemoryBytes,
+                physicalInputBytes,
+                physicalWrittenBytes,
+                internalNetworkInputBytes,
+                rootStage,
+                Optional.empty());
+    }
+
+    public QueryStats(
+            String queryId,
+            String state,
+            boolean queued,
+            boolean scheduled,
+            OptionalDouble progressPercentage,
+            int nodes,
+            int totalSplits,
+            int queuedSplits,
+            int runningSplits,
+            int completedSplits,
+            long planningTimeMillis,
+            long analysisTimeMillis,
+            long cpuTimeMillis,
+            long wallTimeMillis,
+            long queuedTimeMillis,
+            long elapsedTimeMillis,
+            long finishingTimeMillis,
+            long physicalInputTimeMillis,
+            long processedRows,
+            long processedBytes,
+            long peakMemoryBytes,
+            long physicalInputBytes,
+            long physicalWrittenBytes,
+            long internalNetworkInputBytes,
+            Optional<StageStats> rootStage,
+            Optional<ProgressEstimate> progressEstimate)
+    {
         this.queryId = requireNonNull(queryId, "queryId is null");
         this.state = requireNonNull(state, "state is null");
         this.queued = queued;
@@ -100,6 +157,7 @@ public final class QueryStats
         this.physicalWrittenBytes = physicalWrittenBytes;
         this.internalNetworkInputBytes = internalNetworkInputBytes;
         this.rootStage = requireNonNull(rootStage, "rootStage is null");
+        this.progressEstimate = requireNonNull(progressEstimate, "progressEstimate is null");
     }
 
     static QueryStats create(String queryId, StatementStats stats)
@@ -129,7 +187,8 @@ public final class QueryStats
                 stats.getPhysicalInputBytes(),
                 stats.getPhysicalWrittenBytes(),
                 stats.getInternalNetworkInputBytes(),
-                Optional.ofNullable(stats.getRootStage()).map(StageStats::create));
+                Optional.ofNullable(stats.getRootStage()).map(StageStats::create),
+                Optional.ofNullable(stats.getProgressEstimate()).map(ProgressEstimate::create));
     }
 
     public String getQueryId()
@@ -255,5 +314,14 @@ public final class QueryStats
     public Optional<StageStats> getRootStage()
     {
         return rootStage;
+    }
+
+    /**
+     * Returns progress that considers how much work the splits are, with a range for the remaining time. Empty if the query is done, if it only
+     * changes metadata, or if the server does not estimate the progress.
+     */
+    public Optional<ProgressEstimate> getProgressEstimate()
+    {
+        return progressEstimate;
     }
 }
