@@ -60,6 +60,7 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.Random;
 import java.util.Set;
 
 import static com.google.common.io.MoreFiles.deleteRecursively;
@@ -88,6 +89,8 @@ public class TestAlluxioCacheFileSystemAccessOperations
 {
     private static final int CACHE_SIZE = 1024;
     private static final int PAGE_SIZE = 128;
+    // Alluxio reserves 5% of the cache size for overhead, which leaves room for seven pages rather than eight
+    private static final int CACHED_PAGES = 7;
     // Keys each file by its location alone and lets its length be remembered, as Iceberg and
     // Delta Lake do for files they never overwrite
     private static final CacheKeyProvider LOCATION_KEYS = new CacheKeyProvider()
@@ -239,6 +242,64 @@ public class TestAlluxioCacheFileSystemAccessOperations
     }
 
     @Test
+    public void testCachedPagesAfterMiss()
+            throws IOException
+    {
+        Location location = getRootLocation().appendPath("cachedAfterMiss");
+        byte[] content = new byte[6 * PAGE_SIZE + 17];
+        new Random(1).nextBytes(content);
+        fileSystem.newOutputFile(location).createOrOverwrite(content);
+
+        try (TrinoInput input = fileSystem.newInputFile(location).newInput()) {
+            input.readFully(PAGE_SIZE, 2 * PAGE_SIZE);
+            input.readFully(5 * PAGE_SIZE, PAGE_SIZE + 17);
+
+            List<SpanData> spans = testingTelemetry.captureSpans(() -> {
+                byte[] result = new byte[content.length + 2];
+                input.readFully(3, result, 5, content.length - 3);
+                assertThat(Arrays.copyOfRange(result, 5, result.length)).isEqualTo(Arrays.copyOfRange(content, 3, content.length));
+            });
+            String cacheKey = cacheKey(location, cacheKeyProvider.currentCacheVersion());
+            assertThat(getCacheOperations(spans))
+                    .filteredOn(operation -> operation.spanName().equals("Input.readFully") || operation.spanName().equals("AlluxioCacheManager.get"))
+                    .containsExactlyInAnyOrder(
+                            new CacheOperationSpan("AlluxioCacheManager.get", cacheKey, 3, PAGE_SIZE - 3),
+                            new CacheOperationSpan("AlluxioCacheManager.get", cacheKey, PAGE_SIZE, PAGE_SIZE),
+                            new CacheOperationSpan("AlluxioCacheManager.get", cacheKey, 2 * PAGE_SIZE, PAGE_SIZE),
+                            new CacheOperationSpan("AlluxioCacheManager.get", cacheKey, 3 * PAGE_SIZE, PAGE_SIZE),
+                            new CacheOperationSpan("AlluxioCacheManager.get", cacheKey, 4 * PAGE_SIZE, PAGE_SIZE),
+                            new CacheOperationSpan("AlluxioCacheManager.get", cacheKey, 5 * PAGE_SIZE, PAGE_SIZE),
+                            new CacheOperationSpan("AlluxioCacheManager.get", cacheKey, 6 * PAGE_SIZE, 17),
+                            new CacheOperationSpan("Input.readFully", location.toString(), 0, PAGE_SIZE),
+                            new CacheOperationSpan("Input.readFully", location.toString(), 3 * PAGE_SIZE, 2 * PAGE_SIZE));
+        }
+    }
+
+    @Test
+    public void testMissDoesNotEvictRestOfRead()
+            throws IOException
+    {
+        Location location = getRootLocation().appendPath("fullCache");
+        byte[] content = new byte[CACHED_PAGES * PAGE_SIZE];
+        new Random(1).nextBytes(content);
+        fileSystem.newOutputFile(location).createOrOverwrite(content);
+        Location otherLocation = createFile("evictsOnePage", PAGE_SIZE);
+
+        try (TrinoInput input = fileSystem.newInputFile(location).newInput();
+                TrinoInput otherInput = fileSystem.newInputFile(otherLocation).newInput()) {
+            input.readFully(0, content.length);
+            // Evicts the first page, which is the least recently used
+            otherInput.readFully(0, PAGE_SIZE);
+
+            List<SpanData> spans = testingTelemetry.captureSpans(() ->
+                    assertThat(input.readFully(0, content.length)).isEqualTo(Slices.wrappedBuffer(content)));
+            assertThat(getCacheOperations(spans))
+                    .filteredOn(operation -> operation.spanName().equals("Input.readFully"))
+                    .containsExactly(new CacheOperationSpan("Input.readFully", location.toString(), 0, PAGE_SIZE));
+        }
+    }
+
+    @Test
     public void testMultiPageExternalsReads()
             throws IOException
     {
@@ -256,6 +317,7 @@ public class TestAlluxioCacheFileSystemAccessOperations
                         .add(new CacheOperationSpan("InputFile.length", location.toString()))
                         .add(new CacheOperationSpan("InputFile.newInput", location.toString()))
                         .add(new CacheOperationSpan("AlluxioCacheManager.get", cacheKey(location, cacheKeyProvider.currentCacheVersion()), 0, PAGE_SIZE))
+                        .add(new CacheOperationSpan("AlluxioCacheManager.get", cacheKey(location, cacheKeyProvider.currentCacheVersion()), PAGE_SIZE, 1))
                         .add(new CacheOperationSpan("AlluxioCacheManager.put", cacheKey(location, cacheKeyProvider.currentCacheVersion()), 0, PAGE_SIZE))
                         .add(new CacheOperationSpan("AlluxioCacheManager.put", cacheKey(location, cacheKeyProvider.currentCacheVersion()), PAGE_SIZE, PAGE_SIZE))
                         .add(new CacheOperationSpan("Alluxio.readCached", location.toString(), PAGE_SIZE + 1))
@@ -268,6 +330,7 @@ public class TestAlluxioCacheFileSystemAccessOperations
                         .add(new CacheOperationSpan("InputFile.length", location.toString()))
                         .add(new CacheOperationSpan("InputFile.newInput", location.toString()))
                         .add(new CacheOperationSpan("AlluxioCacheManager.get", cacheKey(location, cacheKeyProvider.currentCacheVersion()), 0, PAGE_SIZE))
+                        .add(new CacheOperationSpan("AlluxioCacheManager.get", cacheKey(location, cacheKeyProvider.currentCacheVersion()), PAGE_SIZE, PAGE_SIZE))
                         .add(new CacheOperationSpan("AlluxioCacheManager.put", cacheKey(location, cacheKeyProvider.currentCacheVersion()), 0, PAGE_SIZE))
                         .add(new CacheOperationSpan("AlluxioCacheManager.put", cacheKey(location, cacheKeyProvider.currentCacheVersion()), PAGE_SIZE, PAGE_SIZE))
                         .add(new CacheOperationSpan("Input.readFully", location.toString(), 2 * PAGE_SIZE))
@@ -280,29 +343,30 @@ public class TestAlluxioCacheFileSystemAccessOperations
     public void testCacheInvalidation()
             throws IOException
     {
-        Location aLocation = createFile("a", PAGE_SIZE * 6);
-        Location bLocation = createFile("b", PAGE_SIZE * 5);
+        // Fill the cache so the next file evicts every page of the previous one.
+        Location aLocation = createFile("a", PAGE_SIZE * CACHED_PAGES);
+        Location bLocation = createFile("b", PAGE_SIZE * CACHED_PAGES);
         Location cLocation = createFile("c", PAGE_SIZE * 4);
         Location dLocation = createFile("d", PAGE_SIZE * 3);
 
         // Only the first lookup of each file asks the source for its length: a read after
         // eviction refetches the pages, but the length is remembered
-        assertFirstRead(aLocation, PAGE_SIZE * 6);
-        assertCachedRead(aLocation, PAGE_SIZE * 6);
-        assertFirstRead(bLocation, PAGE_SIZE * 5);
-        assertUnCachedRead(aLocation, PAGE_SIZE * 6);
-        assertCachedRead(aLocation, PAGE_SIZE * 6);
-        assertCachedRead(aLocation, PAGE_SIZE * 6);
-        assertUnCachedRead(bLocation, PAGE_SIZE * 5);
-        assertCachedRead(bLocation, PAGE_SIZE * 5);
+        assertFirstRead(aLocation, PAGE_SIZE * CACHED_PAGES);
+        assertCachedRead(aLocation, PAGE_SIZE * CACHED_PAGES);
+        assertFirstRead(bLocation, PAGE_SIZE * CACHED_PAGES);
+        assertUnCachedRead(aLocation, PAGE_SIZE * CACHED_PAGES);
+        assertCachedRead(aLocation, PAGE_SIZE * CACHED_PAGES);
+        assertCachedRead(aLocation, PAGE_SIZE * CACHED_PAGES);
+        assertUnCachedRead(bLocation, PAGE_SIZE * CACHED_PAGES);
+        assertCachedRead(bLocation, PAGE_SIZE * CACHED_PAGES);
 
         assertFirstRead(cLocation, PAGE_SIZE * 4);
         assertFirstRead(dLocation, PAGE_SIZE * 3);
         assertCachedRead(cLocation, PAGE_SIZE * 4);
         assertCachedRead(dLocation, PAGE_SIZE * 3);
 
-        assertUnCachedRead(bLocation, PAGE_SIZE * 5);
-        assertCachedRead(bLocation, PAGE_SIZE * 5);
+        assertUnCachedRead(bLocation, PAGE_SIZE * CACHED_PAGES);
+        assertCachedRead(bLocation, PAGE_SIZE * CACHED_PAGES);
         assertUnCachedRead(cLocation, PAGE_SIZE * 4);
         assertUnCachedRead(dLocation, PAGE_SIZE * 3);
     }
@@ -626,8 +690,8 @@ public class TestAlluxioCacheFileSystemAccessOperations
 
         for (int offset = 0; offset < fileSize; offset = offset + PAGE_SIZE) {
             builder.add(new CacheOperationSpan("AlluxioCacheManager.put", cacheKey(location, cacheKeyProvider.currentCacheVersion()), offset, PAGE_SIZE));
+            builder.add(new CacheOperationSpan("AlluxioCacheManager.get", cacheKey(location, cacheKeyProvider.currentCacheVersion()), offset, PAGE_SIZE));
         }
-        builder.add(new CacheOperationSpan("AlluxioCacheManager.get", cacheKey(location, cacheKeyProvider.currentCacheVersion()), 0, PAGE_SIZE));
 
         assertCacheOperations(location, builder.build());
     }

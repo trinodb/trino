@@ -20,10 +20,12 @@ import alluxio.client.file.cache.PageId;
 import alluxio.client.file.cache.store.PageStoreDir;
 import alluxio.conf.AlluxioConfiguration;
 import alluxio.conf.PropertyKey;
+import com.google.common.collect.ImmutableList;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.Tracer;
 
 import java.nio.ByteBuffer;
+import java.util.List;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.filesystem.tracing.CacheSystemAttributes.CACHE_FILE_LOCATION;
@@ -71,7 +73,18 @@ public class AlluxioInputHelper
         this.location = requireNonNull(location, "location is null");
     }
 
-    public int doCacheRead(long position, byte[] bytes, int offset, int length)
+    /**
+     * @param cachedLength number of requested bytes copied from the cache
+     * @param missingRanges ranges left to load, in order, with adjacent missing pages combined
+     */
+    public record CacheRead(int cachedLength, List<MissingRange> missingRanges) {}
+
+    /**
+     * @param offset offset from the start of the requested range
+     */
+    public record MissingRange(int offset, int length) {}
+
+    public CacheRead doCacheRead(long position, byte[] bytes, int offset, int length)
     {
         Span span = tracer.spanBuilder("Alluxio.readCached")
                 .setAttribute(CACHE_KEY, cacheKey)
@@ -83,38 +96,40 @@ public class AlluxioInputHelper
         return withTracing(span, () -> doInternalCacheRead(position, bytes, offset, length));
     }
 
-    private int doInternalCacheRead(long position, byte[] bytes, int offset, int length)
+    private CacheRead doInternalCacheRead(long position, byte[] bytes, int offset, int length)
     {
-        // TODO: Support reading cache hits from the back as well
-        if (length == 0) {
-            return 0;
-        }
-        int remainingLength = length;
-        while (remainingLength > 0) {
-            int bytesReadFromCache = readPageFromCache(position, bytes, offset, remainingLength);
-            // When dealing with concurrent access for a new file, CacheManager#put doesn't guarantee the page is fully written,
-            // and trying to access the page could return -1, so we read the data from source and update the cache.
-            if (bytesReadFromCache <= 0) {
-                break;
+        ImmutableList.Builder<MissingRange> missingRanges = ImmutableList.builder();
+        int cachedLength = 0;
+        int missingLength = 0;
+        int processed = 0;
+        while (processed < length) {
+            long page = (position + processed) / pageSize;
+            int pageOffset = (int) ((position + processed) % pageSize);
+            int requested = min(pageSize - pageOffset, length - processed);
+            int read = readPageFromCache(page, pageOffset, bytes, offset + processed, requested);
+            // The result is 0 when the page is not cached and -1 when it cannot be read, for example
+            // during a concurrent put. Both are misses.
+            if (read <= 0) {
+                missingLength += requested;
+                processed += requested;
+                continue;
             }
-            position += bytesReadFromCache;
-            remainingLength -= bytesReadFromCache;
-            offset += bytesReadFromCache;
+            if (missingLength > 0) {
+                missingRanges.add(new MissingRange(processed - missingLength, missingLength));
+                missingLength = 0;
+            }
+            cachedLength += read;
+            processed += read;
         }
-        int bytesRead = length - remainingLength;
-        statistics.recordCacheRead(bytesRead);
-        return bytesRead;
+        if (missingLength > 0) {
+            missingRanges.add(new MissingRange(processed - missingLength, missingLength));
+        }
+        statistics.recordCacheRead(cachedLength);
+        return new CacheRead(cachedLength, missingRanges.build());
     }
 
-    private int readPageFromCache(long position, byte[] buffer, int offset, int length)
+    private int readPageFromCache(long currentPage, int currentPageOffset, byte[] buffer, int offset, int bytesToReadInPage)
     {
-        long currentPage = position / pageSize;
-        int currentPageOffset = (int) (position % pageSize);
-        int bytesLeftInPage = (int) min(pageSize - currentPageOffset, fileLength - position);
-        int bytesToReadInPage = min(bytesLeftInPage, length);
-        if (bytesToReadInPage == 0) {
-            return 0;
-        }
         CacheContext cacheContext = status.getCacheContext();
         PageId pageId = new PageId(cacheContext.getCacheIdentifier(), currentPage);
         return cacheManager.get(pageId, currentPageOffset, bytesToReadInPage, buffer, offset, cacheContext);
