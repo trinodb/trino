@@ -77,6 +77,7 @@ import static io.trino.sql.QueryUtil.selectAll;
 import static io.trino.sql.QueryUtil.selectList;
 import static io.trino.sql.QueryUtil.simpleQuery;
 import static io.trino.sql.analyzer.TypeDescriptorTranslator.toSqlType;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.containsSecurityBarrier;
 import static java.lang.Double.isFinite;
 import static java.lang.Math.min;
 import static java.lang.Math.round;
@@ -153,6 +154,10 @@ public class ShowStatsRewrite
         {
             Query query = getRelation(node);
             Plan plan = queryExplainer.getLogicalPlan(session, query, parameters, warningCollector, planOptimizersStatsCollector);
+            if (containsSecurityBarrier(plan.getRoot())) {
+                // The statistics describe the rows that row filters hide as well
+                return rewriteShowStats(plan, PlanNodeStatsEstimate.unknown());
+            }
             CachingStatsProvider cachingStatsProvider = new CachingStatsProvider(statsCalculator, session, new CachingTableStatsProvider(metadata, session, () -> false));
             PlanNodeStatsEstimate stats = cachingStatsProvider.getStats(plan.getRoot());
             return rewriteShowStats(plan, stats);

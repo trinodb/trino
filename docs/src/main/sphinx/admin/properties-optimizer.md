@@ -317,5 +317,9 @@ predicates, and optimizations such as aggregation pushdown, do not apply to the
 scan of a table with row filters, which can make queries of such tables slower.
 Tables without row filters are not affected.
 
+For a query that reads a table with row filters, `EXPLAIN` and `EXPLAIN ANALYZE`
+show only the output of the row filters, and no estimates. `SHOW STATS` returns no
+statistics for such a table.
+
 If the configuration property is `true`, users cannot disable it with the session
 property.

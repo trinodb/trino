@@ -75,6 +75,7 @@ import static com.google.common.collect.Maps.immutableEnumMap;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
 import static io.trino.sql.planner.plan.JoinType.INNER;
+import static io.trino.sql.planner.planprinter.HiddenRows.withoutHiddenRows;
 import static io.trino.sql.planner.planprinter.PlanPrinter.formatAggregation;
 import static java.lang.String.format;
 
@@ -139,29 +140,21 @@ public final class GraphvizPrinter
 
     public static String printDistributed(SubPlan plan)
     {
-        List<PlanFragment> fragments = plan.getAllFragments();
+        List<PlanFragment> fragments = withoutHiddenRows(plan.getAllFragments());
         Map<PlanFragmentId, PlanFragment> fragmentsById = Maps.uniqueIndex(fragments, PlanFragment::getId);
         PlanNodeIdGenerator idGenerator = new PlanNodeIdGenerator();
 
         StringBuilder output = new StringBuilder();
         output.append("digraph distributed_plan {\n");
 
-        printSubPlan(plan, fragmentsById, idGenerator, output);
+        for (PlanFragment fragment : fragments) {
+            printFragmentNodes(output, fragment, idGenerator);
+            fragment.getRoot().accept(new EdgePrinter(output, fragmentsById, idGenerator), null);
+        }
 
         output.append("}\n");
 
         return output.toString();
-    }
-
-    private static void printSubPlan(SubPlan plan, Map<PlanFragmentId, PlanFragment> fragmentsById, PlanNodeIdGenerator idGenerator, StringBuilder output)
-    {
-        PlanFragment fragment = plan.getFragment();
-        printFragmentNodes(output, fragment, idGenerator);
-        fragment.getRoot().accept(new EdgePrinter(output, fragmentsById, idGenerator), null);
-
-        for (SubPlan child : plan.getChildren()) {
-            printSubPlan(child, fragmentsById, idGenerator, output);
-        }
     }
 
     private static void printFragmentNodes(StringBuilder output, PlanFragment fragment, PlanNodeIdGenerator idGenerator)

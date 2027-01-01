@@ -58,6 +58,9 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.json.JsonCodec.jsonCodec;
 import static io.trino.spi.predicate.FloatingPointValueSet.allOrderedValues;
 import static io.trino.spi.type.TypeUtils.typeHasNaN;
+import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.containsSecurityBarrier;
+import static io.trino.sql.planner.v2.analysis.SecurityBarriers.isSecurityBarrier;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
@@ -81,6 +84,10 @@ public class IoPlanPrinter
      */
     public static String textIoPlan(Plan plan, PlannerContext plannerContext, Session session)
     {
+        if (containsSecurityBarrier(plan.getRoot())) {
+            // The estimates derive from the statistics of the hidden rows
+            plan = new Plan(plan.getRoot(), StatsAndCosts.empty());
+        }
         return new IoPlanPrinter(plan, plannerContext, session).print();
     }
 
@@ -190,8 +197,8 @@ public class IoPlanPrinter
             {
                 PlanNode root = plan.getRoot();
                 StatsAndCosts statsAndCosts = plan.getStatsAndCosts();
-                PlanNodeStatsEstimate statsEstimate = statsAndCosts.getStats().get(root.getId());
-                PlanCostEstimate costEstimate = statsAndCosts.getCosts().get(root.getId());
+                PlanNodeStatsEstimate statsEstimate = statsAndCosts.getStats().getOrDefault(root.getId(), PlanNodeStatsEstimate.unknown());
+                PlanCostEstimate costEstimate = statsAndCosts.getCosts().getOrDefault(root.getId(), PlanCostEstimate.unknown());
                 return new EstimatedStatsAndCost(
                         statsEstimate.getOutputRowCount(),
                         statsEstimate.getOutputSizeInBytes(root.getOutputSymbols()),
@@ -668,6 +675,14 @@ public class IoPlanPrinter
         @Override
         public Void visitFilter(FilterNode node, IoPlanBuilder context)
         {
+            if (isSecurityBarrier(node)) {
+                searchFrom(node)
+                        .whereIsInstanceOfAny(TableScanNode.class)
+                        .findAll()
+                        .forEach(scan -> addInputTable((TableScanNode) scan, new Constraint(false, ImmutableSet.of()), context));
+                return null;
+            }
+
             PlanNode source = node.getSource();
             if (source instanceof TableScanNode tableScanNode) {
                 DomainTranslator.ExtractionResult decomposedPredicate = DomainTranslator.getExtractionResult(
@@ -737,8 +752,13 @@ public class IoPlanPrinter
         private void addInputTableConstraints(TupleDomain<ColumnHandle> filterDomain, TableScanNode tableScan, IoPlanBuilder context)
         {
             TableHandle table = tableScan.getTable();
-            CatalogSchemaTableName tableName = plannerContext.getMetadata().getTableName(session, table);
             TupleDomain<ColumnHandle> predicateDomain = plannerContext.getMetadata().getTableProperties(session, table).getPredicate();
+            addInputTable(tableScan, parseConstraint(table, predicateDomain.intersect(filterDomain)), context);
+        }
+
+        private void addInputTable(TableScanNode tableScan, Constraint constraint, IoPlanBuilder context)
+        {
+            CatalogSchemaTableName tableName = plannerContext.getMetadata().getTableName(session, tableScan.getTable());
             EstimatedStatsAndCost estimatedStatsAndCost = getEstimatedStatsAndCost(tableScan);
             context.addInputTableColumnInfo(
                     new IoPlan.TableColumnInfo(
@@ -746,15 +766,15 @@ public class IoPlanPrinter
                                     tableName.getCatalogName(),
                                     tableName.getSchemaTableName().getSchemaName(),
                                     tableName.getSchemaTableName().getTableName()),
-                            parseConstraint(table, predicateDomain.intersect(filterDomain)),
+                            constraint,
                             estimatedStatsAndCost));
         }
 
         private EstimatedStatsAndCost getEstimatedStatsAndCost(TableScanNode node)
         {
             StatsAndCosts statsAndCosts = plan.getStatsAndCosts();
-            PlanNodeStatsEstimate stats = statsAndCosts.getStats().get(node.getId());
-            PlanCostEstimate cost = statsAndCosts.getCosts().get(node.getId());
+            PlanNodeStatsEstimate stats = statsAndCosts.getStats().getOrDefault(node.getId(), PlanNodeStatsEstimate.unknown());
+            PlanCostEstimate cost = statsAndCosts.getCosts().getOrDefault(node.getId(), PlanCostEstimate.unknown());
 
             EstimatedStatsAndCost estimatedStatsAndCost = new EstimatedStatsAndCost(
                     stats.getOutputRowCount(),

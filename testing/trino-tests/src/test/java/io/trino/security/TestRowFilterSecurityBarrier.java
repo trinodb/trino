@@ -34,7 +34,9 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.ADAPTIVE_FILTER_REORDERING_ENABLED;
@@ -265,10 +267,12 @@ final class TestRowFilterSecurityBarrier
                     .identity(ADMIN)
                     .expression("tenant_id NOT IN (SELECT tenant_id FROM iceberg.complete.revoked)")
                     .build();
-            queryRunner.getAccessControl().rowFilter(table("items"), TENANT, tenant);
-            queryRunner.getAccessControl().rowFilter(table("orders"), TENANT, tenant);
-            queryRunner.getAccessControl().rowFilter(table("items"), GRANTEE, notRevoked);
-            queryRunner.getAccessControl().rowFilter(table("items_view"), VIEWER, tenant);
+            for (String schema : ImmutableList.of("complete", "visible")) {
+                queryRunner.getAccessControl().rowFilter(new QualifiedObjectName("iceberg", schema, "items"), TENANT, tenant);
+                queryRunner.getAccessControl().rowFilter(new QualifiedObjectName("iceberg", schema, "orders"), TENANT, tenant);
+                queryRunner.getAccessControl().rowFilter(new QualifiedObjectName("iceberg", schema, "items"), GRANTEE, notRevoked);
+                queryRunner.getAccessControl().rowFilter(new QualifiedObjectName("iceberg", schema, "items_view"), VIEWER, tenant);
+            }
             queryRunner.getAccessControl().rowFilter(new QualifiedObjectName("indexed", "tiny", "lineitem"), TENANT, ViewExpression.builder()
                     .identity(ADMIN)
                     .expression("orderkey < 100")
@@ -416,6 +420,97 @@ final class TestRowFilterSecurityBarrier
         }
     }
 
+    @Test
+    void testShowStatsHidesHiddenRows()
+    {
+        for (String relation : ImmutableList.of("items", "(SELECT * FROM items WHERE secret > 41)", "(SELECT count(*), max(big) FROM items)")) {
+            String query = "SHOW STATS FOR " + relation;
+            assertThat(statistics(ADMIN, query)).as(query).isNotEmpty();
+            assertThat(statistics(TENANT, query)).as(query).isEmpty();
+            assertThat(statistics(GRANTEE, query)).as(query).isEmpty();
+        }
+        assertThat(statistics(VIEWER, "SHOW STATS FOR (SELECT * FROM items_view)")).isEmpty();
+    }
+
+    private List<Object> statistics(String user, @Language("SQL") String query)
+    {
+        return getQueryRunner().execute(session(user, "complete"), query).getMaterializedRows().stream()
+                // The first field is the name of the column
+                .flatMap(row -> row.getFields().stream().skip(1))
+                .filter(Objects::nonNull)
+                .collect(toImmutableList());
+    }
+
+    /**
+     * Two tables with the same visible rows print the same plan for a restricted user, whichever rows are hidden from that user.
+     * <p>
+     * This has no joins or aggregations, because the optimizer chooses how to run those from the statistics of all rows.
+     */
+    @Test
+    void testExplainHidesHiddenRows()
+    {
+        List<String> queries = ImmutableList.of(
+                "SELECT * FROM items",
+                "SELECT id FROM items WHERE secret > 41 AND big > 1000",
+                "SELECT id + 1 FROM items WHERE 1 / (secret - 42) = 0");
+        for (String type : ImmutableList.of("", "(FORMAT JSON)", "(FORMAT GRAPHVIZ)")) {
+            for (String query : queries) {
+                String explain = "EXPLAIN %s %s".formatted(type, query);
+                for (String user : ImmutableList.of(TENANT, GRANTEE)) {
+                    assertThat(explain(user, "complete", explain)).as("%s: %s", user, explain)
+                            .isEqualTo(explain(user, "visible", explain))
+                            .doesNotContain("tenant_id = ", "'allowed'", "classified");
+                }
+                if (!type.equals("(FORMAT GRAPHVIZ)")) {
+                    assertThat(explain(ADMIN, "complete", explain)).as(explain).isNotEqualTo(explain(ADMIN, "visible", explain));
+                }
+            }
+        }
+        // Names the tables, without estimates or constraints
+        for (String query : queries) {
+            String explain = "EXPLAIN (TYPE IO, FORMAT JSON) " + query;
+            assertThat(explain(ADMIN, "complete", explain)).as(explain).containsPattern("[0-9]");
+            for (String user : ImmutableList.of(TENANT, GRANTEE)) {
+                assertThat(explain(user, "complete", explain)).as("%s: %s", user, explain).contains("\"table\":\"items\"").doesNotContainPattern("[0-9]");
+            }
+        }
+        assertThat(explain(TENANT, "complete", "EXPLAIN SELECT id FROM items"))
+                .contains("SecurityBarrier[]")
+                .doesNotContain("TableScan", "ScanFilter", "Estimates");
+    }
+
+    private String explain(String user, String schema, @Language("SQL") String query)
+    {
+        return (String) getQueryRunner().execute(session(user, schema), query).getOnlyValue();
+    }
+
+    @Test
+    void testExplainAnalyzeHidesHiddenRows()
+    {
+        for (String explain : ImmutableList.of("EXPLAIN ANALYZE", "EXPLAIN ANALYZE VERBOSE")) {
+            for (String query : ImmutableList.of(
+                    "SELECT id FROM items",
+                    "SELECT id FROM items WHERE secret < 50",
+                    "SELECT i.id, n.id FROM items i JOIN numbers n ON i.secret = n.id")) {
+                String statement = explain + " " + query;
+                assertThat(mostRows(explain(ADMIN, "complete", statement))).as(statement).isGreaterThan(2_000);
+                for (String user : ImmutableList.of(TENANT, GRANTEE)) {
+                    String plan = explain(user, "complete", statement);
+                    assertThat(plan).contains("SecurityBarrier[]", "Output: 2000 rows").doesNotContain("revoked", "tenant_id = ", "Estimates");
+                    assertThat(mostRows(plan)).as(plan).isEqualTo(2_000);
+                }
+            }
+        }
+    }
+
+    private static double mostRows(String plan)
+    {
+        return Pattern.compile("([0-9.]+) rows").matcher(plan).results()
+                .mapToDouble(rows -> Double.parseDouble(rows.group(1)))
+                .max()
+                .orElseThrow();
+    }
+
     private static Session withoutProperty(String user, String property)
     {
         return Session.builder(session(user, "complete"))
@@ -452,11 +547,6 @@ final class TestRowFilterSecurityBarrier
                 .setSystemProperty(V2_OPTIMIZER_ENABLED, "true")
                 .setSystemProperty(V2_EXECUTION_ENABLED, "true")
                 .build();
-    }
-
-    private static QualifiedObjectName table(String name)
-    {
-        return new QualifiedObjectName("iceberg", "complete", name);
     }
 
     private record Outcome(Multiset<MaterializedRow> rows, Optional<String> failure) {}
