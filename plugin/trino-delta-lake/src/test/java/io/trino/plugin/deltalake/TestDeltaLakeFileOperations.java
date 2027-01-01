@@ -1930,6 +1930,67 @@ public class TestDeltaLakeFileOperations
     }
 
     @Test
+    public void testSystemTablesSingleCheckpointRead()
+    {
+        String schemaName = "test_single_checkpoint_" + randomNameSuffix();
+        assertUpdate("CREATE SCHEMA " + schemaName);
+        Session session = Session.builder(getSession())
+                .setSchema(schemaName)
+                .build();
+
+        String tableName = "checkpointed_table";
+        assertUpdate(session, "CREATE TABLE " + tableName + " (data int, part varchar) WITH (partitioned_by = ARRAY['part'], checkpoint_interval = 3)");
+        assertUpdate(session, "INSERT INTO " + tableName + " VALUES (1, 'aa')", 1);
+        assertUpdate(session, "INSERT INTO " + tableName + " VALUES (2, 'bb')", 1);
+        assertUpdate(session, "INSERT INTO " + tableName + " VALUES (3, 'cc')", 1);
+        assertUpdate(session, "INSERT INTO " + tableName + " VALUES (4, 'dd')", 1);
+
+        // $properties reads metadata and protocol in a single checkpoint pass
+        assertFileSystemAccesses(
+                session,
+                "SELECT * FROM \"" + tableName + "$properties\"",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000004.json", "InputFile.length"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000004.json", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000005.json", "InputFile.length"))
+                        .add(new FileOperation(CHECKPOINT, "00000000000000000003.checkpoint.parquet", "InputFile.length"))
+                        .add(new FileOperation(CHECKPOINT, "00000000000000000003.checkpoint.parquet", "InputFile.newInput"))
+                        .build());
+
+        // $partitions reads metadata and protocol in a single checkpoint pass, plus one pass for active files
+        assertUpdate("CALL system.flush_metadata_cache()");
+        getDistributedQueryRunner().executeWithPlan(session, "SELECT * FROM \"" + tableName + "$partitions\"");
+        Multiset<FileOperation> partitionsCheckpointOperations = getOperations(getDistributedQueryRunner().getSpans()).stream()
+                .filter(operation -> operation.fileType() == CHECKPOINT)
+                .collect(toCollection(HashMultiset::create));
+        assertMultisetsEqual(
+                partitionsCheckpointOperations,
+                ImmutableMultiset.<FileOperation>builder()
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000003.checkpoint.parquet", "InputFile.length"), 2)
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000003.checkpoint.parquet", "InputFile.newInput"), 2)
+                        .build());
+
+        // information_schema.columns bulk listing reads metadata and protocol in a single checkpoint pass
+        removeLastTransactionVersionFromMetastore(schemaName, tableName);
+        metadataScheduler.clear();
+        assertFileSystemAccesses(
+                session,
+                "SELECT * FROM information_schema.columns WHERE table_schema = CURRENT_SCHEMA",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000004.json", "InputFile.length"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000004.json", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000005.json", "InputFile.length"))
+                        .add(new FileOperation(CHECKPOINT, "00000000000000000003.checkpoint.parquet", "InputFile.length"))
+                        .add(new FileOperation(CHECKPOINT, "00000000000000000003.checkpoint.parquet", "InputFile.newInput"))
+                        .build());
+
+        assertUpdate(session, "DROP TABLE " + tableName);
+        assertUpdate("DROP SCHEMA " + schemaName);
+    }
+
+    @Test
     public void testSelectFromVersionedTableWithChecksumFilesDisabled()
     {
         String catalog = getSession().getCatalog().orElseThrow();

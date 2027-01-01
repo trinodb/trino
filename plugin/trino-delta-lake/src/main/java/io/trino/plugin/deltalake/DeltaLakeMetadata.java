@@ -78,12 +78,12 @@ import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
 import io.trino.plugin.deltalake.transactionlog.ProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.RemoveFileEntry;
 import io.trino.plugin.deltalake.transactionlog.TableSnapshot;
+import io.trino.plugin.deltalake.transactionlog.TableSnapshot.MetadataAndProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.Transaction;
 import io.trino.plugin.deltalake.transactionlog.TransactionLogAccess;
 import io.trino.plugin.deltalake.transactionlog.TransactionLogEntries;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointWriterManager;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.LastCheckpoint;
-import io.trino.plugin.deltalake.transactionlog.checkpoint.MetadataAndProtocolEntries;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.TransactionLogTail;
 import io.trino.plugin.deltalake.transactionlog.reader.FileSystemTransactionLogReader;
 import io.trino.plugin.deltalake.transactionlog.reader.TransactionLogReader;
@@ -974,19 +974,8 @@ public class DeltaLakeMetadata
             Optional<Long> endTableVersion)
     {
         TableSnapshot tableSnapshot = getSnapshot(session, table, endTableVersion);
-        MetadataAndProtocolEntries logEntries = transactionLogAccess.getMetadataAndProtocolEntry(session, fileSystem, tableSnapshot);
-
-        MetadataEntry metadataEntry = logEntries.metadata().orElse(null);
-        if (metadataEntry == null) {
-            throw new TrinoException(DELTA_LAKE_INVALID_SCHEMA, "Metadata not found in transaction log for " + tableSnapshot.getTable());
-        }
-
-        ProtocolEntry protocolEntry = logEntries.protocol().orElse(null);
-        if (protocolEntry == null) {
-            throw new TrinoException(DELTA_LAKE_INVALID_SCHEMA, "Protocol not found in transaction log for " + tableSnapshot.getTable());
-        }
-
-        return new DeltaLakeTableDescriptor(tableSnapshot.getVersion(), metadataEntry, protocolEntry);
+        MetadataAndProtocolEntry logEntries = transactionLogAccess.getRequiredMetadataAndProtocolEntry(session, fileSystem, tableSnapshot);
+        return new DeltaLakeTableDescriptor(tableSnapshot.getVersion(), logEntries.metadataEntry(), logEntries.protocolEntry());
     }
 
     @Override
@@ -1317,65 +1306,85 @@ public class DeltaLakeMetadata
             Optional<String> schemaName,
             UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
-        Map<SchemaTableName, RelationColumnsMetadata> relationColumns = new HashMap<>();
+        Map<SchemaTableName, ConnectorMaterializedViewDefinition> materializedViews = getMaterializedViews(session, schemaName);
+        Map<SchemaTableName, ConnectorViewDefinition> views = getViews(session, schemaName);
+        Set<SchemaTableName> tables = ImmutableSet.copyOf(listTables(session, schemaName));
 
-        for (SchemaTableName tableName : listTables(session, schemaName)) {
-            try {
-                if (redirectTable(session, tableName).isPresent()) {
-                    // put "redirect marker" for current table
-                    relationColumns.put(tableName, RelationColumnsMetadata.forRedirectedTable(tableName));
-                    continue;
-                }
+        Set<SchemaTableName> candidateRelations = ImmutableSet.<SchemaTableName>builder()
+                .addAll(materializedViews.keySet())
+                .addAll(views.keySet())
+                .addAll(tables)
+                .build();
 
-                Optional<Table> metastoreTable = metastore.getRawMetastoreTable(tableName.getSchemaName(), tableName.getTableName());
-                if (metastoreTable.isEmpty()) {
-                    // this may happen when table is being deleted concurrently,
-                    continue;
-                }
+        Set<SchemaTableName> filteredRelations = relationFilter.apply(candidateRelations);
 
-                Table table = metastoreTable.get();
-                verifyDeltaLakeTable(table);
+        return filteredRelations.stream()
+                .flatMap(relationName -> {
+                    ConnectorMaterializedViewDefinition materializedView = materializedViews.get(relationName);
+                    if (materializedView != null) {
+                        return Stream.of(RelationColumnsMetadata.forMaterializedView(relationName, materializedView.getColumns()));
+                    }
 
-                String tableLocation = HiveMetastoreBackedDeltaLakeMetastore.getTableLocation(table);
-                DeltaMetastoreTable deltaMetastoreTable = convertToDeltaMetastoreTable(table);
-                Optional<DeltaLakeTableCredentials> tableCredentials = getTableCredentials(deltaMetastoreTable);
-                TrinoFileSystem fileSystem = fileSystemFactory.create(session, tableCredentials);
-                if (containsSchemaString(table) && canUseTableParametersFromMetastore(session, fileSystem, table, tableLocation)) {
-                    List<ColumnMetadata> columnsMetadata = metadataScheduler.getColumnsMetadata(table);
-                    relationColumns.put(tableName, RelationColumnsMetadata.forTable(tableName, columnsMetadata));
-                    continue;
-                }
+                    ConnectorViewDefinition view = views.get(relationName);
+                    if (view != null) {
+                        return Stream.of(RelationColumnsMetadata.forView(relationName, view.getColumns()));
+                    }
 
-                TransactionLogReader transactionLogReader = transactionLogReaderFactory.createReader(deltaMetastoreTable, tableCredentials);
-                TableSnapshot snapshot = transactionLogAccess.loadSnapshot(session, transactionLogReader, tableName, tableLocation, Optional.empty(), tableCredentials);
-                MetadataEntry metadata = transactionLogAccess.getMetadataEntry(session, fileSystem, snapshot);
-                ProtocolEntry protocol = transactionLogAccess.getProtocolEntry(session, fileSystem, snapshot);
-                List<ColumnMetadata> columnMetadata = getTableColumnMetadata(metadata, protocol);
-                enqueueUpdateInfo(session, table.getDatabaseName(), table.getTableName(), snapshot.getVersion(), metadata.getSchemaString(), Optional.ofNullable(metadata.getDescription()));
-                relationColumns.put(tableName, RelationColumnsMetadata.forTable(tableName, columnMetadata));
-            }
-            catch (NotADeltaLakeTableException | IOException _) {
-                // this indicates that the table is not a Delta Lake table or the table files are temporarily inaccessible
-                // safe to ignore and skip this table.
-            }
-            catch (RuntimeException e) {
-                // this may happen when table is being deleted concurrently, it still exists in metastore but TL is no longer present
-                // there can be several different exceptions thrown this is why all RTE are caught and ignored here
-                LOG.debug(e, "Ignored exception when trying to list columns from %s", tableName);
-            }
-        }
+                    if (!tables.contains(relationName)) {
+                        return Stream.empty();
+                    }
 
-        for (Entry<SchemaTableName, ConnectorViewDefinition> entry : getViews(session, schemaName).entrySet()) {
-            relationColumns.put(entry.getKey(), RelationColumnsMetadata.forView(entry.getKey(), entry.getValue().getColumns()));
-        }
-
-        for (Entry<SchemaTableName, ConnectorMaterializedViewDefinition> entry : getMaterializedViews(session, schemaName).entrySet()) {
-            relationColumns.put(entry.getKey(), RelationColumnsMetadata.forMaterializedView(entry.getKey(), entry.getValue().getColumns()));
-        }
-
-        return relationFilter.apply(relationColumns.keySet()).stream()
-                .map(relationColumns::get)
+                    return getTableRelationColumnsMetadata(session, relationName).stream();
+                })
                 .iterator();
+    }
+
+    private Optional<RelationColumnsMetadata> getTableRelationColumnsMetadata(ConnectorSession session, SchemaTableName tableName)
+    {
+        try {
+            if (redirectTable(session, tableName).isPresent()) {
+                // put "redirect marker" for current table
+                return Optional.of(RelationColumnsMetadata.forRedirectedTable(tableName));
+            }
+
+            Optional<Table> metastoreTable = metastore.getRawMetastoreTable(tableName.getSchemaName(), tableName.getTableName());
+            if (metastoreTable.isEmpty()) {
+                // this may happen when table is being deleted concurrently,
+                return Optional.empty();
+            }
+
+            Table table = metastoreTable.get();
+            verifyDeltaLakeTable(table);
+
+            String tableLocation = HiveMetastoreBackedDeltaLakeMetastore.getTableLocation(table);
+            DeltaMetastoreTable deltaMetastoreTable = convertToDeltaMetastoreTable(table);
+            Optional<DeltaLakeTableCredentials> tableCredentials = getTableCredentials(deltaMetastoreTable);
+            TrinoFileSystem fileSystem = fileSystemFactory.create(session, tableCredentials);
+            if (containsSchemaString(table) && canUseTableParametersFromMetastore(session, fileSystem, table, tableLocation)) {
+                List<ColumnMetadata> columnsMetadata = metadataScheduler.getColumnsMetadata(table);
+                return Optional.of(RelationColumnsMetadata.forTable(tableName, columnsMetadata));
+            }
+
+            TransactionLogReader transactionLogReader = transactionLogReaderFactory.createReader(deltaMetastoreTable, tableCredentials);
+            TableSnapshot snapshot = transactionLogAccess.loadSnapshot(session, transactionLogReader, tableName, tableLocation, Optional.empty(), tableCredentials);
+            MetadataAndProtocolEntry logEntries = transactionLogAccess.getRequiredMetadataAndProtocolEntry(session, fileSystem, snapshot);
+            MetadataEntry metadata = logEntries.metadataEntry();
+            ProtocolEntry protocol = logEntries.protocolEntry();
+            List<ColumnMetadata> columnMetadata = getTableColumnMetadata(metadata, protocol);
+            enqueueUpdateInfo(session, table.getDatabaseName(), table.getTableName(), snapshot.getVersion(), metadata.getSchemaString(), Optional.ofNullable(metadata.getDescription()));
+            return Optional.of(RelationColumnsMetadata.forTable(tableName, columnMetadata));
+        }
+        catch (NotADeltaLakeTableException | IOException _) {
+            // this indicates that the table is not a Delta Lake table or the table files are temporarily inaccessible
+            // safe to ignore and skip this table.
+            return Optional.empty();
+        }
+        catch (RuntimeException e) {
+            // this may happen when table is being deleted concurrently, it still exists in metastore but TL is no longer present
+            // there can be several different exceptions thrown this is why all RTE are caught and ignored here
+            LOG.debug(e, "Ignored exception when trying to list columns from %s", tableName);
+            return Optional.empty();
+        }
     }
 
     private static boolean isLatestVersion(TrinoFileSystem fileSystem, String tableLocation, long version)
