@@ -35,6 +35,8 @@ import io.trino.cost.TaskCountEstimator;
 import io.trino.execution.DynamicFilterConfig;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
+import io.trino.execution.scheduler.CheckpointRegions;
+import io.trino.execution.scheduler.CheckpointRegions.Region;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.operator.RetryPolicy;
@@ -82,6 +84,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -94,6 +97,7 @@ import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Sets.difference;
 import static com.google.common.collect.Sets.intersection;
 import static com.google.common.collect.Sets.union;
@@ -114,6 +118,7 @@ import static io.trino.SystemSessionProperties.getDynamicFilteringWaitPolicy;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
 import static io.trino.SystemSessionProperties.getTaskConcurrency;
 import static io.trino.execution.DynamicFilterConfig.DynamicFilterWaitPolicy.ADAPTIVE;
+import static io.trino.execution.scheduler.CheckpointRegions.ROOT_REGION_ID;
 import static io.trino.spi.connector.DynamicFilter.EMPTY;
 import static io.trino.spi.predicate.Domain.union;
 import static io.trino.sql.DynamicFilters.collapseConsecutiveValues;
@@ -137,7 +142,7 @@ public class DynamicFilterService
     private final int maxDistinctValuesPerDriver;
     private final int partitionedMaxDistinctValuesPerDriver;
     private final TaskCountEstimator taskCountEstimator;
-    private final Map<QueryId, DynamicFilterContext> dynamicFilterContexts = new ConcurrentHashMap<>();
+    private final Map<QueryId, QueryDynamicFilters> queries = new ConcurrentHashMap<>();
 
     @VisibleForTesting
     public DynamicFilterService(Metadata metadata, FunctionManager functionManager, TypeManager typeManager, DynamicFilterConfig dynamicFilterConfig)
@@ -165,7 +170,31 @@ public class DynamicFilterService
     public void registerQuery(Session session, PlanNode queryPlan, StatsAndCosts statsAndCosts, SubPlan fragmentedPlan)
     {
         List<PlanFragment> fragments = fragmentedPlan.getAllFragments();
+        // register query only if it contains dynamic filters
+        if (fragments.stream().allMatch(fragment -> getProducedDynamicFilters(fragment.getRoot()).isEmpty())) {
+            return;
+        }
 
+        CheckpointRegions regions = CheckpointRegions.create(fragments);
+        ImmutableList.Builder<DynamicFilterContext> contexts = ImmutableList.builder();
+        ImmutableMap.Builder<DynamicFilterId, Integer> filterRegions = ImmutableMap.builder();
+        for (Region region : regions.regions()) {
+            List<PlanFragment> regionFragments = fragments.stream()
+                    .filter(fragment -> region.fragments().contains(fragment.getId()))
+                    .collect(toImmutableList());
+            DynamicFilterContext context = createContext(session, queryPlan, statsAndCosts, regionFragments);
+            // no checkpoint is between a dynamic filter and a scan that it filters
+            verify(regions.regions().size() == 1 || context.getDynamicFilters().containsAll(context.getDynamicFiltersConsumedByOtherStages()),
+                    "Region %s uses the dynamic filters of another region",
+                    region.id());
+            context.getDynamicFilters().forEach(filterId -> filterRegions.put(filterId, region.id()));
+            contexts.add(context);
+        }
+        queries.putIfAbsent(session.getQueryId(), new QueryDynamicFilters(regions.fragmentRegions(), filterRegions.buildOrThrow(), contexts.build()));
+    }
+
+    private DynamicFilterContext createContext(Session session, PlanNode queryPlan, StatsAndCosts statsAndCosts, List<PlanFragment> fragments)
+    {
         // the dynamic filters each fragment produces, for the fragments that produce any
         Map<PlanFragmentId, Set<DynamicFilterId>> fragmentDynamicFilters = fragments.stream()
                 .map(fragment -> Map.entry(fragment.getId(), getProducedDynamicFilters(fragment.getRoot())))
@@ -187,28 +216,24 @@ public class DynamicFilterService
                 .flatMap(plan -> difference(getConsumedDynamicFilters(plan.getRoot()), fragmentDynamicFilters.getOrDefault(plan.getId(), ImmutableSet.of())).stream())
                 .collect(toImmutableSet());
 
-        // register query only if it contains dynamic filters
-        if (!dynamicFilters.isEmpty()) {
-            Optional<AdaptiveWait> adaptiveWait = Optional.empty();
-            if (isAdaptiveWait(session)) {
-                Set<DynamicFilterId> singleTaskDynamicFilters = fragments.stream()
-                        .filter(fragment -> fragment.getPartitioning().isSingleNode())
-                        .flatMap(fragment -> fragmentDynamicFilters.getOrDefault(fragment.getId(), ImmutableSet.of()).stream())
-                        .collect(toImmutableSet());
-                adaptiveWait = Optional.of(new AdaptiveWait(
-                        DynamicFilterWaitClassifier.classify(queryPlan, statsAndCosts, singleTaskDynamicFilters, getBenefitParameters(session)),
-                        fragmentDynamicFilters,
-                        getProducedDynamicFilterTypes(queryPlan)));
-            }
-            registerQuery(
-                    session.getQueryId(),
-                    session,
-                    dynamicFilters,
-                    lazyDynamicFilters,
-                    replicatedDynamicFilters,
-                    dynamicFiltersConsumedByOtherStages,
-                    adaptiveWait);
+        Optional<AdaptiveWait> adaptiveWait = Optional.empty();
+        if (isAdaptiveWait(session)) {
+            Set<DynamicFilterId> singleTaskDynamicFilters = fragments.stream()
+                    .filter(fragment -> fragment.getPartitioning().isSingleNode())
+                    .flatMap(fragment -> fragmentDynamicFilters.getOrDefault(fragment.getId(), ImmutableSet.of()).stream())
+                    .collect(toImmutableSet());
+            adaptiveWait = Optional.of(new AdaptiveWait(
+                    DynamicFilterWaitClassifier.classify(queryPlan, statsAndCosts, singleTaskDynamicFilters, getBenefitParameters(session)),
+                    fragmentDynamicFilters,
+                    getProducedDynamicFilterTypes(queryPlan)));
         }
+        return createContext(
+                session,
+                dynamicFilters,
+                lazyDynamicFilters,
+                replicatedDynamicFilters,
+                dynamicFiltersConsumedByOtherStages,
+                adaptiveWait);
     }
 
     @VisibleForTesting
@@ -235,11 +260,11 @@ public class DynamicFilterService
         if (isAdaptiveWait(session)) {
             adaptiveWait = Optional.of(new AdaptiveWait(classification, ImmutableMap.of(), ImmutableMap.of()));
         }
-        registerQuery(queryId, session, dynamicFilters, lazyDynamicFilters, replicatedDynamicFilters, ImmutableSet.of(), adaptiveWait);
+        DynamicFilterContext context = createContext(session, dynamicFilters, lazyDynamicFilters, replicatedDynamicFilters, ImmutableSet.of(), adaptiveWait);
+        queries.putIfAbsent(queryId, new QueryDynamicFilters(ImmutableMap.of(), ImmutableMap.of(), ImmutableList.of(context)));
     }
 
-    private void registerQuery(
-            QueryId queryId,
+    private DynamicFilterContext createContext(
             Session session,
             Set<DynamicFilterId> dynamicFilters,
             Set<DynamicFilterId> lazyDynamicFilters,
@@ -247,7 +272,7 @@ public class DynamicFilterService
             Set<DynamicFilterId> dynamicFiltersConsumedByOtherStages,
             Optional<AdaptiveWait> adaptiveWait)
     {
-        dynamicFilterContexts.putIfAbsent(queryId, new DynamicFilterContext(
+        return new DynamicFilterContext(
                 session,
                 dynamicFilters,
                 lazyDynamicFilters,
@@ -255,7 +280,7 @@ public class DynamicFilterService
                 dynamicFiltersConsumedByOtherStages,
                 adaptiveWait,
                 maxSizePerFilter,
-                0));
+                0);
     }
 
     private BenefitParameters getBenefitParameters(Session session)
@@ -282,7 +307,7 @@ public class DynamicFilterService
      */
     public void registerReplicatedJoins(QueryId queryId, PlanFragment plan)
     {
-        DynamicFilterContext context = dynamicFilterContexts.get(queryId);
+        DynamicFilterContext context = findRegion(queryId, plan.getId());
         if (context == null) {
             // query has been removed or not registered (e.g. dynamic filtering is disabled)
             return;
@@ -292,41 +317,51 @@ public class DynamicFilterService
 
     public void registerQueryRetry(QueryId queryId, int attemptId)
     {
-        DynamicFilterContext context = dynamicFilterContexts.get(queryId);
-        if (context == null) {
+        registerRegionRetry(queryId, ROOT_REGION_ID, attemptId);
+    }
+
+    /**
+     * Forgets the dynamic filters that one of the {@link CheckpointRegions} has collected, because it runs again.
+     */
+    public void registerRegionRetry(QueryId queryId, int regionId, int attemptId)
+    {
+        QueryDynamicFilters query = queries.get(queryId);
+        if (query == null) {
             // dynamic filtering is not enabled
             return;
         }
+        DynamicFilterContext context = query.region(regionId);
         checkState(
                 attemptId == context.getAttemptId() + 1,
                 "Query %s retry attempt %s was already registered",
                 queryId,
                 attemptId);
-        dynamicFilterContexts.put(queryId, context.createContextForQueryRetry(attemptId));
+        query.replaceRegion(regionId, context.createContextForQueryRetry(attemptId));
     }
 
     public DynamicFiltersStats getDynamicFilteringStats(QueryId queryId)
     {
-        DynamicFilterContext context = dynamicFilterContexts.get(queryId);
-        if (context == null) {
+        QueryDynamicFilters query = queries.get(queryId);
+        if (query == null) {
             // query has been removed or dynamic filtering is not enabled
             return DynamicFiltersStats.EMPTY;
         }
 
-        int lazyFilters = context.getLazyDynamicFilters().size();
-        int replicatedFilters = context.getReplicatedDynamicFilters().size();
-        int totalDynamicFilters = context.getTotalDynamicFilters();
-
-        List<DynamicFilterDomainStats> dynamicFilterDomainStats = context.getDynamicFilterSummaries().entrySet().stream()
-                .map(entry -> {
-                    DynamicFilterId dynamicFilterId = entry.getKey();
-                    return new DynamicFilterDomainStats(
-                            dynamicFilterId,
-                            // use small limit for readability
-                            entry.getValue().toString(2),
-                            context.getDynamicFilterCollectionDuration(dynamicFilterId));
-                })
-                .collect(toImmutableList());
+        int lazyFilters = 0;
+        int replicatedFilters = 0;
+        int totalDynamicFilters = 0;
+        ImmutableList.Builder<DynamicFilterDomainStats> domainStats = ImmutableList.builder();
+        for (DynamicFilterContext context : query.regions()) {
+            lazyFilters += context.getLazyDynamicFilters().size();
+            replicatedFilters += context.getReplicatedDynamicFilters().size();
+            totalDynamicFilters += context.getTotalDynamicFilters();
+            context.getDynamicFilterSummaries().forEach((dynamicFilterId, domain) -> domainStats.add(new DynamicFilterDomainStats(
+                    dynamicFilterId,
+                    // use small limit for readability
+                    domain.toString(2),
+                    context.getDynamicFilterCollectionDuration(dynamicFilterId))));
+        }
+        List<DynamicFilterDomainStats> dynamicFilterDomainStats = domainStats.build();
         return new DynamicFiltersStats(
                 dynamicFilterDomainStats,
                 lazyFilters,
@@ -337,7 +372,7 @@ public class DynamicFilterService
 
     public void removeQuery(QueryId queryId)
     {
-        dynamicFilterContexts.remove(queryId);
+        queries.remove(queryId);
     }
 
     /**
@@ -349,7 +384,7 @@ public class DynamicFilterService
      */
     public boolean isCollectingTaskNeeded(QueryId queryId, PlanFragment plan)
     {
-        DynamicFilterContext context = dynamicFilterContexts.get(queryId);
+        DynamicFilterContext context = findRegion(queryId, plan.getId());
         if (context == null) {
             // query has been removed or not registered (e.g. dynamic filtering is disabled)
             return false;
@@ -361,7 +396,7 @@ public class DynamicFilterService
 
     public boolean isStageSchedulingNeededToCollectDynamicFilters(QueryId queryId, PlanFragment plan)
     {
-        DynamicFilterContext context = dynamicFilterContexts.get(queryId);
+        DynamicFilterContext context = findRegion(queryId, plan.getId());
         if (context == null) {
             // query has been removed or not registered (e.g. dynamic filtering is disabled)
             return false;
@@ -380,7 +415,7 @@ public class DynamicFilterService
      */
     public void unblockStageDynamicFilters(QueryId queryId, int attemptId, PlanFragment plan)
     {
-        DynamicFilterContext context = dynamicFilterContexts.get(queryId);
+        DynamicFilterContext context = findRegion(queryId, plan.getId());
         if (context == null || attemptId < context.getAttemptId()) {
             // query has been removed or not registered (e.g. dynamic filtering is disabled)
             // or a newer attempt has already been triggered
@@ -405,7 +440,7 @@ public class DynamicFilterService
      */
     public void abandonStageDynamicFilters(QueryId queryId, int attemptId, PlanFragmentId fragmentId)
     {
-        DynamicFilterContext context = dynamicFilterContexts.get(queryId);
+        DynamicFilterContext context = findRegion(queryId, fragmentId);
         if (context == null || attemptId < context.getAttemptId() || context.getAdaptiveWait().isEmpty()) {
             // query has been removed or not registered (e.g. dynamic filtering is disabled),
             // a newer attempt has already been triggered, or the fixed wait policy applies
@@ -428,7 +463,7 @@ public class DynamicFilterService
         requireNonNull(tableScanNodeId, "tableScanNodeId is null");
         Multimap<DynamicFilterId, DynamicFilters.Descriptor> symbolsMap = extractSourceSymbols(dynamicFilterDescriptors);
         Set<DynamicFilterId> dynamicFilters = ImmutableSet.copyOf(symbolsMap.keySet());
-        DynamicFilterContext context = dynamicFilterContexts.get(queryId);
+        DynamicFilterContext context = findRegion(queryId, dynamicFilters);
         if (context == null) {
             // query has been removed
             return EMPTY;
@@ -537,7 +572,11 @@ public class DynamicFilterService
 
     public void registerDynamicFilterConsumer(QueryId queryId, int attemptId, Set<DynamicFilterId> dynamicFilterIds, Consumer<Map<DynamicFilterId, Domain>> consumer)
     {
-        DynamicFilterContext context = dynamicFilterContexts.get(queryId);
+        if (dynamicFilterIds.isEmpty()) {
+            // without a filter the region is not known, and the root region may be at another attempt
+            return;
+        }
+        DynamicFilterContext context = findRegion(queryId, dynamicFilterIds);
         if (context == null || attemptId < context.getAttemptId()) {
             // query has been removed or not registered (e.g. dynamic filtering is disabled)
             // or a newer attempt has already been triggered
@@ -553,7 +592,7 @@ public class DynamicFilterService
 
     public void addTaskDynamicFilters(TaskId taskId, Map<DynamicFilterId, Domain> newDynamicFilters)
     {
-        DynamicFilterContext context = dynamicFilterContexts.get(taskId.queryId());
+        DynamicFilterContext context = findRegion(taskId.stageId());
         int taskAttemptId = taskId.attemptId();
         if (context == null || taskAttemptId < context.getAttemptId()) {
             // query has been removed or dynamic filters are from a previous query attempt
@@ -569,7 +608,7 @@ public class DynamicFilterService
 
     public void stageCannotScheduleMoreTasks(StageId stageId, int attemptId, int numberOfTasks)
     {
-        DynamicFilterContext context = dynamicFilterContexts.get(stageId.queryId());
+        DynamicFilterContext context = findRegion(stageId);
         if (context == null || attemptId < context.getAttemptId()) {
             // query has been removed or not registered (e.g. dynamic filtering is disabled)
             // or a newer attempt has already been triggered
@@ -594,7 +633,40 @@ public class DynamicFilterService
     @VisibleForTesting
     Optional<Domain> getSummary(QueryId queryId, DynamicFilterId filterId)
     {
-        return dynamicFilterContexts.get(queryId).getDynamicFilterSummary(filterId);
+        return findRegion(queryId, ImmutableSet.of(filterId)).getDynamicFilterSummary(filterId);
+    }
+
+    @Nullable
+    private DynamicFilterContext findRegion(StageId stageId)
+    {
+        return findRegion(stageId.queryId(), new PlanFragmentId(String.valueOf(stageId.id())));
+    }
+
+    /**
+     * Returns the region of a fragment, or null if the query has been removed or has no dynamic filters.
+     */
+    @Nullable
+    private DynamicFilterContext findRegion(QueryId queryId, PlanFragmentId fragmentId)
+    {
+        QueryDynamicFilters query = queries.get(queryId);
+        return query == null ? null : query.region(query.fragmentRegions().getOrDefault(fragmentId, ROOT_REGION_ID));
+    }
+
+    /**
+     * Returns the region of dynamic filters that are used together, or null if the query has been removed or has no dynamic filters.
+     */
+    @Nullable
+    private DynamicFilterContext findRegion(QueryId queryId, Set<DynamicFilterId> dynamicFilterIds)
+    {
+        QueryDynamicFilters query = queries.get(queryId);
+        if (query == null) {
+            return null;
+        }
+        Set<Integer> regionIds = dynamicFilterIds.stream()
+                .map(filterId -> query.filterRegions().getOrDefault(filterId, ROOT_REGION_ID))
+                .collect(toImmutableSet());
+        verify(regionIds.size() <= 1, "Dynamic filters %s are in different regions", dynamicFilterIds);
+        return query.region(getOnlyElement(regionIds, ROOT_REGION_ID));
     }
 
     @VisibleForTesting
@@ -1100,6 +1172,36 @@ public class DynamicFilterService
         }
     }
 
+    /**
+     * The dynamic filters of a query. Each of the {@link CheckpointRegions} can run again on its own, so each has its own context.
+     *
+     * @param fragmentRegions the region of each fragment, where a missing one is in the root region, like all fragments of a plan
+     *         without checkpoints
+     * @param filterRegions the same for each dynamic filter
+     */
+    private record QueryDynamicFilters(
+            Map<PlanFragmentId, Integer> fragmentRegions,
+            Map<DynamicFilterId, Integer> filterRegions,
+            List<DynamicFilterContext> regions)
+    {
+        private QueryDynamicFilters
+        {
+            fragmentRegions = ImmutableMap.copyOf(fragmentRegions);
+            filterRegions = ImmutableMap.copyOf(filterRegions);
+            regions = new CopyOnWriteArrayList<>(regions);
+        }
+
+        DynamicFilterContext region(int regionId)
+        {
+            return regions.get(regionId);
+        }
+
+        void replaceRegion(int regionId, DynamicFilterContext context)
+        {
+            regions.set(regionId, context);
+        }
+    }
+
     private static class DynamicFilterContext
     {
         private final Session session;
@@ -1241,6 +1343,11 @@ public class DynamicFilterService
         public Session getSession()
         {
             return session;
+        }
+
+        private Set<DynamicFilterId> getDynamicFilters()
+        {
+            return dynamicFilters;
         }
 
         private int getTotalDynamicFilters()
