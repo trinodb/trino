@@ -26,20 +26,131 @@ import io.trino.spi.type.TypeOperators;
 import io.trino.type.IntervalYearMonthType;
 import org.junit.jupiter.api.Test;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static io.trino.plugin.functions.python.TrinoTypes.binaryToJava;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
 import static java.lang.Math.toIntExact;
+import static java.util.Collections.singletonMap;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class TestTrinoTypes
 {
+    @Test
+    void testMapOfRowMaps()
+    {
+        TypeOperators operators = new TypeOperators();
+        MapType innerType = new MapType(BIGINT, RowType.anonymousRow(BIGINT), operators);
+        MapType outerType = new MapType(BIGINT, innerType, operators);
+        RowType type = RowType.anonymousRow(outerType, BIGINT);
+
+        // ({9: {}, 2: None, 7: {11: None}, 3: {12: (42,), 13: (43,)}, 4: {}}, 99)
+        DynamicSliceOutput output = new DynamicSliceOutput(128);
+        output.writeBoolean(true);
+        writeMapHeader(output, 5);
+        writeBigint(output, 9);
+        writeMapHeader(output, 0);
+        writeBigint(output, 2);
+        output.writeBoolean(false);
+        writeBigint(output, 7);
+        writeMapHeader(output, 1);
+        writeBigint(output, 11);
+        output.writeBoolean(false);
+        writeBigint(output, 3);
+        writeMapHeader(output, 2);
+        writeBigint(output, 12);
+        output.writeBoolean(true);
+        writeBigint(output, 42);
+        writeBigint(output, 13);
+        output.writeBoolean(true);
+        writeBigint(output, 43);
+        writeBigint(output, 4);
+        writeMapHeader(output, 0);
+        writeBigint(output, 99);
+
+        SliceInput input = output.slice().getInput();
+        SqlRow result = (SqlRow) binaryToJava(type, input);
+        SqlMap map = outerType.getObject(result.getRawFieldBlock(0), result.getRawIndex());
+        Map<Long, Map<Long, List<Long>>> expected = new LinkedHashMap<>();
+        expected.put(9L, Map.of());
+        expected.put(2L, null);
+        expected.put(7L, singletonMap(11L, null));
+        expected.put(3L, Map.of(12L, List.of(42L), 13L, List.of(43L)));
+        expected.put(4L, Map.of());
+        assertThat(outerType.getObjectValue(result.getRawFieldBlock(0), result.getRawIndex())).isEqualTo(expected);
+        assertThat(map.getSize()).isEqualTo(5);
+        int position = 0;
+        for (long key : expected.keySet()) {
+            assertThat(map.seekKeyExact(key)).isEqualTo(position);
+            position++;
+        }
+        SqlMap inner = innerType.getObject(map.getRawValueBlock(), map.getRawOffset() + 3);
+        assertThat(inner.seekKeyExact(12L)).isZero();
+        assertThat(inner.seekKeyExact(13L)).isEqualTo(1);
+        assertThat(BIGINT.getLong(result.getRawFieldBlock(1), result.getRawIndex())).isEqualTo(99);
+        assertThat(input.available()).isZero();
+    }
+
+    @Test
+    void testNestedConversionError()
+    {
+        ArrayType array = new ArrayType(INTERVAL_DAY_TIME);
+        // A failure in the open array entry must not be masked by cleanup of the parent.
+        for (Type type : List.of(new MapType(BIGINT, array, new TypeOperators()), RowType.anonymousRow(BIGINT, array))) {
+            assertTrinoExceptionThrownBy(() -> binaryToJava(type, intervalResult(type, Long.MAX_VALUE)))
+                    .hasErrorCode(FUNCTION_IMPLEMENTATION_ERROR)
+                    .hasMessage("Python function returned an interval outside the supported range");
+        }
+    }
+
+    @Test
+    void testNullMapKeyErrorOrder()
+    {
+        MapType map = new MapType(BIGINT, INTERVAL_DAY_TIME, new TypeOperators());
+        RowType type = RowType.anonymousRow(map, INTERVAL_DAY_TIME);
+
+        // A conversion failure in the same map precedes null key validation.
+        DynamicSliceOutput output = new DynamicSliceOutput(32);
+        output.writeBoolean(true);
+        writeMapHeader(output, 1);
+        output.writeBoolean(false);
+        writeIntervalResult(INTERVAL_DAY_TIME, Long.MAX_VALUE, output);
+        assertTrinoExceptionThrownBy(() -> binaryToJava(type, output.slice().getInput()))
+                .hasErrorCode(FUNCTION_IMPLEMENTATION_ERROR)
+                .hasMessage("Python function returned an interval outside the supported range");
+
+        // A null key must be reported before a conversion failure in the next field.
+        output.reset();
+        output.writeBoolean(true);
+        writeMapHeader(output, 1);
+        output.writeBoolean(false);
+        writeIntervalResult(INTERVAL_DAY_TIME, 0, output);
+        writeIntervalResult(INTERVAL_DAY_TIME, Long.MAX_VALUE, output);
+        assertTrinoExceptionThrownBy(() -> binaryToJava(type, output.slice().getInput()))
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("map key cannot be null");
+    }
+
+    private static void writeMapHeader(DynamicSliceOutput output, int size)
+    {
+        output.writeBoolean(true);
+        output.writeInt(size);
+    }
+
+    private static void writeBigint(DynamicSliceOutput output, long value)
+    {
+        output.writeBoolean(true);
+        output.writeLong(value);
+    }
+
     @Test
     void testIntervalResultRange()
     {
@@ -152,7 +263,11 @@ class TestTrinoTypes
                 output.writeInt(1);
                 writeIntervalResult(array.getElementType(), value, output);
             }
-            case RowType row -> writeIntervalResult(row.getFields().getFirst().getType(), value, output);
+            case RowType row -> {
+                for (RowType.Field field : row.getFields()) {
+                    writeIntervalResult(field.getType(), value, output);
+                }
+            }
             case MapType map -> {
                 output.writeInt(1);
                 writeIntervalResult(map.getKeyType(), value, output);
