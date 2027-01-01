@@ -21,6 +21,9 @@ import io.trino.filesystem.TrinoFileSystemException;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 
@@ -62,14 +65,43 @@ final class TestGcsInput
                 .isExactlyInstanceOf(IOException.class);
     }
 
+    @Test
+    void testLargeReadsUseSmallChunks()
+            throws Exception
+    {
+        int length = 8 * 1024 * 1024;
+        List<Integer> chunkSizes = new ArrayList<>();
+        GcsInput input = knownLengthInput(length, chunkSizes, buffer -> {
+            int size = buffer.remaining();
+            buffer.position(buffer.limit());
+            return size;
+        });
+
+        input.readFully(0, new byte[length], 0, length);
+        assertThat(input.readTail(new byte[length], 0, length)).isEqualTo(length);
+        assertThat(chunkSizes)
+                .hasSize(2)
+                .allSatisfy(chunkSize -> assertThat(chunkSize).isBetween(1, 16 * 1024));
+    }
+
     private static GcsInput knownLengthInput(int errorCode)
+    {
+        return knownLengthInput(10, new ArrayList<>(), _ -> {
+            throw new IOException(new StorageException(errorCode, "test"));
+        });
+    }
+
+    private static GcsInput knownLengthInput(long length, List<Integer> chunkSizes, ChannelRead read)
     {
         ReadChannel readChannel = (ReadChannel) newProxyInstance(
                 TestGcsInput.class.getClassLoader(),
                 new Class<?>[] {ReadChannel.class},
-                (proxy, method, _) -> {
+                (proxy, method, arguments) -> {
                     if (method.getName().equals("read")) {
-                        throw new IOException(new StorageException(errorCode, "test"));
+                        return read.read((ByteBuffer) arguments[0]);
+                    }
+                    if (method.getName().equals("setChunkSize")) {
+                        chunkSizes.add((Integer) arguments[0]);
                     }
                     if (method.getReturnType() == ReadChannel.class) {
                         return proxy;
@@ -88,7 +120,14 @@ final class TestGcsInput
         return new GcsInput(
                 new GcsLocation(Location.of("gs://bucket/key")),
                 storage,
-                OptionalLong.of(10),
+                OptionalLong.of(length),
                 Optional.empty());
+    }
+
+    @FunctionalInterface
+    private interface ChannelRead
+    {
+        int read(ByteBuffer buffer)
+                throws IOException;
     }
 }
