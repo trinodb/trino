@@ -27,6 +27,7 @@ import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.StandardTypes;
 
+import static io.trino.operator.scalar.TDigestFunctions.verifyTotalWeight;
 import static io.trino.operator.scalar.TDigestFunctions.verifyWeight;
 
 @AggregationFunction("tdigest_agg")
@@ -61,6 +62,7 @@ public final class TDigestAggregationFunction
         }
         state.addMemoryUsage(-tdigest.estimatedInMemorySizeInBytes());
         tdigest.add(value, verifyWeight(weight));
+        verifyTotalWeight(tdigest);
         state.addMemoryUsage(tdigest.estimatedInMemorySizeInBytes());
     }
 
@@ -79,6 +81,7 @@ public final class TDigestAggregationFunction
         else {
             state.addMemoryUsage(-previous.estimatedInMemorySizeInBytes());
             previous.mergeWith(input);
+            verifyTotalWeight(previous);
             state.addMemoryUsage(previous.estimatedInMemorySizeInBytes());
         }
     }

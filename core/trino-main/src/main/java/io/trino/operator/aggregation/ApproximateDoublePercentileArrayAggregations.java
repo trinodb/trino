@@ -32,6 +32,7 @@ import it.unimi.dsi.fastutil.Arrays;
 
 import java.util.List;
 
+import static io.trino.operator.scalar.TDigestFunctions.verifyTotalWeight;
 import static io.trino.operator.scalar.TDigestFunctions.verifyValue;
 import static io.trino.operator.scalar.TDigestFunctions.verifyWeight;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
@@ -69,6 +70,7 @@ public final class ApproximateDoublePercentileArrayAggregations
         TDigest digest = state.getDigest();
         state.addMemoryUsage(-digest.estimatedInMemorySizeInBytes());
         digest.add(value, weight);
+        verifyTotalWeight(digest);
         state.addMemoryUsage(digest.estimatedInMemorySizeInBytes());
     }
 
@@ -85,6 +87,7 @@ public final class ApproximateDoublePercentileArrayAggregations
         else {
             state.addMemoryUsage(-digest.estimatedInMemorySizeInBytes());
             digest.mergeWith(otherDigest);
+            verifyTotalWeight(digest);
             state.addMemoryUsage(digest.estimatedInMemorySizeInBytes());
         }
 

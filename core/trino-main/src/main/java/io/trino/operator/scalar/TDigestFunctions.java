@@ -26,6 +26,7 @@ import static com.google.common.collect.Comparators.isInOrder;
 import static io.trino.operator.scalar.QuantileDigestFunctions.getQuantile;
 import static io.trino.operator.scalar.QuantileDigestFunctions.verifyQuantile;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.util.Failures.checkCondition;
 import static java.util.Comparator.naturalOrder;
@@ -33,6 +34,11 @@ import static java.util.Comparator.naturalOrder;
 public final class TDigestFunctions
 {
     public static final double DEFAULT_WEIGHT = 1.0;
+
+    // TDigest multiplies weights by differences between values. The limit is far below the double range,
+    // so that these products are finite for all bigint and real values.
+    // They can still overflow for double values that are more than about 1e108 apart.
+    private static final double MAX_TOTAL_WEIGHT = 1e200;
 
     private TDigestFunctions() {}
 
@@ -72,5 +78,10 @@ public final class TDigestFunctions
         checkCondition(Double.isFinite(weight), INVALID_FUNCTION_ARGUMENT, "weight must be finite, was %s", weight);
         checkCondition(weight >= 1, INVALID_FUNCTION_ARGUMENT, "weight must be >= 1, was %s", weight);
         return weight;
+    }
+
+    public static void verifyTotalWeight(TDigest digest)
+    {
+        checkCondition(digest.getCount() <= MAX_TOTAL_WEIGHT, NUMERIC_VALUE_OUT_OF_RANGE, "Total weight of values must not exceed 1e200");
     }
 }

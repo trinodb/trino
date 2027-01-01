@@ -12,7 +12,8 @@ to and from `VARBINARY`.
 :::{function} merge(tdigest) -> tdigest
 :noindex: true
 
-Aggregates all inputs into a single `tdigest`.
+Aggregates all inputs into a single `tdigest`. The total weight must not exceed
+1e200.
 :::
 
 :::{function} value_at_quantile(tdigest, quantile) -> double
@@ -40,5 +41,6 @@ of any numeric type.
 
 Composes all input values of `x` into a `tdigest` using
 the per-item weight `w`. `w` must be greater or equal than 1.
+The total weight must not exceed 1e200.
 `x` and `w` can be of any numeric type.
 :::

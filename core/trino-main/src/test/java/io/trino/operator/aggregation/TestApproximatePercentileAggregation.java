@@ -22,7 +22,10 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.ArrayType;
 import io.trino.sql.analyzer.TypeDescriptorProvider;
+import io.trino.sql.query.QueryAssertions;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
 
 import java.util.List;
 
@@ -36,11 +39,15 @@ import static io.trino.block.BlockAssertions.createSequenceBlockOfReal;
 import static io.trino.operator.aggregation.AggregationTestUtils.assertAggregation;
 import static io.trino.operator.aggregation.AggregationTestUtils.assertAggregationFails;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
+@TestInstance(PER_CLASS)
 public class TestApproximatePercentileAggregation
 {
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
@@ -65,6 +72,14 @@ public class TestApproximatePercentileAggregation
 
     private static final List<TypeDescriptorProvider> FLOAT_APPROXIMATE_PERCENTILE_ARRAY = fromTypes(REAL, new ArrayType(DOUBLE));
     private static final List<TypeDescriptorProvider> FLOAT_APPROXIMATE_PERCENTILE_ARRAY_WEIGHTED = fromTypes(REAL, BIGINT, new ArrayType(DOUBLE));
+
+    private final QueryAssertions assertions = new QueryAssertions();
+
+    @AfterAll
+    public void teardown()
+    {
+        assertions.close();
+    }
 
     @Test
     public void testLongPartialStep()
@@ -767,6 +782,38 @@ public class TestApproximatePercentileAggregation
                     createDoublesBlock(invalidValue))
                     .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
         }
+    }
+
+    @Test
+    public void testTotalWeightOutOfRange()
+    {
+        for (String type : ImmutableList.of("bigint", "real", "double")) {
+            for (String percentile : ImmutableList.of("0.5e0", "ARRAY[0e0, 0.5e0]")) {
+                assertTotalWeightOutOfRange("SELECT approx_percentile(CAST(x AS %s), 1e308, %s) FROM (VALUES 1, 2, 3) t(x)".formatted(type, percentile));
+                assertTotalWeightOutOfRange("SELECT approx_percentile(CAST(x AS %s), 6e199, %s) FROM (VALUES 1, 2) t(x)".formatted(type, percentile));
+                // partial aggregation runs on each UNION ALL branch, so this covers combine
+                assertTotalWeightOutOfRange("SELECT approx_percentile(CAST(x AS %s), 6e199, %s) FROM (SELECT 1 UNION ALL SELECT 2) t(x)".formatted(type, percentile));
+            }
+        }
+    }
+
+    private void assertTotalWeightOutOfRange(String query)
+    {
+        assertThat(assertions.query(query))
+                .failure()
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Total weight of values must not exceed 1e200");
+    }
+
+    @Test
+    public void testLargeTotalWeight()
+    {
+        assertThat(assertions.query("SELECT approx_percentile((x - 2500) * 3600000000000000, 1e196, 0.5e0) BETWEEN -1e16 AND 1e16 FROM UNNEST(sequence(1, 5000)) t(x)"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT approx_percentile(CAST((x - 2500) * 1.3e35 AS real), 1e196, 0.5e0) BETWEEN -2e35 AND 2e35 FROM UNNEST(sequence(1, 5000)) t(x)"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT approx_percentile(x * 1e12, 1e196, 0.5e0) BETWEEN 2490e12 AND 2510e12 FROM UNNEST(sequence(1, 5000)) t(x)"))
+                .matches("VALUES true");
     }
 
     private static Block createRleBlock(double percentile, int positionCount)
