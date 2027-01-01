@@ -147,7 +147,6 @@ public class StripeReader
         if (writeValidation.isPresent()) {
             writeValidation.get().validateTimeZone(orcDataSource.getId(), stripeFooter.getTimeZone());
         }
-        ZoneId fileTimeZone = stripeFooter.getTimeZone();
 
         // get streams for selected columns
         Map<StreamId, Stream> streams = new HashMap<>();
@@ -157,107 +156,118 @@ public class StripeReader
             }
         }
 
-        // handle stripes with more than one row group
-        boolean invalidCheckPoint = false;
-        if (rowsInRowGroup.isPresent() && stripe.getNumberOfRows() > rowsInRowGroup.orElseThrow()) {
-            // determine ranges of the stripe to read
-            Map<StreamId, DiskRange> diskRanges = getDiskRanges(stripeFooter.getStreams());
-            diskRanges = Maps.filterKeys(diskRanges, Predicates.in(streams.keySet()));
-
-            // read the file regions
-            Map<StreamId, OrcChunkLoader> streamsData = readDiskRanges(stripe.getOffset(), diskRanges, memoryUsage);
-
-            // read the bloom filter for each column
-            Map<OrcColumnId, List<BloomFilter>> bloomFilterIndexes = readBloomFilterIndexes(streams, streamsData);
-
-            // read the row index for each column
-            Map<StreamId, List<RowGroupIndex>> columnIndexes = readColumnIndexes(streams, streamsData, bloomFilterIndexes);
+        Map<StreamId, DiskRange> ranges = Maps.filterKeys(getDiskRanges(stripeFooter.getStreams()), Predicates.in(streams.keySet()));
+        boolean multiRowGroup = rowsInRowGroup.isPresent() && stripe.getNumberOfRows() > rowsInRowGroup.orElseThrow();
+        // Write validation must report inconsistent indexes instead of falling back to sequential reads.
+        if (multiRowGroup && (writeValidation.isPresent() || hasCompleteRowIndexes(streams, columnEncodings))) {
+            int groupsInStripe = ceil(stripe.getNumberOfRows(), rowsInRowGroup.orElseThrow());
+            Map<StreamId, OrcChunkLoader> loaders = readDiskRanges(stripe.getOffset(), ranges, memoryUsage);
+            ColumnIndexes indexes = readColumnIndexes(loaders, true, groupsInStripe);
             if (writeValidation.isPresent()) {
-                writeValidation.get().validateRowGroupStatistics(orcDataSource.getId(), stripe.getOffset(), columnIndexes);
+                writeValidation.get().validateRowGroupStatistics(orcDataSource.getId(), stripe.getOffset(), indexes.columns());
             }
-
-            // select the row groups matching the tuple domain
-            Set<Integer> selectedRowGroups = selectRowGroups(stripe, columnIndexes);
-
-            // if all row groups are skipped, return null
-            if (selectedRowGroups.isEmpty()) {
-                // set accounted memory usage to zero
-                memoryUsage.close();
-                return null;
-            }
-
-            // value streams
-            Map<StreamId, ValueInputStream<?>> valueStreams = createValueStreams(streams, streamsData, columnEncodings);
-
-            // build the dictionary streams
-            InputStreamSources dictionaryStreamSources = createDictionaryStreamSources(streams, valueStreams, columnEncodings);
-
-            // build the row groups
-            try {
-                List<RowGroup> rowGroups = createRowGroups(
-                        stripe.getNumberOfRows(),
-                        streams,
-                        valueStreams,
-                        columnIndexes,
-                        selectedRowGroups,
-                        columnEncodings);
-
-                return new Stripe(stripe.getNumberOfRows(), fileTimeZone, columnEncodings, rowGroups, dictionaryStreamSources);
-            }
-            catch (InvalidCheckpointException e) {
-                // The ORC file contains a corrupt checkpoint stream treat the stripe as a single row group.
-                invalidCheckPoint = true;
-            }
-        }
-
-        // stripe only has one row group
-        ImmutableMap.Builder<StreamId, DiskRange> diskRangesBuilder = ImmutableMap.builder();
-        for (Entry<StreamId, DiskRange> entry : getDiskRanges(stripeFooter.getStreams()).entrySet()) {
-            StreamId streamId = entry.getKey();
-            Stream stream = streams.get(streamId);
-            if (stream != null && (!isIndexStream(stream) || streamId.getStreamKind() == ROW_INDEX)) {
-                diskRangesBuilder.put(entry);
-            }
-        }
-        Map<StreamId, DiskRange> diskRanges = diskRangesBuilder.buildOrThrow();
-
-        // read the file regions
-        Map<StreamId, OrcChunkLoader> streamsData = readDiskRanges(stripe.getOffset(), diskRanges, memoryUsage);
-
-        long minAverageRowBytes = 0;
-        for (Entry<StreamId, Stream> entry : streams.entrySet()) {
-            if (entry.getKey().getStreamKind() == ROW_INDEX) {
-                List<RowGroupIndex> rowGroupIndexes = metadataReader.readRowIndexes(hiveWriterVersion, new OrcInputStream(streamsData.get(entry.getKey())));
-                checkState(rowGroupIndexes.size() == 1 || invalidCheckPoint, "expect a single row group or an invalid check point");
-                long totalBytes = 0;
-                long totalRows = 0;
-                for (RowGroupIndex rowGroupIndex : rowGroupIndexes) {
-                    ColumnStatistics columnStatistics = rowGroupIndex.getColumnStatistics();
-                    if (columnStatistics.hasMinAverageValueSizeInBytes()) {
-                        totalBytes += columnStatistics.getMinAverageValueSizeInBytes() * columnStatistics.getNumberOfValues();
-                        totalRows += columnStatistics.getNumberOfValues();
-                    }
-                }
-                if (totalRows > 0) {
-                    minAverageRowBytes += totalBytes / totalRows;
+            Set<Integer> selected = ImmutableSet.of();
+            if (indexes.valid()) {
+                selected = selectRowGroups(stripe, indexes.columns());
+                if (selected.isEmpty()) {
+                    memoryUsage.close();
+                    return null;
                 }
             }
+            return createStripe(stripe, stripeFooter, streams, loaders, indexes.columns(), selected);
         }
 
-        // value streams
-        Map<StreamId, ValueInputStream<?>> valueStreams = createValueStreams(streams, streamsData, columnEncodings);
+        // Sequential reads only need the row indexes to estimate the average row size.
+        Map<StreamId, DiskRange> sequentialRanges = Maps.filterKeys(ranges, id -> id.getStreamKind() == ROW_INDEX || !isIndexStream(streams.get(id)));
+        Map<StreamId, OrcChunkLoader> loaders = readDiskRanges(stripe.getOffset(), sequentialRanges, memoryUsage);
+        Map<StreamId, List<RowGroupIndex>> columnIndexes = readColumnIndexes(loaders, false, 1).columns();
+        if (!multiRowGroup) {
+            for (Entry<StreamId, List<RowGroupIndex>> entry : columnIndexes.entrySet()) {
+                checkState(entry.getValue().size() == 1, "Expected a single row group for %s, found %s", entry.getKey(), entry.getValue().size());
+            }
+        }
+        return createStripe(stripe, stripeFooter, streams, loaders, columnIndexes, ImmutableSet.of());
+    }
 
-        // build the dictionary streams
+    private Stripe createStripe(
+            StripeInformation stripe,
+            StripeFooter stripeFooter,
+            Map<StreamId, Stream> streams,
+            Map<StreamId, OrcChunkLoader> loaders,
+            Map<StreamId, List<RowGroupIndex>> columnIndexes,
+            Set<Integer> selectedRowGroups)
+    {
+        ColumnMetadata<ColumnEncoding> columnEncodings = stripeFooter.getColumnEncodings();
+        Map<StreamId, ValueInputStream<?>> valueStreams = createValueStreams(streams, loaders, columnEncodings);
         InputStreamSources dictionaryStreamSources = createDictionaryStreamSources(streams, valueStreams, columnEncodings);
 
-        // build the row group
+        if (!selectedRowGroups.isEmpty()) {
+            try {
+                List<RowGroup> rowGroups = createRowGroups(stripe.getNumberOfRows(), streams, valueStreams, columnIndexes, selectedRowGroups, columnEncodings);
+                return new Stripe(stripe.getNumberOfRows(), stripeFooter.getTimeZone(), columnEncodings, rowGroups, dictionaryStreamSources);
+            }
+            catch (InvalidCheckpointException _) {
+                // Corrupt row index checkpoint positions. Read sequentially using the same streams.
+            }
+        }
+        return createSingleRowGroupStripe(stripe.getNumberOfRows(), stripeFooter.getTimeZone(), columnEncodings, valueStreams, dictionaryStreamSources, columnIndexes);
+    }
+
+    private static boolean hasCompleteRowIndexes(Map<StreamId, Stream> streams, ColumnMetadata<ColumnEncoding> columnEncodings)
+    {
+        for (Stream stream : streams.values()) {
+            if (stream.getStreamKind() == ROW_INDEX && stream.getLength() == 0) {
+                return false;
+            }
+            if (isIndexStream(stream) || stream.getLength() == 0) {
+                continue;
+            }
+            ColumnEncodingKind columnEncoding = columnEncodings.get(stream.getColumnId()).getColumnEncodingKind();
+            // Dictionary checkpoints are stripe-wide.
+            if (isDictionary(stream, columnEncoding)) {
+                continue;
+            }
+            if (!streams.containsKey(new StreamId(stream.getColumnId(), ROW_INDEX))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Stripe createSingleRowGroupStripe(
+            long rowsInStripe,
+            ZoneId fileTimeZone,
+            ColumnMetadata<ColumnEncoding> columnEncodings,
+            Map<StreamId, ValueInputStream<?>> valueStreams,
+            InputStreamSources dictionaryStreamSources,
+            Map<StreamId, List<RowGroupIndex>> columnIndexes)
+    {
         ImmutableMap.Builder<StreamId, InputStreamSource<?>> builder = ImmutableMap.builder();
         for (Entry<StreamId, ValueInputStream<?>> entry : valueStreams.entrySet()) {
             builder.put(entry.getKey(), new ValueInputStreamSource<>(entry.getValue()));
         }
-        RowGroup rowGroup = new RowGroup(0, 0, stripe.getNumberOfRows(), minAverageRowBytes, new InputStreamSources(builder.buildOrThrow()));
+        RowGroup rowGroup = new RowGroup(0, 0, rowsInStripe, computeMinAverageRowBytes(columnIndexes), new InputStreamSources(builder.buildOrThrow()));
+        return new Stripe(rowsInStripe, fileTimeZone, columnEncodings, ImmutableList.of(rowGroup), dictionaryStreamSources);
+    }
 
-        return new Stripe(stripe.getNumberOfRows(), fileTimeZone, columnEncodings, ImmutableList.of(rowGroup), dictionaryStreamSources);
+    private static long computeMinAverageRowBytes(Map<StreamId, List<RowGroupIndex>> columnIndexes)
+    {
+        long minAverageRowBytes = 0;
+        for (List<RowGroupIndex> rowGroupIndexes : columnIndexes.values()) {
+            long totalBytes = 0;
+            long totalRows = 0;
+            for (RowGroupIndex rowGroupIndex : rowGroupIndexes) {
+                ColumnStatistics columnStatistics = rowGroupIndex.getColumnStatistics();
+                if (columnStatistics.hasMinAverageValueSizeInBytes()) {
+                    totalBytes += columnStatistics.getMinAverageValueSizeInBytes() * columnStatistics.getNumberOfValues();
+                    totalRows += columnStatistics.getNumberOfValues();
+                }
+            }
+            if (totalRows > 0) {
+                minAverageRowBytes += totalBytes / totalRows;
+            }
+        }
+        return minAverageRowBytes;
     }
 
     private boolean shouldReadStream(Stream stream)
@@ -278,6 +288,10 @@ public class StripeReader
     private Map<StreamId, OrcChunkLoader> readDiskRanges(long stripeOffset, Map<StreamId, DiskRange> diskRanges, AggregatedMemoryContext memoryUsage)
             throws IOException
     {
+        if (diskRanges.isEmpty()) {
+            return ImmutableMap.of();
+        }
+
         //
         // Note: this code does not use the stream APIs to avoid any extra object allocation
         //
@@ -414,34 +428,52 @@ public class StripeReader
         return stream.getStreamKind() == ROW_INDEX || stream.getStreamKind() == DICTIONARY_COUNT || stream.getStreamKind() == BLOOM_FILTER || stream.getStreamKind() == BLOOM_FILTER_UTF8;
     }
 
-    private Map<OrcColumnId, List<BloomFilter>> readBloomFilterIndexes(Map<StreamId, Stream> streams, Map<StreamId, OrcChunkLoader> streamsData)
+    private Map<OrcColumnId, List<BloomFilter>> readBloomFilterIndexes(Map<StreamId, OrcChunkLoader> streamsData)
             throws IOException
     {
         if (bloomFilterColumnIds.isEmpty()) {
             return ImmutableMap.of();
         }
-        HashMap<OrcColumnId, List<BloomFilter>> bloomFilters = new HashMap<>();
-        for (Entry<StreamId, Stream> entry : streams.entrySet()) {
-            Stream stream = entry.getValue();
-            if (stream.getStreamKind() == BLOOM_FILTER_UTF8 || (stream.getStreamKind() == BLOOM_FILTER && !bloomFilters.containsKey(stream.getColumnId()))) {
-                OrcInputStream inputStream = new OrcInputStream(streamsData.get(entry.getKey()));
-                bloomFilters.put(stream.getColumnId(), metadataReader.readBloomFilterIndexes(inputStream));
+        Map<OrcColumnId, List<BloomFilter>> bloomFilters = new HashMap<>();
+        for (Entry<StreamId, OrcChunkLoader> entry : streamsData.entrySet()) {
+            StreamId streamId = entry.getKey();
+            if (streamId.getStreamKind() == BLOOM_FILTER_UTF8 || (streamId.getStreamKind() == BLOOM_FILTER && !bloomFilters.containsKey(streamId.getColumnId()))) {
+                OrcInputStream inputStream = new OrcInputStream(entry.getValue());
+                bloomFilters.put(streamId.getColumnId(), metadataReader.readBloomFilterIndexes(inputStream));
             }
         }
         return ImmutableMap.copyOf(bloomFilters);
     }
 
-    private Map<StreamId, List<RowGroupIndex>> readColumnIndexes(Map<StreamId, Stream> streams, Map<StreamId, OrcChunkLoader> streamsData, Map<OrcColumnId, List<BloomFilter>> bloomFilterIndexes)
+    private record ColumnIndexes(Map<StreamId, List<RowGroupIndex>> columns, boolean valid) {}
+
+    private ColumnIndexes readColumnIndexes(Map<StreamId, OrcChunkLoader> streamsData, boolean readBloomFilters, int expectedRowGroups)
             throws IOException
     {
+        boolean valid = true;
+        Map<OrcColumnId, List<BloomFilter>> bloomFilterIndexes = readBloomFilters ? readBloomFilterIndexes(streamsData) : ImmutableMap.of();
         ImmutableMap.Builder<StreamId, List<RowGroupIndex>> columnIndexes = ImmutableMap.builder();
-        for (Entry<StreamId, Stream> entry : streams.entrySet()) {
-            Stream stream = entry.getValue();
-            if (stream.getStreamKind() == ROW_INDEX) {
-                OrcInputStream inputStream = new OrcInputStream(streamsData.get(entry.getKey()));
-                List<BloomFilter> bloomFilters = bloomFilterIndexes.get(entry.getKey().getColumnId());
+        for (Entry<StreamId, OrcChunkLoader> entry : streamsData.entrySet()) {
+            StreamId streamId = entry.getKey();
+            if (streamId.getStreamKind() == ROW_INDEX) {
+                OrcInputStream inputStream = new OrcInputStream(entry.getValue());
+                List<BloomFilter> bloomFilters = bloomFilterIndexes.get(streamId.getColumnId());
                 List<RowGroupIndex> rowGroupIndexes = metadataReader.readRowIndexes(hiveWriterVersion, inputStream);
-                if (bloomFilters != null && !bloomFilters.isEmpty()) {
+                if (rowGroupIndexes.size() != expectedRowGroups) {
+                    valid = false;
+                }
+                else if (bloomFilters != null && bloomFilters.size() != rowGroupIndexes.size()) {
+                    if (writeValidation.isPresent()) {
+                        throw new OrcCorruptionException(
+                                orcDataSource.getId(),
+                                "Bloom filter count (%s) does not match row group index count (%s) for column %s",
+                                bloomFilters.size(),
+                                rowGroupIndexes.size(),
+                                streamId.getColumnId());
+                    }
+                    valid = false;
+                }
+                else if (bloomFilters != null) {
                     ImmutableList.Builder<RowGroupIndex> newRowGroupIndexes = ImmutableList.builder();
                     for (int i = 0; i < rowGroupIndexes.size(); i++) {
                         RowGroupIndex rowGroupIndex = rowGroupIndexes.get(i);
@@ -451,10 +483,10 @@ public class StripeReader
                     }
                     rowGroupIndexes = newRowGroupIndexes.build();
                 }
-                columnIndexes.put(entry.getKey(), rowGroupIndexes);
+                columnIndexes.put(streamId, rowGroupIndexes);
             }
         }
-        return columnIndexes.buildOrThrow();
+        return new ColumnIndexes(columnIndexes.buildOrThrow(), valid);
     }
 
     private Set<Integer> selectRowGroups(StripeInformation stripe, Map<StreamId, List<RowGroupIndex>> columnIndexes)

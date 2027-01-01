@@ -29,22 +29,30 @@ import io.trino.orc.metadata.OrcColumnId;
 import io.trino.orc.metadata.OrcMetadataReader;
 import io.trino.orc.metadata.OrcType;
 import io.trino.orc.metadata.PostScript.HiveWriterVersion;
+import io.trino.orc.metadata.RowGroupIndex;
+import io.trino.orc.metadata.Stream;
+import io.trino.orc.metadata.StripeFooter;
 import io.trino.orc.metadata.StripeInformation;
+import io.trino.orc.metadata.statistics.BloomFilter;
 import io.trino.orc.metadata.statistics.ColumnStatistics;
 import io.trino.orc.stream.OrcDataReader;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.RowBlockBuilder;
+import io.trino.spi.block.SqlRow;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import org.joda.time.DateTimeZone;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -54,6 +62,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
@@ -62,7 +73,10 @@ import static io.trino.orc.OrcReader.MAX_BATCH_SIZE;
 import static io.trino.orc.OrcWriteValidation.OrcWriteValidationMode.HASHED;
 import static io.trino.orc.metadata.Stream.StreamKind.BLOOM_FILTER;
 import static io.trino.orc.metadata.Stream.StreamKind.BLOOM_FILTER_UTF8;
+import static io.trino.orc.metadata.Stream.StreamKind.DICTIONARY_COUNT;
+import static io.trino.orc.metadata.Stream.StreamKind.ROW_INDEX;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.RowType.field;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -174,6 +188,216 @@ public class TestStripeReader
             try (TrackingOrcDataSource dataSource = new TrackingOrcDataSource(tempFile.getFile(), baseOptions)) {
                 assertThat(readRowCount(dataSource, baseOptions, emptyRange)).isZero();
                 assertThat(dataSource.getRequestedStreamIds()).contains(new StreamId(new OrcColumnId(2), BLOOM_FILTER_UTF8));
+            }
+        }
+    }
+
+    @Test
+    public void testCorruptCheckpointFallback()
+            throws Exception
+    {
+        try (TempFile tempFile = new TempFile()) {
+            writeMultiStripeTestFile(tempFile.getFile(), 1, 3, 6, 0, false);
+
+            OrcReaderOptions options = UNCACHED_OPTIONS;
+            List<StripeInformation> stripes = readStripeInfos(tempFile.getFile(), options);
+            assertThat(stripes).hasSize(1);
+
+            List<OrcPredicate> predicates = ImmutableList.of(
+                    OrcPredicate.TRUE,
+                    TupleDomainOrcPredicate.builder()
+                            .addColumn(new OrcColumnId(1), Domain.singleValue(BIGINT, 5500L))
+                            .build());
+
+            for (OrcPredicate predicate : predicates) {
+                try (TrackingOrcDataSource dataSource = new TrackingOrcDataSource(tempFile.getFile(), options)) {
+                    OrcReader orcReader = OrcReader.createOrcReader(dataSource, options).orElseThrow();
+                    dataSource.resetCounters();
+                    MetadataReader corruptCheckpointMetadataReader = new TransformingMetadataReader(
+                            options,
+                            UnaryOperator.identity(),
+                            indexes -> indexes.stream()
+                                    .map(index -> new RowGroupIndex(ImmutableList.of(), index.getColumnStatistics()))
+                                    .toList(),
+                            UnaryOperator.identity());
+
+                    try (OrcRecordReader recordReader = createRecordReaderWithMetadataReader(orcReader, dataSource, options, predicate, corruptCheckpointMetadataReader, Collections.nCopies(6, BIGINT))) {
+                        long totalRows = 0;
+                        for (SourcePage page = recordReader.nextPage(); page != null; page = recordReader.nextPage()) {
+                            totalRows += page.getPage().getPositionCount();
+                        }
+                        // Fallback treats the entire multi-row-group stripe as one row group
+                        assertThat(totalRows).isEqualTo(3L * ROW_GROUP_SIZE);
+                    }
+
+                    // Data streams are not re-read on checkpoint fallback
+                    assertThat(dataSource.getReadDiskRangesCallCount()).isEqualTo(1);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testNullableStructWithIncompleteIndexes()
+            throws Exception
+    {
+        RowType structType = RowType.from(ImmutableList.of(field("a", BIGINT)));
+        int rowGroupCount = 3;
+        int totalRows = rowGroupCount * ROW_GROUP_SIZE;
+
+        try (TempFile tempFile = new TempFile()) {
+            List<String> columnNames = ImmutableList.of("k", "s");
+            List<Type> types = ImmutableList.of(BIGINT, structType);
+            OrcWriterOptions writerOptions = new OrcWriterOptions()
+                    .withStripeMinSize(DataSize.of(32, MEGABYTE))
+                    .withStripeMaxSize(DataSize.of(64, MEGABYTE))
+                    .withStripeMaxRowCount(totalRows * 2)
+                    .withRowGroupMaxRowCount(ROW_GROUP_SIZE);
+
+            try (OrcWriter writer = new OrcWriter(
+                    OutputStreamOrcDataSink.create(new LocalOutputFile(tempFile.getFile())),
+                    columnNames,
+                    types,
+                    OrcType.createRootOrcType(columnNames, types),
+                    CompressionKind.LZ4,
+                    writerOptions,
+                    ImmutableMap.of(),
+                    false,
+                    HASHED,
+                    new OrcWriterStats())) {
+                for (int rowGroup = 0; rowGroup < rowGroupCount; rowGroup++) {
+                    long[] keys = new long[ROW_GROUP_SIZE];
+                    RowBlockBuilder structBuilder = structType.createBlockBuilder(null, ROW_GROUP_SIZE);
+                    for (int r = 0; r < ROW_GROUP_SIZE; r++) {
+                        int globalRow = rowGroup * ROW_GROUP_SIZE + r;
+                        keys[r] = globalRow;
+                        if (globalRow % 3 == 0) {
+                            structBuilder.appendNull();
+                        }
+                        else {
+                            long fieldValue = globalRow * 10L;
+                            structBuilder.buildEntry(fieldBuilders -> BIGINT.writeLong(fieldBuilders.get(0), fieldValue));
+                        }
+                    }
+                    Block keyBlock = new LongArrayBlock(ROW_GROUP_SIZE, Optional.empty(), keys);
+                    writer.write(new Page(ROW_GROUP_SIZE, keyBlock, structBuilder.build()));
+                }
+            }
+
+            OrcReaderOptions options = UNCACHED_OPTIONS;
+            OrcColumnId keyColumnId = new OrcColumnId(1);
+            OrcColumnId structColumnId = new OrcColumnId(2);
+
+            List<OrcPredicate> predicates = ImmutableList.of(
+                    OrcPredicate.TRUE,
+                    TupleDomainOrcPredicate.builder()
+                            .addColumn(keyColumnId, Domain.singleValue(BIGINT, 15_000L))
+                            .build());
+
+            List<Function<OrcReaderOptions, MetadataReader>> corruptions = ImmutableList.of(
+                    // Replace the struct row index with an equal-length ignored stream to keep subsequent offsets aligned.
+                    readerOptions -> new TransformingMetadataReader(
+                            readerOptions,
+                            stripeFooter -> new StripeFooter(
+                                    stripeFooter.getStreams().stream()
+                                            .map(stream -> stream.getColumnId().equals(structColumnId) && stream.getStreamKind() == ROW_INDEX
+                                                    ? new Stream(stream.getColumnId(), DICTIONARY_COUNT, stream.getLength(), stream.isUseVInts())
+                                                    : stream)
+                                            .toList(),
+                                    stripeFooter.getColumnEncodings(),
+                                    stripeFooter.getTimeZone()),
+                            UnaryOperator.identity(),
+                            UnaryOperator.identity()),
+                    // Zero-length ROW_INDEX stream for nullable struct column (add a dummy padding stream so offsets remain aligned)
+                    readerOptions -> new TransformingMetadataReader(
+                            readerOptions,
+                            stripeFooter -> new StripeFooter(
+                                    stripeFooter.getStreams().stream()
+                                            .flatMap(stream -> stream.getColumnId().equals(structColumnId) && stream.getStreamKind() == ROW_INDEX
+                                                    ? java.util.stream.Stream.of(
+                                                    new Stream(stream.getColumnId(), ROW_INDEX, 0, stream.isUseVInts()),
+                                                    new Stream(stream.getColumnId(), DICTIONARY_COUNT, stream.getLength(), stream.isUseVInts()))
+                                                    : java.util.stream.Stream.of(stream))
+                                            .toList(),
+                                    stripeFooter.getColumnEncodings(),
+                                    stripeFooter.getTimeZone()),
+                            UnaryOperator.identity(),
+                            UnaryOperator.identity()),
+                    // Truncated ROW_INDEX (only 1 entry instead of 3) on every decoded index stream (tests Phase 1 and single-phase)
+                    readerOptions -> new TransformingMetadataReader(
+                            readerOptions,
+                            UnaryOperator.identity(),
+                            indexes -> indexes.subList(0, 1),
+                            UnaryOperator.identity()),
+                    // Truncate every row index after the first.
+                    readerOptions -> {
+                        AtomicInteger indexReadCount = new AtomicInteger();
+                        return new TransformingMetadataReader(
+                                readerOptions,
+                                UnaryOperator.identity(),
+                                indexes -> indexReadCount.incrementAndGet() >= 2 ? indexes.subList(0, 1) : indexes,
+                                UnaryOperator.identity());
+                    });
+
+            for (Function<OrcReaderOptions, MetadataReader> corruption : corruptions) {
+                for (OrcPredicate predicate : predicates) {
+                    try (FileOrcDataSource dataSource = new FileOrcDataSource(tempFile.getFile(), options)) {
+                        OrcReader orcReader = OrcReader.createOrcReader(dataSource, options).orElseThrow();
+                        MetadataReader corruptMetadataReader = corruption.apply(options);
+                        try (OrcRecordReader recordReader = createRecordReaderWithMetadataReader(orcReader, dataSource, options, predicate, corruptMetadataReader, types)) {
+                            int seenRows = 0;
+                            for (SourcePage sourcePage = recordReader.nextPage(); sourcePage != null; sourcePage = recordReader.nextPage()) {
+                                Page page = sourcePage.getPage();
+                                Block keyBlock = page.getBlock(0);
+                                Block structBlock = page.getBlock(1);
+                                for (int position = 0; position < page.getPositionCount(); position++) {
+                                    long key = BIGINT.getLong(keyBlock, position);
+                                    assertThat(key).isEqualTo(seenRows);
+                                    boolean expectedNull = (seenRows % 3 == 0);
+                                    assertThat(structBlock.isNull(position))
+                                            .as("struct nullability at row %s", seenRows)
+                                            .isEqualTo(expectedNull);
+                                    if (!expectedNull) {
+                                        SqlRow sqlRow = structType.getObject(structBlock, position);
+                                        assertThat(BIGINT.getLong(sqlRow.getRawFieldBlock(0), sqlRow.getRawIndex()))
+                                                .as("struct field at row %s", seenRows)
+                                                .isEqualTo(seenRows * 10L);
+                                    }
+                                    seenRows++;
+                                }
+                            }
+                            assertThat(seenRows).isEqualTo(totalRows);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testInconsistentIndexesFallBackToOneRowGroup()
+            throws Exception
+    {
+        try (TempFile tempFile = new TempFile()) {
+            writeMultiStripeTestFile(tempFile.getFile(), 1, 3, 4, -1, true);
+            TupleDomainOrcPredicate predicate = TupleDomainOrcPredicate.builder()
+                    .addColumn(new OrcColumnId(2), Domain.singleValue(BIGINT, 500_000L))
+                    .setBloomFiltersEnabled(true)
+                    .build();
+
+            List<MetadataReader> readers = ImmutableList.of(
+                    new TransformingMetadataReader(UNCACHED_OPTIONS, UnaryOperator.identity(), indexes -> indexes.subList(0, 1), UnaryOperator.identity()),
+                    new TransformingMetadataReader(UNCACHED_OPTIONS, UnaryOperator.identity(), UnaryOperator.identity(), filters -> filters.subList(0, 1)),
+                    new TransformingMetadataReader(UNCACHED_OPTIONS, UnaryOperator.identity(), UnaryOperator.identity(), filters -> ImmutableList.<BloomFilter>builder().addAll(filters).add(filters.getFirst()).build()));
+            for (MetadataReader metadataReader : readers) {
+                try (FileOrcDataSource dataSource = new FileOrcDataSource(tempFile.getFile(), UNCACHED_OPTIONS)) {
+                    AggregatedMemoryContext memoryUsage = newSimpleAggregatedMemoryContext();
+                    OrcReader reader = OrcReader.createOrcReader(dataSource, UNCACHED_OPTIONS).orElseThrow();
+                    StripeReader stripeReader = createStripeReader(reader, dataSource, predicate, metadataReader, Optional.empty());
+                    Stripe stripe = stripeReader.readStripe(reader.getFooter().getStripes().getFirst(), memoryUsage);
+                    assertThat(stripe.getRowGroups()).extracting(RowGroup::getRowCount).containsExactly(3L * ROW_GROUP_SIZE);
+                    memoryUsage.close();
+                }
             }
         }
     }
@@ -360,6 +584,17 @@ public class TestStripeReader
             validationBuilder.addStripeStatistics(stripes.get(0).getOffset(), null);
             OrcWriteValidation writeValidation = validationBuilder.build();
 
+            try (FileOrcDataSource dataSource = new FileOrcDataSource(tempFile.getFile(), options)) {
+                OrcReader reader = OrcReader.createOrcReader(dataSource, options).orElseThrow();
+                MetadataReader truncated = new TransformingMetadataReader(options, UnaryOperator.identity(), UnaryOperator.identity(), filters -> filters.subList(0, 1));
+                StripeReader validatingReader = createStripeReader(reader, dataSource, OrcPredicate.TRUE, truncated, Optional.of(writeValidation));
+                AggregatedMemoryContext memoryUsage = newSimpleAggregatedMemoryContext();
+                assertThatThrownBy(() -> validatingReader.readStripe(stripes.getFirst(), memoryUsage))
+                        .isInstanceOf(OrcCorruptionException.class)
+                        .hasMessageContaining("Bloom filter count (1) does not match row group index count (2)");
+                assertThat(memoryUsage.getBytes()).isZero();
+            }
+
             // Even with OrcPredicate.TRUE, writeValidation presence must read BLOOM_FILTER_UTF8 and pass validation
             try (TrackingOrcDataSource dataSource = new TrackingOrcDataSource(tempFile.getFile(), options)) {
                 OrcReader reader = OrcReader.createOrcReader(dataSource, options).orElseThrow();
@@ -502,6 +737,45 @@ public class TestStripeReader
                 HiveWriterVersion.ORC_HIVE_8732,
                 metadataReader,
                 writeValidation);
+    }
+
+    private static OrcRecordReader createRecordReaderWithMetadataReader(
+            OrcReader orcReader,
+            OrcDataSource dataSource,
+            OrcReaderOptions options,
+            OrcPredicate predicate,
+            MetadataReader metadataReader,
+            List<Type> types)
+            throws IOException
+    {
+        Footer footer = orcReader.getFooter();
+        List<OrcColumn> columns = orcReader.getRootColumn().getNestedColumns();
+        return new OrcRecordReader(
+                columns,
+                types,
+                Collections.nCopies(columns.size(), OrcReader.fullyProjectedLayout()),
+                false,
+                predicate,
+                footer.getNumberOfRows(),
+                footer.getStripes(),
+                footer.getFileStats(),
+                orcReader.getMetadata().getStripeStatsList(),
+                dataSource,
+                0,
+                dataSource.getEstimatedSize(),
+                footer.getTypes(),
+                OrcDecompressor.createOrcDecompressor(dataSource.getId(), orcReader.getCompressionKind(), orcReader.getBufferSize()),
+                footer.getRowsInRowGroup(),
+                DateTimeZone.UTC,
+                HiveWriterVersion.ORC_HIVE_8732,
+                metadataReader,
+                options,
+                footer.getUserMetadata(),
+                newSimpleAggregatedMemoryContext(),
+                Optional.empty(),
+                MAX_BATCH_SIZE,
+                RuntimeException::new,
+                NameBasedFieldMapper::create);
     }
 
     private static long readRowCount(TrackingOrcDataSource dataSource, OrcReaderOptions options, OrcPredicate predicate)
@@ -727,6 +1001,47 @@ public class TestStripeReader
                 throw new IOException("Simulated connection drop");
             }
             super.readInternal(position, buffer, bufferOffset, bufferLength);
+        }
+    }
+
+    private static final class TransformingMetadataReader
+            extends OrcMetadataReader
+    {
+        private final UnaryOperator<StripeFooter> stripeFooterTransform;
+        private final UnaryOperator<List<RowGroupIndex>> rowIndexesTransform;
+        private final UnaryOperator<List<BloomFilter>> bloomFiltersTransform;
+
+        TransformingMetadataReader(
+                OrcReaderOptions options,
+                UnaryOperator<StripeFooter> stripeFooterTransform,
+                UnaryOperator<List<RowGroupIndex>> rowIndexesTransform,
+                UnaryOperator<List<BloomFilter>> bloomFiltersTransform)
+        {
+            super(options);
+            this.stripeFooterTransform = stripeFooterTransform;
+            this.rowIndexesTransform = rowIndexesTransform;
+            this.bloomFiltersTransform = bloomFiltersTransform;
+        }
+
+        @Override
+        public StripeFooter readStripeFooter(ColumnMetadata<OrcType> types, InputStream inputStream, ZoneId legacyFileTimeZone)
+                throws IOException
+        {
+            return stripeFooterTransform.apply(super.readStripeFooter(types, inputStream, legacyFileTimeZone));
+        }
+
+        @Override
+        public List<RowGroupIndex> readRowIndexes(HiveWriterVersion hiveWriterVersion, InputStream inputStream)
+                throws IOException
+        {
+            return rowIndexesTransform.apply(super.readRowIndexes(hiveWriterVersion, inputStream));
+        }
+
+        @Override
+        public List<BloomFilter> readBloomFilterIndexes(InputStream inputStream)
+                throws IOException
+        {
+            return bloomFiltersTransform.apply(super.readBloomFilterIndexes(inputStream));
         }
     }
 }
