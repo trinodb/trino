@@ -403,10 +403,13 @@ public class DispatchManager
     public Optional<DispatchInfo> getDispatchInfo(QueryId queryId)
     {
         return queryTracker.tryGetQuery(queryId)
-                .map(dispatchQuery -> {
-                    dispatchQuery.recordHeartbeat();
-                    return dispatchQuery.getDispatchInfo();
-                });
+                .map(DispatchQuery::getDispatchInfo);
+    }
+
+    public void recordHeartbeat(QueryId queryId)
+    {
+        queryTracker.tryGetQuery(queryId)
+                .ifPresent(DispatchQuery::recordHeartbeat);
     }
 
     public void cancelQuery(QueryId queryId)

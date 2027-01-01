@@ -27,6 +27,7 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
@@ -41,8 +42,11 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 /// The messages of a query's result stream, in order.
 ///
 /// A message is known by the token of its first result, which is the token a client requests to get it. The stream
-/// runs ahead of the client by what fits in the buffers of the connection. The latest messages are therefore kept, so
-/// that a client that lost its connection gets the ones it missed.
+/// runs ahead of the client by what fits in the buffers of the connection. Messages are therefore kept, so that a client
+/// that lost its connection gets the ones it missed.
+///
+/// A client that acknowledges messages can always get the ones it did not acknowledge. When it is too far behind, there
+/// are no new messages until it catches up. For other clients, only the latest messages are kept.
 @ThreadSafe
 final class ResultStreamMessages
 {
@@ -52,6 +56,14 @@ final class ResultStreamMessages
     private final Query query;
     private final ResultStreamEncoder encoder;
     private final Function<QueryResultsResponse, ListMultimap<String, String>> headers;
+    private final boolean acknowledged;
+
+    /// Held to create a message, which can take as long as the query. It is fair, because a stream whose client is gone
+    /// would otherwise keep out the one that replaces it. Everything else must not wait for it.
+    private final ReentrantLock creation = new ReentrantLock(true);
+    /// The token of the next result to fetch, which can already be past the start of the next message.
+    @GuardedBy("creation")
+    private long nextResult;
 
     @GuardedBy("this")
     private final Deque<Message> messages = new ArrayDeque<>();
@@ -60,18 +72,17 @@ final class ResultStreamMessages
     /// The token of the message that comes after the messages created so far.
     @GuardedBy("this")
     private OptionalLong nextMessage = OptionalLong.empty();
-    /// The token of the next result to fetch, which can already be past the start of the next message.
     @GuardedBy("this")
-    private long nextResult;
+    private boolean complete;
+    @GuardedBy("this")
+    private long lastUsedNanos = System.nanoTime();
 
-    private volatile boolean complete;
-    private volatile long lastUsedNanos = System.nanoTime();
-
-    public ResultStreamMessages(Query query, ResultStreamEncoder encoder, Function<QueryResultsResponse, ListMultimap<String, String>> headers)
+    public ResultStreamMessages(Query query, ResultStreamEncoder encoder, Function<QueryResultsResponse, ListMultimap<String, String>> headers, boolean acknowledged)
     {
         this.query = requireNonNull(query, "query is null");
         this.encoder = requireNonNull(encoder, "encoder is null");
         this.headers = requireNonNull(headers, "headers is null");
+        this.acknowledged = acknowledged;
     }
 
     /// Fails if the client can not get the message for a token, because it is no longer kept or does not exist.
@@ -94,22 +105,74 @@ final class ResultStreamMessages
     }
 
     /// Waits for the message with the token. A message without rows is only created when the query has finished, or if
-    /// a status is due when the wait is over.
-    public synchronized Optional<Message> next(long token, ExternalUriInfo externalUriInfo, Duration wait, boolean statusDue)
+    /// a status is due when the wait is over. There is none at all while the client is too far behind.
+    public Optional<Message> next(long token, ExternalUriInfo externalUriInfo, Duration wait, boolean statusDue)
     {
-        lastUsedNanos = System.nanoTime();
-        if (nextMessage.isEmpty() && !complete) {
-            nextMessage = OptionalLong.of(token);
-            nextResult = token;
+        if (!acknowledged) {
+            recordUse();
         }
-        Optional<Message> existing = findMessage(token);
+        long deadline = System.nanoTime() + wait.roundTo(NANOSECONDS);
+        Optional<Message> existing = findStartedMessage(token);
         if (existing.isPresent()) {
             return existing;
         }
 
-        long deadline = System.nanoTime() + wait.roundTo(NANOSECONDS);
+        creation.lock();
+        try {
+            // another stream for the same client can have created it
+            existing = findStartedMessage(token);
+            if (existing.isPresent()) {
+                return existing;
+            }
+            if (!waitForAcknowledgement(deadline)) {
+                return Optional.empty();
+            }
+            return createMessage(token, externalUriInfo, deadline, statusDue);
+        }
+        finally {
+            creation.unlock();
+        }
+    }
+
+    private synchronized Optional<Message> findStartedMessage(long token)
+    {
+        if (nextMessage.isEmpty() && !complete) {
+            return Optional.empty();
+        }
+        return findMessage(token);
+    }
+
+    /// Returns false if the client is still behind at the deadline.
+    private synchronized boolean waitForAcknowledgement(long deadline)
+    {
+        // One message can be larger than the limit. The client can only acknowledge the first one together with the second,
+        // because it does not know its token.
+        while (acknowledged && retainedBytes >= MAX_RETAINED_BYTES && messages.size() > 1 && !query.isFailed()) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                return false;
+            }
+            try {
+                NANOSECONDS.timedWait(this, remaining);
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("Interrupted while waiting for the client", e);
+            }
+        }
+        return true;
+    }
+
+    @GuardedBy("creation")
+    private Optional<Message> createMessage(long token, ExternalUriInfo externalUriInfo, long deadline, boolean statusDue)
+    {
+        startMessage(token);
         for (int emptyResults = 0; ; emptyResults++) {
             pause(emptyResults);
+            if (!acknowledged) {
+                // nothing tells whether the client is still there
+                query.recordHeartbeat();
+            }
             Duration remaining = new Duration(max(0, deadline - System.nanoTime()), NANOSECONDS);
             QueryResultsResponse response = getFutureValue(query.waitForResults(nextResult, externalUriInfo, remaining));
             QueryResults results = response.queryResults();
@@ -123,15 +186,29 @@ final class ResultStreamMessages
                 Optional<byte[]> encoded = encode(response);
                 if (encoded.isPresent()) {
                     OptionalLong nextToken = OptionalLong.empty();
-                    if (!finished) {
+                    if (finished) {
+                        encoder.release();
+                    }
+                    else {
                         nextToken = OptionalLong.of(nextResult);
                     }
-                    return Optional.of(addMessage(new Message(token, nextToken, encoded.get())));
+                    Message message = new Message(token, nextToken, encoded.get());
+                    addMessage(message);
+                    return Optional.of(message);
                 }
             }
             if (waitOver) {
                 return Optional.empty();
             }
+        }
+    }
+
+    @GuardedBy("creation")
+    private synchronized void startMessage(long token)
+    {
+        if (nextMessage.isEmpty()) {
+            nextMessage = OptionalLong.of(token);
+            nextResult = token;
         }
     }
 
@@ -183,18 +260,45 @@ final class ResultStreamMessages
         }
     }
 
-    @GuardedBy("this")
-    private Message addMessage(Message message)
+    private synchronized void addMessage(Message message)
     {
         messages.addLast(message);
         retainedBytes += message.bytes().length;
-        while (retainedBytes > MAX_RETAINED_BYTES && messages.size() > 1) {
-            retainedBytes -= messages.removeFirst().bytes().length;
+        while (!acknowledged && retainedBytes > MAX_RETAINED_BYTES && messages.size() > 1) {
+            removeFirstMessage();
         }
         nextMessage = message.nextToken();
-        lastUsedNanos = System.nanoTime();
         complete = nextMessage.isEmpty();
-        return message;
+        if (!acknowledged) {
+            recordUse();
+        }
+    }
+
+    @GuardedBy("this")
+    private void removeFirstMessage()
+    {
+        retainedBytes -= messages.removeFirst().bytes().length;
+    }
+
+    /// The client has the message with this token, and the ones before it.
+    public synchronized void acknowledge(long token)
+    {
+        recordUse();
+        while (!messages.isEmpty() && messages.getFirst().token() <= token) {
+            removeFirstMessage();
+        }
+        notifyAll();
+    }
+
+    /// Keeps the messages for longer. The client did something, or is assumed to be there.
+    public synchronized void recordUse()
+    {
+        lastUsedNanos = System.nanoTime();
+    }
+
+    public synchronized long getRetainedBytes()
+    {
+        return retainedBytes;
     }
 
     /// A query without rows to return can have several empty results in a row, for example while it finishes. A JSON
@@ -213,18 +317,16 @@ final class ResultStreamMessages
         }
     }
 
-    public void releaseExpired(long clientTimeoutNanos)
+    /// Frees the messages of a client that is gone, or has everything but does not acknowledge it.
+    public synchronized void releaseExpired(long clientTimeoutNanos)
     {
         long retentionNanos = clientTimeoutNanos;
-        if (complete) {
+        if (complete && !acknowledged) {
             retentionNanos = COMPLETED_RETENTION_NANOS;
         }
-        // nothing holds the lock for long when the messages are not in use
         if (System.nanoTime() - lastUsedNanos > retentionNanos) {
-            synchronized (this) {
-                messages.clear();
-                retainedBytes = 0;
-            }
+            messages.clear();
+            retainedBytes = 0;
         }
     }
 

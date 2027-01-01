@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.client.ResultStreamFormat.ACKNOWLEDGE_PARAMETER;
 import static io.trino.client.ResultStreamFormat.COMPRESSION_PARAMETER;
 import static io.trino.client.ResultStreamFormat.FRAME_HEADER_SIZE;
 import static io.trino.client.ResultStreamFormat.HEADERS;
@@ -62,13 +63,18 @@ final class ResultStreamReader
     private final InputStream input;
     private final byte[] frameHeader = new byte[FRAME_HEADER_SIZE];
     private final TrinoJsonCodec<QueryResults> resultsCodec;
+    private final Runnable keepaliveListener;
     private boolean started;
 
-    public ResultStreamReader(Response response, TrinoJsonCodec<QueryResults> resultsCodec)
+    /**
+     * @param keepaliveListener called when something arrives that is not a part of a message
+     */
+    public ResultStreamReader(Response response, TrinoJsonCodec<QueryResults> resultsCodec, Runnable keepaliveListener)
     {
         this.response = requireNonNull(response, "response is null");
         this.input = response.body().byteStream();
         this.resultsCodec = requireNonNull(resultsCodec, "resultsCodec is null");
+        this.keepaliveListener = requireNonNull(keepaliveListener, "keepaliveListener is null");
     }
 
     /**
@@ -77,12 +83,13 @@ final class ResultStreamReader
     public static String acceptHeader(Compression compression)
     {
         return format(
-                "%s;%s=%s;%s=%s, application/json;q=0.5",
+                "%s;%s=%s;%s=%s;%s=true, application/json;q=0.5",
                 RESULT_STREAM,
                 VERSION_PARAMETER,
                 VERSION,
                 COMPRESSION_PARAMETER,
-                compression.name().toLowerCase(ENGLISH));
+                compression.name().toLowerCase(ENGLISH),
+                ACKNOWLEDGE_PARAMETER);
     }
 
     public static boolean isResultStream(Response response)
@@ -94,7 +101,7 @@ final class ResultStreamReader
     /**
      * Waits for the next message. Returns nothing at the end of the stream.
      */
-    public Optional<Message> next()
+    public synchronized Optional<Message> next()
             throws IOException
     {
         if (!started) {
@@ -107,6 +114,7 @@ final class ResultStreamReader
 
         Rows rows = null;
         Headers headers = Headers.of();
+        long size = 0;
         while (true) {
             int headerBytes = ByteStreams.read(input, frameHeader, 0, FRAME_HEADER_SIZE);
             if (headerBytes == 0 && rows == null) {
@@ -122,9 +130,11 @@ final class ResultStreamReader
             int payloadSize = header.getInt();
             int uncompressedSize = header.getInt();
             int rowCount = header.getInt();
+            size += FRAME_HEADER_SIZE + payloadSize;
             switch (type) {
                 case PADDING:
                     ByteStreams.skipFully(input, payloadSize);
+                    keepaliveListener.run();
                     break;
                 case ROWS:
                     rows = new Rows(decompress(compression, readPayload(payloadSize), uncompressedSize), rowCount);
@@ -133,7 +143,7 @@ final class ResultStreamReader
                     headers = toHeaders(HEADERS_CODEC.fromJson(new ByteArrayInputStream(readPayload(payloadSize))));
                     break;
                 case RESULT:
-                    return Optional.of(new Message(headers, resultsCodec.fromJson(new ByteArrayInputStream(readPayload(payloadSize))), rows));
+                    return Optional.of(new Message(headers, resultsCodec.fromJson(new ByteArrayInputStream(readPayload(payloadSize))), rows, size));
                 default:
                     throw new IOException("Unknown type of result stream frame: " + type);
             }
@@ -190,8 +200,11 @@ final class ResultStreamReader
         return (TrinoJsonCodec<Map<String, List<String>>>) (TrinoJsonCodec<?>) jsonCodec(Map.class);
     }
 
+    /**
+     * Waits while another thread reads, which can take as long as the query. Cancel the call first to avoid that.
+     */
     @Override
-    public void close()
+    public synchronized void close()
     {
         response.close();
     }
@@ -202,12 +215,14 @@ final class ResultStreamReader
         private final QueryResults results;
         @Nullable
         private final Rows rows;
+        private final long size;
 
-        private Message(Headers headers, QueryResults results, @Nullable Rows rows)
+        private Message(Headers headers, QueryResults results, @Nullable Rows rows, long size)
         {
             this.headers = requireNonNull(headers, "headers is null");
             this.results = requireNonNull(results, "results is null");
             this.rows = rows;
+            this.size = size;
         }
 
         public Headers getHeaders()
@@ -223,6 +238,14 @@ final class ResultStreamReader
         public Optional<Rows> getRows()
         {
             return Optional.ofNullable(rows);
+        }
+
+        /**
+         * The number of bytes the message took in the stream.
+         */
+        public long getSize()
+        {
+            return size;
         }
     }
 

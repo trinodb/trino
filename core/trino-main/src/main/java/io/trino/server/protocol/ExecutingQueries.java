@@ -21,6 +21,7 @@ import io.trino.execution.QueryManagerConfig;
 import io.trino.spi.QueryId;
 import jakarta.annotation.PreDestroy;
 import jakarta.ws.rs.NotFoundException;
+import org.weakref.jmx.Managed;
 
 import java.util.NoSuchElementException;
 import java.util.Optional;
@@ -80,7 +81,7 @@ public class ExecutingQueries
 
                     try {
                         for (Query query : queries.values()) {
-                            query.releaseExpiredMessages(clientTimeoutNanos);
+                            query.getStartedMessages().ifPresent(messages -> messages.releaseExpired(clientTimeoutNanos));
                         }
                     }
                     catch (Throwable e) {
@@ -96,6 +97,16 @@ public class ExecutingQueries
     public void stop()
     {
         queryPurger.shutdownNow();
+    }
+
+    /// The size of all messages that result streams keep until their clients have them.
+    @Managed
+    public long getRetainedResultStreamBytes()
+    {
+        return queries.values().stream()
+                .flatMap(query -> query.getStartedMessages().stream())
+                .mapToLong(ResultStreamMessages::getRetainedBytes)
+                .sum();
     }
 
     Optional<Query> getStartedQuery(QueryId queryId)

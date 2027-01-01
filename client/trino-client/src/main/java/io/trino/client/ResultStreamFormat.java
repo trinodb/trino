@@ -30,18 +30,22 @@ public final class ResultStreamFormat
 {
     /**
      * The media type a client accepts to get a result stream. The {@link #VERSION_PARAMETER} is required, and the
-     * {@link #COMPRESSION_PARAMETER} names a compression the client can read.
+     * {@link #COMPRESSION_PARAMETER} names a compression the client can read. With an {@link #ACKNOWLEDGE_PARAMETER} of
+     * {@code true}, the client promises to acknowledge messages with a {@code POST} to the URI of the message followed by
+     * {@code /ack}, at least every few seconds while it receives something.
      */
     public static final String RESULT_STREAM = "application/x-trino-result-stream";
     public static final String VERSION_PARAMETER = "version";
     public static final String VERSION = "1";
     public static final String COMPRESSION_PARAMETER = "compression";
+    public static final String ACKNOWLEDGE_PARAMETER = "ack";
 
     public static final int MAGIC = 0x31535254; // "TRS1"
     public static final int FRAME_HEADER_SIZE = 16;
 
     /**
-     * Has no meaning, and any payload. It fills buffers on the way to the client that would hold back a short message.
+     * Has no meaning, and any payload. It fills buffers on the way to the client that would hold back a short message, and
+     * keeps the connection open while the server waits for acknowledgements.
      */
     public static final byte PADDING = 0;
     /**

@@ -124,6 +124,7 @@ class StatementClientV1
     private final AtomicReference<Call> currentCall = new AtomicReference<>();
     // Open while the server sends results without being asked for each of them
     private final AtomicReference<ResultStreamReader> resultStream = new AtomicReference<>();
+    private final ResultStreamAcknowledger resultStreamAcknowledger;
 
     public StatementClientV1(Call.Factory httpCallFactory, Call.Factory segmentHttpCallFactory, ClientSession session, String query, Optional<Set<String>> clientCapabilities)
     {
@@ -151,6 +152,7 @@ class StatementClientV1
         this.compressionDisabled = session.isCompressionDisabled();
         this.resultStreamAccept = session.getResultStreamCompression()
                 .map(ResultStreamReader::acceptHeader);
+        this.resultStreamAcknowledger = new ResultStreamAcknowledger(httpCallFactory, this::prepareServerUriRequest);
         this.heartbeatInterval = session.getHeartbeatInterval().toMillis() * 1_000_000;
 
         boolean supportsVariantBinary = effectiveClientCapabilities.contains(ClientCapabilities.VARIANT_BINARY.toString());
@@ -499,6 +501,11 @@ class StatementClientV1
     {
         nextHeartbeat.set(System.nanoTime() + heartbeatInterval);
         QueryResults results = message.getResults();
+        QueryResults previousResults = currentResults.get();
+        URI uri = null;
+        if (previousResults != null) {
+            uri = previousResults.getNextUri();
+        }
         if (results.getNextUri() == null) {
             // nothing follows, so the connection can be used again
             closeResultStream();
@@ -507,6 +514,7 @@ class StatementClientV1
                 .map(streamedRows -> resultRowsDecoder.toRows(results.getColumns(), streamedRows))
                 .orElseGet(() -> resultRowsDecoder.toRows(results));
         processResponse(message.getHeaders(), results, rows);
+        resultStreamAcknowledger.messageReceived(uri, message.getSize(), results.getNextUri() == null);
     }
 
     public void heartbeat()
@@ -602,7 +610,7 @@ class StatementClientV1
                 currentCall.set(call);
                 Response httpResponse = call.execute();
                 if (isResultStream(httpResponse)) {
-                    ResultStreamReader stream = new ResultStreamReader(httpResponse, queryResultsCodec);
+                    ResultStreamReader stream = new ResultStreamReader(httpResponse, queryResultsCodec, resultStreamAcknowledger::acknowledgeIfDue);
                     resultStream.set(stream);
                     if (isClientAborted()) {
                         // the client was closed before there was a stream to close

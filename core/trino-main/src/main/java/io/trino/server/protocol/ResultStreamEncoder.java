@@ -47,7 +47,7 @@ final class ResultStreamEncoder
     private final Optional<Compressor> compressor;
 
     // Reused, because each buffer is as large as the largest message
-    private final ColumnarOutput output = new ColumnarOutput(0);
+    private ColumnarOutput output = new ColumnarOutput(0);
     private byte[] compressed = new byte[0];
     private ColumnarEncoder rowEncoder;
 
@@ -79,6 +79,14 @@ final class ResultStreamEncoder
                 .mapToInt(Page::getPositionCount)
                 .sum();
         return encode(Optional.of(compress(rowCount)), results, headers);
+    }
+
+    /// Frees the buffers. They are allocated again if there is another message.
+    public void release()
+    {
+        output = new ColumnarOutput(0);
+        compressed = new byte[0];
+        rowEncoder = null;
     }
 
     private Frame compress(int rowCount)

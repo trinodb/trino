@@ -23,7 +23,6 @@ import io.trino.server.protocol.ResultStreamMessages.Message;
 import io.trino.spi.QueryId;
 import jakarta.annotation.PreDestroy;
 import jakarta.ws.rs.container.AsyncResponse;
-import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.StreamingOutput;
@@ -35,7 +34,7 @@ import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 
 import static io.airlift.concurrent.Threads.virtualThreadsNamed;
-import static io.trino.client.ResultStreamFormat.COMPRESSION_PARAMETER;
+import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
 import static io.trino.client.ResultStreamFormat.RESULT_STREAM;
 import static io.trino.client.ResultStreamFormat.VERSION;
 import static io.trino.client.ResultStreamFormat.VERSION_PARAMETER;
@@ -77,32 +76,14 @@ public class ResultStreams
         executor.shutdownNow();
     }
 
-    /// The compression for a client that reads this version of the format. Other clients get JSON.
-    public static Optional<Compression> acceptedCompression(HttpHeaders headers)
-    {
-        return headers.getAcceptableMediaTypes().stream()
-                .filter(type -> RESULT_STREAM.equals(type.getType() + "/" + type.getSubtype()))
-                .map(MediaType::getParameters)
-                .filter(parameters -> VERSION.equals(parameters.get(VERSION_PARAMETER)))
-                .map(parameters -> parseCompression(parameters.get(COMPRESSION_PARAMETER)))
-                .findFirst();
-    }
-
-    private static Compression parseCompression(String value)
-    {
-        return switch (value) {
-            case "lz4" -> Compression.LZ4;
-            case "zstd" -> Compression.ZSTD;
-            case null, default -> Compression.NONE;
-        };
-    }
-
-    public void respond(AsyncResponse asyncResponse, StreamWriter writer)
+    public void respond(AsyncResponse asyncResponse, QueryId queryId, StreamWriter writer)
     {
         StreamingOutput entity = output -> writer.writeTo(new ResultStreamOutput(output));
         executor.execute(() -> asyncResponse.resume(Response.ok(entity, RESPONSE_TYPE)
                 // the frames are already compressed
                 .encoding("identity")
+                // a proxy that routes the requests of a query does not have to read the stream
+                .header(TRINO_HEADERS.responseQueryId(), queryId)
                 // ask proxies not to hold back messages
                 .header("X-Accel-Buffering", "no")
                 .build()));
@@ -118,21 +99,21 @@ public class ResultStreams
 
     /// Writes the results of a query that is dispatched to this coordinator, from the first one. Returns false if that is
     /// no longer available, which can only happen when the client repeats its request.
-    public boolean writeResults(QueryId queryId, Slug slug, Compression compression, ExternalUriInfo externalUriInfo, ResultStreamOutput output)
+    public boolean writeResults(QueryId queryId, Slug slug, ResultStreamOptions options, ExternalUriInfo externalUriInfo, ResultStreamOutput output)
             throws IOException
     {
         Query query = queries.getQuery(queryId, slug.makeSlug(EXECUTING_QUERY, 0), 0);
-        if (!getMessages(query, compression).isAvailable(0)) {
+        if (!getMessages(query, options).isAvailable(0)) {
             return false;
         }
-        writeResults(query, 0, compression, externalUriInfo, output);
+        writeResults(query, 0, options, externalUriInfo, output);
         return true;
     }
 
-    void writeResults(Query query, long firstToken, Compression compression, ExternalUriInfo externalUriInfo, ResultStreamOutput output)
+    void writeResults(Query query, long firstToken, ResultStreamOptions options, ExternalUriInfo externalUriInfo, ResultStreamOutput output)
             throws IOException
     {
-        ResultStreamMessages messages = getMessages(query, compression);
+        ResultStreamMessages messages = getMessages(query, options);
         long token = firstToken;
         while (true) {
             Optional<Message> message = Optional.empty();
@@ -144,6 +125,8 @@ public class ResultStreams
                 message = messages.next(token, externalUriInfo, output.statusWait(), true);
             }
             if (message.isEmpty()) {
+                // the client is behind with its acknowledgements
+                output.writeKeepalive();
                 continue;
             }
             output.write(message.get().bytes());
@@ -154,9 +137,9 @@ public class ResultStreams
         }
     }
 
-    ResultStreamMessages getMessages(Query query, Compression compression)
+    ResultStreamMessages getMessages(Query query, ResultStreamOptions options)
     {
-        return query.getMessages(() -> new ResultStreamMessages(query, new ResultStreamEncoder(mapper, compression), resultsHeaders::get));
+        return query.getMessages(() -> new ResultStreamMessages(query, new ResultStreamEncoder(mapper, options.compression()), resultsHeaders::get, options.acknowledged()));
     }
 
     public interface StreamWriter

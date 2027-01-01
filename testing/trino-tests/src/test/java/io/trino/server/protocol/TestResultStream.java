@@ -14,6 +14,8 @@
 package io.trino.server.protocol;
 
 import com.google.common.collect.ImmutableList;
+import com.google.inject.Key;
+import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.client.ClientSession;
 import io.trino.client.QueryError;
@@ -21,6 +23,7 @@ import io.trino.client.QueryStatusInfo;
 import io.trino.client.ResultStreamFormat.Compression;
 import io.trino.client.Row;
 import io.trino.client.StatementClient;
+import io.trino.dispatcher.DispatchManager;
 import io.trino.execution.QueryState;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.server.BasicQueryInfo;
@@ -42,7 +45,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.io.Closeable;
 import java.io.IOException;
+import java.net.URI;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -50,14 +55,19 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.client.ResultStreamFormat.RESULT_STREAM;
 import static io.trino.client.StatementClientFactory.newStatementClient;
+import static io.trino.spi.StandardErrorCode.ABANDONED_QUERY;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -68,6 +78,12 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 public class TestResultStream
 {
     private static final String LARGE_QUERY = "SELECT orderkey, partkey, extendedprice, shipdate, comment FROM tpch.sf1.lineitem WHERE orderkey <= 800000";
+    // 60 MB that do not compress, which is much more than the server keeps and the connection buffers
+    private static final String SLOW_CLIENT_QUERY =
+            """
+            SELECT orderkey, array_join(transform(sequence(1, 32), i -> to_hex(sha512(to_utf8(CAST(orderkey * 100 + i AS varchar))))), '')
+            FROM tpch.tiny.orders
+            """;
 
     private DistributedQueryRunner queryRunner;
     private final OkHttpClient httpClient = new OkHttpClient();
@@ -192,7 +208,9 @@ public class TestResultStream
         AtomicInteger requests = new AtomicInteger();
         OkHttpClient countingClient = httpClient.newBuilder()
                 .addInterceptor(chain -> {
-                    requests.incrementAndGet();
+                    if (!isAcknowledgement(chain.request())) {
+                        requests.incrementAndGet();
+                    }
                     return chain.proceed(chain.request());
                 })
                 .build();
@@ -231,6 +249,9 @@ public class TestResultStream
             AtomicInteger requests = new AtomicInteger();
             OkHttpClient unreliableClient = httpClient.newBuilder()
                     .addInterceptor(chain -> {
+                        if (isAcknowledgement(chain.request())) {
+                            return chain.proceed(chain.request());
+                        }
                         int request = requests.getAndIncrement();
                         Response response = chain.proceed(chain.request());
                         if (bytesPerResponse < 1_000_000 && request >= 3) {
@@ -244,6 +265,105 @@ public class TestResultStream
             assertThat(actual.errorName()).isEmpty();
             assertThat(actual.rows().size()).isEqualTo(expected.rows().size());
             assertThat(actual.rows().equals(expected.rows())).isTrue();
+        }
+    }
+
+    /// The server waits for a client that is far behind, and keeps what the client did not get.
+    @Test
+    public void testSlowClient()
+    {
+        Result expected = executeStream(SLOW_CLIENT_QUERY, httpClient);
+        long limit = DataSize.of(16, MEGABYTE).toBytes();
+
+        AtomicInteger requests = new AtomicInteger();
+        OkHttpClient unreliableClient = httpClient.newBuilder()
+                .addInterceptor(chain -> {
+                    Response response = chain.proceed(chain.request());
+                    if (isAcknowledgement(chain.request()) || requests.getAndIncrement() > 0) {
+                        return response;
+                    }
+                    // like a proxy that reads ahead, which the client gets little of
+                    response.body().source().request(limit);
+                    return truncate(response, 2_000_000);
+                })
+                .build();
+        ResultStreamMessages messages;
+        try (StatementClient client = startStream(SLOW_CLIENT_QUERY, unreliableClient)) {
+            while (client.currentRows().isNull()) {
+                assertThat(client.advance()).isTrue();
+            }
+            messages = queryRunner.getCoordinator().getInstance(Key.get(ExecutingQueries.class))
+                    .getStartedQuery(new QueryId(client.currentStatusInfo().getId())).orElseThrow()
+                    .getStartedMessages().orElseThrow();
+            assertEventually(() -> assertThat(messages.getRetainedBytes()).isGreaterThanOrEqualTo(limit));
+            // the message that reached the limit is the last one
+            sleepUninterruptibly(1, SECONDS);
+            assertThat(messages.getRetainedBytes()).isLessThan(limit + 3_000_000);
+
+            Result actual = execute(client);
+            assertThat(requests).hasValue(2);
+            assertThat(actual.errorMessage()).isEmpty();
+            // every row arrives once, in any order
+            assertThat(actual.rows().size()).isEqualTo(15_000);
+            assertThat(Set.copyOf(actual.rows()).equals(Set.copyOf(expected.rows()))).isTrue();
+        }
+        // long before the messages expire
+        assertEventually(new Duration(10, SECONDS), () -> assertThat(messages.getRetainedBytes()).isEqualTo(0));
+    }
+
+    /// The server sends something every second, which must not look like a sign of life of the client.
+    @Test
+    public void testAbandonedQuery()
+            throws Exception
+    {
+        String query = "SELECT count(*) FROM tpch.sf10000.lineitem";
+        try (DistributedQueryRunner queryRunner = DistributedQueryRunner.builder(testSessionBuilder().build())
+                .setWorkerCount(0)
+                .addExtraProperty("query.client.timeout", "6s")
+                // each client has a running and a queued query
+                .addExtraProperty("query.max-concurrent-queries", "2")
+                .build()) {
+            queryRunner.installPlugin(new TpchPlugin());
+            queryRunner.createCatalog("tpch", "tpch", Map.of("tpch.splits-per-node", "1"));
+            URI server = queryRunner.getCoordinator().getBaseUrl();
+            DispatchManager dispatchManager = queryRunner.getCoordinator().getDispatchManager();
+
+            List<QueryId> activeQueries = new ArrayList<>();
+            List<QueryId> abandonedQueries = new ArrayList<>();
+            List<Closeable> clients = new ArrayList<>();
+            for (int i = 0; i < 2; i++) {
+                StatementClient client = start(server, query, Optional.of(Compression.LZ4), httpClient);
+                clients.add(client);
+                activeQueries.add(new QueryId(client.currentStatusInfo().getId()));
+                Thread.startVirtualThread(() -> {
+                    while (client.advance()) {
+                        // read until the client is closed
+                    }
+                });
+
+                Request request = new Request.Builder()
+                        .url(server.resolve("/v1/statement").toString())
+                        .header("X-Trino-User", "test")
+                        .header("Accept", RESULT_STREAM + ";version=1;ack=true")
+                        .post(RequestBody.create(query, MediaType.get("text/plain")))
+                        .build();
+                Response response = httpClient.newCall(request).execute();
+                clients.add(response);
+                abandonedQueries.add(new QueryId(response.header("X-Trino-Query-Id")));
+            }
+
+            for (QueryId queryId : abandonedQueries) {
+                assertEventually(new Duration(20, SECONDS), () -> assertThat(dispatchManager.getQueryInfo(queryId).getErrorCode())
+                        .isEqualTo(ABANDONED_QUERY.toErrorCode()));
+            }
+            // the other queries are at least as old
+            sleepUninterruptibly(2, SECONDS);
+            for (QueryId queryId : activeQueries) {
+                assertThat(dispatchManager.getQueryInfo(queryId).getState()).isNotEqualTo(QueryState.FAILED);
+            }
+            for (Closeable client : clients) {
+                client.close();
+            }
         }
     }
 
@@ -344,8 +464,13 @@ public class TestResultStream
 
     private StatementClient start(String query, Optional<Compression> compression, OkHttpClient httpClient)
     {
+        return start(queryRunner.getCoordinator().getBaseUrl(), query, compression, httpClient);
+    }
+
+    private static StatementClient start(URI server, String query, Optional<Compression> compression, OkHttpClient httpClient)
+    {
         ClientSession session = ClientSession.builder()
-                .server(queryRunner.getCoordinator().getBaseUrl())
+                .server(server)
                 .user(Optional.of("test"))
                 .source("test")
                 .timeZone(ZoneId.of("UTC"))
@@ -354,6 +479,11 @@ public class TestResultStream
                 .resultStreamCompression(compression)
                 .build();
         return newStatementClient(httpClient, session, query);
+    }
+
+    private static boolean isAcknowledgement(Request request)
+    {
+        return request.url().encodedPath().endsWith("/ack");
     }
 
     /// Breaks the connection after a number of bytes of the body.

@@ -28,7 +28,6 @@ import io.opentelemetry.api.trace.Tracer;
 import io.trino.client.QueryData;
 import io.trino.client.QueryError;
 import io.trino.client.QueryResults;
-import io.trino.client.ResultStreamFormat.Compression;
 import io.trino.client.StatementStats;
 import io.trino.execution.ExecutionFailureInfo;
 import io.trino.execution.QueryManagerConfig;
@@ -39,6 +38,7 @@ import io.trino.server.HttpRequestSessionContextFactory;
 import io.trino.server.ServerConfig;
 import io.trino.server.SessionContext;
 import io.trino.server.protocol.QueryInfoUrlFactory;
+import io.trino.server.protocol.ResultStreamOptions;
 import io.trino.server.protocol.ResultStreamOutput;
 import io.trino.server.protocol.ResultStreams;
 import io.trino.server.protocol.Slug;
@@ -102,8 +102,8 @@ import static io.trino.execution.QueryState.QUEUED;
 import static io.trino.server.ServletSecurityUtils.authenticatedIdentity;
 import static io.trino.server.ServletSecurityUtils.clearAuthenticatedIdentity;
 import static io.trino.server.protocol.QueryInfoUrlFactory.getQueryInfoUri;
+import static io.trino.server.protocol.ResultStreamOptions.acceptedResultStream;
 import static io.trino.server.protocol.ResultStreams.PRODUCES_RESULT_STREAM;
-import static io.trino.server.protocol.ResultStreams.acceptedCompression;
 import static io.trino.server.protocol.Slug.Context.EXECUTING_QUERY;
 import static io.trino.server.protocol.Slug.Context.QUEUED_QUERY;
 import static io.trino.server.security.ResourceSecurity.AccessType.AUTHENTICATED_USER;
@@ -211,8 +211,8 @@ public class QueuedStatementResource
             @BeanParam ExternalUriInfo externalUriInfo,
             @Suspended AsyncResponse asyncResponse)
     {
-        Optional<Compression> compression = acceptedCompression(httpHeaders);
-        if (compression.isEmpty()) {
+        Optional<ResultStreamOptions> options = acceptedResultStream(httpHeaders);
+        if (options.isEmpty()) {
             asyncResponse.resume(postStatement(statement, servletRequest, requestContext, externalUriInfo));
             return;
         }
@@ -225,7 +225,7 @@ public class QueuedStatementResource
         Optional<StatementKey> key = Optional.ofNullable(httpHeaders.getHeaderString(TRINO_HEADERS.requestStatementKey()))
                 .map(value -> new StatementKey(authenticatedIdentity(requestContext).map(Identity::getUser), value));
         Query query = queryManager.getOrRegisterQuery(key, () -> createQuery(statement, key, Optional.ofNullable(servletRequest.getRemoteAddr()), requestContext));
-        resultStreams.respond(asyncResponse, output -> streamResults(query, query.getLastToken(), compression.get(), externalUriInfo, output));
+        resultStreams.respond(asyncResponse, query.getQueryId(), output -> streamResults(query, query.getLastToken(), options.get(), externalUriInfo, output));
     }
 
     private Query registerQuery(String statement, Optional<String> remoteAddress, ContainerRequestContext requestContext)
@@ -282,28 +282,44 @@ public class QueuedStatementResource
             @BeanParam ExternalUriInfo externalUriInfo,
             @Suspended AsyncResponse asyncResponse)
     {
-        Optional<Compression> compression = acceptedCompression(httpHeaders);
-        if (compression.isEmpty()) {
+        Optional<ResultStreamOptions> options = acceptedResultStream(httpHeaders);
+        if (options.isEmpty()) {
             getStatus(queryId, slug, token, externalUriInfo, asyncResponse);
             return;
         }
         Query query = getQuery(queryId, slug, token);
         query.checkToken(token);
-        resultStreams.respond(asyncResponse, output -> streamResults(query, token, compression.get(), externalUriInfo, output));
+        resultStreams.respond(asyncResponse, queryId, output -> streamResults(query, token, options.get(), externalUriInfo, output));
     }
 
-    private void streamResults(Query query, long token, Compression compression, ExternalUriInfo externalUriInfo, ResultStreamOutput output)
+    /// The client is still there, and has the status with this token.
+    @ResourceSecurity(PUBLIC)
+    @POST
+    @Path("queued/{queryId}/{slug}/{token}/ack")
+    public Response acknowledge(@PathParam("queryId") QueryId queryId, @PathParam("slug") String slug, @PathParam("token") long token)
+    {
+        getQuery(queryId, slug, token);
+        dispatchManager.recordHeartbeat(queryId);
+        return Response.noContent().build();
+    }
+
+    private void streamResults(Query query, long token, ResultStreamOptions options, ExternalUriInfo externalUriInfo, ResultStreamOutput output)
             throws IOException
     {
+        ListenableFuture<Void> dispatched = query.submitAndWaitForDispatched();
         while (true) {
             boolean stateChanged = tryGetFutureValue(
-                    Futures.transform(query.waitForDispatched(), _ -> true, directExecutor()),
+                    Futures.transform(dispatched, _ -> true, directExecutor()),
                     toIntExact(output.statusWait().toMillis()),
                     MILLISECONDS)
                     .isPresent();
+            if (!options.acknowledged()) {
+                // nothing tells whether the client is still there
+                dispatchManager.recordHeartbeat(query.getQueryId());
+            }
             Optional<CoordinatorLocation> coordinator = query.getCoordinatorLocation();
             if (coordinator.filter(LocalCoordinatorLocation.class::isInstance).isPresent()) {
-                if (!resultStreams.writeResults(query.getQueryId(), query.getSlug(), compression, externalUriInfo, output)) {
+                if (!resultStreams.writeResults(query.getQueryId(), query.getSlug(), options, externalUriInfo, output)) {
                     // the client gets the error when it requests the first result
                     resultStreams.writeStatus(query.getQueryResults(token, externalUriInfo), output);
                 }
@@ -497,6 +513,13 @@ public class QueuedStatementResource
             }
             // otherwise, wait for the query to finish
             return dispatchManager.waitForDispatched(queryId);
+        }
+
+        /// Waits until the query is created, too, unlike [#waitForDispatched()].
+        private ListenableFuture<Void> submitAndWaitForDispatched()
+        {
+            submitIfNeeded();
+            return Futures.transformAsync(nonCancellationPropagating(creationFuture), _ -> dispatchManager.waitForDispatched(queryId), directExecutor());
         }
 
         private void submitIfNeeded()

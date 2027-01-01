@@ -43,6 +43,7 @@ import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_CLEAR_SESSION;
 import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_CLEAR_TRANSACTION_ID;
 import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_DEALLOCATED_PREPARE;
 import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_QUERY_DATA_ENCODING;
+import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_QUERY_ID;
 import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_RESET_AUTHORIZATION_USER;
 import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_SET_AUTHORIZATION_USER;
 import static io.trino.client.ProtocolHeaders.Headers.RESPONSE_SET_CATALOG;
@@ -90,6 +91,7 @@ public final class ProtocolHeaders
         RESPONSE_SET_ROLE("Set-Role"),
         RESPONSE_SET_ORIGINAL_ROLES("Set-Original-Roles"),
         RESPONSE_QUERY_DATA_ENCODING("Query-Data-Encoding"),
+        RESPONSE_QUERY_ID("Query-Id"),
         RESPONSE_ADDED_PREPARE("Added-Prepare"),
         RESPONSE_DEALLOCATED_PREPARE("Deallocated-Prepare"),
         RESPONSE_STARTED_TRANSACTION_ID("Started-Transaction-Id"),
@@ -139,6 +141,7 @@ public final class ProtocolHeaders
     private final String responseClearSession;
     private final String responseSetRole;
     private final String responseQueryDataEncoding;
+    private final String responseQueryId;
     private final String responseAddedPrepare;
     private final String responseDeallocatedPrepare;
     private final String responseStartedTransactionId;
@@ -189,6 +192,7 @@ public final class ProtocolHeaders
         responseClearSession = RESPONSE_CLEAR_SESSION.withProtocolName(name);
         responseSetRole = RESPONSE_SET_ROLE.withProtocolName(name);
         responseQueryDataEncoding = RESPONSE_QUERY_DATA_ENCODING.withProtocolName(name);
+        responseQueryId = RESPONSE_QUERY_ID.withProtocolName(name);
         responseAddedPrepare = RESPONSE_ADDED_PREPARE.withProtocolName(name);
         responseDeallocatedPrepare = RESPONSE_DEALLOCATED_PREPARE.withProtocolName(name);
         responseStartedTransactionId = RESPONSE_STARTED_TRANSACTION_ID.withProtocolName(name);
@@ -350,6 +354,15 @@ public final class ProtocolHeaders
     public String responseSetRole()
     {
         return responseSetRole;
+    }
+
+    /**
+     * The query whose results are in the response. Only result streams have it, because other responses can be read by a
+     * proxy that needs the ID.
+     */
+    public String responseQueryId()
+    {
+        return responseQueryId;
     }
 
     public String responseQueryDataEncoding()

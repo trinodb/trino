@@ -18,7 +18,6 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.inject.Inject;
 import io.airlift.concurrent.BoundedExecutor;
 import io.airlift.units.Duration;
-import io.trino.client.ResultStreamFormat.Compression;
 import io.trino.execution.QueryManager;
 import io.trino.server.ExternalUriInfo;
 import io.trino.server.ForStatementResource;
@@ -30,6 +29,7 @@ import jakarta.ws.rs.DELETE;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.HEAD;
 import jakarta.ws.rs.NotFoundException;
+import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
@@ -47,8 +47,8 @@ import java.util.Optional;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.jaxrs.AsyncResponseHandler.bindAsyncResponse;
 import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
+import static io.trino.server.protocol.ResultStreamOptions.acceptedResultStream;
 import static io.trino.server.protocol.ResultStreams.PRODUCES_RESULT_STREAM;
-import static io.trino.server.protocol.ResultStreams.acceptedCompression;
 import static io.trino.server.protocol.Slug.Context.EXECUTING_QUERY;
 import static io.trino.server.security.ResourceSecurity.AccessType.PUBLIC;
 import static java.util.Objects.requireNonNull;
@@ -109,13 +109,27 @@ public class ExecutingStatementResource
             @Suspended AsyncResponse asyncResponse)
     {
         Query query = queries.getQuery(queryId, slug, token);
-        Optional<Compression> compression = acceptedCompression(httpHeaders);
-        if (compression.isEmpty()) {
+        Optional<ResultStreamOptions> options = acceptedResultStream(httpHeaders);
+        if (options.isEmpty()) {
             asyncQueryResults(query, token, externalUriInfo, asyncResponse);
             return;
         }
-        resultStreams.getMessages(query, compression.get()).checkAvailable(token);
-        resultStreams.respond(asyncResponse, output -> resultStreams.writeResults(query, token, compression.get(), externalUriInfo, output));
+        queryManager.recordHeartbeat(queryId);
+        ResultStreamMessages messages = resultStreams.getMessages(query, options.get());
+        messages.checkAvailable(token);
+        messages.recordUse();
+        resultStreams.respond(asyncResponse, queryId, output -> resultStreams.writeResults(query, token, options.get(), externalUriInfo, output));
+    }
+
+    /// The client has the result with this token, and the ones before it.
+    @POST
+    @Path("{queryId}/{slug}/{token}/ack")
+    public Response acknowledge(@PathParam("queryId") QueryId queryId, @PathParam("slug") String slug, @PathParam("token") long token)
+    {
+        Query query = getStartedQuery(queryId, slug, token);
+        queryManager.recordHeartbeat(queryId);
+        query.getStartedMessages().ifPresent(messages -> messages.acknowledge(token));
+        return Response.noContent().build();
     }
 
     @HEAD
@@ -123,12 +137,17 @@ public class ExecutingStatementResource
     @Produces(MediaType.APPLICATION_JSON)
     public Response heartbeat(@PathParam("queryId") QueryId queryId, @PathParam("slug") String slug, @PathParam("token") long token)
     {
-        Optional<Query> query = queries.getStartedQuery(queryId);
-        if (query.isPresent() && query.get().isSlugValid(slug, token)) {
-            queryManager.recordHeartbeat(queryId);
-            return Response.ok().build();
-        }
-        throw new NotFoundException("Query not found");
+        Query query = getStartedQuery(queryId, slug, token);
+        queryManager.recordHeartbeat(queryId);
+        query.getStartedMessages().ifPresent(ResultStreamMessages::recordUse);
+        return Response.ok().build();
+    }
+
+    private Query getStartedQuery(QueryId queryId, String slug, long token)
+    {
+        return queries.getStartedQuery(queryId)
+                .filter(query -> query.isSlugValid(slug, token))
+                .orElseThrow(() -> new NotFoundException("Query not found"));
     }
 
     private void asyncQueryResults(
@@ -137,6 +156,7 @@ public class ExecutingStatementResource
             ExternalUriInfo externalUriInfo,
             AsyncResponse asyncResponse)
     {
+        query.recordHeartbeat();
         ListenableFuture<QueryResultsResponse> queryResultsFuture = query.waitForResults(token, externalUriInfo, MAX_WAIT_TIME);
 
         ListenableFuture<Response> response = Futures.transform(queryResultsFuture, this::toResponse, directExecutor());

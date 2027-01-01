@@ -340,11 +340,24 @@ class Query
         return messages.get();
     }
 
-    void releaseExpiredMessages(long clientTimeoutNanos)
+    Optional<ResultStreamMessages> getStartedMessages()
     {
-        ResultStreamMessages messages = this.messages.get();
-        if (messages != null) {
-            messages.releaseExpired(clientTimeoutNanos);
+        return Optional.ofNullable(messages.get());
+    }
+
+    /// Tells the query manager that the client is still there. A query without heartbeats is abandoned.
+    void recordHeartbeat()
+    {
+        queryManager.recordHeartbeat(queryId);
+    }
+
+    boolean isFailed()
+    {
+        try {
+            return queryManager.getQueryState(queryId) == FAILED;
+        }
+        catch (NoSuchElementException e) {
+            return true;
         }
     }
 
@@ -411,7 +424,6 @@ class Query
         }
 
         // otherwise, wait for the query to finish
-        queryManager.recordHeartbeat(queryId);
         try {
             return queryDoneFuture(queryManager.getQueryState(queryId));
         }
@@ -452,8 +464,6 @@ class Query
 
         // is this a repeated request for the last results?
         if (token == lastToken) {
-            // tell query manager we are still interested in the query
-            queryManager.recordHeartbeat(queryId);
             return Optional.of(lastResult);
         }
 
@@ -490,7 +500,6 @@ class Query
         // get the query info before returning
         // force update if query manager is closed
         ResultQueryInfo queryInfo = queryManager.getResultQueryInfo(queryId);
-        queryManager.recordHeartbeat(queryId);
 
         boolean isStarted = queryInfo.state().ordinal() > QueryState.STARTING.ordinal();
         if ("CALL".equals(queryInfo.updateType())) {

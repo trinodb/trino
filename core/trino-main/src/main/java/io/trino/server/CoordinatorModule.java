@@ -188,6 +188,7 @@ public class CoordinatorModule
         binder.bind(QueryInfoUrlFactory.class).in(Scopes.SINGLETON);
         binder.bind(ProtocolQueryFactory.class).in(Scopes.SINGLETON);
         binder.bind(ExecutingQueries.class).in(Scopes.SINGLETON);
+        newExporter(binder).export(ExecutingQueries.class).withGeneratedName();
         binder.bind(ResultStreams.class).in(Scopes.SINGLETON);
         binder.bind(ResultsHeaders.class).in(Scopes.SINGLETON);
 

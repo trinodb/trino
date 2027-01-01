@@ -70,14 +70,27 @@ public final class ResultStreamOutput
             return;
         }
         if (writtenBytes < RESPONSE_BUFFER_SIZE) {
-            int paddingSize = max(0, RESPONSE_BUFFER_SIZE - toIntExact(writtenBytes) - FRAME_HEADER_SIZE);
-            byte[] padding = new byte[FRAME_HEADER_SIZE + paddingSize];
-            new Frame(PADDING, Compression.NONE, Slices.allocate(paddingSize), paddingSize, 0).writeTo(Slices.wrappedBuffer(padding), 0);
-            write(padding);
+            writePadding(max(0, RESPONSE_BUFFER_SIZE - toIntExact(writtenBytes) - FRAME_HEADER_SIZE));
         }
         output.flush();
         flushNeeded = false;
         flushed = true;
+    }
+
+    /// Keeps the connection open, and lets the client respond, while there is no message to send.
+    public void writeKeepalive()
+            throws IOException
+    {
+        writePadding(0);
+        flush();
+    }
+
+    private void writePadding(int size)
+            throws IOException
+    {
+        byte[] padding = new byte[FRAME_HEADER_SIZE + size];
+        new Frame(PADDING, Compression.NONE, Slices.allocate(size), size, 0).writeTo(Slices.wrappedBuffer(padding), 0);
+        write(padding);
     }
 
     public boolean isFlushNeeded()
