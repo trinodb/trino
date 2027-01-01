@@ -179,6 +179,10 @@ between the client and the coordinator must pass on parts of a response as they
 arrive, and allow a response to take as long as the query. Results of queries
 that use the spooling protocol are still retrieved from object storage.
 
+Clients other than the JDBC driver and the CLI can also receive results in the
+Arrow format, with result streaming and with the spooling protocol. Find details
+in the [Trino client REST API developer reference](arrow-results).
+
 ## Development and reference information
 
 Further technical details about the client protocol, including information

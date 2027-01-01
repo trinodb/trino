@@ -17,6 +17,7 @@ import com.google.inject.Binder;
 import com.google.inject.Scopes;
 import com.google.inject.multibindings.Multibinder;
 import io.airlift.configuration.AbstractConfigurationAwareModule;
+import io.trino.server.protocol.spooling.encoding.ArrowQueryDataEncoder;
 import io.trino.server.protocol.spooling.encoding.ColumnarQueryDataEncoder;
 import io.trino.server.protocol.spooling.encoding.JsonQueryDataEncoder;
 
@@ -46,6 +47,11 @@ public class QueryDataEncodingModule
         encoderFactories.addBinding().to(ColumnarQueryDataEncoder.Factory.class).in(Scopes.SINGLETON);
         encoderFactories.addBinding().to(ColumnarQueryDataEncoder.ZstdFactory.class).in(Scopes.SINGLETON);
         encoderFactories.addBinding().to(ColumnarQueryDataEncoder.Lz4Factory.class).in(Scopes.SINGLETON);
+
+        // arrow + compressed variants, used only when a client asks for them
+        encoderFactories.addBinding().to(ArrowQueryDataEncoder.Factory.class).in(Scopes.SINGLETON);
+        encoderFactories.addBinding().to(ArrowQueryDataEncoder.ZstdFactory.class).in(Scopes.SINGLETON);
+        encoderFactories.addBinding().to(ArrowQueryDataEncoder.Lz4Factory.class).in(Scopes.SINGLETON);
 
         binder.bind(QueryDataEncoders.class).in(Scopes.SINGLETON);
     }

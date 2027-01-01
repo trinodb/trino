@@ -247,6 +247,8 @@ public final class SystemSessionProperties
     public static final String DEBUG_ADAPTIVE_PLANNER = "debug_adaptive_planner";
     public static final String SOURCE_PAGES_VALIDATION_ENABLED = "output_pages_validation_enabled";
     public static final String SPOOLING_UNSUPPORTED_WARNING = "spooling_unsupported_warning";
+    public static final String ARROW_STRICT_TYPES = "arrow_strict_types";
+    public static final String ARROW_VARIANT_AS_JSON = "arrow_variant_as_json";
 
     private final List<PropertyMetadata<?>> sessionProperties;
 
@@ -1251,6 +1253,16 @@ public final class SystemSessionProperties
                                 throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s cannot be set when spooling is disabled", SPOOLING_UNSUPPORTED_WARNING));
                             }
                         },
+                        false),
+                booleanProperty(
+                        ARROW_STRICT_TYPES,
+                        "Return temporal values and geometries in Arrow types that keep all of their information, and fail if there is none",
+                        false,
+                        false),
+                booleanProperty(
+                        ARROW_VARIANT_AS_JSON,
+                        "Return VARIANT values as JSON text in Arrow results",
+                        false,
                         false));
     }
 
@@ -2246,5 +2258,15 @@ public final class SystemSessionProperties
     public static boolean isSpoolingUnsupportedWarningEnabled(Session session)
     {
         return session.getSystemProperty(SPOOLING_UNSUPPORTED_WARNING, Boolean.class);
+    }
+
+    public static boolean isArrowStrictTypes(Session session)
+    {
+        return session.getSystemProperty(ARROW_STRICT_TYPES, Boolean.class);
+    }
+
+    public static boolean isArrowVariantAsJson(Session session)
+    {
+        return session.getSystemProperty(ARROW_VARIANT_AS_JSON, Boolean.class);
     }
 }

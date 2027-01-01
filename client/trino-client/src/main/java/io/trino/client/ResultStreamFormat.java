@@ -30,14 +30,16 @@ public final class ResultStreamFormat
 {
     /**
      * The media type a client accepts to get a result stream. The {@link #VERSION_PARAMETER} is required, and the
-     * {@link #COMPRESSION_PARAMETER} names a compression the client can read. With an {@link #ACKNOWLEDGE_PARAMETER} of
-     * {@code true}, the client promises to acknowledge messages with a {@code POST} to the URI of the message followed by
-     * {@code /ack}, at least every few seconds while it receives something.
+     * {@link #COMPRESSION_PARAMETER} names a compression the client can read. The {@link #ENCODING_PARAMETER} is the format
+     * of the rows, {@code columnar} without one. With an {@link #ACKNOWLEDGE_PARAMETER} of {@code true}, the client
+     * promises to acknowledge messages with a {@code POST} to the URI of the message followed by {@code /ack}, at least
+     * every few seconds while it receives something.
      */
     public static final String RESULT_STREAM = "application/x-trino-result-stream";
     public static final String VERSION_PARAMETER = "version";
     public static final String VERSION = "1";
     public static final String COMPRESSION_PARAMETER = "compression";
+    public static final String ENCODING_PARAMETER = "encoding";
     public static final String ACKNOWLEDGE_PARAMETER = "ack";
 
     public static final int MAGIC = 0x31535254; // "TRS1"
@@ -49,7 +51,9 @@ public final class ResultStreamFormat
      */
     public static final byte PADDING = 0;
     /**
-     * Rows in the {@link io.trino.client.columnar.ColumnarFormat}. Only these frames may be compressed.
+     * Rows in the {@link io.trino.client.columnar.ColumnarFormat}, or in the encoding that the client asked for. Only
+     * these frames may be compressed. The {@code arrow} encoding has the compression inside the payload instead, which is a
+     * complete Arrow IPC stream.
      */
     public static final byte ROWS = 1;
     /**

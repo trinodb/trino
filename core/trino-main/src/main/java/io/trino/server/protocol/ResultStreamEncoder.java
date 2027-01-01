@@ -17,16 +17,22 @@ import com.google.common.collect.ListMultimap;
 import io.airlift.compress.v3.Compressor;
 import io.airlift.compress.v3.lz4.Lz4Compressor;
 import io.airlift.compress.v3.zstd.ZstdCompressor;
+import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.Session;
 import io.trino.client.QueryResults;
 import io.trino.client.ResultStreamFormat.Compression;
+import io.trino.server.protocol.ResultStreamOptions.Encoding;
+import io.trino.server.protocol.arrow.ArrowBatch;
+import io.trino.server.protocol.arrow.ArrowEncoder;
 import io.trino.server.protocol.columnar.ColumnarEncoder;
 import io.trino.server.protocol.columnar.ColumnarOutput;
 import io.trino.spi.Page;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Optional;
 
@@ -43,17 +49,22 @@ final class ResultStreamEncoder
     private static final int MIN_COMPRESSED_SIZE = 4096;
 
     private final JsonMapper mapper;
+    private final Encoding encoding;
     private final Compression compression;
     private final Optional<Compressor> compressor;
 
     // Reused, because each buffer is as large as the largest message
     private ColumnarOutput output = new ColumnarOutput(0);
     private byte[] compressed = new byte[0];
-    private ColumnarEncoder rowEncoder;
+    private ColumnarEncoder columnarEncoder;
+    private ArrowEncoder arrowEncoder;
+    private ArrowBatch arrowBatch;
+    private DynamicSliceOutput arrowOutput;
 
-    public ResultStreamEncoder(JsonMapper mapper, Compression compression)
+    public ResultStreamEncoder(JsonMapper mapper, Encoding encoding, Compression compression)
     {
         this.mapper = requireNonNull(mapper, "mapper is null");
+        this.encoding = requireNonNull(encoding, "encoding is null");
         this.compression = requireNonNull(compression, "compression is null");
         this.compressor = switch (compression) {
             case NONE -> Optional.empty();
@@ -69,16 +80,48 @@ final class ResultStreamEncoder
 
     public byte[] encodeRows(Session session, List<OutputColumn> columns, List<Page> pages, QueryResults results, ListMultimap<String, String> headers)
     {
-        if (rowEncoder == null) {
-            rowEncoder = new ColumnarEncoder(session, columns, mapper);
-        }
-        output.reset();
-        rowEncoder.encode(pages, output);
-
         int rowCount = pages.stream()
                 .mapToInt(Page::getPositionCount)
                 .sum();
-        return encode(Optional.of(compress(rowCount)), results, headers);
+        Frame rows = switch (encoding) {
+            case COLUMNAR -> encodeColumnar(session, columns, pages, rowCount);
+            case ARROW -> encodeArrow(session, columns, pages, rowCount);
+        };
+        return encode(Optional.of(rows), results, headers);
+    }
+
+    /// Whether the rows have a schema of their own, which a client should also get when there are no rows.
+    public boolean needsSchema()
+    {
+        return encoding == Encoding.ARROW && arrowEncoder == null;
+    }
+
+    private Frame encodeColumnar(Session session, List<OutputColumn> columns, List<Page> pages, int rowCount)
+    {
+        if (columnarEncoder == null) {
+            columnarEncoder = new ColumnarEncoder(session, columns, mapper);
+        }
+        output.reset();
+        columnarEncoder.encode(pages, output);
+        return compress(rowCount);
+    }
+
+    private Frame encodeArrow(Session session, List<OutputColumn> columns, List<Page> pages, int rowCount)
+    {
+        if (arrowEncoder == null) {
+            arrowEncoder = new ArrowEncoder(session, columns, mapper);
+            arrowBatch = new ArrowBatch(compression, MIN_COMPRESSED_SIZE);
+            arrowOutput = new DynamicSliceOutput(0);
+        }
+        arrowOutput.reset();
+        try {
+            arrowEncoder.encode(pages, arrowBatch, arrowOutput);
+        }
+        catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        Slice payload = arrowOutput.slice();
+        return new Frame(ROWS, Compression.NONE, payload, payload.length(), rowCount);
     }
 
     /// Frees the buffers. They are allocated again if there is another message.
@@ -86,7 +129,10 @@ final class ResultStreamEncoder
     {
         output = new ColumnarOutput(0);
         compressed = new byte[0];
-        rowEncoder = null;
+        columnarEncoder = null;
+        arrowEncoder = null;
+        arrowBatch = null;
+        arrowOutput = null;
     }
 
     private Frame compress(int rowCount)

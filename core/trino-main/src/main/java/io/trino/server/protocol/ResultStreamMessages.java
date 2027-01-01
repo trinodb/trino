@@ -13,6 +13,7 @@
  */
 package io.trino.server.protocol;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ListMultimap;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
@@ -21,10 +22,12 @@ import io.airlift.units.Duration;
 import io.trino.client.QueryResults;
 import io.trino.server.ExternalUriInfo;
 import io.trino.server.GoneException;
+import io.trino.spi.Page;
 import jakarta.ws.rs.NotFoundException;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.locks.ReentrantLock;
@@ -233,7 +236,14 @@ final class ResultStreamMessages
     private Optional<byte[]> encode(QueryResultsResponse response)
     {
         QueryResults results = response.queryResults();
-        if (!(results.getData() instanceof JsonBytesQueryData queryData)) {
+        List<Page> pages;
+        if (results.getData() instanceof JsonBytesQueryData queryData) {
+            pages = queryData.getPages();
+        }
+        else if (isEmptyResult(results) && encoder.needsSchema()) {
+            pages = ImmutableList.of();
+        }
+        else {
             return Optional.of(encoder.encodeResult(results, headers.apply(response)));
         }
         QueryResults resultsWithoutRows = new QueryResults(
@@ -249,7 +259,7 @@ final class ResultStreamMessages
                 results.getUpdateType(),
                 results.getUpdateCount());
         try {
-            return Optional.of(encoder.encodeRows(query.getSession(), query.getOutputColumns(), queryData.getPages(), resultsWithoutRows, headers.apply(response)));
+            return Optional.of(encoder.encodeRows(query.getSession(), query.getOutputColumns(), pages, resultsWithoutRows, headers.apply(response)));
         }
         catch (RuntimeException e) {
             query.handleSerializationException(e);
@@ -258,6 +268,12 @@ final class ResultStreamMessages
             }
             return Optional.empty();
         }
+    }
+
+    /// Whether this is the last result of a query with columns, and has no rows.
+    private static boolean isEmptyResult(QueryResults results)
+    {
+        return results.getNextUri() == null && results.getError() == null && results.getColumns() != null && results.getData() == null;
     }
 
     private synchronized void addMessage(Message message)

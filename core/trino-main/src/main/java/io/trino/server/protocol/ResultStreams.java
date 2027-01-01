@@ -20,6 +20,7 @@ import io.trino.client.QueryResults;
 import io.trino.client.ResultStreamFormat.Compression;
 import io.trino.server.ExternalUriInfo;
 import io.trino.server.protocol.ResultStreamMessages.Message;
+import io.trino.server.protocol.ResultStreamOptions.Encoding;
 import io.trino.spi.QueryId;
 import jakarta.annotation.PreDestroy;
 import jakarta.ws.rs.container.AsyncResponse;
@@ -93,7 +94,7 @@ public class ResultStreams
     public void writeStatus(QueryResults results, ResultStreamOutput output)
             throws IOException
     {
-        output.write(new ResultStreamEncoder(mapper, Compression.NONE).encodeResult(results, ImmutableListMultimap.of()));
+        output.write(new ResultStreamEncoder(mapper, Encoding.COLUMNAR, Compression.NONE).encodeResult(results, ImmutableListMultimap.of()));
         output.flush();
     }
 
@@ -139,7 +140,7 @@ public class ResultStreams
 
     ResultStreamMessages getMessages(Query query, ResultStreamOptions options)
     {
-        return query.getMessages(() -> new ResultStreamMessages(query, new ResultStreamEncoder(mapper, options.compression()), resultsHeaders::get, options.acknowledged()));
+        return query.getMessages(() -> new ResultStreamMessages(query, new ResultStreamEncoder(mapper, options.encoding(), options.compression()), resultsHeaders::get, options.acknowledged()));
     }
 
     public interface StreamWriter
