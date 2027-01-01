@@ -297,7 +297,11 @@ public class ParquetReader
         this.rowGroupStatisticsValidation = writeValidation.map(validation -> createStatisticsValidationBuilder(validation.getTypes()));
 
         requireNonNull(parquetPredicates, "parquetPredicates is null");
-        this.blockRowRanges = calculateFilteredRowRanges(rowGroups, options.isUseColumnIndex() ? parquetPredicates : ImmutableList.of(), primitiveFields);
+        this.blockRowRanges = calculateFilteredRowRanges(
+                rowGroups,
+                options.isUseColumnIndex() ? parquetPredicates : ImmutableList.of(),
+                primitiveFields,
+                presenceFields);
 
         this.exceptionTransform = exceptionTransform;
         ListMultimap<ChunkKey, DiskRange> ranges = ArrayListMultimap.create();
@@ -1844,18 +1848,31 @@ public class ParquetReader
         int pageCount = offsetIndex.getPageCount();
         long chunkStart = chunkMetadata.getStartingPos();
         long chunkEnd = chunkStart + chunkMetadata.getTotalSize();
-        long previousOffset = chunkStart - 1;
+        long expectedOffset = chunkMetadata.getFirstDataPageOffset();
+        if (chunkMetadata.hasDictionaryPage()
+                && (chunkMetadata.getDictionaryPageOffset() == 0 || expectedOffset <= chunkMetadata.getDictionaryPageOffset())) {
+            // Writers before PARQUET-1977 may omit dictionaryPageOffset or point firstDataPageOffset at the dictionary page
+            expectedOffset = offsetIndex.getOffset(0);
+            if (expectedOffset <= chunkStart) {
+                return null;
+            }
+        }
+        if (expectedOffset < chunkStart || expectedOffset >= chunkEnd) {
+            return null;
+        }
         long previousFirstRow = 0;
         for (int page = 0; page < pageCount; page++) {
             long offset = offsetIndex.getOffset(page);
+            int compressedPageSize = offsetIndex.getCompressedPageSize(page);
             long firstRow = offsetIndex.getFirstRowIndex(page);
-            if (offset <= previousOffset || offset >= chunkEnd
-                    || offsetIndex.getCompressedPageSize(page) <= 0
+            if (offset != expectedOffset
+                    || compressedPageSize <= 0
+                    || compressedPageSize > chunkEnd - offset
                     || firstRow < previousFirstRow || firstRow > rowGroupRowCount
                     || (page == 0 && firstRow != 0)) {
                 return null;
             }
-            previousOffset = offset;
+            expectedOffset += compressedPageSize;
             previousFirstRow = firstRow;
         }
         return offsetIndex;
@@ -2003,7 +2020,8 @@ public class ParquetReader
     private static FilteredRowRanges[] calculateFilteredRowRanges(
             List<RowGroupInfo> rowGroups,
             List<TupleDomainParquetPredicate> parquetPredicates,
-            List<PrimitiveField> primitiveFields)
+            List<PrimitiveField> primitiveFields,
+            List<PresenceField> presenceFields)
             throws ParquetCorruptionException
     {
         FilteredRowRanges[] blockRowRanges = new FilteredRowRanges[rowGroups.size()];
@@ -2013,6 +2031,12 @@ public class ParquetReader
         Set<ColumnPath> paths = primitiveFields.stream()
                 .map(field -> ColumnPath.get(field.getDescriptor().getPath()))
                 .collect(toImmutableSet());
+        Set<ColumnPath> requiredOffsetIndexPaths = ImmutableSet.<ColumnPath>builder()
+                .addAll(paths)
+                .addAll(presenceFields.stream()
+                        .map(field -> ColumnPath.get(field.descriptor().getPath()))
+                        .collect(toImmutableSet()))
+                .build();
         boolean hasGuardedDomains = parquetPredicates.stream().anyMatch(TupleDomainParquetPredicate::hasGuardedDomains);
         Optional<FilterPredicate> filter = Optional.empty();
         if (!hasGuardedDomains) {
@@ -2033,10 +2057,14 @@ public class ParquetReader
                     continue;
                 }
             }
+            ColumnIndexStore columnIndexStore = rowGroupColumnIndexStore.get();
+            if (requiredOffsetIndexPaths.stream().anyMatch(path -> columnIndexStore.getOffsetIndex(path) == null)) {
+                continue;
+            }
             long rowGroupRowCount = rowGroupInfo.prunedBlockMetadata().getRowCount();
             FilteredRowRanges rowRanges = new FilteredRowRanges(ColumnIndexFilter.calculateRowRanges(
                     FilterCompat.get(filter.get()),
-                    rowGroupColumnIndexStore.get(),
+                    columnIndexStore,
                     paths,
                     rowGroupRowCount));
             if (rowRanges.getRowCount() < rowGroupRowCount) {
