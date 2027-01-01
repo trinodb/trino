@@ -20,6 +20,7 @@ import io.airlift.slice.SliceOutput;
 import io.trino.json.Json;
 import io.trino.json.JsonItems;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
@@ -413,7 +414,7 @@ final class TrinoTypes
 
         return switch (type) {
             case RowType rowType -> rowBinaryToJava(rowType, input);
-            case ArrayType arrayType -> binaryArrayToJava(arrayType, input);
+            case ArrayType arrayType -> binaryArrayToJava(arrayType, input, input.readInt());
             case MapType mapType -> binaryMapToJava(mapType, input);
             case DecimalType decimalType -> {
                 BigDecimal decimal = new BigDecimal(input.readSlice(input.readInt()).toStringUtf8());
@@ -480,9 +481,8 @@ final class TrinoTypes
         });
     }
 
-    private static Object binaryArrayToJava(ArrayType arrayType, SliceInput input)
+    private static Block binaryArrayToJava(ArrayType arrayType, SliceInput input, int count)
     {
-        int count = input.readInt();
         return buildArrayValue(arrayType, count, builder -> {
             for (int i = 0; i < count; i++) {
                 Object element = binaryToJava(arrayType.getElementType(), input);
@@ -497,11 +497,32 @@ final class TrinoTypes
         return buildMapValue(mapType, count, (keyBuilder, valueBuilder) -> {
             for (int i = 0; i < count; i++) {
                 Object key = binaryToJava(mapType.getKeyType(), input);
-                Object value = binaryToJava(mapType.getValueType(), input);
                 writeNativeValue(mapType.getKeyType(), keyBuilder, key);
-                writeNativeValue(mapType.getValueType(), valueBuilder, value);
+                if (mapType.getValueType() instanceof ArrayType arrayType && arrayType.getElementType() instanceof RowType) {
+                    writeRowArray(arrayType, (ArrayBlockBuilder) valueBuilder, input);
+                }
+                else {
+                    Object value = binaryToJava(mapType.getValueType(), input);
+                    writeNativeValue(mapType.getValueType(), valueBuilder, value);
+                }
             }
         });
+    }
+
+    private static void writeRowArray(ArrayType arrayType, ArrayBlockBuilder builder, SliceInput input)
+    {
+        if (!input.readBoolean()) {
+            builder.appendNull();
+            return;
+        }
+
+        int count = input.readInt();
+        if (count == 0) {
+            // Avoid creating a temporary block builder for every row field in an empty array.
+            builder.buildEntry(_ -> {});
+            return;
+        }
+        arrayType.writeObject(builder, binaryArrayToJava(arrayType, input, count));
     }
 
     @SuppressWarnings("DuplicateBranchesInSwitch")

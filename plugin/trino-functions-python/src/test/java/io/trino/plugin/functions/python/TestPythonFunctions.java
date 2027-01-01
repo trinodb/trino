@@ -2278,6 +2278,29 @@ public class TestPythonFunctions
     }
 
     @Test
+    public void testMapOfRowArrays()
+    {
+        assertThat(assertions.query(
+                """
+                WITH FUNCTION histories()
+                RETURNS map(integer, array(row(integer)))
+                LANGUAGE PYTHON
+                WITH (handler = 'histories')
+                AS $$
+                def histories():
+                    return {1: [], 2: None, 3: [(42,)], 4: [None, (43,)], 5: []}
+                $$
+                SELECT histories()
+                """))
+                .matches(
+                        """
+                        SELECT map(
+                            ARRAY[1, 2, 3, 4, 5],
+                            ARRAY[ARRAY[], NULL, ARRAY[row(42)], ARRAY[NULL, row(43)], ARRAY[]])
+                        """);
+    }
+
+    @Test
     public void testNestedTypes()
     {
         assertThat(assertions.query(
