@@ -25,7 +25,6 @@ import io.trino.testing.sql.TestTable;
 import io.trino.testing.sql.TestView;
 import org.junit.jupiter.api.Test;
 
-import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -495,9 +494,9 @@ public abstract class BaseOracleConnectorTest
     {
         // EXTRACT(YEAR FROM date) returns NUMBER with columnSize=0, decimalDigits=0 via Oracle JDBC.
         // Without the fix this would throw "DECIMAL precision must be in range [1, 38]: 0".
-        try (TestView view = new TestView(onRemoteDatabase(), getUser() + ".test_view_yr", "SELECT EXTRACT(YEAR FROM SYSDATE) AS yr FROM dual")) {
+        try (TestView view = new TestView(onRemoteDatabase(), getUser() + ".test_view_yr", "SELECT EXTRACT(YEAR FROM DATE '2020-01-01') AS yr FROM dual")) {
             assertThat(query("SELECT yr FROM TABLE(system.query(query => 'SELECT yr FROM " + view.getName() + "'))"))
-                    .matches("VALUES NUMBER '" + LocalDate.now().getYear() + "'");
+                    .matches("VALUES NUMBER '2020'");
         }
     }
 
