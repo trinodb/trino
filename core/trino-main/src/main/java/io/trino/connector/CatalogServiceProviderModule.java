@@ -75,9 +75,9 @@ public class CatalogServiceProviderModule
 
     @Provides
     @Singleton
-    public static CatalogServiceProvider<ConnectorIndexProvider> createIndexProvider(ConnectorServicesProvider connectorServicesProvider)
+    public static CatalogServiceProvider<Optional<ConnectorIndexProvider>> createIndexProvider(ConnectorServicesProvider connectorServicesProvider)
     {
-        return new ConnectorCatalogServiceProvider<>("index provider", connectorServicesProvider, connector -> connector.getIndexProvider().orElse(null));
+        return new ConnectorCatalogServiceProvider<>("index provider", connectorServicesProvider, ConnectorServices::getIndexProvider);
     }
 
     @Provides
