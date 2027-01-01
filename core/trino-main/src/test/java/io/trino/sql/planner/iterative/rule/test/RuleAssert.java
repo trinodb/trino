@@ -27,8 +27,10 @@ import io.trino.cost.StatsProvider;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.matching.Captures;
 import io.trino.matching.MatchCursor;
+import io.trino.sql.planner.CachingStaticTimeZoneProvider;
 import io.trino.sql.planner.Plan;
 import io.trino.sql.planner.PlanNodeIdAllocator;
+import io.trino.sql.planner.StaticTimeZoneProvider;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
@@ -185,6 +187,7 @@ public class RuleAssert
     {
         StatsProvider statsProvider = new CachingStatsProvider(statsCalculator, Optional.of(memo), lookup, session, new CachingTableStatsProvider(planTester.getPlannerContext().getMetadata(), session, () -> false), RuntimeInfoProvider.noImplementation());
         CostProvider costProvider = new CachingCostProvider(costCalculator, statsProvider, Optional.of(memo), session);
+        StaticTimeZoneProvider staticTimeZoneProvider = new CachingStaticTimeZoneProvider(session, planTester.getPlannerContext().getMetadata(), Optional.of(memo));
 
         return new Rule.Context()
         {
@@ -222,6 +225,12 @@ public class RuleAssert
             public CostProvider getCostProvider()
             {
                 return costProvider;
+            }
+
+            @Override
+            public StaticTimeZoneProvider getStaticTimeZoneProvider()
+            {
+                return staticTimeZoneProvider;
             }
 
             @Override

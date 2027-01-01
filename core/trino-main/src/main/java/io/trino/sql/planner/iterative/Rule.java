@@ -20,6 +20,7 @@ import io.trino.execution.warnings.WarningCollector;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
 import io.trino.sql.planner.PlanNodeIdAllocator;
+import io.trino.sql.planner.StaticTimeZoneProvider;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.plan.PlanNode;
 
@@ -54,6 +55,8 @@ public interface Rule<T>
         StatsProvider getStatsProvider();
 
         CostProvider getCostProvider();
+
+        StaticTimeZoneProvider getStaticTimeZoneProvider();
 
         void checkTimeoutNotExhausted();
 

@@ -30,6 +30,7 @@ import io.trino.security.AllowAllAccessControl;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.planner.PlanNodeIdAllocator;
+import io.trino.sql.planner.StaticTimeZoneProvider;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.iterative.Lookup;
@@ -681,6 +682,12 @@ public class TestDistinctAggregationStrategyChooser
 
             @Override
             public CostProvider getCostProvider()
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public StaticTimeZoneProvider getStaticTimeZoneProvider()
             {
                 throw new UnsupportedOperationException();
             }
