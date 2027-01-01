@@ -20,6 +20,7 @@ import io.airlift.slice.SliceOutput;
 import io.trino.json.Json;
 import io.trino.json.JsonItems;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.MapBlockBuilder;
@@ -416,7 +417,7 @@ final class TrinoTypes
 
         return switch (type) {
             case RowType rowType -> rowBinaryToJava(rowType, input);
-            case ArrayType arrayType -> binaryArrayToJava(arrayType, input);
+            case ArrayType arrayType -> binaryArrayToJava(arrayType, input, input.readInt());
             case MapType mapType -> binaryMapToJava(mapType, input, input.readInt());
             case DecimalType decimalType -> {
                 BigDecimal decimal = new BigDecimal(input.readSlice(input.readInt()).toStringUtf8());
@@ -477,31 +478,42 @@ final class TrinoTypes
         return buildRowValue(rowType, fields -> readRowFields(rowType, input, fields, false));
     }
 
-    private static void readRowFields(RowType rowType, SliceInput input, List<BlockBuilder> fields, boolean arrayElement)
+    private static void readRowFields(RowType rowType, SliceInput input, List<BlockBuilder> fields, boolean inArrayRow)
     {
         for (int i = 0; i < fields.size(); i++) {
             Type fieldType = rowType.getFieldTypes().get(i);
-            if (arrayElement && fieldType instanceof MapType mapType && mapType.getValueType() instanceof RowType) {
-                readMapField(mapType, input, (MapBlockBuilder) fields.get(i));
+            BlockBuilder field = fields.get(i);
+            if (inArrayRow && fieldType instanceof RowType nestedRow && !nestedRow.getFields().isEmpty()) {
+                readRowEntry(nestedRow, input, (RowBlockBuilder) field);
+            }
+            else if (inArrayRow && fieldType instanceof ArrayType arrayType && arrayType.getElementType() instanceof RowType) {
+                writeRowArray(arrayType, (ArrayBlockBuilder) field, input);
+            }
+            else if (inArrayRow && fieldType instanceof MapType mapType && mapType.getValueType() instanceof RowType) {
+                readMapField(mapType, input, (MapBlockBuilder) field);
             }
             else {
-                writeNativeValue(fieldType, fields.get(i), binaryToJava(fieldType, input));
+                writeNativeValue(fieldType, field, binaryToJava(fieldType, input));
             }
         }
     }
 
-    private static Object binaryArrayToJava(ArrayType arrayType, SliceInput input)
+    private static void readRowEntry(RowType rowType, SliceInput input, RowBlockBuilder rows)
     {
-        int count = input.readInt();
+        if (input.readBoolean()) {
+            rows.buildEntry(fields -> readRowFields(rowType, input, fields, true));
+        }
+        else {
+            rows.appendNull();
+        }
+    }
+
+    private static Block binaryArrayToJava(ArrayType arrayType, SliceInput input, int count)
+    {
         if (arrayType.getElementType() instanceof RowType rowType && !rowType.getFields().isEmpty()) {
             RowBlockBuilder rows = rowType.createBlockBuilder(null, count);
             for (int i = 0; i < count; i++) {
-                if (input.readBoolean()) {
-                    rows.buildEntry(fields -> readRowFields(rowType, input, fields, true));
-                }
-                else {
-                    rows.appendNull();
-                }
+                readRowEntry(rowType, input, rows);
             }
             return rows.build();
         }
@@ -512,6 +524,22 @@ final class TrinoTypes
                 writeNativeValue(arrayType.getElementType(), builder, element);
             }
         });
+    }
+
+    private static void writeRowArray(ArrayType arrayType, ArrayBlockBuilder builder, SliceInput input)
+    {
+        if (!input.readBoolean()) {
+            builder.appendNull();
+            return;
+        }
+
+        int count = input.readInt();
+        if (count == 0) {
+            // Avoid creating a temporary block builder for every row field in an empty array.
+            builder.buildEntry(_ -> {});
+            return;
+        }
+        arrayType.writeObject(builder, binaryArrayToJava(arrayType, input, count));
     }
 
     private static void readMapField(MapType mapType, SliceInput input, MapBlockBuilder maps)

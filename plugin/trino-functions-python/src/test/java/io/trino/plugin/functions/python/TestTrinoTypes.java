@@ -45,6 +45,7 @@ import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
 import static java.lang.Math.toIntExact;
 import static java.util.Arrays.asList;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TestTrinoTypes
 {
@@ -120,6 +121,55 @@ class TestTrinoTypes
                         .hasMessage("map key cannot be null");
             }
             assertThat(input.available()).isEqualTo(1 + Long.BYTES);
+        }
+    }
+
+    @Test
+    void testNestedCollectionsInArrayRows()
+    {
+        RowType event = RowType.anonymousRow(BIGINT);
+        for (Type items : List.of(new ArrayType(event), new MapType(BIGINT, event, new TypeOperators()))) {
+            boolean map = items instanceof MapType;
+            RowType account = RowType.anonymousRow(BIGINT, RowType.anonymousRow(BIGINT, items));
+            try (PythonEngine engine = new PythonEngine(
+                    """
+                    def accounts():
+                        return [(1, (100, %s)), None, (2, None), (3, (300, None)), (4, (400, %s))]
+                    """.formatted(map ? "{}" : "[]", map ? "{5: (6,)}" : "[(6,)]"))) {
+                engine.setup(new ArrayType(account), List.of(), "accounts");
+                Block rows = (Block) engine.execute(new Object[0]);
+                assertThat(rows.getPositionCount()).isEqualTo(5);
+                assertThat(account.getObjectValue(rows, 0)).isEqualTo(List.of(1L, List.of(100L, map ? Map.of() : List.of())));
+                assertThat(rows.isNull(1)).isTrue();
+                assertThat(account.getObjectValue(rows, 2)).isEqualTo(asList(2L, null));
+                assertThat(account.getObjectValue(rows, 3)).isEqualTo(List.of(3L, asList(300L, null)));
+                Object expected = map ? Map.of(5L, List.of(6L)) : List.of(List.of(6L));
+                assertThat(account.getObjectValue(rows, 4)).isEqualTo(List.of(4L, List.of(400L, expected)));
+            }
+        }
+    }
+
+    @Test
+    void testTruncatedNestedCollectionAfterEmptyEntry()
+    {
+        RowType event = RowType.anonymousRow(BIGINT);
+        for (Type items : List.of(new ArrayType(event), new MapType(BIGINT, event, new TypeOperators()))) {
+            ArrayType accounts = new ArrayType(RowType.anonymousRow(BIGINT, RowType.anonymousRow(BIGINT, items)));
+            DynamicSliceOutput output = new DynamicSliceOutput(96);
+            output.appendByte(1).appendInt(2);
+            for (int i = 0; i < 2; i++) {
+                output.appendByte(1).appendByte(1).appendLong(i);
+                output.appendByte(1).appendByte(1).appendLong(100).appendByte(1).appendInt(i);
+            }
+            if (items instanceof MapType) {
+                output.appendByte(1).appendLong(5);
+            }
+            // Only four bytes of the event's BIGINT are available.
+            output.appendByte(1).appendByte(1).appendInt(6);
+
+            SliceInput input = output.slice().getInput();
+            assertThatThrownBy(() -> binaryToJava(accounts, input)).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThat(input.available()).isEqualTo(Integer.BYTES);
         }
     }
 
