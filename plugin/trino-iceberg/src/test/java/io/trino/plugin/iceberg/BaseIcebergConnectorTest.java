@@ -135,6 +135,7 @@ import static io.trino.SystemSessionProperties.SCALE_WRITERS;
 import static io.trino.SystemSessionProperties.TASK_MAX_WRITER_COUNT;
 import static io.trino.SystemSessionProperties.TASK_MIN_WRITER_COUNT;
 import static io.trino.SystemSessionProperties.TASK_SCALE_WRITERS_ENABLED;
+import static io.trino.SystemSessionProperties.USE_EXACT_PARTITIONING;
 import static io.trino.SystemSessionProperties.USE_PREFERRED_WRITE_PARTITIONING;
 import static io.trino.plugin.base.util.JsonUtils.jsonFactoryBuilder;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_GC_DISABLED;
@@ -10588,6 +10589,28 @@ public abstract class BaseIcebergConnectorTest
         }
         finally {
             assertUpdate("DROP TABLE IF EXISTS test_bucketed_select");
+        }
+    }
+
+    @Test
+    public void testBucketedUnionWithRepeatedColumn()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_bucketed_union",
+                "(a, b) WITH (partitioning = ARRAY['bucket(a, 13)', 'bucket(b, 17)']) AS VALUES (1, 1), (2, 3)")) {
+            Session session = Session.builder(getSession())
+                    .setSystemProperty(USE_EXACT_PARTITIONING, "true")
+                    .setCatalogSessionProperty(ICEBERG_CATALOG, BUCKET_EXECUTION_ENABLED, "true")
+                    .build();
+            String repeated = "SELECT a AS x, a AS y FROM " + table.getName();
+            String distinct = "SELECT a AS x, b AS y FROM " + table.getName();
+            for (String union : ImmutableList.of(repeated + " UNION ALL " + distinct, distinct + " UNION ALL " + repeated)) {
+                assertQuery(
+                        session,
+                        "SELECT x, y, count(*) FROM (" + union + ") GROUP BY x, y",
+                        "VALUES (1, 1, 2), (2, 2, 1), (2, 3, 1)",
+                        assertRemoteExchangesCount(1));
+            }
         }
     }
 

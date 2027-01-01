@@ -730,7 +730,9 @@ public class AddExchanges
                         .collect(toImmutableList());
             }
 
-            if (partitionColumns.isEmpty()) {
+            // Multiple partitioning arguments can map to the same scan column.
+            // Keep the exchange in that case, since connectors may require distinct columns.
+            if (partitionColumns.isEmpty() || ImmutableSet.copyOf(partitionColumns).size() != partitionColumns.size()) {
                 return Optional.empty();
             }
 
