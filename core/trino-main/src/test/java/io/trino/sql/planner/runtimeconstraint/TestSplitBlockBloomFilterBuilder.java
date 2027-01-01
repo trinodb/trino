@@ -81,10 +81,11 @@ final class TestSplitBlockBloomFilterBuilder
         assertThat(nothing.slabSizeInBytes()).isEqualTo(BLOCK_BYTES);
         assertThat(nothing.mightContain(42)).isFalse();
 
-        // 1,000 rows at 10 bits per key need 1,250 bytes, rounded up to 2 kB
+        // 1,000 rows at 10 bits per key need 1,250 bytes, rounded up to 2 kB; they fit the buffer of 2,048 hashes, so the
+        // builder holds no slab
         SplitBlockBloomFilterBuilder builder = new SplitBlockBloomFilterBuilder(65_536);
         builder.insert(hashes(0, 1000), 1000);
-        assertThat(builder.getRetainedSizeInBytes()).isEqualTo(sizeOfLongArray(65_536 / Long.BYTES));
+        assertThat(builder.getRetainedSizeInBytes()).isEqualTo(sizeOfLongArray(2048));
         assertThat(builder.build().orElseThrow().slabSizeInBytes()).isEqualTo(2048);
         assertThat(builder.getRetainedSizeInBytes()).isZero();
 
@@ -115,11 +116,15 @@ final class TestSplitBlockBloomFilterBuilder
     void testInsertsAfterAbandonedBuildDoNothing()
     {
         SplitBlockBloomFilterBuilder builder = new SplitBlockBloomFilterBuilder(4096);
+        // a driver that inserts into the slab keeps its inserter after another abandons the filter
+        SplitBlockBloomFilterBuilder.Inserter inserter = builder.newInserter();
         builder.abandon();
         assertThat(builder.build()).isEmpty();
 
-        // an insert after the filter was abandoned and built does nothing
+        // an insert after the filter was abandoned and built does nothing, whether buffered or through an inserter
         builder.insert(hashes(0, 10), 10);
+        inserter.insert(hashes(0, 10), 10);
+        inserter.flush();
 
         assertThat(builder.getRetainedSizeInBytes()).isZero();
     }

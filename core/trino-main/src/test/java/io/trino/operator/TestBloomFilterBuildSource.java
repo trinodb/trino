@@ -31,6 +31,7 @@ import org.junit.jupiter.api.TestInstance;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.OptionalInt;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -90,13 +91,13 @@ class TestBloomFilterBuildSource
         Page firstPage = new Page(createLongSequenceBlock(0, 100), createLongSequenceBlock(1_000, 1_100));
         Page secondPage = new Page(createLongsBlock(5L, null, 7L), createLongsBlock(9L, 10L, null));
 
-        // an empty page reserves no slab
+        // an empty page reserves no memory of the filter
         first.addInput(firstPage.getRegion(0, 0));
         assertThat(taskContext.getMemoryReservation().toBytes()).isEqualTo(manager.getRetainedBytes());
         first.addInput(firstPage);
         second.addInput(secondPage);
-        // both drivers insert into one filter, which the task holds, and each driver holds the hashes of its largest page
-        // and its insert buffers
+        // the first page overflows the 32 hashes the builder buffers, so both drivers insert into one slab, which the task
+        // holds, and each driver holds the hashes of its largest page and its insert buffers
         assertThat(taskContext.getMemoryReservation().toBytes())
                 .isEqualTo(manager.getRetainedBytes() + sizeOf(new long[1024 / Long.BYTES]) + sizeOf(new long[100]) + sizeOf(new long[3]) + 2 * INSERTER_BYTES);
         first.finish();
@@ -175,8 +176,8 @@ class TestBloomFilterBuildSource
     void testConcurrentDriversBuildTheFilterOfOneDriver()
             throws Exception
     {
-        // a 64 kB slab, whose 32 region buffers each driver's 20,000 rows fill many times over and leave partly full when
-        // the driver finishes
+        // a 64 kB slab, whose builder buffers the first 2,048 hashes; each driver's 20,000 rows fill its 32 region buffers
+        // many times over and leave them partly full when the driver finishes
         long maxSize = PARTITION_COUNT * 65_536L;
         int drivers = 4;
         List<List<Page>> driverPages = new ArrayList<>();
@@ -225,6 +226,40 @@ class TestBloomFilterBuildSource
     }
 
     @Test
+    void testSmallBuildHoldsNoSlab()
+    {
+        // a 1 MB slab, whose builder buffers the first 8,192 hashes
+        TaskContext taskContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION);
+        TaskRuntimeConstraintManager manager = taskContext.getRuntimeConstraintManager();
+        BloomFilterBuildSource source = wiredSource(manager, PARTITION_COUNT * 1024L * 1024, 1);
+        BloomFilterBuildSource.Collector collector = collector(source, taskContext.addPipelineContext(0, true, true, false));
+        // the 1,000 rows need a 2 kB filter; a source whose slab is 2 kB buffers only 64 hashes, so its first page allocates
+        // the slab and the same rows are built through the slab
+        TaskContext slabTaskContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION);
+        TaskRuntimeConstraintManager slabManager = slabTaskContext.getRuntimeConstraintManager();
+        BloomFilterBuildSource slabSource = wiredSource(slabManager, PARTITION_COUNT * 2048L, 1);
+        BloomFilterBuildSource.Collector slabCollector = collector(slabSource, slabTaskContext.addPipelineContext(0, true, true, false));
+
+        for (int start = 0; start < 1_000; start += 100) {
+            Page page = new Page(createLongSequenceBlock(start, start + 100), createLongSequenceBlock(start + 1_000, start + 1_100));
+            collector.addInput(page);
+            slabCollector.addInput(page);
+            // the task holds the buffer and the driver the hashes of its page, but never the slab or insert buffers
+            assertThat(taskContext.getMemoryReservation().toBytes()).isEqualTo(manager.getRetainedBytes() + sizeOf(new long[8192]) + sizeOf(new long[100]));
+            assertThat(slabTaskContext.getMemoryReservation().toBytes()).isEqualTo(slabManager.getRetainedBytes() + sizeOf(new long[2048 / Long.BYTES]) + sizeOf(new long[100]) + INSERTER_BYTES);
+        }
+        collector.finish();
+        slabCollector.finish();
+
+        // the buffered build is the filter the slab holds
+        SplitBlockBloomFilter filter = contributedFilter(manager);
+        assertThat(filter.keyCount()).isEqualTo(1_000);
+        assertThat(filter.slabSizeInBytes()).isEqualTo(2048);
+        assertThat(filter).isEqualTo(contributedFilter(slabManager));
+        assertThat(taskContext.getMemoryReservation().toBytes()).isEqualTo(manager.getRetainedBytes());
+    }
+
+    @Test
     void testBuildMissingDriversPassesEveryKey()
     {
         TaskContext taskContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION);
@@ -246,16 +281,24 @@ class TestBloomFilterBuildSource
     @Test
     void testFilterTheQueryCannotHoldPassesEveryKey()
     {
-        // the query's memory cannot hold the 1 kB slab, or holds the slab but not the driver's hashes and insert buffers, so
-        // the build gives up the filter rather than failing the query
-        for (DataSize queryMaxMemory : ImmutableList.of(DataSize.of(1, KILOBYTE), DataSize.of(2, KILOBYTE))) {
-            TaskContext taskContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION, queryMaxMemory);
+        // the query's memory cannot hold all the memory of the filter, so the build gives up the filter rather than failing
+        // the query, and releases what it holds; every first page overflows the 32 hashes the builder of the 1 kB slab buffers
+        List<Map.Entry<DataSize, Integer>> cases = ImmutableList.of(
+                // holds the builder's buffer, but not the driver's hashes
+                Map.entry(DataSize.of(1, KILOBYTE), 100),
+                // holds the builder's buffer and the driver's hashes, but not the slab
+                Map.entry(DataSize.of(1, KILOBYTE), 40),
+                // holds the slab and the driver's hashes, but not its insert buffers
+                Map.entry(DataSize.of(2, KILOBYTE), 100));
+        for (Map.Entry<DataSize, Integer> queryMaxMemoryAndRows : cases) {
+            TaskContext taskContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION, queryMaxMemoryAndRows.getKey());
             TaskRuntimeConstraintManager manager = taskContext.getRuntimeConstraintManager();
             PipelineContext pipelineContext = taskContext.addPipelineContext(0, true, true, false);
             BloomFilterBuildSource source = wiredSource(manager);
             BloomFilterBuildSource.Collector collector = collector(source, pipelineContext);
 
-            collector.addInput(new Page(createLongSequenceBlock(0, 100), createLongSequenceBlock(1_000, 1_100)));
+            int rows = queryMaxMemoryAndRows.getValue();
+            collector.addInput(new Page(createLongSequenceBlock(0, rows), createLongSequenceBlock(1_000, 1_000 + rows)));
 
             assertContributesPassAll(taskContext, manager);
         }
