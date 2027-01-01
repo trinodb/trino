@@ -204,6 +204,39 @@ public class TestQueues
 
     @Test
     @Timeout(240)
+    public void testResourceGroupPools()
+            throws Exception
+    {
+        try (QueryRunner queryRunner = createQueryRunner()) {
+            queryRunner.installPlugin(new ResourceGroupManagerPlugin());
+            queryRunner.getCoordinator().getResourceGroupManager().get().setConfigurationManager("pools", ImmutableMap.<String, String>builder()
+                    .put("resource-groups.pools", "dashboard,other")
+                    .put("resource-groups.pool.dashboard.max-running", "1")
+                    .put("resource-groups.pool.dashboard.max-queued", "1")
+                    .put("resource-groups.pool.dashboard.source", "dashboard.*")
+                    .put("resource-groups.pool.other.max-running", "1")
+                    .buildOrThrow());
+
+            QueryId firstDashboardQuery = createDashboardQuery(queryRunner);
+            waitForQueryState(queryRunner, firstDashboardQuery, RUNNING);
+
+            QueryId secondDashboardQuery = createDashboardQuery(queryRunner);
+            waitForQueryState(queryRunner, secondDashboardQuery, QUEUED);
+
+            QueryId thirdDashboardQuery = createDashboardQuery(queryRunner);
+            waitForQueryState(queryRunner, thirdDashboardQuery, FAILED);
+
+            // a full pool does not hold up the other one
+            QueryId otherQuery = createAdHocQuery(queryRunner);
+            waitForQueryState(queryRunner, otherQuery, RUNNING);
+
+            cancelQuery(queryRunner, firstDashboardQuery);
+            waitForQueryState(queryRunner, secondDashboardQuery, RUNNING);
+        }
+    }
+
+    @Test
+    @Timeout(240)
     public void testResourceGroupManagerRejection()
             throws Exception
     {

@@ -26,6 +26,7 @@ public class ResourceGroupManagerPlugin
     {
         return ImmutableList.of(
                 new FileResourceGroupConfigurationManagerFactory(),
+                new PoolsResourceGroupConfigurationManagerFactory(),
                 new DbResourceGroupConfigurationManagerFactory());
     }
 }
