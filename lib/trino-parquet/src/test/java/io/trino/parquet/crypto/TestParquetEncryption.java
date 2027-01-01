@@ -73,6 +73,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
@@ -865,7 +866,8 @@ public final class TestParquetEncryption
                 RuntimeException::new,
                 List.of(predicate),
                 Optional.empty(),
-                metadata.getDecryptionContext())) {
+                metadata.getDecryptionContext(),
+                OptionalLong.empty())) {
             List<Integer> values = new ArrayList<>();
             SourcePage page = reader.nextPage();
             while (page != null) {
@@ -1190,7 +1192,8 @@ public final class TestParquetEncryption
                 RuntimeException::new,
                 ImmutableList.of(predicate),
                 Optional.empty(),
-                metadata.getDecryptionContext())) {
+                metadata.getDecryptionContext(),
+                OptionalLong.empty())) {
             List<Integer> out = new ArrayList<>();
             SourcePage page;
             while ((page = reader.nextPage()) != null) {
@@ -1273,7 +1276,8 @@ public final class TestParquetEncryption
                 RuntimeException::new,
                 ImmutableList.of(predicate),
                 Optional.empty(),
-                metadata.getDecryptionContext())) {
+                metadata.getDecryptionContext(),
+                OptionalLong.empty())) {
             List<Integer> ages = new ArrayList<>();
             List<Integer> ids = new ArrayList<>();
 

@@ -114,7 +114,7 @@ public class ParquetReaderConfig
     }
 
     @Config("parquet.use-column-index")
-    @ConfigDescription("Enable using Parquet column indexes")
+    @ConfigDescription("Enable using Parquet column and offset indexes")
     public ParquetReaderConfig setUseColumnIndex(boolean useColumnIndex)
     {
         options = ParquetReaderOptions.builder(options)

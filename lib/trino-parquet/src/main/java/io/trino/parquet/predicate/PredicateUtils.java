@@ -231,8 +231,8 @@ public final class PredicateUtils
                     continue;
                 }
                 if (candidateColumns.get().isEmpty()) {
-                    // The page index cannot exclude any page when the row group statistics already prove that every row matches,
-                    // so the reader is not given the index and does not fetch it
+                    // The column index cannot exclude any page when the row group statistics already prove that every row matches,
+                    // so predicate pruning does not pass a column index store (ParquetReader may still load offset indexes for LIMIT pruning)
                     rowGroupInfoBuilder.add(new RowGroupInfo(columnsMetadata, block.fileRowCountOffset(), Optional.empty()));
                     break;
                 }

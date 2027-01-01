@@ -61,6 +61,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.stream.LongStream;
 
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
@@ -442,7 +443,8 @@ public class TestPrefetchedPageIndexes
                 RuntimeException::new,
                 ImmutableList.of(predicate),
                 Optional.empty(),
-                metadata.getDecryptionContext())) {
+                metadata.getDecryptionContext(),
+                OptionalLong.empty())) {
             SourcePage page = reader.nextPage();
             while (page != null) {
                 Block keyBlock = page.getBlock(0);

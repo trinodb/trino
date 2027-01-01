@@ -15,6 +15,7 @@ package io.trino.parquet.reader;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.parquet.ParquetDataSource;
@@ -295,7 +296,7 @@ class TestParquetReaderOffsetIndexSeek
         // Every row has five values and the pages have seven, so rows continue on the next page, as in files of writers that split rows.
         // The first row index of a page is the number of rows started before it.
         Path file = directory.resolve("split-rows.parquet");
-        Page expected = writeRepeatedColumnFile(file, 5, 7);
+        Page expected = writeRepeatedColumnFile(file, ROWS, 5, 7);
 
         // The column chunk is larger than the buffer, so the offset index is read to skip pages
         ParquetReaderOptions options = ParquetReaderOptions.builder()
@@ -311,7 +312,7 @@ class TestParquetReaderOffsetIndexSeek
     }
 
     // Writes the values column without a dictionary page, where every row has valuesPerRow values and every page has valuesPerPage values
-    private static Page writeRepeatedColumnFile(Path file, int valuesPerRow, int valuesPerPage)
+    static Page writeRepeatedColumnFile(Path file, int rowCount, int valuesPerRow, int valuesPerPage)
             throws IOException
     {
         MessageType schema = Types.buildMessage()
@@ -322,8 +323,8 @@ class TestParquetReaderOffsetIndexSeek
                 .named("values")
                 .named("test");
         ColumnDescriptor column = schema.getColumnDescription(new String[] {"values", "list", "element"});
-        ArrayBlockBuilder arrays = ARRAY_TYPE.createBlockBuilder(null, ROWS);
-        for (long row = 0; row < ROWS; row++) {
+        ArrayBlockBuilder arrays = ARRAY_TYPE.createBlockBuilder(null, rowCount);
+        for (long row = 0; row < rowCount; row++) {
             long rowIndex = row;
             arrays.buildEntry(elements -> {
                 for (int i = 0; i < valuesPerRow; i++) {
@@ -335,8 +336,8 @@ class TestParquetReaderOffsetIndexSeek
 
         ParquetFileWriter writer = new ParquetFileWriter(new LocalOutputFile(file), schema, OVERWRITE, 128 * 1024 * 1024, 8 * 1024 * 1024);
         writer.start();
-        writer.startBlock(ROWS);
-        int valueCount = ROWS * valuesPerRow;
+        writer.startBlock(rowCount);
+        int valueCount = rowCount * valuesPerRow;
         writer.startColumn(column, valueCount, UNCOMPRESSED);
         for (int start = 0; start < valueCount; start += valuesPerPage) {
             int count = Math.min(valuesPerPage, valueCount - start);
@@ -367,28 +368,68 @@ class TestParquetReaderOffsetIndexSeek
         Slice file = writeTrinoFile(createExpectedPage());
         ColumnChunkMetadata chunk = MetadataReader.readFooter(new TestingParquetDataSource(file, ParquetReaderOptions.defaultOptions()), Optional.empty())
                 .getBlocks().getFirst().columns().getFirst();
-        long start = chunk.getStartingPos();
-        long end = start + chunk.getTotalSize();
+        long start = chunk.getFirstDataPageOffset();
+        long end = chunk.getStartingPos() + chunk.getTotalSize();
 
         assertThat(loadOffsetIndex(chunk, 100, page(start, 10, 0), page(start + 10, 10, 40))).isNotNull();
-        assertThat(loadOffsetIndex(chunk, 100, page(start, 10, 0), page(end - 1, 1, 100))).isNotNull();
+        assertThat(loadOffsetIndex(chunk, 100, page(start, toIntExact(end - start - 1), 0), page(end - 1, 1, 100))).isNotNull();
         // a page which continues the last row of the previous page has the same first row as the next page
         assertThat(loadOffsetIndex(chunk, 100, page(start, 10, 0), page(start + 10, 10, 40), page(start + 20, 10, 40))).isNotNull();
 
-        // the pages have to be within the column chunk
-        assertThat(loadOffsetIndex(chunk, 100, page(start - 1, 10, 0), page(start + 10, 10, 40))).isNull();
-        assertThat(loadOffsetIndex(chunk, 100, page(start, 10, 0), page(end, 10, 40))).isNull();
-        // and in increasing order
-        assertThat(loadOffsetIndex(chunk, 100, page(start + 10, 10, 0), page(start + 10, 10, 40))).isNull();
-        assertThat(loadOffsetIndex(chunk, 100, page(start + 10, 10, 0), page(start, 10, 40))).isNull();
+        // the pages have to start at the first data page and stay within the column chunk
+        assertThat(loadOffsetIndex(chunk, 100, page(start - 1, 10, 0), page(start + 9, 10, 40))).isNull();
+        assertThat(loadOffsetIndex(chunk, 100, page(start + 1, 10, 0), page(start + 11, 10, 40))).isNull();
+        assertThat(loadOffsetIndex(chunk, 100, page(start, toIntExact(end - start), 0), page(end, 10, 40))).isNull();
+        assertThat(loadOffsetIndex(chunk, 100, page(start, toIntExact(end - start - 5), 0), page(end - 5, 10, 40))).isNull();
+        // and be contiguous without gaps or overlaps
+        assertThat(loadOffsetIndex(chunk, 100, page(start, 10, 0), page(start + 20, 10, 40))).isNull();
+        assertThat(loadOffsetIndex(chunk, 100, page(start, 10, 0), page(start + 5, 10, 40))).isNull();
+        assertThat(loadOffsetIndex(chunk, 100, page(start, 10, 0), page(start, 10, 40))).isNull();
         // the first page starts at the first row, and the first rows do not decrease or go past the end of the row group
         assertThat(loadOffsetIndex(chunk, 100, page(start, 10, 5), page(start + 10, 10, 40))).isNull();
         assertThat(loadOffsetIndex(chunk, 100, page(start, 10, 0), page(start + 10, 10, 50), page(start + 20, 10, 40))).isNull();
         assertThat(loadOffsetIndex(chunk, 100, page(start, 10, 0), page(start + 10, 10, 101))).isNull();
         // the pages are not empty
-        assertThat(loadOffsetIndex(chunk, 100, page(start, 0, 0), page(start + 10, 10, 40))).isNull();
+        assertThat(loadOffsetIndex(chunk, 100, page(start, 0, 0), page(start, 10, 40))).isNull();
         // the index has pages
         assertThat(loadOffsetIndex(chunk, 100)).isNull();
+
+        // Pre-PARQUET-1977 dictionary chunks may omit dictionaryPageOffset (0) or point firstDataPageOffset at the dictionary page
+        for (long dictionaryPageOffset : new long[] {0, chunk.getStartingPos()}) {
+            ColumnChunkMetadata legacyDictionaryChunk = ColumnChunkMetadata.get(
+                    chunk.getPath(),
+                    chunk.getPrimitiveType(),
+                    chunk.getCodec(),
+                    null,
+                    ImmutableSet.of(Encoding.RLE_DICTIONARY),
+                    chunk.getStatistics(),
+                    chunk.getStartingPos(),
+                    dictionaryPageOffset,
+                    chunk.getValueCount(),
+                    chunk.getTotalSize(),
+                    chunk.getTotalUncompressedSize());
+            long chunkStart = legacyDictionaryChunk.getStartingPos();
+            long chunkEnd = chunkStart + legacyDictionaryChunk.getTotalSize();
+            assertThat(loadOffsetIndex(legacyDictionaryChunk, 100, page(chunkStart + 8, 10, 0), page(chunkStart + 18, 10, 40))).isNotNull();
+            // Data pages must start strictly after the dictionary page and remain contiguous
+            assertThat(loadOffsetIndex(legacyDictionaryChunk, 100, page(chunkStart, 10, 0), page(chunkStart + 10, 10, 40))).isNull();
+            assertThat(loadOffsetIndex(legacyDictionaryChunk, 100, page(chunkStart + 8, 10, 0), page(chunkStart + 25, 10, 40))).isNull();
+            assertThat(loadOffsetIndex(legacyDictionaryChunk, 100, page(chunkEnd - 5, 10, 0))).isNull();
+        }
+    }
+
+    @Test
+    void testEmptyOffsetIndexWithSelectivePredicate()
+            throws IOException
+    {
+        ParquetReaderOptions options = ParquetReaderOptions.builder()
+                .withMaxReadBlockRowCount(50)
+                .build();
+        Page expected = createExpectedPage();
+        Slice emptyOffsetIndexFile = wrappedBuffer(rewriteOffsetIndex(writeTrinoFile(expected), offsetIndex -> offsetIndex.getPage_locations().clear()));
+        TupleDomain<String> predicate = TupleDomain.withColumnDomains(ImmutableMap.of("id", Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, 500L)), false)));
+        ReadResult result = read(dataSource(emptyOffsetIndexFile, options), options, TYPES, COLUMN_NAMES, expected, predicate, (_, _) -> true);
+        assertThat(result.dataPageReadCount()).isGreaterThan(0);
     }
 
     @Test
@@ -626,17 +667,43 @@ class TestParquetReaderOffsetIndexSeek
     void testOffsetIndexLeavingOutPage(@TempDir Path directory)
             throws IOException
     {
-        // Every page has two rows, and the column has no dictionary page, so the first page is read when the reader is created
+        // Every page has two rows, and the column has no dictionary page
         Path file = directory.resolve("left-out-page.parquet");
-        writeRepeatedColumnFile(file, 2, 4);
-        // The index no longer has the second page, so it gives the first page four rows and the page that follows it the rows of the third page
-        byte[] rewritten = rewriteOffsetIndex(wrappedBuffer(Files.readAllBytes(file)), offsetIndex -> offsetIndex.getPage_locations().remove(1));
+        Page expected = writeRepeatedColumnFile(file, ROWS, 2, 4);
+        Slice original = wrappedBuffer(Files.readAllBytes(file));
+        // Removing page 1 leaves a gap in offsets, so usableOffsetIndex rejects the index and falls back to reading normally
+        byte[] nonContiguous = rewriteOffsetIndex(original, offsetIndex -> offsetIndex.getPage_locations().remove(1));
 
         ParquetReaderOptions options = ParquetReaderOptions.builder()
                 .withMaxReadBlockRowCount(5)
                 .withMaxBufferSize(DataSize.of(4, KILOBYTE))
                 .build();
-        ParquetDataSource dataSource = new TestingParquetDataSource(wrappedBuffer(rewritten), options);
+        ParquetDataSource fallbackDataSource = new TestingParquetDataSource(wrappedBuffer(nonContiguous), options);
+        try (ParquetReader reader = createParquetReader(
+                fallbackDataSource,
+                MetadataReader.readFooter(fallbackDataSource, options, Optional.empty(), Optional.empty()),
+                options,
+                newSimpleAggregatedMemoryContext(),
+                ImmutableList.of(ARRAY_TYPE),
+                ImmutableList.of("values"),
+                TupleDomain.all())) {
+            int skipped = reader.nextPage().getPositionCount();
+            SourcePage page = reader.nextPage();
+            Block actual = page.getBlock(0);
+            for (int position = 0; position < page.getPositionCount(); position++) {
+                assertThat(ARRAY_TYPE.getObjectValue(actual, position))
+                        .isEqualTo(ARRAY_TYPE.getObjectValue(expected.getBlock(0), skipped + position));
+            }
+        }
+
+        // If the first page's compressed size is also inflated to bridge the gap, usableOffsetIndex cannot detect it
+        // and the runtime page-offset check catches the mismatch instead
+        byte[] bridgedGap = rewriteOffsetIndex(original, offsetIndex -> {
+            PageLocation removed = offsetIndex.getPage_locations().remove(1);
+            PageLocation first = offsetIndex.getPage_locations().getFirst();
+            first.setCompressed_page_size(first.getCompressed_page_size() + removed.getCompressed_page_size());
+        });
+        ParquetDataSource dataSource = new TestingParquetDataSource(wrappedBuffer(bridgedGap), options);
         try (ParquetReader reader = createParquetReader(
                 dataSource,
                 MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty()),
@@ -679,7 +746,7 @@ class TestParquetReaderOffsetIndexSeek
     }
 
     // Rewrites the offset index of the first column in place, an index which is shorter leaves bytes behind that are not read
-    private static byte[] rewriteOffsetIndex(Slice file, Consumer<org.apache.parquet.format.OffsetIndex> rewrite)
+    static byte[] rewriteOffsetIndex(Slice file, Consumer<org.apache.parquet.format.OffsetIndex> rewrite)
             throws IOException
     {
         byte[] bytes = file.getBytes();

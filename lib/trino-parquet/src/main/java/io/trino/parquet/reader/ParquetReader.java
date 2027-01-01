@@ -97,6 +97,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.PrimitiveIterator;
 import java.util.Set;
 import java.util.function.Function;
@@ -212,12 +213,17 @@ public class ParquetReader
     private long columnIndexRowsFiltered = -1;
     private final Optional<FileDecryptionContext> decryptionContext;
     private final boolean forceSelectedPositionsPushdown;
+    // Long.MAX_VALUE means no cap
+    private final long lastRowGroupRowLimit;
 
     // The primitive fields under each column field, empty when prefetch is disabled
     private final List<List<PrimitiveField>> columnPrimitiveFields;
     // The columns of the next row group whose prefetch is not started yet, empty when prefetch is disabled
     private List<NextRowGroupColumn> nextRowGroupColumns = ImmutableList.of();
 
+    /**
+     * @param limit caps the rows this reader returns; callers must only pass a limit when no rows are filtered or deleted after the reader
+     */
     public ParquetReader(
             Optional<String> fileCreatedBy,
             List<Column> columnFields,
@@ -230,7 +236,8 @@ public class ParquetReader
             Function<Exception, RuntimeException> exceptionTransform,
             List<TupleDomainParquetPredicate> parquetPredicates,
             Optional<ParquetWriteValidation> writeValidation,
-            Optional<FileDecryptionContext> decryptionContext)
+            Optional<FileDecryptionContext> decryptionContext,
+            OptionalLong limit)
             throws IOException
     {
         this(fileCreatedBy,
@@ -245,9 +252,13 @@ public class ParquetReader
                 parquetPredicates,
                 writeValidation,
                 decryptionContext,
+                limit,
                 false);
     }
 
+    /**
+     * @param limit caps the rows this reader returns; callers must only pass a limit when no rows are filtered or deleted after the reader
+     */
     @VisibleForTesting
     public ParquetReader(
             Optional<String> fileCreatedBy,
@@ -262,6 +273,7 @@ public class ParquetReader
             List<TupleDomainParquetPredicate> parquetPredicates,
             Optional<ParquetWriteValidation> writeValidation,
             Optional<FileDecryptionContext> decryptionContext,
+            OptionalLong limit,
             boolean forceSelectedPositionsPushdown)
             throws IOException
     {
@@ -273,7 +285,9 @@ public class ParquetReader
         this.primitiveFields = getPrimitiveFields(rootFields);
         Set<Integer> primitiveFieldIds = primitiveFields.stream().map(PrimitiveField::getId).collect(toImmutableSet());
         this.presenceFields = getPresenceFields(rootFields, primitiveFieldIds);
-        this.rowGroups = requireNonNull(rowGroups, "rowGroups is null");
+        requireNonNull(rowGroups, "rowGroups is null");
+        requireNonNull(limit, "limit is null");
+        checkArgument(limit.isEmpty() || limit.orElseThrow() >= 0, "limit must be non-negative: %s", limit);
         this.dataSource = requireNonNull(dataSource, "dataSource is null");
         this.columnReaderFactory = new ColumnReaderFactory(timeZone, options);
         this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
@@ -287,6 +301,7 @@ public class ParquetReader
         this.forceSelectedPositionsPushdown = forceSelectedPositionsPushdown;
 
         this.writeValidation = requireNonNull(writeValidation, "writeValidation is null");
+        checkArgument(limit.isEmpty() || writeValidation.isEmpty(), "limit cannot be used with write validation");
         validateWrite(
                 validation -> fileCreatedBy.equals(Optional.of(validation.getCreatedBy())),
                 "Expected created by %s, found %s",
@@ -297,7 +312,48 @@ public class ParquetReader
         this.rowGroupStatisticsValidation = writeValidation.map(validation -> createStatisticsValidationBuilder(validation.getTypes()));
 
         requireNonNull(parquetPredicates, "parquetPredicates is null");
-        this.blockRowRanges = calculateFilteredRowRanges(rowGroups, options.isUseColumnIndex() ? parquetPredicates : ImmutableList.of(), primitiveFields);
+        FilteredRowRanges[] calculatedRowRanges = calculateFilteredRowRanges(
+                rowGroups,
+                options.isUseColumnIndex() ? parquetPredicates : ImmutableList.of(),
+                primitiveFields,
+                presenceFields);
+        if (limit.isPresent()) {
+            long remainingLimit = limit.orElseThrow();
+            ImmutableList.Builder<RowGroupInfo> limitedRowGroups = ImmutableList.builder();
+            List<FilteredRowRanges> limitedBlockRowRanges = new ArrayList<>();
+            long lastRowGroupRowLimit = Long.MAX_VALUE;
+            for (int i = 0; i < rowGroups.size() && remainingLimit > 0; i++) {
+                RowGroupInfo rowGroupInfo = rowGroups.get(i);
+                FilteredRowRanges rowRanges = calculatedRowRanges[i];
+                long groupRowCount = rowRanges != null ? rowRanges.getRowCount() : rowGroupInfo.prunedBlockMetadata().getRowCount();
+                if (groupRowCount == 0) {
+                    if (rowRanges != null) {
+                        if (columnIndexRowsFiltered < 0) {
+                            columnIndexRowsFiltered = 0;
+                        }
+                        columnIndexRowsFiltered += rowGroupInfo.prunedBlockMetadata().getRowCount();
+                    }
+                    continue;
+                }
+                limitedRowGroups.add(rowGroupInfo);
+                limitedBlockRowRanges.add(rowRanges);
+                if (groupRowCount >= remainingLimit) {
+                    lastRowGroupRowLimit = remainingLimit;
+                    remainingLimit = 0;
+                }
+                else {
+                    remainingLimit -= groupRowCount;
+                }
+            }
+            this.rowGroups = limitedRowGroups.build();
+            this.blockRowRanges = limitedBlockRowRanges.toArray(new FilteredRowRanges[0]);
+            this.lastRowGroupRowLimit = lastRowGroupRowLimit;
+        }
+        else {
+            this.rowGroups = rowGroups;
+            this.blockRowRanges = calculatedRowRanges;
+            this.lastRowGroupRowLimit = Long.MAX_VALUE;
+        }
 
         this.exceptionTransform = exceptionTransform;
         ListMultimap<ChunkKey, DiskRange> ranges = ArrayListMultimap.create();
@@ -313,9 +369,18 @@ public class ParquetReader
                 .map(field -> ColumnPath.get(field.descriptor().getPath()))
                 .collect(toImmutableSet());
         Map<String, LongCount> codecMetrics = new HashMap<>();
-        for (int rowGroup = 0; rowGroup < rowGroups.size(); rowGroup++) {
-            PrunedBlockMetadata blockMetadata = rowGroups.get(rowGroup).prunedBlockMetadata();
+        for (int rowGroup = 0; rowGroup < this.rowGroups.size(); rowGroup++) {
+            RowGroupInfo rowGroupInfo = this.rowGroups.get(rowGroup);
+            PrunedBlockMetadata blockMetadata = rowGroupInfo.prunedBlockMetadata();
             long rowGroupRowCount = blockMetadata.getRowCount();
+            boolean applyLimitOffsetIndex = rowGroup == this.rowGroups.size() - 1
+                    && lastRowGroupRowLimit < rowGroupRowCount
+                    && blockRowRanges[rowGroup] == null
+                    && options.isUseColumnIndex();
+            ColumnIndexStore limitOffsetIndexStore = null;
+            if (applyLimitOffsetIndex) {
+                limitOffsetIndexStore = createLimitOffsetIndexStore(rowGroupInfo, physicalColumns, readPaths);
+            }
             // Reads the offset indexes of the large column chunks together when the first of them is needed
             List<ColumnChunkMetadata> largeChunks = new ArrayList<>();
             ColumnIndexStore largeChunkOffsetIndexes = new TrinoColumnIndexStore(dataSource, new BlockMetadata(0, rowGroupRowCount, largeChunks), readPaths, ImmutableSet.of(), Optional.empty(), Optional.empty());
@@ -327,52 +392,76 @@ public class ParquetReader
                 long startingPosition = chunkMetadata.getStartingPos();
                 long totalLength = chunkMetadata.getTotalSize();
                 long totalDataSize = 0;
-                OffsetIndex offsetIndex = null;
+                FilteredOffsetIndex filteredOffsetIndex = null;
+                OffsetIndex limitOffsetIndex = null;
+                boolean checkedLimitOffsetIndex = false;
                 if (blockRowRanges[rowGroup] != null) {
-                    offsetIndex = getOffsetIndex(rowGroup, columnPath);
+                    OffsetIndex offsetIndex = getOffsetIndex(rowGroup, columnPath);
+                    if (offsetIndex != null) {
+                        FilteredOffsetIndex rowRangesOffsetIndex = FilteredOffsetIndex.filterOffsetIndex(offsetIndex, blockRowRanges[rowGroup].getParquetRowRanges(), rowGroupRowCount);
+                        filteredOffsetIndex = rowRangesOffsetIndex;
+                        // The pages of a flat column with no rows selected by a batch are skipped by their rows in the filtered offset index, without reading them.
+                        // Write validation reads every page to check it against the offset index.
+                        boolean skippablePages = isFlatColumn(field.descriptor()) && decryptionContext.isEmpty() && writeValidation.isEmpty() && usableOffsetIndex(offsetIndex, chunkMetadata, rowGroupRowCount) != null;
+                        if (skippablePages) {
+                            offsetIndexLoaders.put(new ChunkKey(columnId, rowGroup), () -> rowRangesOffsetIndex);
+                        }
+                    }
                 }
-                if (offsetIndex == null) {
+                else if (limitOffsetIndexStore != null && field.descriptor().getMaxRepetitionLevel() == 0) {
+                    // Repeated columns are skipped here because an offset index that overstates a continuation page's
+                    // first row would silently truncate the boundary row; they still keep the row cap.
+                    checkedLimitOffsetIndex = true;
+                    limitOffsetIndex = usableOffsetIndex(limitOffsetIndexStore.getOffsetIndex(columnPath), chunkMetadata, rowGroupRowCount);
+                    if (limitOffsetIndex != null) {
+                        filteredOffsetIndex = FilteredOffsetIndex.filterPrefix(limitOffsetIndex, lastRowGroupRowLimit);
+                    }
+                }
+                if (filteredOffsetIndex == null) {
                     DiskRange range = new DiskRange(startingPosition, totalLength);
                     totalDataSize = range.length();
                     ranges.put(new ChunkKey(columnId, rowGroup), range);
                 }
                 else {
                     ChunkKey chunkKey = new ChunkKey(columnId, rowGroup);
-                    FilteredOffsetIndex filteredOffsetIndex = FilteredOffsetIndex.filterOffsetIndex(offsetIndex, blockRowRanges[rowGroup].getParquetRowRanges(), rowGroupRowCount);
                     filteredOffsetIndexes.put(chunkKey, filteredOffsetIndex);
-                    // The pages of a flat column with no rows selected by a batch are skipped by their rows in the filtered offset index, without reading them.
-                    // Write validation reads every page to check it against the offset index.
-                    boolean skippablePages = isFlatColumn(field.descriptor()) && decryptionContext.isEmpty() && writeValidation.isEmpty() && usableOffsetIndex(offsetIndex, chunkMetadata, rowGroupRowCount) != null;
-                    if (skippablePages) {
-                        offsetIndexLoaders.put(chunkKey, () -> filteredOffsetIndex);
-                    }
                     List<OffsetRange> offsetRanges = filteredOffsetIndex.calculateOffsetRanges(startingPosition);
                     for (OffsetRange offsetRange : offsetRanges) {
                         DiskRange range = new DiskRange(offsetRange.getOffset(), offsetRange.getLength());
                         totalDataSize += range.length();
                         ranges.put(chunkKey, range);
                     }
-                    // Initialize columnIndexRowsFiltered only when column indexes are found and used
-                    columnIndexRowsFiltered = 0;
+                    if (blockRowRanges[rowGroup] != null && columnIndexRowsFiltered < 0) {
+                        // Initialize columnIndexRowsFiltered only when column indexes are found and used
+                        columnIndexRowsFiltered = 0;
+                    }
                 }
                 IndexReference offsetIndexReference = chunkMetadata.getOffsetIndexReference();
-                if (options.isUseColumnIndex() && blockRowRanges[rowGroup] == null && offsetIndexReference != null && offsetIndexReference.getLength() > 0 && decryptionContext.isEmpty()) {
-                    // The offset index avoids decoding the skipped pages of nested columns, and avoids reading them
-                    // for column chunks larger than the buffer, which are read in parts. Other column chunks are read whole,
-                    // and the offset index is not worth an additional read for them.
+                if (options.isUseColumnIndex() && blockRowRanges[rowGroup] == null && filteredOffsetIndex == null && offsetIndexReference != null && offsetIndexReference.getLength() > 0 && decryptionContext.isEmpty()) {
+                    // For runtime page skipping (selected positions pushdown), the offset index avoids decoding
+                    // skipped pages of nested columns and avoids reading them for column chunks larger than the
+                    // buffer, which are read in parts. Unlike LIMIT prefix pruning above (which knows upfront to
+                    // drop trailing pages before planning reads), speculative seek skipping is not worth an extra
+                    // read for small flat chunks that are read whole.
                     boolean largerThanBuffer = totalLength > options.getMaxBufferSize().toBytes();
                     if (!isFlatColumn(field.descriptor()) || largerThanBuffer) {
                         ChunkKey chunkKey = new ChunkKey(columnId, rowGroup);
-                        OffsetIndex columnIndexStoreOffsetIndex = rowGroups.get(rowGroup).columnIndexStore()
-                                .map(store -> store.getOffsetIndex(columnPath))
-                                .orElse(null);
-                        if (columnIndexStoreOffsetIndex != null) {
-                            // Already read for pruning pages by the column index
-                            offsetIndexLoaders.put(chunkKey, () -> usableOffsetIndex(columnIndexStoreOffsetIndex, chunkMetadata, rowGroupRowCount));
+                        if (limitOffsetIndex != null) {
+                            OffsetIndex resolvedLimitOffsetIndex = limitOffsetIndex;
+                            offsetIndexLoaders.put(chunkKey, () -> resolvedLimitOffsetIndex);
                         }
-                        else if (largerThanBuffer) {
-                            largeChunks.add(chunkMetadata);
-                            offsetIndexLoaders.put(chunkKey, () -> usableOffsetIndex(largeChunkOffsetIndexes.getOffsetIndex(columnPath), chunkMetadata, rowGroupRowCount));
+                        else if (!checkedLimitOffsetIndex) {
+                            OffsetIndex columnIndexStoreOffsetIndex = rowGroupInfo.columnIndexStore()
+                                    .map(store -> store.getOffsetIndex(columnPath))
+                                    .orElse(null);
+                            if (columnIndexStoreOffsetIndex != null) {
+                                // Already read for pruning pages by the column index
+                                offsetIndexLoaders.put(chunkKey, () -> usableOffsetIndex(columnIndexStoreOffsetIndex, chunkMetadata, rowGroupRowCount));
+                            }
+                            else if (largerThanBuffer) {
+                                largeChunks.add(chunkMetadata);
+                                offsetIndexLoaders.put(chunkKey, () -> usableOffsetIndex(largeChunkOffsetIndexes.getOffsetIndex(columnPath), chunkMetadata, rowGroupRowCount));
+                            }
                         }
                     }
                 }
@@ -1287,6 +1376,9 @@ public class ParquetReader
         currentGroupValueBounds = options.isIgnoreStatistics()
                 ? null
                 : new RowGroupValueBounds(columnFields, currentBlockMetadata, dataSource.getId());
+        if (currentRowGroup == rowGroups.size() - 1 && lastRowGroupRowLimit < currentGroupRowCount) {
+            currentGroupRowCount = lastRowGroupRowLimit;
+        }
         nextRowInGroup = 0L;
         initializeColumnReaders();
         if (dataSource.isPrefetchEnabled()) {
@@ -1699,6 +1791,40 @@ public class ParquetReader
     }
 
     @Nullable
+    private ColumnIndexStore createLimitOffsetIndexStore(
+            RowGroupInfo rowGroupInfo,
+            List<PhysicalColumn> physicalColumns,
+            Set<ColumnPath> readPaths)
+            throws ParquetCorruptionException
+    {
+        if (rowGroupInfo.columnIndexStore().isPresent()) {
+            return rowGroupInfo.columnIndexStore().get();
+        }
+        PrunedBlockMetadata blockMetadata = rowGroupInfo.prunedBlockMetadata();
+        List<ColumnChunkMetadata> chunksWithOffsetIndex = new ArrayList<>();
+        for (PhysicalColumn field : physicalColumns) {
+            if (field.descriptor().getMaxRepetitionLevel() > 0) {
+                continue;
+            }
+            ColumnChunkMetadata chunkMetadata = blockMetadata.getColumnChunkMetaData(field.descriptor());
+            IndexReference offsetIndexReference = chunkMetadata.getOffsetIndexReference();
+            if (offsetIndexReference != null && offsetIndexReference.getLength() > 0) {
+                chunksWithOffsetIndex.add(chunkMetadata);
+            }
+        }
+        if (chunksWithOffsetIndex.isEmpty()) {
+            return null;
+        }
+        return new TrinoColumnIndexStore(
+                dataSource,
+                new BlockMetadata(0, blockMetadata.getRowCount(), chunksWithOffsetIndex),
+                readPaths,
+                ImmutableSet.of(),
+                decryptionContext,
+                Optional.empty());
+    }
+
+    @Nullable
     private OffsetIndex getOffsetIndex(int rowGroup, ColumnPath columnPath)
     {
         Optional<ColumnIndexStore> rowGroupColumnIndexStore = this.rowGroups.get(rowGroup).columnIndexStore();
@@ -1844,18 +1970,31 @@ public class ParquetReader
         int pageCount = offsetIndex.getPageCount();
         long chunkStart = chunkMetadata.getStartingPos();
         long chunkEnd = chunkStart + chunkMetadata.getTotalSize();
-        long previousOffset = chunkStart - 1;
+        long expectedOffset = chunkMetadata.getFirstDataPageOffset();
+        if (chunkMetadata.hasDictionaryPage()
+                && (chunkMetadata.getDictionaryPageOffset() == 0 || expectedOffset <= chunkMetadata.getDictionaryPageOffset())) {
+            // Writers before PARQUET-1977 may omit dictionaryPageOffset or point firstDataPageOffset at the dictionary page
+            expectedOffset = offsetIndex.getOffset(0);
+            if (expectedOffset <= chunkStart) {
+                return null;
+            }
+        }
+        if (expectedOffset < chunkStart || expectedOffset >= chunkEnd) {
+            return null;
+        }
         long previousFirstRow = 0;
         for (int page = 0; page < pageCount; page++) {
             long offset = offsetIndex.getOffset(page);
+            int compressedPageSize = offsetIndex.getCompressedPageSize(page);
             long firstRow = offsetIndex.getFirstRowIndex(page);
-            if (offset <= previousOffset || offset >= chunkEnd
-                    || offsetIndex.getCompressedPageSize(page) <= 0
+            if (offset != expectedOffset
+                    || compressedPageSize <= 0
+                    || compressedPageSize > chunkEnd - offset
                     || firstRow < previousFirstRow || firstRow > rowGroupRowCount
                     || (page == 0 && firstRow != 0)) {
                 return null;
             }
-            previousOffset = offset;
+            expectedOffset += compressedPageSize;
             previousFirstRow = firstRow;
         }
         return offsetIndex;
@@ -2003,7 +2142,8 @@ public class ParquetReader
     private static FilteredRowRanges[] calculateFilteredRowRanges(
             List<RowGroupInfo> rowGroups,
             List<TupleDomainParquetPredicate> parquetPredicates,
-            List<PrimitiveField> primitiveFields)
+            List<PrimitiveField> primitiveFields,
+            List<PresenceField> presenceFields)
             throws ParquetCorruptionException
     {
         FilteredRowRanges[] blockRowRanges = new FilteredRowRanges[rowGroups.size()];
@@ -2013,6 +2153,12 @@ public class ParquetReader
         Set<ColumnPath> paths = primitiveFields.stream()
                 .map(field -> ColumnPath.get(field.getDescriptor().getPath()))
                 .collect(toImmutableSet());
+        Set<ColumnPath> requiredOffsetIndexPaths = ImmutableSet.<ColumnPath>builder()
+                .addAll(paths)
+                .addAll(presenceFields.stream()
+                        .map(field -> ColumnPath.get(field.descriptor().getPath()))
+                        .collect(toImmutableSet()))
+                .build();
         boolean hasGuardedDomains = parquetPredicates.stream().anyMatch(TupleDomainParquetPredicate::hasGuardedDomains);
         Optional<FilterPredicate> filter = Optional.empty();
         if (!hasGuardedDomains) {
@@ -2033,10 +2179,14 @@ public class ParquetReader
                     continue;
                 }
             }
+            ColumnIndexStore columnIndexStore = rowGroupColumnIndexStore.get();
+            if (requiredOffsetIndexPaths.stream().anyMatch(path -> columnIndexStore.getOffsetIndex(path) == null)) {
+                continue;
+            }
             long rowGroupRowCount = rowGroupInfo.prunedBlockMetadata().getRowCount();
             FilteredRowRanges rowRanges = new FilteredRowRanges(ColumnIndexFilter.calculateRowRanges(
                     FilterCompat.get(filter.get()),
-                    rowGroupColumnIndexStore.get(),
+                    columnIndexStore,
                     paths,
                     rowGroupRowCount));
             if (rowRanges.getRowCount() < rowGroupRowCount) {

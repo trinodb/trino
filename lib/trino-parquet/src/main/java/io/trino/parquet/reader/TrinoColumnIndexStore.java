@@ -175,10 +175,16 @@ public class TrinoColumnIndexStore
                 byte[] aad = context.map(ctx -> createModuleAAD(ctx.fileAad(), key.type(), column.getRowGroupOrdinal(), column.getColumnOrdinal(), -1)).orElse(null);
                 BlockCipher.Decryptor decryptor = context.map(ColumnDecryptionContext::metadataDecryptor).orElse(null);
                 if (key.type() == ModuleType.ColumnIndex) {
-                    columnIndexes.put(path, fromParquetColumnIndex(column.getPrimitiveType(), Util.readColumnIndex(entry.getValue(), decryptor, aad)));
+                    ColumnIndex columnIndex = fromParquetColumnIndex(column.getPrimitiveType(), Util.readColumnIndex(entry.getValue(), decryptor, aad));
+                    if (columnIndex != null) {
+                        columnIndexes.put(path, columnIndex);
+                    }
                 }
                 else {
-                    offsetIndexes.put(path, fromParquetOffsetIndex(Util.readOffsetIndex(entry.getValue(), decryptor, aad)));
+                    OffsetIndex offsetIndex = fromParquetOffsetIndex(Util.readOffsetIndex(entry.getValue(), decryptor, aad));
+                    if (offsetIndex != null) {
+                        offsetIndexes.put(path, offsetIndex);
+                    }
                 }
             }
             return new Indexes(columnIndexes.buildOrThrow(), offsetIndexes.buildOrThrow());

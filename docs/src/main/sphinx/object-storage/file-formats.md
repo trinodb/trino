@@ -103,8 +103,9 @@ with Parquet files performed by supported object storage connectors:
     `parquet_use_bloom_filter`.
   - `true`
 * - `parquet.use-column-index`
-  - Skip reading Parquet pages by using Parquet column indices. The equivalent
-    catalog session property is `parquet_use_column_index`.
+  - Skip reading Parquet pages by using Parquet column and offset indexes
+    (including page pruning for `LIMIT` queries in the Iceberg connector).
+    The equivalent catalog session property is `parquet_use_column_index`.
   - `true`
 * - `parquet.ignore-statistics`
   - Ignore statistics from Parquet to allow querying files with corrupted or

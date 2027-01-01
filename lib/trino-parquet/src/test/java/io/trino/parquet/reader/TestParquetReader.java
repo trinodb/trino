@@ -100,6 +100,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -1192,7 +1193,8 @@ public class TestParquetReader
                 RuntimeException::new,
                 parquetPredicates,
                 Optional.empty(),
-                Optional.empty());
+                Optional.empty(),
+                OptionalLong.empty());
     }
 
     @Test
@@ -2618,7 +2620,8 @@ public class TestParquetReader
                 RuntimeException::new,
                 ImmutableList.of(),
                 Optional.empty(),
-                Optional.empty())) {
+                Optional.empty(),
+                OptionalLong.empty())) {
             int totalRows = 0;
             int maxObservedBatchSize = 0;
             int batchCount = 0;
@@ -2722,7 +2725,8 @@ public class TestParquetReader
                 RuntimeException::new,
                 ImmutableList.of(predicate),
                 Optional.empty(),
-                Optional.empty())) {
+                Optional.empty(),
+                OptionalLong.empty())) {
             List<Integer> seenIds = new ArrayList<>();
             int batchIndex = 0;
             int loadedBatches = 0;

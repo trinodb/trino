@@ -50,6 +50,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 import static io.trino.memory.context.AggregatedMemoryContext.newAggregatedMemoryContext;
 import static io.trino.parquet.ParquetTypeUtils.constructField;
@@ -138,7 +139,8 @@ public class RedshiftPageSourceProvider
                 RedshiftParquetPageSource::handleException,
                 ImmutableList.of(),
                 Optional.empty(),
-                Optional.empty());
+                Optional.empty(),
+                OptionalLong.empty());
     }
 
     private static List<Column> fields(ParquetDataSourceId dataSourceId, List<ColumnHandle> columns, MessageColumnIO messageColumn)
