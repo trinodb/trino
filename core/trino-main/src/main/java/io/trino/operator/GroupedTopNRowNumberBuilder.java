@@ -115,6 +115,22 @@ public class GroupedTopNRowNumberBuilder
                 });
     }
 
+    /**
+     * Find the value of a channel in the last of the top N rows when there is a single group.
+     *
+     * @return a view of the one position, or null if there are fewer than N rows
+     */
+    @Nullable
+    public Block findLastValueIfFull(int channel)
+    {
+        checkState(groupByChannels.length == 0, "Rows are grouped");
+        long rowId = groupedTopNRowNumberAccumulator.findLastRowIdIfFull(0);
+        if (rowId == -1) {
+            return null;
+        }
+        return pageManager.getPage(rowId).getBlock(channel).getRegion(pageManager.getPosition(rowId), 1);
+    }
+
     @Override
     public Iterator<Page> buildResult()
     {

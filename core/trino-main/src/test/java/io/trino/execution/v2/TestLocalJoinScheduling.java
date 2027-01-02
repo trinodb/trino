@@ -1687,7 +1687,11 @@ final class TestLocalJoinScheduling
             PipelinePlan result = factories.getLast();
             assertThat(result.source().name()).isEqualTo("LocalMergeSource");
             assertThat(run(task, factories.getFirst())).containsExactly(256);
-            assertThat(run(task, readers)).containsExactly(3, 3, 3, 3);
+            // The producers run in turn. The first fills its heap, and the others
+            // drop the rows that its last row already beats.
+            assertThat(run(task, readers)).hasSize(4)
+                    .startsWith(3)
+                    .allMatch(rowCount -> rowCount <= 3);
             assertThat(run(task, result)).containsExactly(3);
             Page page = getOnlyElement(pages(buffer));
             assertThat(range(0, 3).mapToLong(i -> BIGINT.getLong(page.getBlock(0), i))).containsExactly(0L, 1L, 2L);

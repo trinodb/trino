@@ -30,6 +30,7 @@ import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
+import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.OrderingCompiler;
@@ -39,18 +40,22 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOfByteArray;
@@ -60,6 +65,7 @@ import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
@@ -74,8 +80,11 @@ import static io.trino.operator.PageAssertions.assertPageEquals;
 import static io.trino.operator.project.SelectedPositions.positionsList;
 import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_FIRST;
+import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.TypeUtils.readNativeValue;
+import static io.trino.spi.type.TypeUtils.writeNativeValues;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.util.Collections.nCopies;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -100,8 +109,7 @@ final class TestV2TopNOperator
     {
         // Sort on the first and last channels, with payload between them.
         List<Type> types = ImmutableList.of(BIGINT, VARCHAR, VARCHAR, BIGINT);
-        var ordering = ORDERING.compilePageOrdering(ImmutableList.of(BIGINT, BIGINT), ImmutableList.of(0, 3), ImmutableList.of(ASC_NULLS_FIRST, DESC_NULLS_LAST));
-        var topN = TopNOperator.createOperatorFactory(1, new PlanNodeId("top"), types, ImmutableList.of(0, 3), 5, ordering);
+        var topN = topN(types, ImmutableList.of(0, 3), ImmutableList.of(ASC_NULLS_FIRST, DESC_NULLS_LAST), 5);
         var limit = new OperatorFactory(2, new PlanNodeId("limit"), "limit", _ -> new LimitOperator(5));
         List<String> loads = new ArrayList<>();
         List<Page> results = new ArrayList<>();
@@ -169,21 +177,24 @@ final class TestV2TopNOperator
         running.awaitSuccess();
 
         // Every row of the first read enters the heap, so it is copied once.
-        // The second read copies only the row that displaces the root, and
-        // selects its keys again. The third read loads only its keys.
+        // In later reads one score ties the root's and the others are worse.
+        // These columns are computed for each selection, so only the row that
+        // ties loads its ID. The second read copies it, since it displaces the
+        // root, and reuses the keys it compared. The third read loads only its
+        // keys.
         assertThat(loads).containsExactly(
                 "scores 5",
                 "ids 5",
                 "text 5",
                 "names 5",
                 "scores 3",
-                "ids 3",
                 "scores 1",
+                "ids 1",
                 "text 1",
                 "names 1",
-                "ids 1",
                 "scores 3",
-                "ids 3");
+                "scores 1",
+                "ids 1");
         // Both copies of the selected peer survive, with the compact RLE and
         // dictionary values they had when they were read.
         assertThat(results).singleElement().satisfies(page -> assertPageEquals(types, page, new Page(
@@ -224,20 +235,21 @@ final class TestV2TopNOperator
             throws Exception
     {
         // A small seed fills the heap, and every row of a larger page loses.
-        // Its group IDs, sort key prefixes and row IDs still grow with it.
+        // The scratch still grows with the page, and is reserved as if rows
+        // could win, but the heap never sees the page.
         int size = 4096;
         List<Type> types = ImmutableList.of(VARCHAR, BIGINT);
         var ordering = ORDERING.compilePageOrdering(ImmutableList.of(BIGINT), ImmutableList.of(1), ImmutableList.of(ASC_NULLS_FIRST));
         var topN = TopNOperator.createOperatorFactory(1, new PlanNodeId("top"), types, ImmutableList.of(1), 2, ordering);
         var seed = new Page(createStringsBlock("a", "b"), createLongsBlock(1, 2));
         var losing = new Page(createStringsBlock(nCopies(size, "x")), createLongSequenceBlock(10, 10 + size));
-        long scratch = sizeOfIntArray(size) + 2 * sizeOfLongArray(size);
+        // The scratch of the comparison and four lists of the rows the filter
+        // keeps, in different coordinates.
+        long scratch = 7 * sizeOfIntArray(size) + 3 * sizeOfLongArray(size) + sizeOfObjectArray(2) + Page.getInstanceSizeInBytes(2);
 
         var reference = new GroupedTopNRowNumberBuilder(types, ordering, 2, false, new int[0], new NoChannelGroupByHash());
         assertThat(reference.processPage(seed).process()).isTrue();
         long seeded = reference.getEstimatedSizeInBytes();
-        assertThat(reference.processPage(losing).process()).isTrue();
-        long grown = reference.getEstimatedSizeInBytes();
 
         var pool = harness.memoryPool();
         List<String> loads = new ArrayList<>();
@@ -255,8 +267,8 @@ final class TestV2TopNOperator
                                 size,
                                 selection -> load(loads, "text", selection, losing.getBlock(0)),
                                 selection -> load(loads, "keys", selection, losing.getBlock(1))))).isTrue();
-                        // The grown prefixes stay charged with the heap.
-                        assertThat(topNMemory.usedBytesOpaque()).isEqualTo(grown);
+                        // The heap did not grow, so only it stays charged.
+                        assertThat(topNMemory.usedBytesOpaque()).isEqualTo(seeded);
                     }
                     memory.verifyReleased();
                 }
@@ -264,8 +276,7 @@ final class TestV2TopNOperator
 
             running.assertBlocked(MEMORY);
             assertThat(loads).isEmpty();
-            // The wait covers the grown heap and the transient group and row IDs.
-            assertThat(running.operatorBytes(1)).isGreaterThanOrEqualTo(grown + sizeOfIntArray(size) + sizeOfLongArray(size));
+            assertThat(running.operatorBytes(1)).isEqualTo(seeded + scratch);
             pressure.relieve();
             running.awaitSuccess();
         }
@@ -398,6 +409,9 @@ final class TestV2TopNOperator
     private enum Narrowing
     {
         ACCEPT,
+        // a peer's threshold already dropped every other row, and the reader
+        // is first offered the survivors when the heap copies them
+        ACCEPT_AFTER_THRESHOLD,
         CANCEL,
         REFUSE,
     }
@@ -426,6 +440,10 @@ final class TestV2TopNOperator
         long keyBytes = keys.getRetainedSizeInBytes();
         List<Type> types = ImmutableList.of(VARCHAR, BIGINT);
         var topN = topN(types, 0, 2);
+        var expected = new Page(createStringsBlock(key.apply(0), key.apply(1)), createLongsBlock(0, 1));
+        if (narrowing == Narrowing.ACCEPT_AFTER_THRESHOLD) {
+            harness.run(ImmutableList.of(expected), topN);
+        }
 
         var pool = harness.memoryPool();
         List<Page> results = new ArrayList<>();
@@ -482,9 +500,7 @@ final class TestV2TopNOperator
             else {
                 pressure.relieve();
                 running.awaitSuccess();
-                assertThat(results).singleElement().satisfies(page -> assertPageEquals(types, page, new Page(
-                        createStringsBlock(key.apply(0), key.apply(1)),
-                        createLongsBlock(0, 1))));
+                assertThat(results).singleElement().satisfies(page -> assertPageEquals(types, page, expected));
             }
         }
     }
@@ -704,8 +720,7 @@ final class TestV2TopNOperator
         // what TopN charges as the payload loads for the copy of the survivor
         List<Long> charges = new ArrayList<>();
         for (List<Integer> sortChannels : ImmutableList.of(ImmutableList.of(0, 1), ImmutableList.of(1, 0))) {
-            var ordering = ORDERING.compilePageOrdering(nCopies(2, BIGINT), sortChannels, nCopies(2, ASC_NULLS_FIRST));
-            var topN = TopNOperator.createOperatorFactory(1, new PlanNodeId("top"), types, sortChannels, 1, ordering);
+            var topN = topN(types, sortChannels, nCopies(2, ASC_NULLS_FIRST), 1);
             submit(context -> output -> {
                 context.checkpoint();
                 var topNMemory = context.driverContext().getV2Accounting().operators().get(1).operatorMemory();
@@ -736,8 +751,9 @@ final class TestV2TopNOperator
      * Sorts on an alias of a reader column, a dictionary column, a computed
      * column and the reader column itself, over rows selected from two reads.
      * After each read, the reader and the selections overwrite their storage.
-     * Every row of the first read enters the heap, and three rows of the second
-     * displace three of them. The rows kept have the values they were read
+     * Every row of the first read enters the heap, which bounds the score of
+     * the second read. That drops one row, and the other three displace three
+     * rows of the heap. The rows kept have the values they were read
      * with, the reader columns load in key order, and no key view holds the
      * caller's positions.
      */
@@ -749,8 +765,9 @@ final class TestV2TopNOperator
         // the reader's score, ID and group, then minus the ID and the score again
         List<Type> types = nCopies(5, BIGINT);
         List<Integer> sortChannels = ImmutableList.of(4, 2, 3, 0);
-        PageWithPositionComparator comparator = ORDERING.compilePageOrdering(nCopies(4, BIGINT), sortChannels, nCopies(4, ASC_NULLS_FIRST)).getComparator();
-        long[][] scores = {{5, 3, 9, 3, 7, 1, 3, 8}, {2, 3, 6, 0, 3, 4, 9, 3}};
+        PageOrdering compiled = ordering(types, sortChannels, nCopies(4, ASC_NULLS_FIRST));
+        PageWithPositionComparator comparator = compiled.getComparator();
+        long[][] scores = {{5, 3, 9, 3, 7, 1, 3, 8}, {2, 4, 6, 0, 3, 4, 9, 3}};
         long[][] ids = {{0, 1, 2, 3, 4, 5, 6, 7}, {10, 11, 12, 13, 14, 15, 16, 17}};
         int[][] groups = {{0, 1, 0, 0, 1, 0, 1, 1}, {1, 0, 1, 1, 0, 1, 0, 0}};
         // Both shapes select rows 1, 3, 5 and 6 of the first read, and rows
@@ -770,7 +787,7 @@ final class TestV2TopNOperator
 
         AtomicLong views = new AtomicLong();
         AtomicLong borrowed = new AtomicLong();
-        PageOrdering ordering = PageOrdering.comparatorOnly((left, leftPosition, right, rightPosition) -> {
+        PageWithPositionComparator observedComparator = (left, leftPosition, right, rightPosition) -> {
             for (Page page : ImmutableList.of(left, right)) {
                 for (int channel : sortChannels) {
                     if (page.getBlock(channel) instanceof DictionaryBlock view) {
@@ -782,7 +799,8 @@ final class TestV2TopNOperator
                 }
             }
             return comparator.compareTo(left, leftPosition, right, rightPosition);
-        });
+        };
+        PageOrdering ordering = new PageOrdering(observedComparator, ImmutableList.of(compiled::fillFirstSortKeyPrefixes), false, false);
         Operator select = (input, output) -> {
             Batch rows = keyRows == KeyRows.REFUSED ? input : input.select(positionsList(second, 0, 5)).select(positionsList(third, 1, 4));
             Block idBlock = rows.block(1);
@@ -854,6 +872,313 @@ final class TestV2TopNOperator
         assertThat(borrowed).hasValue(0);
     }
 
+    /**
+     * Drivers of one TopN run in turn. Once the heap of one is full, the next
+     * drops the rows whose first key is worse than the last of that heap. A
+     * batch without another row loads only its first key. Otherwise the payload
+     * loads only for the rows the heap copies. The columns here are computed for
+     * each selection, so the second key also loads only for the rows kept. A
+     * reader would load it for the whole batch.
+     */
+    @Test
+    void testPeerThresholdSkipsLoads()
+            throws Exception
+    {
+        List<Type> types = ImmutableList.of(VARCHAR, BIGINT, BIGINT);
+        var topN = topN(types, ImmutableList.of(1, 2), nCopies(2, ASC_NULLS_FIRST), 2);
+        var best = new Page(createStringsBlock("a"), createLongsBlock(1), createLongsBlock(5));
+        var worse = new Page(createStringsBlock("b", "c", "d"), createLongsBlock(4, 3, 5), createLongsBlock(0, 0, 0));
+        var tie = new Page(createStringsBlock("e", "f", "g"), createLongsBlock(2, 1, 9), createLongsBlock(0, 0, 0));
+
+        // This heap is full, and its last first key is 1.
+        assertThat(harness.run(ImmutableList.of(best, best), topN)).singleElement().satisfies(page -> assertThat(page.getPositionCount()).isEqualTo(2));
+
+        List<String> loads = new ArrayList<>();
+        List<Page> results = new ArrayList<>();
+        submit(context -> output -> {
+            for (Page page : ImmutableList.of(worse, tie)) {
+                context.checkpoint();
+                assertThat(output.emitFinal(observedBatch(loads, page))).isTrue();
+            }
+        }, ImmutableList.of(topN), collect(2, results)).awaitSuccess();
+
+        // Every row of the first page is worse, so only its first key loads.
+        // One row of the second page ties the bound. The heap copies it, so its
+        // payload loads, and the copy reuses the second key computed to compare
+        // the row.
+        assertThat(loads).containsExactly(
+                "first 3",
+                "first 3",
+                "second 1",
+                "payload 1");
+        assertThat(results).singleElement().satisfies(page -> assertPageEquals(types, page, tie.getRegion(1, 1)));
+    }
+
+    /**
+     * After a batch that the bound cannot narrow, a driver takes the next four
+     * unfiltered, which loads their second key too. Then it filters again.
+     */
+    @Test
+    void testDriverPausesUselessFilter()
+            throws Exception
+    {
+        List<Type> types = ImmutableList.of(VARCHAR, BIGINT, BIGINT);
+        var topN = topN(types, ImmutableList.of(1, 2), nCopies(2, ASC_NULLS_FIRST), 1);
+        harness.run(ImmutableList.of(new Page(createStringsBlock("a"), createLongsBlock(1), createLongsBlock(5))), topN);
+
+        List<String> loads = new ArrayList<>();
+        List<Page> results = new ArrayList<>();
+        var tie = new Page(createStringsBlock("b"), createLongsBlock(1), createLongsBlock(0));
+        var worse = new Page(createStringsBlock("c"), createLongsBlock(2), createLongsBlock(0));
+        submit(context -> output -> {
+            for (Page page : ImmutableList.of(tie, worse, worse, worse, worse, worse, worse)) {
+                context.checkpoint();
+                assertThat(output.emitFinal(observedBatch(loads, page))).isTrue();
+            }
+        }, ImmutableList.of(topN), collect(2, results)).awaitSuccess();
+
+        // the tie, and the four batches of the pause
+        assertThat(loads).filteredOn(load -> load.startsWith("second")).hasSize(5);
+        assertThat(loads).endsWith("second 1", "first 1", "first 1");
+        assertThat(results).singleElement().satisfies(page -> assertPageEquals(types, page, tie));
+    }
+
+    /**
+     * With a single sort key that its prefix fully decides, a row that ties the
+     * last row of a full heap is dropped too, since a TopN can return either.
+     */
+    @Test
+    void testPeerThresholdDropsTies()
+            throws Exception
+    {
+        List<Type> types = ImmutableList.of(VARCHAR, BIGINT);
+        var topN = topN(types, 1, 2);
+        var full = new Page(createStringsBlock("a", "b"), createLongsBlock(0, 1));
+        assertThat(harness.run(ImmutableList.of(full), topN)).singleElement().satisfies(page -> assertPageEquals(types, page, full));
+
+        List<String> loads = new ArrayList<>();
+        var tie = new Page(createStringsBlock("c", "d", "e"), createLongsBlock(2, 1, 9));
+        submit(_ -> output -> assertThat(output.emitFinal(observedBatch(loads, tie))).isTrue(), ImmutableList.of(topN), sink(2, _ -> _ -> true)).awaitSuccess();
+        assertThat(loads).containsExactly("first 3");
+    }
+
+    /**
+     * A null last has the prefix of the largest value, which still ranks ahead
+     * of it.
+     */
+    @Test
+    void testNullThresholdKeepsLargestValue()
+            throws Exception
+    {
+        List<Type> types = ImmutableList.of(VARCHAR, BIGINT);
+        var nullsLast = topN(types, ImmutableList.of(1), ImmutableList.of(ASC_NULLS_LAST), 1);
+        harness.run(ImmutableList.of(new Page(createStringsBlock("f"), createLongsBlock((Long) null))), nullsLast);
+        var largest = new Page(createStringsBlock("g"), createLongsBlock(Long.MAX_VALUE));
+        assertThat(harness.run(ImmutableList.of(largest), nullsLast)).singleElement().satisfies(page -> assertPageEquals(types, page, largest));
+    }
+
+    /**
+     * No heap is full, but two together hold as many rows as the TopN returns,
+     * so they bound the next driver, unless the limit is too large to share.
+     */
+    @ParameterizedTest
+    @CsvSource({"1000, first 2", "1001, payload 2"})
+    void testPeersTogetherSetThreshold(int count, String lastLoad)
+            throws Exception
+    {
+        List<Type> types = ImmutableList.of(VARCHAR, BIGINT);
+        var topN = topN(types, 1, count);
+        List<String> loads = new ArrayList<>();
+        for (Page page : ImmutableList.of(
+                new Page(createStringsBlock(nCopies(count - 1, "a")), createLongSequenceBlock(1, count)),
+                new Page(createStringsBlock("b"), createLongsBlock(count)),
+                new Page(createStringsBlock("c", "d"), createLongsBlock(count + 1, count + 2)))) {
+            submit(_ -> output -> assertThat(output.emitFinal(observedBatch(loads, page))).isTrue(), ImmutableList.of(topN), sink(2, _ -> _ -> true)).awaitSuccess();
+        }
+        assertThat(loads).endsWith(lastLoad);
+    }
+
+    /**
+     * Values of a first sort key: extremes, neighbors, and values that share a
+     * sort key prefix without being the same.
+     */
+    private enum FirstKey
+    {
+        BIGINTS(BIGINT, Long.MIN_VALUE, Long.MIN_VALUE + 1, -1L, 0L, 1L, 7L, Long.MAX_VALUE - 1, Long.MAX_VALUE),
+        // the prefix holds only the first bytes
+        VARCHARS(VARCHAR, utf8Slice(""), utf8Slice("\0"), utf8Slice("a"), utf8Slice("long shared prefix"), utf8Slice("long shared prefix 1"), utf8Slice("long shared prefix 10"), utf8Slice("long shared prefix 2"), utf8Slice("long shared"), utf8Slice("\uD83D\uDE00"));
+
+        private final Type type;
+        private final List<Object> values;
+
+        FirstKey(Type type, Object... values)
+        {
+            this.type = type;
+            this.values = ImmutableList.copyOf(values);
+        }
+    }
+
+    /**
+     * Three drivers of one TopN run in turn, so the later ones read a bound.
+     * Together they return the rows a sort of the whole input would.
+     */
+    @ParameterizedTest
+    @EnumSource(FirstKey.class)
+    void testDriversMatchSort(FirstKey firstKey)
+            throws Exception
+    {
+        for (SortOrder sortOrder : SortOrder.values()) {
+            for (int keys : new int[] {1, 2}) {
+                // At 40, the drivers together set the bound before a heap is full
+                for (int count : new int[] {1, 10, 40}) {
+                    // Nulls alone open the input. With ten, a heap of ten is full.
+                    // With one, it is not and bounds nothing.
+                    for (int openingNulls : count == 1 ? new int[] {1} : new int[] {1, 10}) {
+                        assertDriversMatchSort(firstKey, sortOrder, keys, count, openingNulls);
+                    }
+                }
+            }
+        }
+    }
+
+    private void assertDriversMatchSort(FirstKey firstKey, SortOrder sortOrder, int keys, int count, int openingNulls)
+            throws Exception
+    {
+        List<Type> types = ImmutableList.of(BIGINT, firstKey.type, BIGINT);
+        List<Integer> sortChannels = ImmutableList.of(1, 2).subList(0, keys);
+        List<SortOrder> sortOrders = ImmutableList.of(sortOrder, ASC_NULLS_FIRST).subList(0, keys);
+        var topN = topN(types, sortChannels, sortOrders, count);
+        Random random = new Random(42);
+        List<Page> input = new ArrayList<>();
+        List<Page> results = new ArrayList<>();
+        for (int driver = 0; driver < 3; driver++) {
+            List<Page> pages = new ArrayList<>();
+            if (driver == 0) {
+                pages.add(keyPage(types, 0, nCopies(openingNulls, null), random, driver));
+            }
+            for (int rows : new int[] {0, 0, 8, 8, 8, 8, 8, 8}) {
+                List<Object> values = new ArrayList<>();
+                for (int position = 0; position < rows; position++) {
+                    values.add(random.nextInt(32) == 0 ? null : firstKey.values.get(random.nextInt(firstKey.values.size())));
+                }
+                pages.add(keyPage(types, input.size() + pages.size(), values, random, driver));
+            }
+            input.addAll(pages);
+            submit(context -> output -> {
+                for (int page = 0; page < pages.size(); page++) {
+                    context.checkpoint();
+                    // alternate between stable pages and borrowed batches
+                    Batch batch = page % 2 == 0 ? Batch.stable(pages.get(page)) : fromPage(pages.get(page));
+                    assertThat(output.emit(batch)).isTrue();
+                }
+            }, ImmutableList.of(topN), collect(2, results)).awaitSuccess();
+        }
+        assertTopRows(
+                "%s, %s keys, limit %s, %s opening nulls".formatted(sortOrder, keys, count, openingNulls),
+                types,
+                ordering(types, sortChannels, sortOrders).getComparator(),
+                count,
+                input,
+                results);
+    }
+
+    @Test
+    void testConcurrentDriversMatchSort()
+            throws Exception
+    {
+        int drivers = 32;
+        List<Type> types = nCopies(3, BIGINT);
+        List<Integer> sortChannels = ImmutableList.of(1, 2);
+        List<SortOrder> sortOrders = ImmutableList.of(DESC_NULLS_LAST, ASC_NULLS_FIRST);
+        var topN = topN(types, sortChannels, sortOrders, 10);
+        Random random = new Random(42);
+        List<Page> input = new ArrayList<>();
+        List<List<Page>> outputs = new ArrayList<>();
+        try (var parallel = V2DriverHarness.create(DataSize.of(32, MEGABYTE), TEST_SESSION, 8)) {
+            List<TestingExchangeDriver> running = new ArrayList<>();
+            for (int driver = 0; driver < drivers; driver++) {
+                List<Page> pages = new ArrayList<>();
+                for (int page = 0; page < 50; page++) {
+                    // Keys improve from page to page, so the bound keeps falling
+                    int best = page * 10;
+                    List<Object> values = new ArrayList<>();
+                    random.longs(64, best, best + 100).forEach(values::add);
+                    pages.add(keyPage(types, input.size() + pages.size(), values, random, driver));
+                }
+                input.addAll(pages);
+                List<Page> output = new ArrayList<>();
+                outputs.add(output);
+                running.add(parallel.submit(source(context -> batches -> {
+                    for (Page page : pages) {
+                        context.checkpoint();
+                        assertThat(batches.emit(fromPage(page))).isTrue();
+                    }
+                }), ImmutableList.of(topN), collect(2, output)));
+            }
+            for (TestingExchangeDriver driver : running) {
+                driver.awaitSuccess();
+            }
+        }
+        assertTopRows("concurrent", types, ordering(types, sortChannels, sortOrders).getComparator(), 10, input, outputs.stream().flatMap(List::stream).toList());
+    }
+
+    /**
+     * A page of distinct row IDs, the given first keys and random second keys.
+     * Later drivers have better second keys, so their rows win the ties.
+     */
+    private static Page keyPage(List<Type> types, int pageIndex, List<Object> firstKeys, Random random, int driver)
+    {
+        int rows = firstKeys.size();
+        return new Page(
+                createLongSequenceBlock(pageIndex * 100, pageIndex * 100 + rows),
+                writeNativeValues(types.get(1), firstKeys),
+                new LongArrayBlock(rows, Optional.empty(), random.longs(rows, 0, 3).map(value -> value - 10L * driver).toArray()));
+    }
+
+    private record Row(Page page, int position)
+    {
+        private static List<Row> sorted(List<Page> pages, PageWithPositionComparator comparator)
+        {
+            return pages.stream()
+                    .flatMap(page -> IntStream.range(0, page.getPositionCount()).mapToObj(position -> new Row(page, position)))
+                    .sorted((left, right) -> comparator.compareTo(left.page, left.position, right.page, right.position))
+                    .toList();
+        }
+
+        private List<Object> values(List<Type> types)
+        {
+            List<Object> values = new ArrayList<>();
+            for (int channel = 0; channel < types.size(); channel++) {
+                values.add(readNativeValue(types.get(channel), page.getBlock(channel), position));
+            }
+            return values;
+        }
+    }
+
+    /**
+     * SQL allows any of the rows that tie, so compare only the sort keys, and
+     * check that every row is a different input row.
+     */
+    private static void assertTopRows(String description, List<Type> types, PageWithPositionComparator comparator, int count, List<Page> input, List<Page> output)
+    {
+        List<Row> inputRows = Row.sorted(input, comparator);
+        List<Row> expected = inputRows.stream().limit(count).toList();
+        List<Row> outputRows = Row.sorted(output, comparator);
+        List<Row> actual = outputRows.stream().limit(count).toList();
+        assertThat(actual).as(description).hasSameSizeAs(expected);
+        for (int rank = 0; rank < expected.size(); rank++) {
+            Row left = actual.get(rank);
+            Row right = expected.get(rank);
+            assertThat(comparator.compareTo(left.page, left.position, right.page, right.position))
+                    .as("%s: rank %s is %s, expected %s", description, rank, left.values(types), right.values(types))
+                    .isZero();
+        }
+        assertThat(outputRows.stream().map(row -> row.values(types)).toList())
+                .as(description)
+                .doesNotHaveDuplicates()
+                .isSubsetOf(inputRows.stream().map(row -> row.values(types)).collect(toImmutableSet()));
+    }
+
     @Test
     void testStablePageRetainedWithoutCopying()
             throws Exception
@@ -896,10 +1221,32 @@ final class TestV2TopNOperator
         assertThat(slackResults).singleElement().satisfies(page -> assertPageEquals(ImmutableList.of(BIGINT, BIGINT), page, slacky));
     }
 
+    /**
+     * A batch of computed columns, a payload and then the sort keys, that logs the rows each loads.
+     */
+    private static Batch observedBatch(List<String> loads, Page page)
+    {
+        List<String> names = ImmutableList.of("payload", "first", "second");
+        return batchOf(
+                page.getPositionCount(),
+                IntStream.range(0, page.getChannelCount())
+                        .mapToObj(channel -> (Batch.Column) selection -> load(loads, names.get(channel), selection, page.getBlock(channel)))
+                        .toArray(Batch.Column[]::new));
+    }
+
     private static OperatorFactory topN(List<Type> types, int key, int count)
     {
-        var ordering = ORDERING.compilePageOrdering(ImmutableList.of(types.get(key)), ImmutableList.of(key), ImmutableList.of(ASC_NULLS_FIRST));
-        return TopNOperator.createOperatorFactory(1, new PlanNodeId("top"), types, ImmutableList.of(key), count, ordering);
+        return topN(types, ImmutableList.of(key), ImmutableList.of(ASC_NULLS_FIRST), count);
+    }
+
+    private static OperatorFactory topN(List<Type> types, List<Integer> sortChannels, List<SortOrder> sortOrders, int count)
+    {
+        return TopNOperator.createOperatorFactory(1, new PlanNodeId("top"), types, sortChannels, count, ordering(types, sortChannels, sortOrders));
+    }
+
+    private static PageOrdering ordering(List<Type> types, List<Integer> sortChannels, List<SortOrder> sortOrders)
+    {
+        return ORDERING.compilePageOrdering(sortChannels.stream().map(types::get).collect(toImmutableList()), sortChannels, sortOrders);
     }
 
     private static Block copy(Block block, SelectedPositions positions)

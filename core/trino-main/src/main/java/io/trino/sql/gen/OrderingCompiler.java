@@ -255,7 +255,7 @@ public class OrderingCompiler
             fillers.add(pageSortKeyPrefixFiller(sortTypes.get(i), plan.layouts().get(i)));
         }
         boolean decidesTies = plan.decidesTies() && plan.layouts().stream().noneMatch(SortKeyPrefixLayout::collideNullsWithValues);
-        return new PageOrdering(comparator, fillers.build(), decidesTies);
+        return new PageOrdering(comparator, fillers.build(), decidesTies, plan.decidesTies() && sortChannels.size() == 1);
     }
 
     @VisibleForTesting

@@ -180,7 +180,7 @@ public final class PipelinePlan
             return operators.size();
         }
 
-        // Factories create fresh state for each driver, so another pipeline can share them
+        // Another pipeline can share these factories to run the same plan nodes
         List<OperatorFactory> operatorsFrom(int index)
         {
             return ImmutableList.copyOf(operators.subList(index, operators.size()));
