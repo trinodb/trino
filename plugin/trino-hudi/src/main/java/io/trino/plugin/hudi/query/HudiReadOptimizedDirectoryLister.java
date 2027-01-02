@@ -66,6 +66,7 @@ public class HudiReadOptimizedDirectoryLister
         this.partitionColumns = hiveTable.getPartitionColumns();
         this.maxSplitSize = maxSplitSize;
         this.allPartitionInfoMap = hivePartitionNames.stream()
+                .distinct()
                 .collect(toImmutableMap(
                         Function.identity(),
                         hivePartitionName -> new HiveHudiPartitionInfo(

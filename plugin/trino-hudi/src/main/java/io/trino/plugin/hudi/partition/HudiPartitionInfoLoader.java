@@ -14,18 +14,19 @@
 package io.trino.plugin.hudi.partition;
 
 import io.airlift.concurrent.MoreFutures;
+import io.trino.plugin.hive.ConcurrentLazyQueue;
 import io.trino.plugin.hive.HivePartitionKey;
 import io.trino.plugin.hive.util.AsyncQueue;
 import io.trino.plugin.hudi.HudiFileStatus;
+import io.trino.plugin.hudi.HudiSplit;
 import io.trino.plugin.hudi.query.HudiDirectoryLister;
 import io.trino.plugin.hudi.split.HudiSplitFactory;
 import io.trino.spi.connector.ConnectorSplit;
 
-import java.util.Deque;
 import java.util.List;
-import java.util.Optional;
+import java.util.function.BooleanSupplier;
 
-import static io.trino.plugin.hudi.partition.HiveHudiPartitionInfo.NON_PARTITION;
+import static java.util.Objects.requireNonNull;
 
 public class HudiPartitionInfoLoader
         implements Runnable
@@ -33,52 +34,54 @@ public class HudiPartitionInfoLoader
     private final HudiDirectoryLister hudiDirectoryLister;
     private final HudiSplitFactory hudiSplitFactory;
     private final AsyncQueue<ConnectorSplit> asyncQueue;
-    private final Deque<String> partitionQueue;
-
-    private boolean isRunning;
+    private final ConcurrentLazyQueue<HudiPartitionInfo> partitionQueue;
+    private final BooleanSupplier stopped;
 
     public HudiPartitionInfoLoader(
             HudiDirectoryLister hudiDirectoryLister,
             HudiSplitFactory hudiSplitFactory,
             AsyncQueue<ConnectorSplit> asyncQueue,
-            Deque<String> partitionQueue)
+            ConcurrentLazyQueue<HudiPartitionInfo> partitionQueue,
+            BooleanSupplier stopped)
     {
-        this.hudiDirectoryLister = hudiDirectoryLister;
-        this.hudiSplitFactory = hudiSplitFactory;
-        this.asyncQueue = asyncQueue;
-        this.partitionQueue = partitionQueue;
-        this.isRunning = true;
+        this.hudiDirectoryLister = requireNonNull(hudiDirectoryLister, "hudiDirectoryLister is null");
+        this.hudiSplitFactory = requireNonNull(hudiSplitFactory, "hudiSplitFactory is null");
+        this.asyncQueue = requireNonNull(asyncQueue, "asyncQueue is null");
+        this.partitionQueue = requireNonNull(partitionQueue, "partitionQueue is null");
+        this.stopped = requireNonNull(stopped, "stopped is null");
     }
 
     @Override
     public void run()
     {
-        while (isRunning || !partitionQueue.isEmpty()) {
-            String partitionName = partitionQueue.poll();
+        while (!shouldStop()) {
+            HudiPartitionInfo partitionInfo = partitionQueue.poll();
+            if (partitionInfo == null) {
+                return;
+            }
+            if (shouldStop()) {
+                return;
+            }
+            generateSplitsFromPartition(partitionInfo);
+        }
+    }
 
-            if (partitionName != null) {
-                generateSplitsFromPartition(partitionName);
+    private void generateSplitsFromPartition(HudiPartitionInfo partitionInfo)
+    {
+        List<HivePartitionKey> partitionKeys = partitionInfo.getHivePartitionKeys();
+        List<HudiFileStatus> partitionFiles = hudiDirectoryLister.listStatus(partitionInfo);
+        for (HudiFileStatus fileStatus : partitionFiles) {
+            for (HudiSplit split : hudiSplitFactory.createSplits(partitionKeys, fileStatus)) {
+                if (shouldStop()) {
+                    return;
+                }
+                MoreFutures.getFutureValue(asyncQueue.offer(split));
             }
         }
     }
 
-    private void generateSplitsFromPartition(String partitionName)
+    private boolean shouldStop()
     {
-        Optional<HudiPartitionInfo> partitionInfo = hudiDirectoryLister.getPartitionInfo(partitionName);
-        partitionInfo.ifPresent(hudiPartitionInfo -> {
-            if (hudiPartitionInfo.doesMatchPredicates() || partitionName.equals(NON_PARTITION)) {
-                List<HivePartitionKey> partitionKeys = hudiPartitionInfo.getHivePartitionKeys();
-                List<HudiFileStatus> partitionFiles = hudiDirectoryLister.listStatus(hudiPartitionInfo);
-                partitionFiles.stream()
-                        .flatMap(fileStatus -> hudiSplitFactory.createSplits(partitionKeys, fileStatus).stream())
-                        .map(asyncQueue::offer)
-                        .forEachOrdered(MoreFutures::getFutureValue);
-            }
-        });
-    }
-
-    public void stopRunning()
-    {
-        this.isRunning = false;
+        return stopped.getAsBoolean() || asyncQueue.isFinished();
     }
 }

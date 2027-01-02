@@ -33,11 +33,15 @@ import static io.trino.plugin.hudi.HudiErrorCode.HUDI_PARTITION_NOT_FOUND;
 import static io.trino.plugin.hudi.HudiUtil.buildPartitionKeys;
 import static io.trino.plugin.hudi.HudiUtil.partitionMatchesPredicates;
 import static java.lang.String.format;
+import static java.util.Objects.requireNonNull;
 
 public class HiveHudiPartitionInfo
         implements HudiPartitionInfo
 {
     public static final String NON_PARTITION = "";
+
+    private static final PartitionState MISSING = new PartitionState.Missing();
+    private static final PartitionState NON_PARTITION_STATE = new PartitionState.Loaded(NON_PARTITION, ImmutableList.of());
 
     private final Table table;
     private final List<HiveColumnHandle> partitionColumnHandles;
@@ -45,8 +49,7 @@ public class HiveHudiPartitionInfo
     private final String hivePartitionName;
     private final List<Column> partitionColumns;
     private final HiveMetastore hiveMetastore;
-    private String relativePartitionPath;
-    private List<HivePartitionKey> hivePartitionKeys;
+    private volatile PartitionState state;
 
     public HiveHudiPartitionInfo(
             String hivePartitionName,
@@ -56,41 +59,33 @@ public class HiveHudiPartitionInfo
             Table table,
             HiveMetastore hiveMetastore)
     {
-        this.table = table;
-        this.partitionColumnHandles = partitionColumnHandles;
-        this.constraintSummary = constraintSummary;
-        this.hivePartitionName = hivePartitionName;
-        this.partitionColumns = partitionColumns;
-        if (partitionColumns.isEmpty()) {
-            this.relativePartitionPath = NON_PARTITION;
-            this.hivePartitionKeys = ImmutableList.of();
+        this.table = requireNonNull(table, "table is null");
+        this.partitionColumnHandles = ImmutableList.copyOf(requireNonNull(partitionColumnHandles, "partitionColumnHandles is null"));
+        this.constraintSummary = requireNonNull(constraintSummary, "constraintSummary is null");
+        this.hivePartitionName = requireNonNull(hivePartitionName, "hivePartitionName is null");
+        this.partitionColumns = ImmutableList.copyOf(requireNonNull(partitionColumns, "partitionColumns is null"));
+        this.hiveMetastore = requireNonNull(hiveMetastore, "hiveMetastore is null");
+        if (this.partitionColumns.isEmpty() || this.hivePartitionName.equals(NON_PARTITION)) {
+            this.state = NON_PARTITION_STATE;
         }
-        this.hiveMetastore = hiveMetastore;
     }
 
     @Override
     public String getRelativePartitionPath()
     {
-        if (relativePartitionPath == null) {
-            loadPartitionInfo(hiveMetastore.getPartition(table, toPartitionValues(hivePartitionName)));
-        }
-        return relativePartitionPath;
+        return getLoadedState().relativePartitionPath();
     }
 
     @Override
     public List<HivePartitionKey> getHivePartitionKeys()
     {
-        if (hivePartitionKeys == null) {
-            loadPartitionInfo(hiveMetastore.getPartition(table, toPartitionValues(hivePartitionName)));
-        }
-        return hivePartitionKeys;
+        return getLoadedState().hivePartitionKeys();
     }
 
     @Override
     public boolean doesMatchPredicates()
     {
         if (hivePartitionName.equals(NON_PARTITION)) {
-            hivePartitionKeys = ImmutableList.of();
             return true;
         }
         return partitionMatchesPredicates(table.getSchemaTableName(), hivePartitionName, partitionColumnHandles, constraintSummary);
@@ -99,13 +94,29 @@ public class HiveHudiPartitionInfo
     @Override
     public void loadPartitionInfo(Optional<Partition> partition)
     {
+        requireNonNull(partition, "partition is null");
         if (partition.isEmpty()) {
-            throw new TrinoException(HUDI_PARTITION_NOT_FOUND, format("Cannot find partition in Hive Metastore: %s", hivePartitionName));
+            this.state = MISSING;
+            return;
         }
-        this.relativePartitionPath = getRelativePartitionPath(
+        String relativePartitionPath = getRelativePartitionPath(
                 Location.of(table.getStorage().getLocation()),
                 Location.of(partition.get().getStorage().getLocation()));
-        this.hivePartitionKeys = buildPartitionKeys(partitionColumns, partition.get().getValues());
+        List<HivePartitionKey> hivePartitionKeys = buildPartitionKeys(partitionColumns, partition.get().getValues());
+        this.state = new PartitionState.Loaded(relativePartitionPath, hivePartitionKeys);
+    }
+
+    private PartitionState.Loaded getLoadedState()
+    {
+        PartitionState current = this.state;
+        if (current == null) {
+            loadPartitionInfo(hiveMetastore.getPartition(table, toPartitionValues(hivePartitionName)));
+            current = this.state;
+        }
+        return switch (current) {
+            case PartitionState.Loaded loaded -> loaded;
+            case PartitionState.Missing _ -> throw new TrinoException(HUDI_PARTITION_NOT_FOUND, format("Cannot find partition in Hive Metastore: %s", hivePartitionName));
+        };
     }
 
     private static String getRelativePartitionPath(Location baseLocation, Location fullPartitionLocation)
@@ -130,11 +141,32 @@ public class HiveHudiPartitionInfo
     @Override
     public String toString()
     {
+        PartitionState current = this.state;
+        List<HivePartitionKey> hivePartitionKeys = null;
+        if (current instanceof PartitionState.Loaded loaded) {
+            hivePartitionKeys = loaded.hivePartitionKeys();
+        }
         return toStringHelper(this)
                 .add("databaseName", table.getDatabaseName())
                 .add("tableName", table.getTableName())
                 .add("hivePartitionName", hivePartitionName)
                 .add("hivePartitionKeys", hivePartitionKeys)
                 .toString();
+    }
+
+    private sealed interface PartitionState
+    {
+        record Loaded(String relativePartitionPath, List<HivePartitionKey> hivePartitionKeys)
+                implements PartitionState
+        {
+            public Loaded
+            {
+                requireNonNull(relativePartitionPath, "relativePartitionPath is null");
+                hivePartitionKeys = ImmutableList.copyOf(hivePartitionKeys);
+            }
+        }
+
+        record Missing()
+                implements PartitionState {}
     }
 }
