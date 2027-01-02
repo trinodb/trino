@@ -36,7 +36,7 @@ public class CompiledAccumulatorFactory
     private final List<AccumulatorStateDescriptor<?>> stateDescriptors;
     private final Optional<RawInputFunction> rawInputFunction;
     private final List<Class<?>> lambdaInterfaces;
-    private final Constructor<? extends AggregationMaskBuilder> maskBuilderConstructor;
+    private final Supplier<AggregationMaskBuilder> maskBuilderSupplier;
 
     public CompiledAccumulatorFactory(
             Constructor<? extends Accumulator> accumulatorConstructor,
@@ -45,7 +45,7 @@ public class CompiledAccumulatorFactory
             List<AccumulatorStateDescriptor<?>> stateDescriptors,
             Optional<RawInputFunction> rawInputFunction,
             List<Class<?>> lambdaInterfaces,
-            Constructor<? extends AggregationMaskBuilder> maskBuilderConstructor)
+            Supplier<AggregationMaskBuilder> maskBuilderSupplier)
     {
         this.accumulatorConstructor = requireNonNull(accumulatorConstructor, "accumulatorConstructor is null");
         this.groupedAccumulatorConstructor = requireNonNull(groupedAccumulatorConstructor, "groupedAccumulatorConstructor is null");
@@ -54,7 +54,7 @@ public class CompiledAccumulatorFactory
         this.stateDescriptors = ImmutableList.copyOf(requireNonNull(stateDescriptors, "stateDescriptors is null"));
         this.rawInputFunction = requireNonNull(rawInputFunction, "rawInputFunction is null");
         this.lambdaInterfaces = ImmutableList.copyOf(requireNonNull(lambdaInterfaces, "lambdaInterfaces is null"));
-        this.maskBuilderConstructor = requireNonNull(maskBuilderConstructor, "maskBuilderConstructor is null");
+        this.maskBuilderSupplier = requireNonNull(maskBuilderSupplier, "maskBuilderSupplier is null");
     }
 
     @Override
@@ -139,11 +139,6 @@ public class CompiledAccumulatorFactory
     @Override
     public AggregationMaskBuilder createAggregationMaskBuilder()
     {
-        try {
-            return maskBuilderConstructor.newInstance();
-        }
-        catch (ReflectiveOperationException e) {
-            throw new RuntimeException(e);
-        }
+        return maskBuilderSupplier.get();
     }
 }

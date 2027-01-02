@@ -23,6 +23,7 @@ import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IrVisitor;
 import io.trino.sql.ir.Lambda;
+import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Match;
 import io.trino.sql.ir.MatchClause;
@@ -178,6 +179,23 @@ public final class PageFieldsToInputParametersRewriter
             // mistaken for input channel references when traversing the body
             Map<Symbol, Integer> previousLayout = layout;
             layout = Maps.filterKeys(layout, key -> !node.arguments().contains(key));
+            try {
+                process(node.body(), unconditionallyEvaluated);
+            }
+            finally {
+                layout = previousLayout;
+            }
+            return null;
+        }
+
+        @Override
+        protected Void visitLet(Let node, Boolean unconditionallyEvaluated)
+        {
+            process(node.value(), unconditionallyEvaluated);
+
+            // The bound name hides an input channel of the same name in the body
+            Map<Symbol, Integer> previousLayout = layout;
+            layout = Maps.filterKeys(layout, key -> !node.name().equals(key));
             try {
                 process(node.body(), unconditionallyEvaluated);
             }

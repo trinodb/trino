@@ -66,6 +66,8 @@ import static io.trino.simd.SimdCapability.COMPRESS_POSITIONS;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.sql.gen.CanonicalReferences.canonicalizeLayout;
+import static io.trino.sql.gen.CanonicalReferences.canonicalizeReferences;
 import static io.trino.sql.gen.columnar.EmptyVarcharColumnarFilter.isEmptyVarcharComparison;
 import static io.trino.sql.gen.columnar.FilterEvaluator.isBooleanReferenceOrFalse;
 import static io.trino.sql.gen.columnar.FilterEvaluator.isNotExpression;
@@ -194,10 +196,12 @@ public class ColumnarFilterCompiler
         // because operators like GREATER_THAN reorder arguments (e.g., to LESS_THAN with swapped args),
         // and the compiled filter must use indices consistent with the InputChannelsSourcePage.
         PageFieldsToInputParametersRewriter.Result result = rewritePageFieldsToInputParameters(filter, layout);
-        Map<Symbol, Integer> compactLayout = result.compactLayout();
+        // The references are named by compact index, so filters over different symbols share a class
+        Expression canonicalFilter = canonicalizeReferences(filter, result.compactLayout());
+        Map<Symbol, Integer> compactLayout = canonicalizeLayout(result.compactLayout());
         InputChannels inputChannels = result.inputChannels();
 
-        if (dynamicFilter && filter instanceof In in) {
+        if (dynamicFilter && canonicalFilter instanceof In in) {
             Optional<InSetDynamicFilterGenerator> generator = InSetDynamicFilterGenerator.tryCreate(in, compactLayout, metadata, charVarcharCoercion, functionManager, plannerContext.getTypeOperators());
             if (generator.isPresent()) {
                 return Optional.of(compileInSetDynamicFilter(generator.get(), inputChannels));
@@ -205,12 +209,12 @@ public class ColumnarFilterCompiler
         }
 
         Optional<Class<? extends ColumnarFilter>> filterClass;
-        if (filterCache == null || (dynamicFilter && filter instanceof Call call && isNotExpression(call) && call.arguments().getFirst() instanceof In)) {
-            filterClass = generateFilterInternal(charVarcharCoercion, filter, compactLayout);
+        if (filterCache == null || (dynamicFilter && canonicalFilter instanceof Call call && isNotExpression(call) && call.arguments().getFirst() instanceof In)) {
+            filterClass = generateFilterInternal(charVarcharCoercion, canonicalFilter, compactLayout);
         }
         else {
             try {
-                filterClass = filterCache.get(new CacheKey(filter, charVarcharCoercion), () -> generateFilterInternal(charVarcharCoercion, filter, compactLayout));
+                filterClass = filterCache.get(new CacheKey(canonicalFilter, charVarcharCoercion), () -> generateFilterInternal(charVarcharCoercion, canonicalFilter, compactLayout));
             }
             catch (ExecutionException e) {
                 throw new UncheckedExecutionException(e);

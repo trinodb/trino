@@ -125,6 +125,7 @@ import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createArrayBigintBlock;
 import static io.trino.block.BlockAssertions.createBooleansBlock;
 import static io.trino.block.BlockAssertions.createDoublesBlock;
+import static io.trino.block.BlockAssertions.createIntsBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
@@ -145,6 +146,7 @@ import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.spi.function.OperatorType.MODULO;
 import static io.trino.spi.function.OperatorType.SUBSCRIPT;
+import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DecimalType.createDecimalType;
@@ -1392,6 +1394,79 @@ public class TestPageFunctionCompiler
         SourcePage inputPage2 = filter2.getInputChannels().getInputChannels(sourcePage);
         SelectedPositions result2 = filter2.filter(SESSION, inputPage2);
         assertThat(result2.size()).isEqualTo(5);
+    }
+
+    @Test
+    public void testCacheWithDifferentSymbolNames()
+    {
+        // The same expression over other symbols and channels shares the class, and each use still reads its own channels
+        PageFunctionCompiler cacheCompiler = FUNCTION_RESOLUTION.getPageFunctionCompiler(100);
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(BIGINT, "a"), 0,
+                new Symbol(BIGINT, "b"), 1,
+                new Symbol(BIGINT, "c"), 2);
+        Page page = new Page(
+                createLongsBlock(10L, 20L, null),
+                createLongsBlock(1L, 30L, 3L),
+                createLongsBlock(100L, null, 300L));
+
+        assertBlockValues(projectAll(cacheCompiler, subtract("a", "b"), layout, page), 9L, -10L, null);
+        assertBlockValues(projectAll(cacheCompiler, subtract("c", "a"), layout, page), 90L, null, null);
+        assertBlockValues(projectAll(cacheCompiler, subtract("b", "a"), layout, page), -9L, 10L, null);
+        assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(3);
+        assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(1);
+
+        // Reading one channel twice is a different class
+        assertBlockValues(projectAll(cacheCompiler, subtract("a", "a"), layout, page), 0L, 0L, null);
+        assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(2);
+
+        assertThat(filterAll(cacheCompiler, comparison(GREATER_THAN, new Reference(BIGINT, "a"), new Reference(BIGINT, "b")), layout, page)).containsExactly(0);
+        assertThat(filterAll(cacheCompiler, comparison(GREATER_THAN, new Reference(BIGINT, "b"), new Reference(BIGINT, "a")), layout, page)).containsExactly(1);
+        assertThat(cacheCompiler.getFilterCache().getRequestCount()).isEqualTo(2);
+        assertThat(cacheCompiler.getFilterCache().getLoadCount()).isEqualTo(1);
+
+        // A different type is a different class
+        Map<Symbol, Integer> integerLayout = ImmutableMap.of(new Symbol(INTEGER, "a"), 0, new Symbol(INTEGER, "b"), 1);
+        Page integerPage = new Page(createIntsBlock(1, 5), createIntsBlock(2, 4));
+        assertThat(filterAll(cacheCompiler, comparison(GREATER_THAN, new Reference(INTEGER, "a"), new Reference(INTEGER, "b")), integerLayout, integerPage)).containsExactly(1);
+        assertThat(cacheCompiler.getFilterCache().getLoadCount()).isEqualTo(2);
+    }
+
+    @Test
+    public void testBoundNameDoesNotCaptureInputReference()
+    {
+        // A quoted identifier can give a bound symbol a numeric name
+        Expression expression = new Let(
+                new Symbol(BIGINT, "0"),
+                new Constant(BIGINT, 1000L),
+                subtract("0", "a"));
+        PageFunctionCompiler cacheCompiler = FUNCTION_RESOLUTION.getPageFunctionCompiler(100);
+        assertBlockValues(projectAll(cacheCompiler, expression, ImmutableMap.of(new Symbol(BIGINT, "a"), 0), new Page(createLongsBlock(1L, 2L))), 999L, 998L);
+
+        // The bound symbol hides an input with the same name
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "0"), 0, new Symbol(BIGINT, "a"), 1);
+        assertBlockValues(projectAll(cacheCompiler, expression, layout, new Page(createLongsBlock(50L, 60L), createLongsBlock(1L, 2L))), 999L, 998L);
+        // The hidden input is not loaded, so both uses share the class
+        assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(1);
+    }
+
+    private static Call subtract(String left, String right)
+    {
+        return call(
+                FUNCTION_RESOLUTION.resolveOperator(SUBTRACT, ImmutableList.of(BIGINT, BIGINT)),
+                new Reference(BIGINT, left),
+                new Reference(BIGINT, right));
+    }
+
+    private Block projectAll(PageFunctionCompiler compiler, Expression expression, Map<Symbol, Integer> layout, Page page)
+    {
+        PageProjection projection = compiler.compileProjection(expression, layout, SQL_STANDARD, Optional.empty()).get();
+        return project(projection, page, SelectedPositions.positionsRange(0, page.getPositionCount()));
+    }
+
+    private static int[] filterAll(PageFunctionCompiler compiler, Expression expression, Map<Symbol, Integer> layout, Page page)
+    {
+        return filterPositions(compiler.compileFilter(expression, layout, SQL_STANDARD, Optional.empty()).get(), page);
     }
 
     private Block project(PageProjection projection, Page page, SelectedPositions selectedPositions)

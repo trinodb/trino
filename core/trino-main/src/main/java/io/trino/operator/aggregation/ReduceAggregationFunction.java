@@ -24,10 +24,8 @@ import io.trino.operator.aggregation.state.GenericLongState;
 import io.trino.operator.aggregation.state.GenericLongStateSerializer;
 import io.trino.operator.aggregation.state.GenericSliceState;
 import io.trino.operator.aggregation.state.GenericSliceStateSerializer;
-import io.trino.operator.aggregation.state.StateCompiler;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.BlockBuilder;
-import io.trino.spi.function.AccumulatorStateFactory;
 import io.trino.spi.function.AggregationFunctionMetadata;
 import io.trino.spi.function.AggregationImplementation;
 import io.trino.spi.function.BoundSignature;
@@ -40,6 +38,7 @@ import java.lang.invoke.MethodHandle;
 
 import static io.trino.operator.aggregation.AggregationFunctionAdapter.AggregationParameterKind.INPUT_CHANNEL;
 import static io.trino.operator.aggregation.AggregationFunctionAdapter.AggregationParameterKind.STATE;
+import static io.trino.operator.aggregation.state.StateCompiler.generateStateFactory;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.TypeTemplates.functionType;
 import static io.trino.spi.type.TypeTemplates.typeVariable;
@@ -66,11 +65,6 @@ public class ReduceAggregationFunction
     private static final MethodHandle DOUBLE_STATE_OUTPUT_FUNCTION = methodHandle(GenericDoubleState.class, "write", Type.class, GenericDoubleState.class, BlockBuilder.class);
     private static final MethodHandle BOOLEAN_STATE_OUTPUT_FUNCTION = methodHandle(GenericBooleanState.class, "write", Type.class, GenericBooleanState.class, BlockBuilder.class);
     private static final MethodHandle SLICE_STATE_OUTPUT_FUNCTION = methodHandle(GenericSliceState.class, "write", Type.class, GenericSliceState.class, BlockBuilder.class);
-
-    private static final AccumulatorStateFactory<GenericLongState> LONG_STATE_FACTORY = StateCompiler.generateStateFactory(GenericLongState.class);
-    private static final AccumulatorStateFactory<GenericDoubleState> DOUBLE_STATE_FACTORY = StateCompiler.generateStateFactory(GenericDoubleState.class);
-    private static final AccumulatorStateFactory<GenericBooleanState> BOOLEAN_STATE_FACTORY = StateCompiler.generateStateFactory(GenericBooleanState.class);
-    private static final AccumulatorStateFactory<GenericSliceState> SLICE_STATE_FACTORY = StateCompiler.generateStateFactory(GenericSliceState.class);
 
     public ReduceAggregationFunction()
     {
@@ -107,7 +101,7 @@ public class ReduceAggregationFunction
                     .accumulatorStateDescriptor(
                             GenericLongState.class,
                             new GenericLongStateSerializer(stateType),
-                            LONG_STATE_FACTORY)
+                            generateStateFactory(GenericLongState.class))
                     .lambdaInterfaces(BinaryFunctionInterface.class, BinaryFunctionInterface.class)
                     .build();
         }
@@ -119,7 +113,7 @@ public class ReduceAggregationFunction
                     .accumulatorStateDescriptor(
                             GenericDoubleState.class,
                             new GenericDoubleStateSerializer(stateType),
-                            DOUBLE_STATE_FACTORY)
+                            generateStateFactory(GenericDoubleState.class))
                     .lambdaInterfaces(BinaryFunctionInterface.class, BinaryFunctionInterface.class)
                     .build();
         }
@@ -131,7 +125,7 @@ public class ReduceAggregationFunction
                     .accumulatorStateDescriptor(
                             GenericBooleanState.class,
                             new GenericBooleanStateSerializer(stateType),
-                            BOOLEAN_STATE_FACTORY)
+                            generateStateFactory(GenericBooleanState.class))
                     .lambdaInterfaces(BinaryFunctionInterface.class, BinaryFunctionInterface.class)
                     .build();
         }
@@ -144,7 +138,7 @@ public class ReduceAggregationFunction
                     .accumulatorStateDescriptor(
                             GenericSliceState.class,
                             new GenericSliceStateSerializer(stateType),
-                            SLICE_STATE_FACTORY)
+                            generateStateFactory(GenericSliceState.class))
                     .lambdaInterfaces(BinaryFunctionInterface.class, BinaryFunctionInterface.class)
                     .build();
         }

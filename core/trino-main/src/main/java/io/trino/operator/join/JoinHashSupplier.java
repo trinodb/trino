@@ -20,7 +20,6 @@ import io.trino.operator.IncrementalLoadFactorHashArraySizeSupplier;
 import io.trino.operator.InterpretedHashGenerator;
 import io.trino.operator.PagesHashStrategy;
 import io.trino.spi.Page;
-import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
@@ -32,13 +31,15 @@ import java.util.Optional;
 import java.util.OptionalInt;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.operator.join.JoinHashSupplier.PagesHashType.BIGINT;
 import static io.trino.operator.join.JoinHashSupplier.PagesHashType.DEFAULT;
 import static io.trino.operator.join.JoinUtils.channelsToPages;
-import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static java.util.Objects.requireNonNull;
 
+/**
+ * JoinCompiler loads a copy of this class for every join shape, and a lambda in it would generate one more class for
+ * each copy. It therefore has no lambdas.
+ */
 public class JoinHashSupplier
         implements LookupSourceSupplier
 {
@@ -73,7 +74,7 @@ public class JoinHashSupplier
             List<Integer> joinChannels,
             InterpretedHashGenerator hashGenerator)
     {
-        hashArraySizeSupplier = handleSizeLimit(hashArraySizeSupplier);
+        hashArraySizeSupplier = new SizeLimitedHashArraySizeSupplier(hashArraySizeSupplier);
         this.session = requireNonNull(session, "session is null");
         this.addresses = requireNonNull(addresses, "addresses is null");
         this.filterFunctionFactory = requireNonNull(filterFunctionFactory, "filterFunctionFactory is null");
@@ -106,7 +107,7 @@ public class JoinHashSupplier
     @Override
     public long checksum()
     {
-        return positionLinks.map(PositionLinks.Factory::checksum).orElse(0L);
+        return positionLinks.isPresent() ? positionLinks.get().checksum() : 0;
     }
 
     @Override
@@ -114,18 +115,19 @@ public class JoinHashSupplier
     {
         // We need to create new JoinFilterFunction per each thread using it, since those functions
         // are not thread safe...
-        Optional<JoinFilterFunction> filterFunction =
-                filterFunctionFactory.map(factory -> factory.create(session.toConnectorSession(), addresses, pages));
-        return new JoinHash(
-                pagesHash,
-                filterFunction,
-                positionLinks.map(links -> {
-                    List<JoinFilterFunction> searchFunctions = searchFunctionFactories.stream()
-                            .map(factory -> factory.create(session.toConnectorSession(), addresses, pages))
-                            .collect(toImmutableList());
-                    return links.create(searchFunctions);
-                }),
-                pageInstancesRetainedSizeInBytes);
+        Optional<JoinFilterFunction> filterFunction = Optional.empty();
+        if (filterFunctionFactory.isPresent()) {
+            filterFunction = Optional.of(filterFunctionFactory.get().create(session.toConnectorSession(), addresses, pages));
+        }
+        Optional<PositionLinks> links = Optional.empty();
+        if (positionLinks.isPresent()) {
+            ImmutableList.Builder<JoinFilterFunction> searchFunctions = ImmutableList.builderWithExpectedSize(searchFunctionFactories.size());
+            for (JoinFilterFunctionFactory factory : searchFunctionFactories) {
+                searchFunctions.add(factory.create(session.toConnectorSession(), addresses, pages));
+            }
+            links = Optional.of(positionLinks.get().create(searchFunctions.build()));
+        }
+        return new JoinHash(pagesHash, filterFunction, links, pageInstancesRetainedSizeInBytes);
     }
 
     public static long getEstimatedRetainedSizeInBytes(
@@ -137,7 +139,7 @@ public class JoinHashSupplier
             OptionalInt singleBigintJoinChannel,
             HashArraySizeSupplier hashArraySizeSupplier)
     {
-        hashArraySizeSupplier = handleSizeLimit(hashArraySizeSupplier);
+        hashArraySizeSupplier = new SizeLimitedHashArraySizeSupplier(hashArraySizeSupplier);
         long result = 0;
         if (sortChannel.isPresent()) {
             result += SortedPositionLinks.getEstimatedRetainedSizeInBytes(positionCount);
@@ -151,19 +153,6 @@ public class JoinHashSupplier
             case DEFAULT -> DefaultPagesHash.getEstimatedRetainedSizeInBytes(positionCount, hashArraySizeSupplier, addresses, channels, blocksSizeInBytes);
         };
         return result;
-    }
-
-    private static HashArraySizeSupplier handleSizeLimit(HashArraySizeSupplier delegate)
-    {
-        requireNonNull(delegate, "delegate is null");
-        return expectedCount -> {
-            try {
-                return delegate.getHashArraySize(expectedCount);
-            }
-            catch (IllegalArgumentException e) {
-                throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to determine hash table size: " + e.getMessage(), e);
-            }
-        };
     }
 
     private static long getPageInstancesRetainedSizeInBytes(List<ObjectArrayList<Block>> channels)

@@ -65,9 +65,11 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.operator.aggregation.ParametricAggregationImplementation.Parser.parseImplementation;
+import static io.trino.operator.aggregation.state.StateCompiler.checkStateClass;
 import static io.trino.operator.aggregation.state.StateCompiler.generateInOutStateFactory;
 import static io.trino.operator.aggregation.state.StateCompiler.generateStateFactory;
 import static io.trino.operator.aggregation.state.StateCompiler.generateStateSerializer;
+import static io.trino.operator.aggregation.state.StateCompiler.getGeneratedSerializedType;
 import static io.trino.operator.aggregation.state.StateCompiler.getMetadataAnnotation;
 import static io.trino.operator.aggregation.state.StateCompiler.withFlatStates;
 import static io.trino.operator.annotations.FunctionsParserHelper.parseDescription;
@@ -416,6 +418,15 @@ public final class AggregationFromAnnotationsParser
             return stateDetails;
         }
 
+        // The state is generated on first use, but an invalid state class must fail the registration
+        if (metadata.stateSerializerClass().isEmpty()) {
+            // Also checks that every field has a SQL type
+            getGeneratedSerializedType(stateClass);
+        }
+        else if (metadata.stateFactoryClass().isEmpty()) {
+            checkStateClass(stateClass);
+        }
+
         List<ImplementationDependency> allDependencies = new ArrayList<>();
 
         BiFunction<FunctionBinding, FunctionDependencies, AccumulatorStateSerializer<T>> serializerGenerator;
@@ -426,9 +437,8 @@ public final class AggregationFromAnnotationsParser
             allDependencies.addAll(dependencies);
         }
         else {
-            // Eagerly generate to avoid regenerating classes on every invocation
-            AccumulatorStateSerializer<T> serializer = generateStateSerializer(stateClass);
-            serializerGenerator = (_, _) -> serializer;
+            // Generated on first use, because most aggregations are registered but never used
+            serializerGenerator = (_, _) -> generateStateSerializer(stateClass);
         }
 
         TypeTemplate serializedType;
@@ -436,13 +446,18 @@ public final class AggregationFromAnnotationsParser
             serializedType = typeParameterMapping.mapTypeTemplate(parseTypeTemplate(metadata.serializedType().get(), typeParameterMapping.getTypeParameters(), Set.of()));
         }
         else {
-            // serialized type is not explicit declared, so we must construct it to get the
-            // type, but this will only work if there are no dependencies
+            // serialized type is not explicitly declared, so we must derive it from the state fields or
+            // construct the declared serializer, which will only work if there are no dependencies
             checkArgument(allDependencies.isEmpty(), "serializedType must be set for state %s with dependencies", stateClass);
-            AccumulatorStateSerializer<T> serializer = serializerGenerator.apply(null, null);
-            serializedType = TypeTemplates.fromTypeDescriptor(serializer.getSerializedType().getTypeDescriptor());
-            // since there are no dependencies, the same serializer can be used for all
-            serializerGenerator = (_, _) -> serializer;
+            if (metadata.stateSerializerClass().isPresent()) {
+                AccumulatorStateSerializer<T> serializer = serializerGenerator.apply(null, null);
+                serializedType = TypeTemplates.fromTypeDescriptor(serializer.getSerializedType().getTypeDescriptor());
+                // since there are no dependencies, the same serializer can be used for all
+                serializerGenerator = (_, _) -> serializer;
+            }
+            else {
+                serializedType = TypeTemplates.fromTypeDescriptor(getGeneratedSerializedType(stateClass).getTypeDescriptor());
+            }
         }
 
         BiFunction<FunctionBinding, FunctionDependencies, AccumulatorStateFactory<T>> factoryGenerator;
@@ -455,9 +470,7 @@ public final class AggregationFromAnnotationsParser
             allDependencies.addAll(dependencies);
         }
         else {
-            // Eagerly generate to avoid regenerating classes on every invocation
-            AccumulatorStateFactory<T> factory = generateStateFactory(stateClass);
-            factoryGenerator = (_, _) -> factory;
+            factoryGenerator = (_, _) -> generateStateFactory(stateClass);
         }
 
         return new AccumulatorStateDetails<>(

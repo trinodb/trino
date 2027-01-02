@@ -13,6 +13,7 @@
  */
 package io.trino.execution.v2;
 
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.operator.project.PageFilter;
@@ -122,12 +123,18 @@ public final class FilterOperator
         int predicateLists = columnar == null ? 0 : positionLists(predicate.orElseThrow(), false);
         int predicateMasks = columnar == null ? 0 : rowWiseFilters.get();
         Supplier<PageFilter> filter = predicate
-                .map(expression -> compiler.compileFilter(expression, layout, coercion, Optional.empty()))
+                .map(expression -> {
+                    if (columnar == null) {
+                        return compiler.compileFilter(expression, layout, coercion, Optional.empty());
+                    }
+                    // With a columnar evaluator, only a batch with a list selection needs this filter, so the first one compiles it
+                    Supplier<Supplier<PageFilter>> compiled = Suppliers.memoize(() -> compiler.compileFilter(expression, layout, coercion, Optional.empty()));
+                    return (Supplier<PageFilter>) () -> compiled.get().get();
+                })
                 .orElse(null);
-        PageFilter pageFilter = filter == null ? null : filter.get();
-        int predicateChannels = pageFilter == null ? 0 : pageFilter.getInputChannels().size();
+        int predicateChannels = predicate.map(expression -> inputChannels(expression, layout).size()).orElse(0);
         // PageFilterEvaluator filters a dictionary only for a deterministic filter with one input channel
-        boolean predicateFiltersDictionaries = predicateChannels == 1 && pageFilter.isDeterministic();
+        boolean predicateFiltersDictionaries = predicateChannels == 1 && isDeterministic(predicate.orElseThrow());
         Set<Integer> dictionaryChannels = predicate.map(expression -> dictionaryChannels(expression, layout)).orElseGet(ImmutableSet::of);
         DynamicRowFilter rowFilter = dynamicFilter.orElse(null);
         return new OperatorFactory(operatorId, id, FilterOperator.class.getSimpleName(), context ->
@@ -166,13 +173,18 @@ public final class FilterOperator
                     .flatMap(term -> dictionaryChannels(term, layout).stream())
                     .collect(toImmutableSet());
         }
-        Set<Integer> channels = extractUnique(predicate).stream()
-                .map(layout::get)
-                .collect(toImmutableSet());
+        Set<Integer> channels = inputChannels(predicate, layout);
         if (channels.size() == 1 && isDeterministic(predicate)) {
             return channels;
         }
         return ImmutableSet.of();
+    }
+
+    private static Set<Integer> inputChannels(Expression expression, Map<Symbol, Integer> layout)
+    {
+        return extractUnique(expression).stream()
+                .map(layout::get)
+                .collect(toImmutableSet());
     }
 
     private final ExecutionContext context;

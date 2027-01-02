@@ -42,7 +42,6 @@ import io.trino.operator.join.JoinHash;
 import io.trino.operator.join.JoinHashSupplier;
 import io.trino.operator.join.LookupSourceSupplier;
 import io.trino.operator.join.PagesHash;
-import io.trino.operator.join.nonspilling.PartitionedLookupSource;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.TrinoException;
@@ -215,8 +214,7 @@ public class JoinCompiler
                 JoinHash.class,
                 PagesHash.class,
                 BigintPagesHash.class,
-                DefaultPagesHash.class,
-                PartitionedLookupSource.class);
+                DefaultPagesHash.class);
         return new LookupSourceSupplierFactory(joinHashSupplierClass, new PagesHashStrategyFactory(pagesHashStrategyClass), singleBigintJoinChannel);
     }
 

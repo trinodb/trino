@@ -23,8 +23,8 @@ import io.trino.operator.aggregation.Accumulator;
 import io.trino.operator.aggregation.AccumulatorFactory;
 import io.trino.operator.aggregation.AggregationMask;
 import io.trino.operator.aggregation.AggregationMaskBuilder;
-import io.trino.operator.aggregation.AggregationMaskCompiler;
 import io.trino.operator.aggregation.GroupedAccumulator;
+import io.trino.operator.aggregation.NonNullArgumentsMaskBuilder;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -36,7 +36,6 @@ import io.trino.spi.function.FunctionKind;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 
-import java.lang.reflect.Constructor;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -62,9 +61,6 @@ final class VarcharExtremaAccumulatorFactory
     private static final CatalogSchemaFunctionName MIN_NAME = builtinFunctionName("min");
     private static final CatalogSchemaFunctionName MAX_NAME = builtinFunctionName("max");
     private static final CatalogSchemaFunctionName ANY_VALUE_NAME = builtinFunctionName("any_value");
-
-    private static final Constructor<? extends AggregationMaskBuilder> MASK_BUILDER_CONSTRUCTOR =
-            AggregationMaskCompiler.generateAggregationMaskBuilder(0);
 
     private static final VarcharExtremaAccumulatorFactory UNBOUNDED_MIN = new VarcharExtremaAccumulatorFactory(Operation.MIN, VARCHAR);
     private static final VarcharExtremaAccumulatorFactory UNBOUNDED_MAX = new VarcharExtremaAccumulatorFactory(Operation.MAX, VARCHAR);
@@ -142,12 +138,7 @@ final class VarcharExtremaAccumulatorFactory
     @Override
     public AggregationMaskBuilder createAggregationMaskBuilder()
     {
-        try {
-            return MASK_BUILDER_CONSTRUCTOR.newInstance();
-        }
-        catch (ReflectiveOperationException e) {
-            throw new RuntimeException(e);
-        }
+        return new NonNullArgumentsMaskBuilder(0);
     }
 
     private static final class GroupedVarcharExtrema

@@ -18,7 +18,6 @@ import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Ordering;
-import io.airlift.classfile.BoundMethodHandle;
 import io.airlift.classfile.BytecodeExpression;
 import io.airlift.classfile.ClassDefinition;
 import io.airlift.classfile.CodeBlock;
@@ -90,9 +89,9 @@ import java.util.function.Supplier;
 import static com.google.common.base.CaseFormat.LOWER_CAMEL;
 import static com.google.common.base.CaseFormat.UPPER_CAMEL;
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
-import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
 import static io.airlift.classfile.BytecodeExpressions.constantBoolean;
 import static io.airlift.classfile.BytecodeExpressions.constantClass;
 import static io.airlift.classfile.BytecodeExpressions.constantFalse;
@@ -146,6 +145,24 @@ public final class StateCompiler
     // Flat operators resolve from the type's own declaration, so this instance behaves like the
     // engine's, and declaring them as a dependency would fail for plugin types without them.
     private static final TypeOperators TYPE_OPERATORS = new TypeOperators(new TypeOperatorsCache());
+
+    // Many aggregations share a state class, and the factory and serializer generated for it have no state of their own
+    private static final ClassValue<AccumulatorStateSerializer<?>> STATE_SERIALIZERS = new ClassValue<>()
+    {
+        @Override
+        protected AccumulatorStateSerializer<?> computeValue(Class<?> type)
+        {
+            return generateStateSerializer(type.asSubclass(AccumulatorState.class), ImmutableMap.of());
+        }
+    };
+    private static final ClassValue<AccumulatorStateFactory<?>> STATE_FACTORIES = new ClassValue<>()
+    {
+        @Override
+        protected AccumulatorStateFactory<?> computeValue(Class<?> type)
+        {
+            return generateStateFactory(type.asSubclass(AccumulatorState.class), ImmutableMap.of());
+        }
+    };
 
     private StateCompiler() {}
 
@@ -223,7 +240,24 @@ public final class StateCompiler
 
     public static <T extends AccumulatorState> AccumulatorStateSerializer<T> generateStateSerializer(Class<T> clazz)
     {
-        return generateStateSerializer(clazz, ImmutableMap.of());
+        //noinspection unchecked
+        return (AccumulatorStateSerializer<T>) STATE_SERIALIZERS.get(clazz);
+    }
+
+    /**
+     * Checks that a factory can be generated for the state, without generating it.
+     */
+    public static void checkStateClass(Class<? extends AccumulatorState> clazz)
+    {
+        enumerateFields(clazz, ImmutableMap.of());
+    }
+
+    /**
+     * Returns the serialized type of a state that does not declare a serializer, without generating the serializer.
+     */
+    public static Type getGeneratedSerializedType(Class<? extends AccumulatorState> clazz)
+    {
+        return getSerializedType(enumerateFields(clazz, ImmutableMap.of()));
     }
 
     @VisibleForTesting
@@ -451,7 +485,7 @@ public final class StateCompiler
         Class<? extends InOut> singleStateClass = defineHiddenClass(generateInOutSingleStateClass(type).build(), InOut.class);
         Class<? extends InOut> groupedStateClass = defineHiddenClass(generateInOutGroupedStateClass(type).build(), InOut.class);
 
-        AccumulatorStateFactory<InOut> factory = generateStateFactory(InOut.class, singleStateClass, groupedStateClass);
+        AccumulatorStateFactory<InOut> factory = generateStateFactory(singleStateClass, groupedStateClass);
 
         Class<?> javaType = type.getJavaType();
         if (javaType != long.class && javaType != double.class && javaType != boolean.class) {
@@ -870,7 +904,8 @@ public final class StateCompiler
 
     public static <T extends AccumulatorState> AccumulatorStateFactory<T> generateStateFactory(Class<T> clazz)
     {
-        return generateStateFactory(clazz, ImmutableMap.of());
+        //noinspection unchecked
+        return (AccumulatorStateFactory<T>) STATE_FACTORIES.get(clazz);
     }
 
     @VisibleForTesting
@@ -892,7 +927,7 @@ public final class StateCompiler
         Class<? extends T> singleStateClass = generateSingleStateClass(clazz, fieldTypes);
         Class<? extends T> groupedStateClass = generateGroupedStateClass(clazz, fieldTypes);
 
-        AccumulatorStateFactory<T> factory = generateStateFactory(clazz, singleStateClass, groupedStateClass);
+        AccumulatorStateFactory<T> factory = generateStateFactory(singleStateClass, groupedStateClass);
 
         List<StateField> fields = enumerateFields(clazz, fieldTypes);
         if (!fields.stream().allMatch(StateCompiler::isFlatField) || updatesInDefaultMethod(clazz)) {
@@ -997,38 +1032,46 @@ public final class StateCompiler
     }
 
     private static <T extends AccumulatorState> AccumulatorStateFactory<T> generateStateFactory(
-            Class<T> clazz,
             Class<? extends T> singleStateClass,
             Class<? extends T> groupedStateClass)
     {
-        ClassDefinition definition = ClassDefinition.define(makeClassDesc(clazz.getSimpleName() + "Factory"))
-                .access(PUBLIC, FINAL)
-                .addInterface(AccumulatorStateFactory.class);
+        return new GeneratedStateFactory<>(stateConstructor(singleStateClass), stateConstructor(groupedStateClass));
+    }
 
-        // Generate constructor
-        definition.defaultConstructor().access(PUBLIC);
-
-        // The state classes are hidden and cannot be instantiated by name, so the factory
-        // invokes their constructor handles bound as class data constants
-        BoundMethodHandle singleConstructor = boundMethodHandle(stateConstructor(singleStateClass));
-        definition.method("createSingleState", AccumulatorState.class)
-                .access(PUBLIC)
-                .body()
-                .ret(singleConstructor.invoke());
-
-        BoundMethodHandle groupedConstructor = boundMethodHandle(stateConstructor(groupedStateClass));
-        definition.method("createGroupedState", AccumulatorState.class)
-                .access(PUBLIC)
-                .body()
-                .ret(groupedConstructor.invoke());
-
-        Class<?> factoryClass = defineHiddenClass(definition.build(), AccumulatorStateFactory.class);
-        try {
-            //noinspection unchecked
-            return (AccumulatorStateFactory<T>) factoryClass.getConstructor().newInstance();
+    /**
+     * Creates states of generated classes, which are hidden, so they cannot be instantiated by name.
+     */
+    private record GeneratedStateFactory<T extends AccumulatorState>(MethodHandle singleConstructor, MethodHandle groupedConstructor)
+            implements AccumulatorStateFactory<T>
+    {
+        private GeneratedStateFactory
+        {
+            requireNonNull(singleConstructor, "singleConstructor is null");
+            requireNonNull(groupedConstructor, "groupedConstructor is null");
         }
-        catch (ReflectiveOperationException e) {
-            throw new RuntimeException(e);
+
+        @Override
+        public T createSingleState()
+        {
+            return create(singleConstructor);
+        }
+
+        @Override
+        public T createGroupedState()
+        {
+            return create(groupedConstructor);
+        }
+
+        @SuppressWarnings("unchecked")
+        private static <T extends AccumulatorState> T create(MethodHandle constructor)
+        {
+            try {
+                return (T) (AccumulatorState) constructor.invokeExact();
+            }
+            catch (Throwable t) {
+                throwIfUnchecked(t);
+                throw new RuntimeException(t);
+            }
         }
     }
 

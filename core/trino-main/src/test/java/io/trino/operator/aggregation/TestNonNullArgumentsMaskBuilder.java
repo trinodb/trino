@@ -23,45 +23,34 @@ import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ShortArrayBlock;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Constructor;
 import java.util.Arrays;
 import java.util.Optional;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
-import static io.trino.operator.aggregation.AggregationMaskCompiler.generateAggregationMaskBuilder;
-import static io.trino.operator.aggregation.AggregationMaskCompiler.selectPositionsByWord;
+import static io.trino.operator.aggregation.NonNullArgumentsMaskBuilder.selectPositionsByWord;
 import static io.trino.spi.block.Bitmap.allocateWords;
 import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.wordsForBits;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-public class TestAggregationMaskCompiler
+public class TestNonNullArgumentsMaskBuilder
 {
     private static final Supplier<AggregationMaskBuilder> INTERPRETED_MASK_BUILDER_SUPPLIER = () -> new InterpretedAggregationMaskBuilder(1);
-    private static final Supplier<AggregationMaskBuilder> COMPILED_MASK_BUILDER_SUPPLIER = () -> {
-        try {
-            return generateAggregationMaskBuilder(1).newInstance();
-        }
-        catch (ReflectiveOperationException e) {
-            throw new RuntimeException(e);
-        }
-    };
+    private static final Supplier<AggregationMaskBuilder> MASK_BUILDER_SUPPLIER = () -> new NonNullArgumentsMaskBuilder(1);
 
     @Test
     public void testChannelCountBoundaries()
-            throws ReflectiveOperationException
     {
         int positionCount = 130;
         for (int channelCount : new int[] {0, 1, 512}) {
             int[] channels = IntStream.range(0, channelCount).toArray();
-            Constructor<? extends AggregationMaskBuilder> constructor = generateAggregationMaskBuilder(channels);
-            // Mutate caller's channel array after compilation to verify isolation
+            AggregationMaskBuilder builder = new NonNullArgumentsMaskBuilder(channels);
+            // Mutate caller's channel array to verify isolation
             Arrays.fill(channels, -1);
 
-            AggregationMaskBuilder builder = constructor.newInstance();
             assertThat(builder.getRetainedSizeInBytes()).isEqualTo(sizeOfIntArray(0));
 
             // Empty page
@@ -102,7 +91,7 @@ public class TestAggregationMaskCompiler
                 lastChannelNulls[2] = false;
                 lastChannelNulls[64] = false;
                 lastChannelNulls[129] = false;
-                Block lastValueBlock = new IntArrayBlock(positionCount, Optional.of(toValidity(lastChannelNulls)), new int[positionCount]);
+                Block lastValueBlock = createIntBlockRegion(lastChannelNulls);
 
                 Page valueNullPage;
                 if (channelCount > 1) {
@@ -112,12 +101,12 @@ public class TestAggregationMaskCompiler
                     firstChannelNulls[64] = false;
                     firstChannelNulls[128] = false;
                     firstChannelNulls[129] = false;
-                    Block firstValueBlock = new IntArrayBlock(positionCount, Optional.of(toValidity(firstChannelNulls)), new int[positionCount]);
+                    Block firstValueBlock = createIntBlockRegion(firstChannelNulls);
                     valueNullPage = buildMultiColumnPageWithFirstAndLastChannels(channelCount, positionCount, firstValueBlock, lastValueBlock);
                 }
                 else {
                     lastChannelNulls[2] = true;
-                    lastValueBlock = new IntArrayBlock(positionCount, Optional.of(toValidity(lastChannelNulls)), new int[positionCount]);
+                    lastValueBlock = createIntBlockRegion(lastChannelNulls);
                     valueNullPage = buildMultiColumnPageWithLastChannel(channelCount, positionCount, lastValueBlock);
                 }
                 assertAggregationMaskPositions(builder.buildAggregationMask(valueNullPage, Optional.empty()), positionCount, 1, 64, 129);
@@ -127,14 +116,14 @@ public class TestAggregationMaskCompiler
                 assertAggregationMaskPositions(builder.buildAggregationMask(valueNullPage, Optional.of(dictionaryMask)), positionCount, 1, 64, 129);
 
                 // DictionaryBlock argument forces selectPositionsByWord to return -1 and exercises scalar fallback
-                Block dictionaryValues = new IntArrayBlock(2, Optional.of(toValidity(new boolean[] {false, true})), new int[2]);
+                Block dictionaryValues = new IntArrayBlock(3, Optional.of(toValidity(new boolean[] {true, false, true})), new int[3]).getRegion(1, 2);
                 int[] lastIds = new int[positionCount];
                 Arrays.fill(lastIds, 1);
                 lastIds[2] = 0;
                 lastIds[64] = 0;
                 lastIds[65] = 0;
                 lastIds[128] = 0;
-                Block lastDictBlock = DictionaryBlock.create(positionCount, dictionaryValues, lastIds);
+                Block lastDictBlock = createDictionaryRegion(dictionaryValues, lastIds);
 
                 Page dictionaryArgPage;
                 if (channelCount > 1) {
@@ -144,16 +133,17 @@ public class TestAggregationMaskCompiler
                     firstIds[2] = 0;
                     firstIds[65] = 0;
                     firstIds[128] = 0;
-                    Block firstDictBlock = DictionaryBlock.create(positionCount, dictionaryValues, firstIds);
+                    Block firstDictBlock = createDictionaryRegion(dictionaryValues, firstIds);
                     dictionaryArgPage = buildMultiColumnPageWithFirstAndLastChannels(channelCount, positionCount, firstDictBlock, lastDictBlock);
                 }
                 else {
                     lastIds[64] = 1;
-                    lastDictBlock = DictionaryBlock.create(positionCount, dictionaryValues, lastIds);
+                    lastDictBlock = createDictionaryRegion(dictionaryValues, lastIds);
                     dictionaryArgPage = buildMultiColumnPageWithLastChannel(channelCount, positionCount, lastDictBlock);
                 }
                 assertAggregationMaskPositions(builder.buildAggregationMask(dictionaryArgPage, Optional.empty()), positionCount, 2, 65, 128);
                 assertAggregationMaskPositions(builder.buildAggregationMask(dictionaryArgPage, Optional.of(bitArrayMask)), positionCount, 2, 128);
+                assertAggregationMaskPositions(builder.buildAggregationMask(dictionaryArgPage, Optional.of(dictionaryMask)), positionCount, 2, 128);
 
                 // RLE all-null argument channel short-circuits to select none
                 Block rleNullBlock = RunLengthEncodedBlock.create(new IntArrayBlock(1, Optional.of(toValidity(new boolean[] {true})), new int[1]), positionCount);
@@ -171,7 +161,7 @@ public class TestAggregationMaskCompiler
     public void testSupplier()
     {
         testSupplier(INTERPRETED_MASK_BUILDER_SUPPLIER);
-        testSupplier(COMPILED_MASK_BUILDER_SUPPLIER);
+        testSupplier(MASK_BUILDER_SUPPLIER);
     }
 
     private void testSupplier(Supplier<AggregationMaskBuilder> maskBuilderSupplier)
@@ -209,7 +199,7 @@ public class TestAggregationMaskCompiler
     public void testUnsetNulls()
     {
         testUnsetNulls(INTERPRETED_MASK_BUILDER_SUPPLIER);
-        testUnsetNulls(COMPILED_MASK_BUILDER_SUPPLIER);
+        testUnsetNulls(MASK_BUILDER_SUPPLIER);
     }
 
     private void testUnsetNulls(Supplier<AggregationMaskBuilder> maskBuilderSupplier)
@@ -248,7 +238,7 @@ public class TestAggregationMaskCompiler
     public void testApplyMask()
     {
         testApplyMask(INTERPRETED_MASK_BUILDER_SUPPLIER);
-        testApplyMask(COMPILED_MASK_BUILDER_SUPPLIER);
+        testApplyMask(MASK_BUILDER_SUPPLIER);
     }
 
     private void testApplyMask(Supplier<AggregationMaskBuilder> maskBuilderSupplier)
@@ -288,7 +278,7 @@ public class TestAggregationMaskCompiler
     public void testApplyMaskNulls()
     {
         testApplyMaskNulls(INTERPRETED_MASK_BUILDER_SUPPLIER);
-        testApplyMaskNulls(COMPILED_MASK_BUILDER_SUPPLIER);
+        testApplyMaskNulls(MASK_BUILDER_SUPPLIER);
     }
 
     private void testApplyMaskNulls(Supplier<AggregationMaskBuilder> maskBuilderSupplier)
@@ -304,19 +294,23 @@ public class TestAggregationMaskCompiler
 
             boolean[] nullFlags = new boolean[positionCount];
             assertAggregationMaskAll(maskBuilder.buildAggregationMask(buildSingleColumnPage(positionCount), Optional.of(createMaskBlockNulls(nullFlags))), positionCount);
+            assertAggregationMaskAll(maskBuilder.buildAggregationMask(buildSingleColumnPage(positionCount), Optional.of(createMaskBlockNullsAsDictionary(nullFlags))), positionCount);
 
             Arrays.fill(nullFlags, true);
             nullFlags[1] = false;
             nullFlags[3] = false;
             nullFlags[5] = false;
             assertAggregationMaskPositions(maskBuilder.buildAggregationMask(buildSingleColumnPage(positionCount), Optional.of(createMaskBlockNulls(nullFlags))), positionCount, 1, 3, 5);
+            assertAggregationMaskPositions(maskBuilder.buildAggregationMask(buildSingleColumnPage(positionCount), Optional.of(createMaskBlockNullsAsDictionary(nullFlags))), positionCount, 1, 3, 5);
 
             nullFlags[3] = true;
             assertAggregationMaskPositions(maskBuilder.buildAggregationMask(buildSingleColumnPage(positionCount), Optional.of(createMaskBlockNulls(nullFlags))), positionCount, 1, 5);
+            assertAggregationMaskPositions(maskBuilder.buildAggregationMask(buildSingleColumnPage(positionCount), Optional.of(createMaskBlockNullsAsDictionary(nullFlags))), positionCount, 1, 5);
 
             nullFlags[1] = true;
             nullFlags[5] = true;
             assertAggregationMaskPositions(maskBuilder.buildAggregationMask(buildSingleColumnPage(positionCount), Optional.of(createMaskBlockNulls(nullFlags))), positionCount);
+            assertAggregationMaskPositions(maskBuilder.buildAggregationMask(buildSingleColumnPage(positionCount), Optional.of(createMaskBlockNullsAsDictionary(nullFlags))), positionCount);
 
             assertAggregationMaskAll(maskBuilder.buildAggregationMask(buildSingleColumnPage(positionCount), Optional.of(createMaskBlockNullsRle(positionCount, false))), positionCount);
             assertAggregationMaskPositions(maskBuilder.buildAggregationMask(buildSingleColumnPage(positionCount), Optional.of(createMaskBlockNullsRle(positionCount, true))), positionCount);
@@ -325,7 +319,6 @@ public class TestAggregationMaskCompiler
 
     @Test
     public void testSelectPositionsByWordClearsValidityBitmaps()
-            throws ReflectiveOperationException
     {
         boolean[] nulls = new boolean[9];
         nulls[2] = true;
@@ -343,7 +336,21 @@ public class TestAggregationMaskCompiler
         validities = new Bitmap[2];
         assertThat(selectPositionsByWord(selectedPositions, 9, null, arguments, new int[] {0, 1}, validities)).isEqualTo(-1);
         assertThat(validities).containsOnlyNulls();
-        assertAggregationMaskPositions(generateAggregationMaskBuilder(0, 1).newInstance().buildAggregationMask(arguments, Optional.empty()), 9, 0, 4, 6, 8);
+        assertAggregationMaskPositions(new NonNullArgumentsMaskBuilder(0, 1).buildAggregationMask(arguments, Optional.empty()), 9, 0, 4, 6, 8);
+    }
+
+    private static Block createIntBlockRegion(boolean[] nulls)
+    {
+        boolean[] rawNulls = new boolean[nulls.length + 1];
+        System.arraycopy(nulls, 0, rawNulls, 1, nulls.length);
+        return new IntArrayBlock(rawNulls.length, Optional.of(toValidity(rawNulls)), new int[rawNulls.length]).getRegion(1, nulls.length);
+    }
+
+    private static Block createDictionaryRegion(Block dictionary, int[] ids)
+    {
+        int[] rawIds = new int[ids.length + 1];
+        System.arraycopy(ids, 0, rawIds, 1, ids.length);
+        return DictionaryBlock.create(rawIds.length, dictionary, rawIds).getRegion(1, ids.length);
     }
 
     private static Block createMaskBlock(int positionCount, byte[] mask)
@@ -359,7 +366,7 @@ public class TestAggregationMaskCompiler
     private static Block createMaskBlockAsDictionary(int positionCount, byte[] mask)
     {
         // spread the mask out and then create a dictionary block choosing only the original mask values
-        // this ensures that the compiler properly handles unwraps the dictionary block
+        // this ensures that the mask builder unwraps the dictionary block
         byte[] newMask = new byte[positionCount * 2];
         for (int i = positionCount - 1; i >= 0; i--) {
             newMask[i * 2] = mask[i];
@@ -373,6 +380,13 @@ public class TestAggregationMaskCompiler
     {
         int positionCount = nulls.length;
         return new BitArrayBlock(positionCount, Optional.of(toValidity(nulls)), allocateWords(positionCount, true));
+    }
+
+    private static Block createMaskBlockNullsAsDictionary(boolean[] nulls)
+    {
+        // both dictionary entries hold the value true, and the first one is null
+        Block dictionary = createMaskBlockNulls(new boolean[] {true, false});
+        return createDictionaryRegion(dictionary, IntStream.range(0, nulls.length).map(i -> nulls[i] ? 0 : 1).toArray());
     }
 
     private static Block createMaskBlockNullsRle(int positionCount, boolean nullValue)
@@ -408,7 +422,7 @@ public class TestAggregationMaskCompiler
         Arrays.fill(ignoredColumnNulls, true);
         return new Page(
                 new ShortArrayBlock(positionCount, Optional.of(toValidity(ignoredColumnNulls)), new short[positionCount]),
-                // provide a null array to ensure the generated code for null checks does not fail
+                // provide a null array to ensure null checks do not fail
                 new IntArrayBlock(positionCount, Optional.of(toValidity(new boolean[positionCount])), new int[positionCount]));
     }
 

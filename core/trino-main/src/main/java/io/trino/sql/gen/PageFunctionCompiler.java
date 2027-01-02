@@ -107,6 +107,8 @@ import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.block.DictionaryId.randomDictionaryId;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.sql.gen.CanonicalReferences.canonicalizeLayout;
+import static io.trino.sql.gen.CanonicalReferences.canonicalizeReferences;
 import static io.trino.sql.gen.LambdaBytecodeGenerator.generateMethodsForLambda;
 import static io.trino.sql.gen.tile.TileProgramCompiler.compileTileProgram;
 import static io.trino.sql.gen.tile.TileProjectionGroup.compileTileProjectionGroups;
@@ -336,13 +338,18 @@ public class PageFunctionCompiler
             }
         }
 
+        // The references are named by compact index, so projections over different symbols share a class
+        PageFieldsToInputParametersRewriter.Result result = rewritePageFieldsToInputParameters(projection, layout);
+        Expression canonicalProjection = canonicalizeReferences(projection, result.compactLayout());
+        Map<Symbol, Integer> canonicalLayout = canonicalizeLayout(result.compactLayout());
+
         CompiledProjection compiled;
         try {
             if (projectionCache == null) {
-                compiled = compileProjectionClass(projection, layout, charVarcharCoercion, classNameSuffix);
+                compiled = compileProjectionClass(canonicalProjection, canonicalLayout, charVarcharCoercion, classNameSuffix);
             }
             else {
-                compiled = projectionCache.get(new CacheKey(projection, charVarcharCoercion), () -> compileProjectionClass(projection, layout, charVarcharCoercion, Optional.empty()));
+                compiled = projectionCache.get(new CacheKey(canonicalProjection, charVarcharCoercion), () -> compileProjectionClass(canonicalProjection, canonicalLayout, charVarcharCoercion, Optional.empty()));
             }
         }
         catch (UncheckedExecutionException e) {
@@ -354,10 +361,9 @@ public class PageFunctionCompiler
             throw new UncheckedExecutionException(e);
         }
 
-        // Always compute InputChannels from the caller's layout
-        PageFieldsToInputParametersRewriter.Result result = rewritePageFieldsToInputParameters(projection, layout);
         MethodHandle constructor = compiled.constructor();
         boolean deterministic = compiled.deterministic();
+        // Always use the InputChannels of the caller's layout
         return () -> new GeneratedPageProjection(projection, deterministic, result.inputChannels(), constructor);
     }
 
@@ -784,13 +790,18 @@ public class PageFunctionCompiler
     {
         requireNonNull(filter, "filter is null");
 
+        // The references are named by compact index, so filters over different symbols share a class
+        PageFieldsToInputParametersRewriter.Result result = rewritePageFieldsToInputParameters(filter, layout);
+        Expression canonicalFilter = canonicalizeReferences(filter, result.compactLayout());
+        Map<Symbol, Integer> canonicalLayout = canonicalizeLayout(result.compactLayout());
+
         Class<? extends PageFilter> filterClass;
         try {
             if (filterCache == null) {
-                filterClass = compileFilterClass(filter, layout, charVarcharCoercion, classNameSuffix);
+                filterClass = compileFilterClass(canonicalFilter, canonicalLayout, charVarcharCoercion, classNameSuffix);
             }
             else {
-                filterClass = filterCache.get(new CacheKey(filter, charVarcharCoercion), () -> compileFilterClass(filter, layout, charVarcharCoercion, Optional.empty()));
+                filterClass = filterCache.get(new CacheKey(canonicalFilter, charVarcharCoercion), () -> compileFilterClass(canonicalFilter, canonicalLayout, charVarcharCoercion, Optional.empty()));
             }
         }
         catch (UncheckedExecutionException e) {
@@ -802,8 +813,7 @@ public class PageFunctionCompiler
             throw new UncheckedExecutionException(e);
         }
 
-        // Always compute InputChannels from the caller's layout
-        PageFieldsToInputParametersRewriter.Result result = rewritePageFieldsToInputParameters(filter, layout);
+        // Always use the InputChannels of the caller's layout
         InputChannels inputChannels = result.inputChannels();
         // resolved once: the supplier runs per split, and getConstructor scans the members
         // and copies the Constructor on every call
