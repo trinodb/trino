@@ -45,10 +45,10 @@ public class SnowflakeIcebergTableOperations
             String table,
             Optional<String> owner,
             Optional<String> location,
-            EncryptionManagerFactory encryptionManagerFactory,
-            TableMetadataReader tableMetadataReader)
+            EncryptionManagerFactory encryptionManagerFactory)
     {
-        super(fileIo, session, database, table, owner, location, encryptionManagerFactory, tableMetadataReader);
+        // Iceberg's Snowflake client parses the metadata file when the catalog loads a table, so it is not shared
+        super(fileIo, session, database, table, owner, location, encryptionManagerFactory, TableMetadataReader.uncached());
         TableIdentifier tableIdentifier = TableIdentifier.of(Namespace.of(snowflakeDatabase, database), table);
         this.icebergSnowflakeTableOperations = requireNonNull((SnowflakeTableOperations) trinoSnowflakeCatalog.getSnowflakeCatalog().newTableOps(tableIdentifier), "snowflakeTableOperations is null");
     }
