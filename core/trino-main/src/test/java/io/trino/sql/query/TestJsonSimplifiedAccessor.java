@@ -740,4 +740,51 @@ public class TestJsonSimplifiedAccessor
                 """))
                 .failure().hasMessageContaining("JSON simplified accessor over a column from an outer scope is not supported");
     }
+
+    @Test
+    public void testItemMethodWithGroupByAuto()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT k, j.c.string(), count(*)
+                FROM (VALUES
+                    (1, JSON '{"c":"uk"}'),
+                    (1, JSON '{"c":"uk"}'),
+                    (1, JSON '{"c":"il"}')) AS t(k, j)
+                GROUP BY AUTO
+                """))
+                .matches("VALUES (1, VARCHAR 'uk', BIGINT '2'), (1, VARCHAR 'il', BIGINT '1')");
+
+        assertThat(assertions.query(
+                """
+                SELECT upper(j.c.string()), count(*)
+                FROM (VALUES (JSON '{"c":"uk"}'), (JSON '{"c":"uk"}')) AS t(j)
+                GROUP BY AUTO
+                """))
+                .matches("VALUES (VARCHAR 'UK', BIGINT '2')");
+
+        assertThat(assertions.query(
+                """
+                SELECT j.c.string(), max(j.x.bigint())
+                FROM (VALUES
+                    (JSON '{"c":"uk","x":1}'),
+                    (JSON '{"c":"uk","x":3}'),
+                    (JSON '{"c":"il","x":2}')) AS t(j)
+                GROUP BY AUTO
+                """))
+                .matches("VALUES (VARCHAR 'uk', BIGINT '3'), (VARCHAR 'il', BIGINT '2')");
+    }
+
+    @Test
+    public void testItemMethodInSelectDistinctOrderBy()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT DISTINCT j.x.bigint()
+                FROM (VALUES (JSON '{"x":2}'), (JSON '{"x":1}'), (JSON '{"x":2}')) AS t(j)
+                ORDER BY j.x.bigint()
+                """))
+                .ordered()
+                .matches("VALUES BIGINT '1', BIGINT '2'");
+    }
 }
