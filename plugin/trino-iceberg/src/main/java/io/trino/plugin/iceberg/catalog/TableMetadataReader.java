@@ -46,12 +46,12 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
+import static com.google.common.primitives.Ints.saturatedCast;
 import static io.trino.cache.CacheUtils.invalidateAllIf;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.plugin.iceberg.IcebergUtil.buildSchemaIndexes;
 import static io.trino.plugin.iceberg.IcebergUtil.hasInlineManifests;
 import static java.lang.Math.max;
-import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 import static org.apache.iceberg.SnapshotSummary.CREATED_MANIFESTS_COUNT;
 import static org.apache.iceberg.SnapshotSummary.KEPT_MANIFESTS_COUNT;
@@ -79,27 +79,29 @@ public final class TableMetadataReader
     private static final Cache<CacheKey, CachedMetadata> SHARED_CACHE = createCache(SHARED_CACHE_MAX_SIZE, Ticker.systemTicker());
 
     private final Optional<Cache<CacheKey, CachedMetadata>> cache;
+    private final long maxRetainedBytes;
 
     @Inject
     public TableMetadataReader(IcebergConfig config)
     {
-        this(config.isMetadataCacheEnabled() ? Optional.of(SHARED_CACHE) : Optional.empty());
+        this(config.isMetadataCacheEnabled() ? Optional.of(SHARED_CACHE) : Optional.empty(), SHARED_CACHE_MAX_SIZE);
     }
 
     @VisibleForTesting
     TableMetadataReader(long maxRetainedBytes, Ticker ticker)
     {
-        this(Optional.of(createCache(maxRetainedBytes, ticker)));
+        this(Optional.of(createCache(maxRetainedBytes, ticker)), maxRetainedBytes);
     }
 
-    private TableMetadataReader(Optional<Cache<CacheKey, CachedMetadata>> cache)
+    private TableMetadataReader(Optional<Cache<CacheKey, CachedMetadata>> cache, long maxRetainedBytes)
     {
         this.cache = requireNonNull(cache, "cache is null");
+        this.maxRetainedBytes = maxRetainedBytes;
     }
 
     public static TableMetadataReader uncached()
     {
-        return new TableMetadataReader(Optional.empty());
+        return new TableMetadataReader(Optional.empty(), 0);
     }
 
     public TableMetadata read(SchemaTableName table, FileIO fileIo, String metadataLocation)
@@ -167,19 +169,21 @@ public final class TableMetadataReader
     // Parses the file like TableMetadataParser.read, and counts the bytes of its JSON, which the file can compress.
     // The weigher runs under the cache lock, so the weight is computed here. Metadata that is not shared is set in
     // notShared, and the entry records only that.
-    private static CachedMetadata load(InputFile file, AtomicReference<TableMetadata> notShared)
+    private CachedMetadata load(InputFile file, AtomicReference<TableMetadata> notShared)
     {
         boolean compressed = Codec.fromFileName(file.location()) == Codec.GZIP;
         try (InputStream stream = file.newStream();
                 CountingInputStream json = new CountingInputStream(compressed ? new GZIPInputStream(stream) : stream)) {
             // Iceberg builds the indexes on first use without synchronization, so they are built before queries share the metadata
             TableMetadata metadata = buildSchemaIndexes(TableMetadataParser.fromJson(file, JsonUtil.mapper().readValue(json, JsonNode.class)));
-            // A snapshot that embeds its manifests loads them with the file IO of the first query that plans it
-            if (hasInlineManifests(metadata)) {
+            long weight = estimatedRetainedBytes(metadata, json.getCount());
+            // A snapshot that embeds its manifests loads them with the file IO of the first query that plans it, and
+            // an entry heavier than the whole budget would evict all others
+            if (hasInlineManifests(metadata) || weight > maxRetainedBytes) {
                 notShared.set(metadata);
                 return CachedMetadata.NOT_SHARED;
             }
-            return new CachedMetadata(Optional.of(metadata), estimatedRetainedBytes(metadata, json.getCount()));
+            return new CachedMetadata(Optional.of(metadata), saturatedCast(weight));
         }
         catch (IOException e) {
             throw new RuntimeIOException(e, "Failed to read file: %s", file.location());
@@ -187,7 +191,7 @@ public final class TableMetadataReader
     }
 
     @VisibleForTesting
-    static int estimatedRetainedBytes(TableMetadata metadata, long jsonLength)
+    static long estimatedRetainedBytes(TableMetadata metadata, long jsonLength)
     {
         long indexedFields = metadata.schemas().stream()
                 .mapToLong(schema -> schema.idToName().size())
@@ -199,7 +203,7 @@ public final class TableMetadataReader
             Map<String, String> summary = currentSnapshot.summary();
             bytes += MANIFEST_RETAINED_BYTES * (parseCount(summary.get(CREATED_MANIFESTS_COUNT)) + parseCount(summary.get(KEPT_MANIFESTS_COUNT)));
         }
-        return (int) min(Integer.MAX_VALUE, bytes);
+        return bytes;
     }
 
     // Counts that are missing, invalid or negative add nothing, so that they cannot make the weight negative

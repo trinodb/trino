@@ -225,6 +225,21 @@ final class TestTableMetadataReader
         assertThat(table.currentSnapshot().allManifests(fileIo).getFirst().length()).isEqualTo(10);
     }
 
+    // An entry heavier than the whole budget would evict all others
+    @Test
+    void testNotSharedWhenHeavierThanBudget()
+    {
+        String metadataLocation = writeMetadata(ImmutableMap.of());
+        String heavyMetadataLocation = writeMetadataWithManifests(Integer.MAX_VALUE);
+        // The budget is over the largest weight of an entry, as on heaps over about 40 GB
+        TableMetadataReader reader = new TableMetadataReader(Integer.MAX_VALUE + 1000L, new TestingTicker());
+
+        TableMetadata cached = reader.read(TABLE, fileIo, metadataLocation);
+        TableMetadata heavy = reader.read(TABLE, fileIo, heavyMetadataLocation);
+        assertThat(reader.read(TABLE, fileIo, heavyMetadataLocation)).isNotSameAs(heavy);
+        assertThat(reader.read(TABLE, fileIo, metadataLocation)).isSameAs(cached);
+    }
+
     @Test
     void testInvalidate()
     {
@@ -366,7 +381,7 @@ final class TestTableMetadataReader
         assertThat(TableMetadataReader.estimatedRetainedBytes(withSchemas, 1000)).isEqualTo(2 * 1000 + (2 + 3) * 300);
 
         TableMetadata withLargeCounts = withCurrentSnapshot(metadata, 3, "\"manifests-created\": \"%1$s\", \"manifests-kept\": \"%1$s\"".formatted(Integer.MAX_VALUE));
-        assertThat(TableMetadataReader.estimatedRetainedBytes(withLargeCounts, 1000)).isEqualTo(Integer.MAX_VALUE);
+        assertThat(TableMetadataReader.estimatedRetainedBytes(withLargeCounts, 1000)).isEqualTo(2 * 1000 + 2 * 300 + 2L * Integer.MAX_VALUE * 540);
     }
 
     @Test
