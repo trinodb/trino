@@ -13,6 +13,7 @@
  */
 package io.trino.sql.planner.sanity;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.Session;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.sql.PlannerContext;
@@ -28,7 +29,9 @@ import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanVisitor;
 import io.trino.sql.planner.sanity.PlanSanityChecker.Checker;
 
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -66,21 +69,88 @@ public class ValidateAggregationsWithDefaultValues
             PlannerContext plannerContext,
             WarningCollector warningCollector)
     {
-        planNode.accept(new Visitor(session, plannerContext, new SymbolAllocator(SymbolsExtractor.extractUnique(planNode))), null);
+        planNode.accept(new Visitor(planNode, session, plannerContext), null);
     }
 
     private class Visitor
             extends PlanVisitor<Optional<SeenExchanges>, Void>
     {
-        final Session session;
-        final PlannerContext plannerContext;
-        final SymbolAllocator symbolAllocator;
+        private final PlanNode root;
+        private final Session session;
+        private final PlannerContext plannerContext;
+        private SymbolAllocator symbolAllocator;
+        private Map<PlanNode, ActualProperties> globalPropertiesCache;
+        private Map<PlanNode, StreamProperties> localPropertiesCache;
 
-        Visitor(Session session, PlannerContext plannerContext, SymbolAllocator symbolAllocator)
+        Visitor(PlanNode root, Session session, PlannerContext plannerContext)
         {
+            this.root = requireNonNull(root, "root is null");
             this.session = requireNonNull(session, "session is null");
             this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
-            this.symbolAllocator = requireNonNull(symbolAllocator, "symbolAllocator is null");
+        }
+
+        private SymbolAllocator symbolAllocator()
+        {
+            if (symbolAllocator == null) {
+                symbolAllocator = new SymbolAllocator(SymbolsExtractor.extractUnique(root));
+            }
+            return symbolAllocator;
+        }
+
+        private ActualProperties deriveGlobalProperties(PlanNode node)
+        {
+            if (globalPropertiesCache == null) {
+                globalPropertiesCache = new IdentityHashMap<>();
+            }
+            ActualProperties properties = globalPropertiesCache.get(node);
+            if (properties != null) {
+                return properties;
+            }
+
+            List<PlanNode> sources = node.getSources();
+            List<ActualProperties> inputProperties;
+            if (sources.isEmpty()) {
+                inputProperties = ImmutableList.of();
+            }
+            else {
+                ImmutableList.Builder<ActualProperties> builder = ImmutableList.builderWithExpectedSize(sources.size());
+                for (PlanNode source : sources) {
+                    builder.add(deriveGlobalProperties(source));
+                }
+                inputProperties = builder.build();
+            }
+
+            properties = PropertyDerivations.deriveProperties(node, inputProperties, plannerContext, session, symbolAllocator());
+            globalPropertiesCache.put(node, properties);
+            return properties;
+        }
+
+        private StreamProperties deriveLocalProperties(PlanNode node)
+        {
+            if (localPropertiesCache == null) {
+                localPropertiesCache = new IdentityHashMap<>();
+            }
+            StreamProperties properties = localPropertiesCache.get(node);
+            if (properties != null) {
+                return properties;
+            }
+
+            List<PlanNode> sources = node.getSources();
+            List<StreamProperties> inputProperties;
+            if (sources.isEmpty()) {
+                inputProperties = ImmutableList.of();
+            }
+            else {
+                ImmutableList.Builder<StreamProperties> builder = ImmutableList.builderWithExpectedSize(sources.size());
+                for (PlanNode source : sources) {
+                    builder.add(deriveLocalProperties(source));
+                }
+                inputProperties = builder.build();
+            }
+
+            properties = StreamPropertyDerivations.deriveProperties(node, inputProperties, plannerContext, session, symbolAllocator());
+            localPropertiesCache.put(node, properties);
+            return properties;
         }
 
         @Override
@@ -117,14 +187,14 @@ public class ValidateAggregationsWithDefaultValues
 
             // No remote repartition exchange between final and partial aggregation.
             // Make sure that final aggregation operators are executed on a single node.
-            ActualProperties globalProperties = PropertyDerivations.derivePropertiesRecursively(node, plannerContext, session, symbolAllocator);
+            ActualProperties globalProperties = deriveGlobalProperties(node);
             checkArgument(forceSingleNode || globalProperties.isSingleNode(),
                     "Final aggregation with default value not separated from partial aggregation by remote hash exchange");
 
             if (!seenExchanges.localRepartitionExchange) {
                 // No local repartition exchange between final and partial aggregation.
                 // Make sure that final aggregation operators are executed by single thread.
-                StreamProperties localProperties = StreamPropertyDerivations.derivePropertiesRecursively(node, plannerContext, session, symbolAllocator);
+                StreamProperties localProperties = deriveLocalProperties(node);
                 checkArgument(localProperties.isSingleStream(),
                         "Final aggregation with default value not separated from partial aggregation by local hash exchange");
             }
@@ -155,13 +225,15 @@ public class ValidateAggregationsWithDefaultValues
 
         private Optional<SeenExchanges> aggregatedSeenExchanges(List<PlanNode> nodes)
         {
-            return nodes.stream()
-                    .map(source -> source.accept(this, null))
-                    .reduce((accumulatorOptional, seenExchangesOptional) -> combine(accumulatorOptional, seenExchangesOptional,
-                            (accumulator, seenExchanges) -> new SeenExchanges(
-                                    accumulator.localRepartitionExchange && seenExchanges.localRepartitionExchange,
-                                    accumulator.remoteRepartitionExchange && seenExchanges.remoteRepartitionExchange)))
-                    .orElse(Optional.empty());
+            Optional<SeenExchanges> result = Optional.empty();
+            for (PlanNode source : nodes) {
+                Optional<SeenExchanges> seenExchanges = source.accept(this, null);
+                result = combine(result, seenExchanges,
+                        (accumulator, current) -> new SeenExchanges(
+                                accumulator.localRepartitionExchange && current.localRepartitionExchange,
+                                accumulator.remoteRepartitionExchange && current.remoteRepartitionExchange));
+            }
+            return result;
         }
     }
 

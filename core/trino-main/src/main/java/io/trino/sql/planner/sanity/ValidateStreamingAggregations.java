@@ -50,27 +50,38 @@ public class ValidateStreamingAggregations
             PlannerContext plannerContext,
             WarningCollector warningCollector)
     {
-        planNode.accept(new Visitor(session, plannerContext, new SymbolAllocator(SymbolsExtractor.extractUnique(planNode))), null);
+        planNode.accept(new Visitor(planNode, session, plannerContext), null);
     }
 
     private static final class Visitor
             extends PlanVisitor<Void, Void>
     {
+        private final PlanNode root;
         private final Session session;
         private final PlannerContext plannerContext;
-        private final SymbolAllocator symbolAllocator;
+        private SymbolAllocator symbolAllocator;
 
-        private Visitor(Session session, PlannerContext plannerContext, SymbolAllocator symbolAllocator)
+        private Visitor(PlanNode root, Session session, PlannerContext plannerContext)
         {
+            this.root = root;
             this.session = session;
             this.plannerContext = plannerContext;
-            this.symbolAllocator = symbolAllocator;
+        }
+
+        private SymbolAllocator symbolAllocator()
+        {
+            if (symbolAllocator == null) {
+                symbolAllocator = new SymbolAllocator(SymbolsExtractor.extractUnique(root));
+            }
+            return symbolAllocator;
         }
 
         @Override
         protected Void visitPlan(PlanNode node, Void context)
         {
-            node.getSources().forEach(source -> source.accept(this, context));
+            for (PlanNode source : node.getSources()) {
+                source.accept(this, context);
+            }
             return null;
         }
 
@@ -81,7 +92,7 @@ public class ValidateStreamingAggregations
                 return null;
             }
 
-            StreamProperties properties = derivePropertiesRecursively(node.getSource(), plannerContext, session, symbolAllocator);
+            StreamProperties properties = derivePropertiesRecursively(node.getSource(), plannerContext, session, symbolAllocator());
 
             List<LocalProperty<Symbol>> desiredProperties = ImmutableList.of(new GroupingProperty<>(node.getPreGroupedSymbols()));
             Iterator<Optional<LocalProperty<Symbol>>> matchIterator = LocalProperties.match(properties.getLocalProperties(), desiredProperties).iterator();
