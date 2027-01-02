@@ -374,6 +374,11 @@ final class TestTableMetadataReader
             assertThat(TableMetadataReader.estimatedRetainedBytes(withCurrentSnapshot(metadata, 2, summary), 1000)).isEqualTo(2 * 1000 + 2 * 300);
         }
 
+        // Each manifest also keeps a summary of each partition field
+        TableMetadata partitioned = TableMetadata.newTableMetadata(SCHEMA, PartitionSpec.builderFor(SCHEMA).identity("id").identity("name").build(), "memory:/table", ImmutableMap.of());
+        TableMetadata partitionedWithSnapshot = withCurrentSnapshot(partitioned, 1, "\"manifests-created\": \"1\", \"manifests-kept\": \"2\"");
+        assertThat(TableMetadataReader.estimatedRetainedBytes(partitionedWithSnapshot, 1000)).isEqualTo(2 * 1000 + 2 * 300 + 3 * (540 + 2 * 100));
+
         // Each field of every schema, as each schema keeps its indexes
         TableMetadata withSchemas = TableMetadata.buildFrom(metadata)
                 .setCurrentSchema(new Schema(SCHEMA.columns().get(0), SCHEMA.columns().get(1), Types.NestedField.optional(3, "comment", Types.StringType.get())), 3)
@@ -413,6 +418,21 @@ final class TestTableMetadataReader
         assertEstimateTracksRetainedSize(table);
     }
 
+    @Test
+    void testEstimateTracksRetainedSizeOfPartitionSummaries()
+    {
+        Schema schema = new Schema(IntStream.rangeClosed(1, 4)
+                .mapToObj(id -> Types.NestedField.optional(id, "column_" + id, id % 2 == 0 ? Types.StringType.get() : Types.LongType.get()))
+                .collect(toImmutableList()));
+        PartitionSpec.Builder spec = PartitionSpec.builderFor(schema);
+        schema.columns().forEach(column -> spec.identity(column.name()));
+        Table table = createTable(schema, spec.build(), ImmutableMap.of());
+        for (int i = 0; i < 200; i++) {
+            appendFile(table);
+        }
+        assertEstimateTracksRetainedSize(table);
+    }
+
     // The bound leaves room for JVM flags that change object layout
     private static void assertEstimateTracksRetainedSize(Table table)
     {
@@ -432,21 +452,33 @@ final class TestTableMetadataReader
 
     private static void appendFile(Table table)
     {
+        DataFiles.Builder dataFile = DataFiles.builder(table.spec())
+                .withPath("memory:/%s.parquet".formatted(UUID.randomUUID()))
+                .withFileSizeInBytes(1024)
+                .withRecordCount(1);
+        if (table.spec().isPartitioned()) {
+            // Each file is in its own partition, so the summaries of the manifests have different bounds
+            long partition = table.currentSnapshot() == null ? 0 : table.currentSnapshot().sequenceNumber();
+            dataFile.withPartitionValues(table.spec().fields().stream()
+                    .map(_ -> String.valueOf(1_000_000 + partition))
+                    .collect(toImmutableList()));
+        }
         table.newFastAppend()
-                .appendFile(DataFiles.builder(table.spec())
-                        .withPath("memory:/%s.parquet".formatted(UUID.randomUUID()))
-                        .withFileSizeInBytes(1024)
-                        .withRecordCount(1)
-                        .build())
+                .appendFile(dataFile.build())
                 .commit();
     }
 
     private static Table createTable(Schema schema, ImmutableMap<String, String> properties)
     {
+        return createTable(schema, PartitionSpec.unpartitioned(), properties);
+    }
+
+    private static Table createTable(Schema schema, PartitionSpec spec, ImmutableMap<String, String> properties)
+    {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test", ImmutableMap.of());
         catalog.createNamespace(Namespace.of("test_schema"));
-        return catalog.createTable(TableIdentifier.of("test_schema", "test_table"), schema, PartitionSpec.unpartitioned(), properties);
+        return catalog.createTable(TableIdentifier.of("test_schema", "test_table"), schema, spec, properties);
     }
 
     private static String currentMetadataLocation(Table table)

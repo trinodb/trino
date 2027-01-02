@@ -71,10 +71,11 @@ public final class TableMetadataReader
 
     // Parsed metadata keeps about twice the size of its JSON, and each schema about 300 bytes for each field in its
     // indexes. Once a query plans the table, the current snapshot also keeps about 540 bytes for each manifest in its
-    // manifest list.
+    // manifest list, and about 100 bytes more for the summary of each partition field in the manifest.
     private static final long RETAINED_BYTES_PER_JSON_BYTE = 2;
     private static final long INDEXED_FIELD_RETAINED_BYTES = 300;
     private static final long MANIFEST_RETAINED_BYTES = 540;
+    private static final long PARTITION_FIELD_SUMMARY_RETAINED_BYTES = 100;
 
     private static final Cache<CacheKey, CachedMetadata> SHARED_CACHE = createCache(SHARED_CACHE_MAX_SIZE, Ticker.systemTicker());
 
@@ -201,7 +202,9 @@ public final class TableMetadataReader
         if (currentSnapshot != null && currentSnapshot.summary() != null) {
             // The Iceberg Java library writes these counts. Without them, the manifest list is not counted.
             Map<String, String> summary = currentSnapshot.summary();
-            bytes += MANIFEST_RETAINED_BYTES * (parseCount(summary.get(CREATED_MANIFESTS_COUNT)) + parseCount(summary.get(KEPT_MANIFESTS_COUNT)));
+            long manifests = parseCount(summary.get(CREATED_MANIFESTS_COUNT)) + parseCount(summary.get(KEPT_MANIFESTS_COUNT));
+            // Counts the partition fields of the current spec, although manifests written with an earlier spec can have others
+            bytes += manifests * (MANIFEST_RETAINED_BYTES + PARTITION_FIELD_SUMMARY_RETAINED_BYTES * metadata.spec().fields().size());
         }
         return bytes;
     }
