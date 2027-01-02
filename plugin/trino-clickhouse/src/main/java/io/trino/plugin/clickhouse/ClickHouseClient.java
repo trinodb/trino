@@ -44,7 +44,10 @@ import io.trino.plugin.jdbc.JdbcTableHandle;
 import io.trino.plugin.jdbc.JdbcTypeHandle;
 import io.trino.plugin.jdbc.LongReadFunction;
 import io.trino.plugin.jdbc.LongWriteFunction;
+import io.trino.plugin.jdbc.ObjectReadFunction;
 import io.trino.plugin.jdbc.ObjectWriteFunction;
+import io.trino.plugin.jdbc.PredicatePushdownController;
+import io.trino.plugin.jdbc.PredicatePushdownController.DomainPushdownResult;
 import io.trino.plugin.jdbc.QueryBuilder;
 import io.trino.plugin.jdbc.RemoteTableName;
 import io.trino.plugin.jdbc.SliceReadFunction;
@@ -71,13 +74,19 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Variable;
+import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.NumberType;
 import io.trino.spi.type.StandardTypes;
+import io.trino.spi.type.TimeZoneKey;
 import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeManager;
@@ -131,10 +140,13 @@ import static io.trino.plugin.clickhouse.ClickHouseTableProperties.PARTITION_BY_
 import static io.trino.plugin.clickhouse.ClickHouseTableProperties.PRIMARY_KEY_PROPERTY;
 import static io.trino.plugin.clickhouse.ClickHouseTableProperties.SAMPLE_BY_PROPERTY;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.DATETIME;
+import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.DATETIME64_MIN;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.UINT16;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.UINT32;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.UINT64;
 import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.UINT8;
+import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.dateTime64Checker;
+import static io.trino.plugin.clickhouse.TrinoToClickHouseWriteChecker.dateTime64Max;
 import static io.trino.plugin.jdbc.DecimalSessionSessionProperties.getDecimalDefaultScale;
 import static io.trino.plugin.jdbc.DecimalSessionSessionProperties.getDecimalRounding;
 import static io.trino.plugin.jdbc.DecimalSessionSessionProperties.getDecimalRoundingMode;
@@ -160,7 +172,6 @@ import static io.trino.plugin.jdbc.StandardColumnMappings.realWriteFunction;
 import static io.trino.plugin.jdbc.StandardColumnMappings.shortDecimalWriteFunction;
 import static io.trino.plugin.jdbc.StandardColumnMappings.smallintColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.smallintWriteFunction;
-import static io.trino.plugin.jdbc.StandardColumnMappings.timestampColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.tinyintColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.tinyintWriteFunction;
 import static io.trino.plugin.jdbc.StandardColumnMappings.toTrinoTimestamp;
@@ -184,11 +195,18 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
-import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
+import static io.trino.spi.type.TimeZoneKey.getTimeZoneKeyForOffset;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_SECONDS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_SECONDS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
+import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
+import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
+import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
+import static io.trino.spi.type.Timestamps.SECONDS_PER_MINUTE;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.UuidType.javaUuidToTrinoUuid;
 import static io.trino.spi.type.UuidType.trinoUuidToJavaUuid;
@@ -225,6 +243,7 @@ public class ClickHouseClient
             .toFormatter();
 
     public static final int DEFAULT_DOMAIN_COMPACTION_THRESHOLD = 1_000;
+    public static final int CLICKHOUSE_MAX_SUPPORTED_DATETIME64_PRECISION = 9;
 
     private final ConnectorExpressionRewriter<ParameterizedExpression> connectorExpressionRewriter;
     private final AggregateFunctionRewriter<JdbcExpression, ?> aggregateFunctionRewriter;
@@ -732,6 +751,7 @@ public class ClickHouseClient
                 }
                 yield Optional.of(varbinaryColumnMapping());
             }
+            case DateTime64 -> Optional.of(timestampWithTimeZoneColumnMapping(column.getScale(), version));
             case UUID -> Optional.of(uuidColumnMapping());
             default -> Optional.empty();
         };
@@ -784,12 +804,12 @@ public class ClickHouseClient
                 yield Optional.empty();
             }
             case Types.DATE -> Optional.of(dateColumnMappingUsingLocalDate(version));
-            case Types.TIMESTAMP -> {
+            case Types.TIMESTAMP, Types.TIMESTAMP_WITH_TIMEZONE -> {
                 if (columnDataType == ClickHouseDataType.DateTime) {
                     // ClickHouse DateTime does not have sub-second precision
                     verify(typeHandle.decimalDigits().isEmpty() || typeHandle.decimalDigits().get() == 0, "Expected 0 as timestamp precision, but got %s", typeHandle.decimalDigits());
                     // The v2 JDBC driver reports DateTime('zone') as Types.TIMESTAMP rather than Types.TIMESTAMP_WITH_TIMEZONE
-                    if (column.hasTimeZone()) {
+                    if (typeHandle.jdbcType() == Types.TIMESTAMP_WITH_TIMEZONE || column.hasTimeZone()) {
                         yield Optional.of(ColumnMapping.longMapping(
                                 TIMESTAMP_TZ_SECONDS,
                                 shortTimestampWithTimeZoneReadFunction(),
@@ -799,18 +819,6 @@ public class ClickHouseClient
                             TIMESTAMP_SECONDS,
                             clickHouseTimestampReadFunction(TIMESTAMP_SECONDS),
                             timestampSecondsWriteFunction(version)));
-                }
-                // TODO (https://github.com/trinodb/trino/issues/10537) Add support for Datetime64 type
-                yield Optional.of(timestampColumnMapping(TIMESTAMP_MILLIS));
-            }
-            case Types.TIMESTAMP_WITH_TIMEZONE -> {
-                if (columnDataType == ClickHouseDataType.DateTime) {
-                    // ClickHouse DateTime does not have sub-second precision
-                    verify(typeHandle.decimalDigits().isEmpty() || typeHandle.decimalDigits().get() == 0, "Expected 0 as timestamp precision, but got %s", typeHandle.decimalDigits());
-                    yield Optional.of(ColumnMapping.longMapping(
-                            TIMESTAMP_TZ_SECONDS,
-                            shortTimestampWithTimeZoneReadFunction(),
-                            shortTimestampWithTimeZoneWriteFunction(version, column.getTimeZone())));
                 }
                 if (getUnsupportedTypeHandling(session) == CONVERT_TO_VARCHAR) {
                     yield mapToUnboundedVarchar(typeHandle);
@@ -1010,12 +1018,78 @@ public class ClickHouseClient
         };
     }
 
+    private static ColumnMapping timestampWithTimeZoneColumnMapping(int precision, ClickHouseVersionUtils version)
+    {
+        verifyDateTime64Precision(precision);
+        TimestampWithTimeZoneType type = createTimestampWithTimeZoneType(precision);
+        if (type.isShort()) {
+            return ColumnMapping.longMapping(
+                    type,
+                    shortTimestampWithTimeZoneReadFunction(),
+                    shortDateTime64WriteFunction(precision, version),
+                    dateTime64PredicatePushdown(type));
+        }
+        return ColumnMapping.objectMapping(
+                type,
+                longTimestampWithTimeZoneReadFunction(),
+                longDateTime64WriteFunction(precision, version),
+                dateTime64PredicatePushdown(type));
+    }
+
+    private static void verifyDateTime64Precision(int precision)
+    {
+        checkArgument(precision >= 0 && precision <= CLICKHOUSE_MAX_SUPPORTED_DATETIME64_PRECISION, "Precision is out of range: %s", precision);
+    }
+
+    private static PredicatePushdownController dateTime64PredicatePushdown(TimestampWithTimeZoneType type)
+    {
+        LocalDateTime maximum = dateTime64Max(type.getPrecision());
+        Domain belowMinimum = Domain.create(ValueSet.ofRanges(Range.lessThan(type, dateTime64Bound(type, DATETIME64_MIN))), false);
+        Domain aboveMaximum = Domain.create(ValueSet.ofRanges(Range.greaterThan(type, dateTime64Bound(type, maximum))), false);
+        return (session, domain) -> {
+            DomainPushdownResult result = FULL_PUSHDOWN.apply(session, domain);
+            Domain pushedDown = result.getPushedDown();
+            // The JDBC writer cannot bind out-of-range values. Widen only the affected side so that
+            // an out-of-range dynamic filter cannot discard a previously pushed down constraint.
+            if (pushedDown.overlaps(belowMinimum)) {
+                pushedDown = pushedDown.union(belowMinimum);
+            }
+            if (pushedDown.overlaps(aboveMaximum)) {
+                pushedDown = pushedDown.union(aboveMaximum);
+            }
+            if (pushedDown.equals(result.getPushedDown())) {
+                return result;
+            }
+            return new DomainPushdownResult(pushedDown, domain);
+        };
+    }
+
+    private static Object dateTime64Bound(TimestampWithTimeZoneType type, LocalDateTime value)
+    {
+        // Truncate the shared upper bound for precisions 0 through 8 to the column precision.
+        long nanosPerUnit = Decimals.longTenToNth(9 - type.getPrecision());
+        Instant instant = value.minusNanos(value.get(NANO_OF_SECOND) % nanosPerUnit).toInstant(UTC);
+        if (type.isShort()) {
+            return packDateTimeWithZone(instant.toEpochMilli(), UTC_KEY);
+        }
+        return LongTimestampWithTimeZone.fromEpochSecondsAndFraction(instant.getEpochSecond(), (long) instant.getNano() * PICOSECONDS_PER_NANOSECOND, UTC_KEY);
+    }
+
+    private static TimeZoneKey timeZoneKey(ZonedDateTime dateTime)
+    {
+        int offsetSeconds = dateTime.getOffset().getTotalSeconds();
+        // Trino has no fixed-offset keys for historical offsets with seconds.
+        if (offsetSeconds % SECONDS_PER_MINUTE != 0) {
+            return getTimeZoneKey(dateTime.getZone().getId());
+        }
+        return getTimeZoneKeyForOffset(offsetSeconds / SECONDS_PER_MINUTE);
+    }
+
     private static LongReadFunction shortTimestampWithTimeZoneReadFunction()
     {
         return (resultSet, columnIndex) -> {
             ZonedDateTime zonedDateTime = resultSet.getObject(columnIndex, ZonedDateTime.class);
-            // clickhouse-jdbc 0.10+ returns a named zone (e.g. Asia/Kathmandu); normalize to fixed offset (eg: +05:45) to match Trino's representation
-            return packDateTimeWithZone(zonedDateTime.toInstant().toEpochMilli(), zonedDateTime.withFixedOffsetZone().getZone().getId());
+            return packDateTimeWithZone(zonedDateTime.toInstant().toEpochMilli(), timeZoneKey(zonedDateTime));
         };
     }
 
@@ -1023,12 +1097,83 @@ public class ClickHouseClient
     {
         return (statement, index, value) -> {
             long millisUtc = unpackMillisUtc(value);
-            // Clickhouse JDBC driver inserts datetime as string value as yyyy-MM-dd HH:mm:ss and zone from the Column metadata would be used.
             Instant instant = Instant.ofEpochMilli(millisUtc);
             // ClickHouse stores incorrect results when the values are out of supported range.
             DATETIME.validate(version, instant.atZone(UTC).toLocalDateTime());
             statement.setObject(index, instant.atZone(columnTimeZone.toZoneId()));
         };
+    }
+
+    // JDBC serializes ZonedDateTime as epoch nanoseconds, which overflows for valid DateTime64 values after 2262.
+    // Bind UTC strings explicitly to preserve the full range and avoid ambiguity in column time zone overlaps.
+    private static LongWriteFunction shortDateTime64WriteFunction(int precision, ClickHouseVersionUtils version)
+    {
+        return new LongWriteFunction()
+        {
+            @Override
+            public String getBindExpression()
+            {
+                return "toDateTime64(?, %d, 'UTC')".formatted(precision);
+            }
+
+            @Override
+            public void set(PreparedStatement statement, int index, long value)
+                    throws SQLException
+            {
+                Instant instant = Instant.ofEpochMilli(unpackMillisUtc(value));
+                statement.setString(index, formatDateTime64(instant, precision, version));
+            }
+        };
+    }
+
+    private static ObjectReadFunction longTimestampWithTimeZoneReadFunction()
+    {
+        return ObjectReadFunction.of(
+                LongTimestampWithTimeZone.class,
+                (resultSet, columnIndex) -> {
+                    ZonedDateTime zonedDateTime = resultSet.getObject(columnIndex, ZonedDateTime.class);
+                    return LongTimestampWithTimeZone.fromEpochSecondsAndFraction(
+                            zonedDateTime.toEpochSecond(),
+                            (long) zonedDateTime.getNano() * PICOSECONDS_PER_NANOSECOND,
+                            timeZoneKey(zonedDateTime));
+                });
+    }
+
+    private static ObjectWriteFunction longDateTime64WriteFunction(int precision, ClickHouseVersionUtils version)
+    {
+        return new ObjectWriteFunction()
+        {
+            @Override
+            public Class<?> getJavaType()
+            {
+                return LongTimestampWithTimeZone.class;
+            }
+
+            @Override
+            public String getBindExpression()
+            {
+                return "toDateTime64(?, %d, 'UTC')".formatted(precision);
+            }
+
+            @Override
+            public void set(PreparedStatement statement, int index, Object value)
+                    throws SQLException
+            {
+                LongTimestampWithTimeZone timestamp = (LongTimestampWithTimeZone) value;
+                long epochMillis = timestamp.getEpochMillis();
+                long epochSeconds = floorDiv(epochMillis, MILLISECONDS_PER_SECOND);
+                long nanoAdjustment = floorMod(epochMillis, MILLISECONDS_PER_SECOND) * NANOSECONDS_PER_MILLISECOND + timestamp.getPicosOfMilli() / PICOSECONDS_PER_NANOSECOND;
+                Instant instant = Instant.ofEpochSecond(epochSeconds, nanoAdjustment);
+                statement.setString(index, formatDateTime64(instant, precision, version));
+            }
+        };
+    }
+
+    private static String formatDateTime64(Instant instant, int precision, ClickHouseVersionUtils version)
+    {
+        LocalDateTime dateTime = LocalDateTime.ofInstant(instant, UTC);
+        dateTime64Checker(precision).validate(version, dateTime);
+        return TIMESTAMP_LITERAL_FORMATTER.format(dateTime);
     }
 
     private ColumnMapping ipAddressColumnMapping(String clickhouseType)
