@@ -24,6 +24,7 @@ import io.airlift.slice.Slices;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeId;
 import io.trino.spi.type.TypeManager;
+import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.List;
@@ -205,6 +206,17 @@ public final class PartitionedBloomPayload
     {
         Partition filter = partitions[partition];
         return filter == null || filter.mightContain(rawHash);
+    }
+
+    /// The slab of the partition's filter, for [SplitBlockBloomFilter#mightContain(long[], long)], or null when the
+    /// partition tests no key. The slab is the filter's own and must not be modified.
+    @Nullable
+    public long[] slab(int partition)
+    {
+        if (isPassAll(partition)) {
+            return null;
+        }
+        return partitions[partition].filter().orElseThrow().slab();
     }
 
     /// Whether every partition has contributed and passes every key. A union of only some partitions is not unrestricted

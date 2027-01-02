@@ -1684,6 +1684,9 @@ public class TestPagePartitioner
         assertThat(mixed.longMetric(PARTITIONS_SHORT_CIRCUITED)).isEqualTo(1);
         assertThat(mixed.bloomFilter().isActive()).isTrue();
         assertThat(mixed.longMetric(ROWS_DROPPED)).isEqualTo(20 * 5_000);
+        // each page tests 5,000 rows of each partition; the 14th page brings partition 0 past the cutoff, and it stops from
+        // the next page, while partition 1 tests every page
+        assertThat(mixed.longMetric(ROWS_TESTED)).isEqualTo(14 * 5_000 + 20 * 5_000);
         assertThat(readLongs(mixedBuffer.getEnqueuedDeserialized(), 0)).hasSize(20 * 5_000).allMatch(key -> (long) key % 2 == 0);
     }
 

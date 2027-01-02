@@ -42,14 +42,17 @@ import static java.util.Objects.requireNonNull;
 /// before it shuffles rows to the join's tasks (see [RuntimeConstraintRequest#bloomFilter]).
 ///
 /// The task's build drivers share one [SplitBlockBloomFilterBuilder]. Each driver's [Collector] hashes the build keys of
-/// its input pages as the system hash partitioner hashes the probe keys, and inserts the raw hashes. Once every build
-/// driver finished, the task contributes the filter as its partition of a [PartitionedBloomPayload]. A build that stops
-/// before every driver finished, holds too many rows for the filter to help, or cannot get the memory of the filter,
-/// contributes a partition that passes every key instead. A join whose request stops inside the task builds no filter.
+/// its input pages as the system hash partitioner hashes the probe keys, and inserts the raw hashes: into the builder's
+/// buffer while the build is small, and once the build outgrows it, through region buffers of its own, which the driver
+/// flushes when its input finishes. Once every build driver finished, the task contributes the filter as its partition of
+/// a [PartitionedBloomPayload]. A build that stops before every driver finished, holds too many rows for the filter to
+/// help, or cannot get the memory of the filter, contributes a partition that passes every key instead. A join whose
+/// request stops inside the task builds no filter.
 ///
 /// The filter's memory is charged to the task, not to a driver, as every driver of the task inserts into it. The task
-/// reserves the whole slab before the first insert allocates it, and releases the charge as soon as the filter is
-/// contributed or abandoned.
+/// reserves the builder's buffer of the first hashes before the first insert, raises the charge to the whole slab before
+/// an insert that overflows the buffer allocates the slab, and releases the charge as soon as the filter is contributed or
+/// abandoned. A small build never holds the slab.
 public final class BloomFilterBuildSource
 {
     /// Identifies the source of a join's Bloom filter among the runtime constraint sources of the join's plan node.
@@ -61,6 +64,7 @@ public final class BloomFilterBuildSource
     private final int buildDriverCount;
     private final NullSafeHashCompiler hashCompiler;
     private final SplitBlockBloomFilterBuilder builder;
+    private final long bufferRetainedBytes;
     private final long slabRetainedBytes;
     private final RuntimeConstraintWiringReport.Source source;
 
@@ -73,8 +77,9 @@ public final class BloomFilterBuildSource
     // the filter was contributed or abandoned, and its memory released
     @GuardedBy("this")
     private boolean done;
+    // the bytes charged to the task for the filter: none, the buffer, or the slab
     @GuardedBy("this")
-    private boolean slabReserved;
+    private long reservedBytes;
 
     /// @param partitionCount the partition count of the join's stage, which the probe side's partitioner shuffles into
     /// @param maxSizeInBytes the budget of the filters of all partitions
@@ -99,6 +104,7 @@ public final class BloomFilterBuildSource
         this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
         int slabCapacity = SplitBlockBloomFilterBuilder.slabCapacity(maxSizeInBytes, partitionCount);
         this.builder = new SplitBlockBloomFilterBuilder(slabCapacity);
+        this.bufferRetainedBytes = sizeOfLongArray(SplitBlockBloomFilterBuilder.bufferCapacity(slabCapacity));
         this.slabRetainedBytes = sizeOfLongArray(slabCapacity / Long.BYTES);
         this.source = new RuntimeConstraintWiringReport.Source(
                 planNodeId,
@@ -125,7 +131,7 @@ public final class BloomFilterBuildSource
         context.registerSource(source);
     }
 
-    /// The collector of one build driver, whose hashes are charged to the driver's build operator.
+    /// The collector of one build driver, whose hashes and insert buffers are charged to the driver's build operator.
     public synchronized Collector createCollector(OperatorContext operatorContext)
     {
         // a filter abandoned before its first collector holds no memory, and nothing would close a context opened now
@@ -146,7 +152,9 @@ public final class BloomFilterBuildSource
     }
 
     /// Stops building and contributes a partition that passes every key, unless the filter was already contributed. A
-    /// build abandons its filter when it stops before all its drivers finished, such as when its probe finished first.
+    /// build abandons its filter when it stops before all its drivers finished, such as when its probe finished first, or
+    /// when the query cannot hold the builder's buffer, the slab, or a driver's hashes and insert buffers: the filter is
+    /// optional, so the query gives it up rather than failing for its memory.
     public void abandon()
     {
         PartitionedBloomPayload payload;
@@ -178,8 +186,9 @@ public final class BloomFilterBuildSource
     private void driverFinished()
     {
         PartitionedBloomPayload payload;
-        // Every driver inserts before it reaches this lock, so the lock orders all inserts before the build by the last
-        // driver: the release of the monitor by each finishing driver happens-before its acquisition by the next one.
+        // Every driver inserts and flushes its buffers before it reaches this lock, so the lock orders all inserts before the
+        // build by the last driver: the release of the monitor by each finishing driver happens-before its acquisition by
+        // the next one.
         synchronized (this) {
             finishedDrivers++;
             if (done || finishedDrivers < buildDriverCount) {
@@ -190,33 +199,29 @@ public final class BloomFilterBuildSource
         contribute(payload);
     }
 
-    /// Charges the task for the whole slab before the first insert allocates it, or abandons the filter when the task
-    /// cannot take the charge, so a refused slab is never allocated. Returns whether the collector may insert.
-    private boolean reserveSlab()
+    /// Raises the task's charge for the filter to `bytes` before the builder allocates them, or abandons the filter when
+    /// the task cannot take the charge, so refused memory is never allocated. Returns whether the collector may insert.
+    private boolean reserve(long bytes)
     {
-        PartitionedBloomPayload payload;
         synchronized (this) {
             if (done) {
                 return false;
             }
-            if (slabReserved) {
+            if (reservedBytes >= bytes) {
                 return true;
             }
-            if (memoryContext.trySetBytes(slabRetainedBytes)) {
-                slabReserved = true;
+            if (memoryContext.trySetBytes(bytes)) {
+                reservedBytes = bytes;
                 return true;
             }
-            // the filter is optional, so the query gives it up rather than failing for its memory
-            builder.abandon();
-            payload = finishLocked();
         }
-        contribute(payload);
+        abandon();
         return false;
     }
 
-    /// A builder that abandoned its filter, because the build has too many rows for it, holds no slab, so this releases
+    /// A builder that abandoned its filter, because the build has too many rows for it, holds no memory, so this releases
     /// the charge at once, and the partition passes every key without waiting for the other drivers.
-    private void releaseAbandonedSlab()
+    private void releaseAbandonedFilter()
     {
         if (!builder.isAbandoned()) {
             return;
@@ -247,36 +252,69 @@ public final class BloomFilterBuildSource
     public final class Collector
     {
         private final InterpretedHashGenerator hashGenerator = InterpretedHashGenerator.createChannelsHashGenerator(keyTypes, keyChannels, hashCompiler);
-        private final LocalMemoryContext hashesMemoryContext;
+        // the hashes of the largest page and the inserter's buffers
+        private final LocalMemoryContext driverMemoryContext;
         private long[] hashes = new long[0];
-        private boolean slabReserved;
+        private boolean bufferReserved;
+        // created with the slab's reservation once the builder refuses to buffer the driver's hashes, and dropped with its
+        // buffered hashes once the filter is abandoned
+        @Nullable
+        private SplitBlockBloomFilterBuilder.Inserter inserter;
         private boolean finished;
 
-        private Collector(LocalMemoryContext hashesMemoryContext)
+        private Collector(LocalMemoryContext driverMemoryContext)
         {
-            this.hashesMemoryContext = requireNonNull(hashesMemoryContext, "hashesMemoryContext is null");
+            this.driverMemoryContext = requireNonNull(driverMemoryContext, "driverMemoryContext is null");
         }
 
         public void addInput(Page page)
         {
-            // an empty page inserts no key, so it reserves no slab
-            if (finished || builder.isAbandoned() || page.getPositionCount() == 0) {
+            // an empty page inserts no key, so it reserves no memory of the filter
+            if (finished || page.getPositionCount() == 0) {
                 return;
             }
-            if (!slabReserved) {
-                if (!reserveSlab()) {
+            if (builder.isAbandoned()) {
+                dropFilterMemory();
+                return;
+            }
+            if (!bufferReserved) {
+                if (!reserve(bufferRetainedBytes)) {
                     return;
                 }
-                slabReserved = true;
+                bufferReserved = true;
             }
             int positionCount = page.getPositionCount();
             if (hashes.length < positionCount) {
                 hashes = new long[positionCount];
-                hashesMemoryContext.setBytes(sizeOf(hashes));
+                if (!tryUpdateMemory()) {
+                    return;
+                }
             }
             hashGenerator.hash(page, 0, positionCount, hashes);
-            builder.insert(hashes, removeNullKeys(page, hashes, positionCount));
-            releaseAbandonedSlab();
+            int count = removeNullKeys(page, hashes, positionCount);
+            // once the driver inserts into the slab, a page costs only this check
+            if (inserter == null) {
+                // while the builder has no slab, the hashes go to its buffer, with no region buffers of this driver
+                if (builder.tryBuffer(hashes, count)) {
+                    releaseAbandonedFilter();
+                    return;
+                }
+                // the hashes overflow the builder's buffer, or another driver's hashes already did, so the task takes the
+                // charge of the whole slab before the builder allocates it
+                if (!reserve(slabRetainedBytes)) {
+                    dropFilterMemory();
+                    return;
+                }
+                inserter = builder.newInserter();
+                if (!tryUpdateMemory()) {
+                    return;
+                }
+            }
+            inserter.insert(hashes, count);
+            if (builder.isAbandoned()) {
+                dropFilterMemory();
+                releaseAbandonedFilter();
+            }
         }
 
         /// All input of the driver arrived. A driver may finish more than once.
@@ -286,21 +324,59 @@ public final class BloomFilterBuildSource
                 return;
             }
             finished = true;
+            if (inserter != null) {
+                // The flush sets the bits of the buffered hashes before the driver reaches the barrier of driverFinished.
+                // Each region's lock keeps the drivers that flush into one region from losing each other's bits, and the
+                // barrier orders every driver's flushes before the build by the last driver.
+                inserter.flush();
+                inserter = null;
+            }
             hashes = null;
-            hashesMemoryContext.close();
+            driverMemoryContext.close();
             driverFinished();
         }
 
-        /// The driver closed. A driver that did not finish its input leaves the filter incomplete, so the task abandons it.
+        /// The driver closed. A driver that did not finish its input leaves the filter incomplete, so the task abandons it,
+        /// and its buffered hashes are dropped unflushed.
         public void close()
         {
             if (finished) {
                 return;
             }
             finished = true;
+            inserter = null;
             hashes = null;
-            hashesMemoryContext.close();
+            driverMemoryContext.close();
             abandon();
+        }
+
+        /// Charges the driver for its hashes and the inserter's buffers, or gives up the filter when the query cannot hold
+        /// them, as when it cannot hold the slab. Returns whether the driver may insert.
+        private boolean tryUpdateMemory()
+        {
+            if (driverMemoryContext.trySetBytes(retainedBytes())) {
+                return true;
+            }
+            abandon();
+            dropFilterMemory();
+            return false;
+        }
+
+        // the driver holds nothing of the abandoned filter, and later pages return at the abandoned builder
+        private void dropFilterMemory()
+        {
+            inserter = null;
+            hashes = new long[0];
+            driverMemoryContext.setBytes(0);
+        }
+
+        private long retainedBytes()
+        {
+            long bytes = sizeOf(hashes);
+            if (inserter != null) {
+                bytes += inserter.getRetainedSizeInBytes();
+            }
+            return bytes;
         }
 
         /// A row with a null key never matches, so its hash is dropped. Returns the number of hashes kept.

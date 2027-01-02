@@ -118,8 +118,21 @@ public final class SplitBlockBloomFilter
         return slab.length * Long.BYTES;
     }
 
+    /// The slab itself, not a copy, for the payload to hand to a probe loop that must not modify it.
+    long[] slab()
+    {
+        return slab;
+    }
+
     /// Whether the filter may hold a key with the given stock raw row hash. A key that was inserted always tests true.
     public boolean mightContain(long rawHash)
+    {
+        return mightContain(slab, rawHash);
+    }
+
+    /// Whether the filter whose slab is `slab` may hold a key with the given stock raw row hash. A probe loop tests the
+    /// slabs it resolved once through this, rather than reaching each through its filter on every row.
+    public static boolean mightContain(long[] slab, long rawHash)
     {
         long hash = remix(rawHash);
         int offset = blockOffset(hash, slab.length);

@@ -59,13 +59,16 @@ final class TestSplitBlockBloomFilter
     @Test
     void testFoldedFilterEqualsNarrowerBuild()
     {
-        long[] hashes = LongStream.range(0, 2000).toArray();
-        // 2,000 keys at 10 bits per key size the slab to 4 kB, so a larger capacity folds to it in the build
+        long[] hashes = LongStream.range(0, 4000).toArray();
+        // 4,000 keys at 10 bits per key size the slab to 8 kB; a 64 kB builder buffers only 2,048 hashes, so it allocates
+        // the slab at capacity and the build folds it to 8 kB, which is the filter of a slab allocated at 8 kB, and of a
+        // 1 MB builder, which buffers the keys and builds them at 8 kB directly
         SplitBlockBloomFilter wide = build(65_536, hashes);
-        assertThat(wide).isEqualTo(build(4096, hashes));
-        SplitBlockBloomFilter narrow = build(2048, hashes);
-        assertThat(wide.fold(2048)).isEqualTo(narrow);
-        assertThat(wide.fold(4096)).isSameAs(wide);
+        assertThat(wide).isEqualTo(build(8192, hashes));
+        assertThat(wide).isEqualTo(build(1024 * 1024, hashes));
+        SplitBlockBloomFilter narrow = build(4096, hashes);
+        assertThat(wide.fold(4096)).isEqualTo(narrow);
+        assertThat(wide.fold(8192)).isSameAs(wide);
     }
 
     @Test
