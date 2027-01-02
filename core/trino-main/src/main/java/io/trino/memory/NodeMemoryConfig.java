@@ -48,6 +48,7 @@ public class NodeMemoryConfig
 
     private DataSize maxQueryMemoryPerNode = HeapSizeParser.DEFAULT.parse("30%");
     private DataSize heapHeadroom = HeapSizeParser.DEFAULT.parse("30%");
+    private boolean dynamicSoftMaxHeapEnabled;
     private Optional<DataSize> maintenanceHeadroom = Optional.empty();
     private V2BudgetMode v2BudgetMode = V2BudgetMode.FIXED;
     private V2PressureAction v2PressureAction = V2PressureAction.EVACUATE;
@@ -76,6 +77,19 @@ public class NodeMemoryConfig
     public NodeMemoryConfig setHeapHeadroom(String heapHeadroom)
     {
         this.heapHeadroom = HeapSizeParser.DEFAULT.parse(heapHeadroom);
+        return this;
+    }
+
+    public boolean isDynamicSoftMaxHeapEnabled()
+    {
+        return dynamicSoftMaxHeapEnabled;
+    }
+
+    @Config("memory.dynamic-soft-max-heap.enabled")
+    @ConfigDescription("Raise the SoftMaxHeapSize of ZGC as query memory reservations grow, and lower it again when they shrink")
+    public NodeMemoryConfig setDynamicSoftMaxHeapEnabled(boolean dynamicSoftMaxHeapEnabled)
+    {
+        this.dynamicSoftMaxHeapEnabled = dynamicSoftMaxHeapEnabled;
         return this;
     }
 
