@@ -20,9 +20,11 @@ import com.google.errorprone.annotations.Immutable;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.execution.QueryStats;
+import io.trino.execution.progress.QueryProgressEstimate;
 import io.trino.operator.BlockedReason;
 
 import java.time.Instant;
+import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.Set;
 
@@ -77,6 +79,7 @@ public class BasicQueryStats
 
     private final OptionalDouble progressPercentage;
     private final OptionalDouble runningPercentage;
+    private final Optional<QueryProgressEstimate> progressEstimate;
 
     @JsonCreator
     public BasicQueryStats(
@@ -114,7 +117,8 @@ public class BasicQueryStats
             @JsonProperty("fullyBlocked") boolean fullyBlocked,
             @JsonProperty("blockedReasons") Set<BlockedReason> blockedReasons,
             @JsonProperty("progressPercentage") OptionalDouble progressPercentage,
-            @JsonProperty("runningPercentage") OptionalDouble runningPercentage)
+            @JsonProperty("runningPercentage") OptionalDouble runningPercentage,
+            @JsonProperty("progressEstimate") Optional<QueryProgressEstimate> progressEstimate)
     {
         this.createTime = createTime;
         this.endTime = endTime;
@@ -164,6 +168,7 @@ public class BasicQueryStats
 
         this.progressPercentage = requireNonNull(progressPercentage, "progressPercentage is null");
         this.runningPercentage = requireNonNull(runningPercentage, "runningPercentage is null");
+        this.progressEstimate = requireNonNull(progressEstimate, "progressEstimate is null");
     }
 
     public BasicQueryStats(QueryStats queryStats)
@@ -202,7 +207,8 @@ public class BasicQueryStats
                 queryStats.isFullyBlocked(),
                 queryStats.getBlockedReasons(),
                 queryStats.getProgressPercentage(),
-                queryStats.getRunningPercentage());
+                queryStats.getRunningPercentage(),
+                queryStats.getProgressEstimate().map(QueryProgressEstimate::withoutStages));
     }
 
     @JsonProperty
@@ -413,5 +419,14 @@ public class BasicQueryStats
     public OptionalDouble getRunningPercentage()
     {
         return runningPercentage;
+    }
+
+    /**
+     * Cost-weighted progress with a range for the remaining time. Empty if the query is done, if it only changes metadata, or if the estimator is disabled.
+     */
+    @JsonProperty
+    public Optional<QueryProgressEstimate> getProgressEstimate()
+    {
+        return progressEstimate;
     }
 }

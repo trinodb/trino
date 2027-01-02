@@ -13,6 +13,7 @@
  */
 package io.trino.cli;
 
+import io.trino.client.ProgressEstimate;
 import io.trino.client.QueryStatusInfo;
 import io.trino.client.StatementStats;
 
@@ -25,8 +26,10 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
 
+import static io.trino.cli.FormatUtils.estimatedProgressPercentage;
 import static java.lang.Math.min;
 import static java.lang.String.format;
+import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -79,7 +82,7 @@ final class AgentProgressPrinter
         StatementStats stats = info.getStats();
         StringBuilder line = new StringBuilder("progress: ")
                 .append(format("query_id=%s state=%s", info.getId(), stats.getState()));
-        OptionalDouble percentage = stats.getProgressPercentage();
+        OptionalDouble percentage = estimatedProgressPercentage(stats);
         if (percentage.isPresent()) {
             // cap at 99%, because a query that is still running should not say it is done
             line.append(format(" progress=%d%%", (int) min(99, percentage.orElseThrow())));
@@ -89,6 +92,21 @@ final class AgentProgressPrinter
                 stats.getElapsedTimeMillis() / 1000,
                 stats.getProcessedRows(),
                 stats.getProcessedBytes()));
+        ProgressEstimate estimate = stats.getProgressEstimate();
+        if (estimate == null) {
+            return line.toString();
+        }
+        if (estimate.getRemainingTimeLowMillis().isPresent() && estimate.getRemainingTimeHighMillis().isPresent()) {
+            line.append(format(
+                    ENGLISH,
+                    " remaining_low=%ds remaining_high=%ds confidence=%.2f",
+                    estimate.getRemainingTimeLowMillis().orElseThrow() / 1000,
+                    (estimate.getRemainingTimeHighMillis().orElseThrow() + 999) / 1000,
+                    estimate.getConfidenceLevel()));
+        }
+        if (!estimate.getStatusFlags().isEmpty()) {
+            line.append(" flags=").append(String.join(",", estimate.getStatusFlags()).toLowerCase(ENGLISH));
+        }
         return line.toString();
     }
 

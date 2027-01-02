@@ -13,19 +13,29 @@
  */
 package io.trino.server.protocol;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import io.airlift.units.Duration;
 import io.trino.client.Column;
+import io.trino.client.ProgressEstimate;
+import io.trino.execution.progress.QueryProgressEstimate;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Optional;
 
+import static io.trino.execution.progress.QueryProgressEstimate.State.RUNNING;
+import static io.trino.execution.progress.QueryProgressEstimate.StatusFlag.SPILLING;
 import static io.trino.server.protocol.ProtocolUtil.createColumn;
+import static io.trino.server.protocol.ProtocolUtil.toProgressEstimate;
 import static io.trino.spi.type.IntervalField.DAY;
 import static io.trino.spi.type.IntervalField.SECOND;
 import static io.trino.type.IntervalDayTimeType.createIntervalDayTimeType;
 import static io.trino.type.IntervalYearMonthType.INTERVAL_YEAR_MONTH;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class TestProtocolUtil
@@ -54,5 +64,32 @@ class TestProtocolUtil
         Column precise = createColumn("value", type, true, true, true, true, true);
         assertThat(precise.getTypeSignature().getArguments().getFirst().getNamedTypeSignature().getTypeSignature()
                 .getArguments().getFirst().getTypeSignature().getArguments()).hasSize(4);
+    }
+
+    @Test
+    void testProgressEstimate()
+    {
+        ProgressEstimate estimate = toProgressEstimate(new QueryProgressEstimate(
+                RUNNING,
+                41.5,
+                0.95,
+                Optional.of(new Duration(70, SECONDS)),
+                Optional.of(new Duration(100, SECONDS)),
+                Optional.of(new Duration(140, SECONDS)),
+                new Duration(1000, SECONDS),
+                ImmutableSet.of(SPILLING),
+                ImmutableList.of()));
+        assertThat(estimate.getState()).isEqualTo("RUNNING");
+        assertThat(estimate.getProgressPercentage()).isEqualTo(41.5);
+        assertThat(estimate.getConfidenceLevel()).isEqualTo(0.95);
+        assertThat(estimate.getRemainingTimeLowMillis()).hasValue(70_000);
+        assertThat(estimate.getRemainingTimeMedianMillis()).hasValue(100_000);
+        assertThat(estimate.getRemainingTimeHighMillis()).hasValue(140_000);
+        assertThat(estimate.getStatusFlags()).containsExactly("SPILLING");
+
+        ProgressEstimate queued = toProgressEstimate(QueryProgressEstimate.notStarted(true));
+        assertThat(queued.getState()).isEqualTo("ESTIMATING");
+        assertThat(queued.getRemainingTimeLowMillis()).isEmpty();
+        assertThat(queued.getStatusFlags()).containsExactly("QUEUED");
     }
 }

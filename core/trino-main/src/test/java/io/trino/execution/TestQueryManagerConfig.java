@@ -134,7 +134,8 @@ public class TestQueryManagerConfig
                 .setFaultTolerantExecutionAdaptiveJoinReorderingMinSizeThreshold(DataSize.of(5, GIGABYTE))
                 .setFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio(Ratio.of(1.5))
                 .setMaxWriterTaskCount(100)
-                .setSourcePagesValidationEnabled(true));
+                .setSourcePagesValidationEnabled(true)
+                .setProgressEstimatorEnabled(false));
     }
 
     @Test
@@ -225,6 +226,7 @@ public class TestQueryManagerConfig
                 .put("fault-tolerant-execution-adaptive-join-reordering-min-size-threshold", "1GB")
                 .put("fault-tolerant-execution-adaptive-join-reordering-size-difference-ratio", "2")
                 .put("source-pages-validation-enabled", "false")
+                .put("query.progress-estimator.enabled", "true")
                 .buildOrThrow();
 
         QueryManagerConfig expected = new QueryManagerConfig()
@@ -311,7 +313,8 @@ public class TestQueryManagerConfig
                 .setFaultTolerantExecutionAdaptiveJoinReorderingMinSizeThreshold(DataSize.of(1, GIGABYTE))
                 .setFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio(Ratio.of(2.0))
                 .setMaxWriterTaskCount(101)
-                .setSourcePagesValidationEnabled(false);
+                .setSourcePagesValidationEnabled(false)
+                .setProgressEstimatorEnabled(true);
 
         assertFullMapping(properties, expected);
     }

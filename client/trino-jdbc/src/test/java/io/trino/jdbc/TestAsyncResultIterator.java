@@ -579,7 +579,8 @@ class TestAsyncResultIterator
                                 .setDone(false)
                                 .setState(status)
                                 .setSubStages(ImmutableList.of())
-                                .build());
+                                .build(),
+                        null);
             }
 
             @Override

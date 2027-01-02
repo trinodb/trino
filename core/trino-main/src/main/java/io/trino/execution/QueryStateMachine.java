@@ -34,6 +34,7 @@ import io.trino.exchange.ExchangeInput;
 import io.trino.exchange.ExchangeMetricsCollector;
 import io.trino.execution.QueryExecution.QueryOutputInfo;
 import io.trino.execution.StateMachine.StateChangeListener;
+import io.trino.execution.progress.QueryProgressEstimate;
 import io.trino.execution.querystats.PlanOptimizersStatsCollector;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.metadata.CatalogInfo;
@@ -206,6 +207,8 @@ public class QueryStateMachine
     @GuardedBy("dynamicFiltersStatsSupplierLock")
     private Supplier<DynamicFiltersStats> dynamicFiltersStatsSupplier = () -> DynamicFiltersStats.EMPTY;
     private final Object dynamicFiltersStatsSupplierLock = new Object();
+
+    private volatile Supplier<Optional<QueryProgressEstimate>> progressEstimateSupplier = Optional::empty;
 
     private final AtomicBoolean committed = new AtomicBoolean();
     private final AtomicBoolean consumed = new AtomicBoolean();
@@ -670,7 +673,8 @@ public class QueryStateMachine
                 stageStats.isFullyBlocked(),
                 stageStats.getBlockedReasons(),
                 stageStats.getProgressPercentage(),
-                stageStats.getRunningPercentage());
+                stageStats.getRunningPercentage(),
+                getProgressEstimate().map(QueryProgressEstimate::withoutStages));
         return queryStats;
     }
 
@@ -983,6 +987,7 @@ public class QueryStateMachine
                 scheduled,
                 progressPercentage,
                 runningPercentage,
+                getProgressEstimate(),
 
                 new Duration(totalScheduledTime, MILLISECONDS).convertToMostSuccinctTimeUnit(),
                 new Duration(failedScheduledTime, MILLISECONDS).convertToMostSuccinctTimeUnit(),
@@ -1116,6 +1121,29 @@ public class QueryStateMachine
         synchronized (dynamicFiltersStatsSupplierLock) {
             this.dynamicFiltersStatsSupplier = requireNonNull(dynamicFiltersStatsSupplier, "dynamicFiltersStatsSupplier is null");
         }
+    }
+
+    /**
+     * Returns empty once the query is done, because nothing remains to estimate
+     */
+    private Optional<QueryProgressEstimate> getProgressEstimate()
+    {
+        if (isDone()) {
+            return Optional.empty();
+        }
+        try {
+            return progressEstimateSupplier.get();
+        }
+        catch (RuntimeException e) {
+            // this is only a hint, but the query info also drives resource groups and memory management
+            QUERY_STATE_LOG.debug(e, "Failed to estimate the progress of query %s", queryId);
+            return Optional.empty();
+        }
+    }
+
+    public void setProgressEstimateSupplier(Supplier<Optional<QueryProgressEstimate>> progressEstimateSupplier)
+    {
+        this.progressEstimateSupplier = requireNonNull(progressEstimateSupplier, "progressEstimateSupplier is null");
     }
 
     public Map<String, String> getSetSessionProperties()
@@ -1641,6 +1669,7 @@ public class QueryStateMachine
                 queryStats.isScheduled(),
                 queryStats.getProgressPercentage(),
                 queryStats.getRunningPercentage(),
+                queryStats.getProgressEstimate(),
                 queryStats.getTotalScheduledTime(),
                 queryStats.getFailedScheduledTime(),
                 queryStats.getTotalCpuTime(),

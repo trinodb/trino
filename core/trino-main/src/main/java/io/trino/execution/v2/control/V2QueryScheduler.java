@@ -49,6 +49,9 @@ import io.trino.execution.TaskState;
 import io.trino.execution.TaskStatus;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
+import io.trino.execution.progress.StageProgress;
+import io.trino.execution.progress.StageProgress.TaskProgress;
+import io.trino.execution.progress.StageWorkPlan;
 import io.trino.execution.scheduler.QueryScheduler;
 import io.trino.execution.scheduler.SplitSchedulerStats;
 import io.trino.execution.scheduler.StableHostAddressProvider;
@@ -114,6 +117,7 @@ import java.util.function.Supplier;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Suppliers.memoize;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.http.client.HttpUriBuilder.uriBuilderFrom;
@@ -318,6 +322,14 @@ public final class V2QueryScheduler
         return aggregateBasicStageStats(stages.values().stream()
                 .map(stage -> stage.stateMachine.getBasicStageStats(() -> stage.taskInfos))
                 .collect(toImmutableList()));
+    }
+
+    @Override
+    public List<StageProgress> getStageProgress()
+    {
+        return stages.values().stream()
+                .map(stage -> StageProgress.create(stage.plan.stageId().id(), stage.workPlan.get(), stage.allSplitsAssigned, stage.done, stage.taskProgress))
+                .collect(toImmutableList());
     }
 
     @Override
@@ -642,6 +654,7 @@ public final class V2QueryScheduler
             return;
         }
         stage.setState(StageExecution.State.CANCELED);
+        stage.changed = true;
         if (stage.plan.stageId().equals(plan.rootStageId())) {
             // the results of the query are incomplete without the root stage
             queryStateMachine.transitionToCanceled();
@@ -770,6 +783,7 @@ public final class V2QueryScheduler
     {
         private final StagePlan plan;
         private final StageStateMachine stateMachine;
+        private final Supplier<StageWorkPlan> workPlan;
         private final List<Task> tasks = new ArrayList<>();
         private final List<Stage> consumers = new ArrayList<>();
         private final Map<PlanNodeId, SplitFetcher> fetchers = new LinkedHashMap<>();
@@ -791,11 +805,15 @@ public final class V2QueryScheduler
         private boolean changed;
         private boolean finalInfoSet;
         private volatile List<TaskInfo> taskInfos = ImmutableList.of();
+        private volatile List<TaskProgress> taskProgress = ImmutableList.of();
+        private volatile boolean allSplitsAssigned;
+        private volatile boolean done;
 
         private Stage(StagePlan plan, StageStateMachine stateMachine)
         {
             this.plan = plan;
             this.stateMachine = stateMachine;
+            this.workPlan = memoize(() -> StageWorkPlan.create(plan.fragment()));
             this.outputBuffers = plan.outputBuffers();
         }
 
@@ -845,10 +863,19 @@ public final class V2QueryScheduler
         private void publish()
         {
             // as with the default scheduler, a stage that has not started has no tasks
-            taskInfos = tasks.stream()
-                    .filter(task -> task.created)
-                    .map(Task::taskInfo)
-                    .collect(toImmutableList());
+            ImmutableList.Builder<TaskInfo> infos = ImmutableList.builder();
+            ImmutableList.Builder<TaskProgress> progress = ImmutableList.builder();
+            for (Task task : tasks) {
+                if (task.created) {
+                    TaskInfo taskInfo = task.taskInfo();
+                    infos.add(taskInfo);
+                    progress.add(task.progress(taskInfo));
+                }
+            }
+            taskInfos = infos.build();
+            taskProgress = progress.build();
+            allSplitsAssigned = noMoreTasks && completeSources.containsAll(plan.fragment().getPartitionedSources());
+            done = state.isDone();
             changed = false;
         }
 
@@ -1347,6 +1374,14 @@ public final class V2QueryScheduler
             }
             // a done task without its final statistics would make the query information final too early
             return info.withTaskStatus(isDone() ? runningStatus : status);
+        }
+
+        private TaskProgress progress(TaskInfo taskInfo)
+        {
+            // the worker grants credit for the splits it completed, on top of those it holds
+            long completedSplitWeight = max(0, credit - splitWeightTarget);
+            long runningSplitWeight = status.runningPartitionedSplitsWeight();
+            return new TaskProgress(state(), taskInfo.stats(), sentWeight, runningSplitWeight, max(0, sentWeight - completedSplitWeight - runningSplitWeight));
         }
 
         private void create()

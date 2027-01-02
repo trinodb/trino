@@ -549,6 +549,12 @@ public class MockRemoteTaskFactory
         public void forceFinalizationUsingTaskStatus() {}
 
         @Override
+        public long getAssignedPartitionedSplitsWeight()
+        {
+            return 0;
+        }
+
+        @Override
         public synchronized PartitionedSplitsInfo getPartitionedSplitsInfo()
         {
             if (taskStateMachine.getState().isDone()) {

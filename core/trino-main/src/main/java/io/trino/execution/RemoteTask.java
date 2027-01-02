@@ -98,6 +98,11 @@ public interface RemoteTask
     PartitionedSplitsInfo getPartitionedSplitsInfo();
 
     /**
+     * Returns the weight of all splits of partitioned sources that the task ever received, including completed ones
+     */
+    long getAssignedPartitionedSplitsWeight();
+
+    /**
      * Fails task from the coordinator perspective immediately, without waiting for acknowledgement from the remote task
      */
     void failLocallyImmediately(Throwable cause);

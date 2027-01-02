@@ -222,6 +222,7 @@ public class TestQueryStats
             true,
             OptionalDouble.of(8.88),
             OptionalDouble.of(0),
+            Optional.empty(),
             new Duration(28, NANOSECONDS),
             new Duration(29, NANOSECONDS),
             new Duration(30, NANOSECONDS),

@@ -79,7 +79,7 @@ import static java.util.Objects.requireNonNull;
 
 public class FilterStatsCalculator
 {
-    static final double UNKNOWN_FILTER_COEFFICIENT = 0.9;
+    public static final double UNKNOWN_FILTER_COEFFICIENT = 0.9;
 
     private final PlannerContext plannerContext;
     private final ScalarStatsCalculator scalarStatsCalculator;

@@ -19,6 +19,8 @@ import io.trino.dispatcher.DispatchManager;
 import io.trino.execution.QueryInfo;
 import io.trino.execution.QueryManager;
 import io.trino.execution.QueryState;
+import io.trino.execution.progress.QueryProgressEstimate;
+import io.trino.plugin.blackhole.BlackHolePlugin;
 import io.trino.plugin.hive.TestingHivePlugin;
 import io.trino.server.BasicQueryInfo;
 import io.trino.server.SessionContext;
@@ -31,15 +33,21 @@ import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.tests.tpch.TpchQueryRunner;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
+import java.util.Optional;
 
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.QUERY_MAX_WRITE_PHYSICAL_SIZE;
 import static io.trino.execution.QueryRunnerUtil.createQuery;
 import static io.trino.execution.QueryRunnerUtil.waitForQueryState;
 import static io.trino.execution.QueryState.FAILED;
+import static io.trino.execution.QueryState.FINISHED;
 import static io.trino.execution.QueryState.RUNNING;
+import static io.trino.execution.v2.V2SessionProperties.V2_CONTROL_PLANE_ENABLED;
+import static io.trino.execution.v2.V2SessionProperties.V2_CONTROL_PLANE_STRICT;
 import static io.trino.spi.StandardErrorCode.EXCEEDED_CPU_LIMIT;
 import static io.trino.spi.StandardErrorCode.EXCEEDED_OUTPUT_LIMIT;
 import static io.trino.spi.StandardErrorCode.EXCEEDED_SCAN_LIMIT;
@@ -80,6 +88,9 @@ public class TestQueryManager
                 Thread.sleep(100);
             }
 
+            // disabled by default
+            assertThat(dispatchManager.getQueryInfo(queryId).getQueryStats().getProgressEstimate()).isEmpty();
+
             // cancel query
             QueryManager queryManager = queryRunner.getCoordinator().getQueryManager();
             queryManager.failQuery(queryId, new TrinoException(GENERIC_INTERNAL_ERROR, "mock exception"));
@@ -88,6 +99,50 @@ public class TestQueryManager
             assertThat(queryInfo.getErrorCode()).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode());
             assertThat(queryInfo.getFailureInfo()).isNotNull();
             assertThat(queryInfo.getFailureInfo().message()).isEqualTo("mock exception");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(60)
+    public void testProgressEstimate(boolean v2Enabled)
+            throws Exception
+    {
+        try (QueryRunner queryRunner = TpchQueryRunner.builder()
+                .addCoordinatorProperty("query.progress-estimator.enabled", "true")
+                .addExtraProperty("experimental.v2-execution-enabled", String.valueOf(v2Enabled))
+                .build()) {
+            queryRunner.installPlugin(new BlackHolePlugin());
+            queryRunner.createCatalog("blackhole", "blackhole");
+            queryRunner.execute("CREATE TABLE blackhole.default.slow (x bigint) WITH (split_count = 16, pages_per_split = 200, rows_per_page = 100, page_processing_delay = '100ms')");
+
+            Session session = TEST_SESSION;
+            if (v2Enabled) {
+                session = Session.builder(TEST_SESSION)
+                        .setSystemProperty(V2_CONTROL_PLANE_ENABLED, "true")
+                        .setSystemProperty(V2_CONTROL_PLANE_STRICT, "true")
+                        .build();
+            }
+            QueryId queryId = createQuery(queryRunner, session, "SELECT count(*) FROM blackhole.default.slow");
+            DispatchManager dispatchManager = queryRunner.getCoordinator().getDispatchManager();
+            while (true) {
+                BasicQueryInfo queryInfo = dispatchManager.getQueryInfo(queryId);
+                assertThat(queryInfo.getState()).as("state, error: %s", dispatchManager.getFullQueryInfo(queryId).map(QueryInfo::getFailureInfo)).isNotIn(FINISHED, FAILED);
+                Optional<QueryProgressEstimate> estimate = queryInfo.getQueryStats().getProgressEstimate();
+                if (estimate.isPresent() && estimate.orElseThrow().state() == QueryProgressEstimate.State.RUNNING) {
+                    assertThat(estimate.orElseThrow().progressPercentage()).isPositive();
+                    assertThat(estimate.orElseThrow().remainingTimeLow().orElseThrow()).isLessThanOrEqualTo(estimate.orElseThrow().remainingTimeMedian().orElseThrow());
+                    assertThat(estimate.orElseThrow().remainingTimeMedian().orElseThrow()).isLessThan(estimate.orElseThrow().remainingTimeHigh().orElseThrow());
+                    break;
+                }
+                Thread.sleep(100);
+            }
+            QueryManager queryManager = queryRunner.getCoordinator().getQueryManager();
+            assertThat(queryManager.getFullQueryInfo(queryId).getQueryStats().getProgressEstimate().orElseThrow().stages()).hasSize(2);
+
+            queryManager.cancelQuery(queryId);
+            waitForQueryState(queryRunner, queryId, FAILED);
+            assertThat(queryManager.getFullQueryInfo(queryId).getQueryStats().getProgressEstimate()).isEmpty();
         }
     }
 

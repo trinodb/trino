@@ -15,7 +15,11 @@ package io.trino.client;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.StreamReadConstraints;
+import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Test;
+
+import java.util.OptionalDouble;
+import java.util.OptionalLong;
 
 import static io.trino.client.TrinoJsonCodec.jsonCodec;
 import static java.lang.String.format;
@@ -64,6 +68,26 @@ public class TestQueryResults
     {
         QueryResults results = QUERY_RESULTS_CODEC.fromJson(format(GOLDEN_VALUE, "\"123\""));
         assertThat(results.getId()).isEqualTo("20160128_214710_00012_rk68b");
+        assertThat(results.getStats().getProgressEstimate()).isNull();
+    }
+
+    @Test
+    public void testProgressEstimate()
+            throws JsonProcessingException
+    {
+        TrinoJsonCodec<StatementStats> codec = jsonCodec(StatementStats.class);
+        StatementStats.Builder stats = StatementStats.builder()
+                .setState("RUNNING")
+                .setProgressPercentage(OptionalDouble.empty())
+                .setRunningPercentage(OptionalDouble.empty());
+        // clients that compare or store the response do not see a new property unless the server estimates the progress
+        assertThat(codec.toJson(stats.build())).doesNotContain("progressEstimate");
+
+        ProgressEstimate running = new ProgressEstimate("RUNNING", 41.5, 0.95, OptionalLong.of(80_000), OptionalLong.of(100_000), OptionalLong.of(135_000), ImmutableList.of("SPILLING"));
+        assertThat(codec.fromJson(codec.toJson(stats.setProgressEstimate(running).build())).getProgressEstimate()).isEqualTo(running);
+
+        ProgressEstimate estimating = new ProgressEstimate("ESTIMATING", 0, 0.95, OptionalLong.empty(), OptionalLong.empty(), OptionalLong.empty(), null);
+        assertThat(codec.fromJson(codec.toJson(stats.setProgressEstimate(estimating).build())).getProgressEstimate()).isEqualTo(estimating);
     }
 
     @Test

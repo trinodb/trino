@@ -181,6 +181,7 @@ public class QueryManagerConfig
     // TODO: Consider the cost of restarting the stage as part of adaptive planning.
     private DataSize faultTolerantExecutionAdaptiveJoinReorderingMinSizeThreshold = DataSize.of(5, GIGABYTE);
     private boolean sourcePagesValidationEnabled = true;
+    private boolean progressEstimatorEnabled;
 
     @Min(1)
     public int getScheduleSplitBatchSize()
@@ -1330,6 +1331,19 @@ public class QueryManagerConfig
     public QueryManagerConfig setSourcePagesValidationEnabled(boolean sourcePagesValidationEnabled)
     {
         this.sourcePagesValidationEnabled = sourcePagesValidationEnabled;
+        return this;
+    }
+
+    public boolean isProgressEstimatorEnabled()
+    {
+        return progressEstimatorEnabled;
+    }
+
+    @Config("query.progress-estimator.enabled")
+    @ConfigDescription("Estimate the progress and the remaining time of running queries")
+    public QueryManagerConfig setProgressEstimatorEnabled(boolean progressEstimatorEnabled)
+    {
+        this.progressEstimatorEnabled = progressEstimatorEnabled;
         return this;
     }
 }

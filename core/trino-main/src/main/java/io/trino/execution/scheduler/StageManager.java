@@ -36,6 +36,7 @@ import io.trino.execution.StageInfo;
 import io.trino.execution.StagesInfo;
 import io.trino.execution.TableInfo;
 import io.trino.execution.TaskId;
+import io.trino.execution.progress.StageProgress;
 import io.trino.metadata.Metadata;
 import io.trino.node.InternalNodeManager;
 import io.trino.spi.QueryId;
@@ -298,6 +299,14 @@ class StageManager
                 .collect(toImmutableList());
 
         return aggregateBasicStageStats(stageStats);
+    }
+
+    public List<StageProgress> getStageProgress(int attempt)
+    {
+        return tree.stages().values().stream()
+                // stages on the coordinator run only once
+                .map(stage -> stage.getStageProgress(taskAttempt -> taskAttempt == attempt || stage.getFragment().getPartitioning().isCoordinatorOnly()))
+                .collect(toImmutableList());
     }
 
     public BasicStagesInfo getBasicStagesInfo()

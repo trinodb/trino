@@ -15,12 +15,14 @@ package io.trino.server.protocol;
 
 import com.google.common.collect.ImmutableList;
 import io.airlift.log.Logger;
+import io.airlift.units.Duration;
 import io.trino.client.ClientStandardTypes;
 import io.trino.client.ClientTypeSignature;
 import io.trino.client.ClientTypeSignatureParameter;
 import io.trino.client.Column;
 import io.trino.client.FailureInfo;
 import io.trino.client.NamedClientTypeSignature;
+import io.trino.client.ProgressEstimate;
 import io.trino.client.QueryError;
 import io.trino.client.RowFieldName;
 import io.trino.client.StageStats;
@@ -33,6 +35,7 @@ import io.trino.execution.ExecutionFailureInfo;
 import io.trino.execution.QueryState;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskInfo;
+import io.trino.execution.progress.QueryProgressEstimate;
 import io.trino.server.BasicQueryStats;
 import io.trino.server.ResultQueryInfo;
 import io.trino.spi.ErrorCode;
@@ -56,6 +59,7 @@ import io.trino.sql.tree.RowDataType;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -264,7 +268,31 @@ public final class ProtocolUtil
                 .setPeakMemoryBytes(queryStats.getPeakUserMemoryReservation().toBytes())
                 .setSpilledBytes(queryStats.getSpilledDataSize().toBytes())
                 .setRootStage(rootStageStats)
+                .setProgressEstimate(queryStats.getProgressEstimate()
+                        .map(ProtocolUtil::toProgressEstimate)
+                        .orElse(null))
                 .build();
+    }
+
+    public static ProgressEstimate toProgressEstimate(QueryProgressEstimate estimate)
+    {
+        return new ProgressEstimate(
+                estimate.state().toString(),
+                estimate.progressPercentage(),
+                estimate.confidenceLevel(),
+                toMillis(estimate.remainingTimeLow()),
+                toMillis(estimate.remainingTimeMedian()),
+                toMillis(estimate.remainingTimeHigh()),
+                estimate.statusFlags().stream()
+                        .map(Enum::toString)
+                        .collect(toImmutableList()));
+    }
+
+    private static OptionalLong toMillis(Optional<Duration> duration)
+    {
+        return duration.stream()
+                .mapToLong(Duration::toMillis)
+                .findFirst();
     }
 
     private static StageStats toStageStats(BasicStagesInfo stages, Set<String> globalUniqueNodes)

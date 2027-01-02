@@ -13,9 +13,15 @@
  */
 package io.trino.cli;
 
+import com.google.common.collect.ImmutableList;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.trino.client.ProgressEstimate;
+import io.trino.client.StatementStats;
 import org.junit.jupiter.api.Test;
+
+import java.util.OptionalDouble;
+import java.util.OptionalLong;
 
 import static io.airlift.units.DataSize.ofBytes;
 import static io.trino.cli.FormatUtils.formatCount;
@@ -24,6 +30,7 @@ import static io.trino.cli.FormatUtils.formatDataRate;
 import static io.trino.cli.FormatUtils.formatDataSize;
 import static io.trino.cli.FormatUtils.formatFinalTime;
 import static io.trino.cli.FormatUtils.formatProgressBar;
+import static io.trino.cli.FormatUtils.formatRemainingTime;
 import static java.lang.Double.NEGATIVE_INFINITY;
 import static java.lang.Double.NaN;
 import static java.lang.Double.POSITIVE_INFINITY;
@@ -497,5 +504,30 @@ public class TestFormatUtils
         assertThatThrownBy(() -> formatProgressBar(10, -100, 0))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("count is negative: -9");
+    }
+
+    @Test
+    public void testFormatRemainingTime()
+    {
+        assertThat(formatRemainingTime(StatementStats.builder().setState("RUNNING").setProgressPercentage(OptionalDouble.empty()).setRunningPercentage(OptionalDouble.empty()).build())).isEmpty();
+        assertThat(formatRemainingTime(statsWithRemainingTime("ESTIMATING", OptionalLong.empty(), OptionalLong.empty()))).hasValue("ETA: estimating...");
+        assertThat(formatRemainingTime(statsWithRemainingTime("STALLED", OptionalLong.empty(), OptionalLong.empty()))).hasValue("ETA: unknown, no progress");
+        assertThat(formatRemainingTime(statsWithRemainingTime("CALIBRATING", OptionalLong.empty(), OptionalLong.empty()))).hasValue("ETA: calibrating...");
+        assertThat(formatRemainingTime(statsWithRemainingTime("ESTIMATING", OptionalLong.empty(), OptionalLong.empty(), "QUEUED"))).hasValue("ETA: estimating...  [queued]");
+        assertThat(formatRemainingTime(statsWithRemainingTime("RUNNING", OptionalLong.of(80_900), OptionalLong.of(134_100)))).hasValue("ETA: 1m20s-2m15s (95% confidence)");
+        assertThat(formatRemainingTime(statsWithRemainingTime("RUNNING", OptionalLong.of(0), OptionalLong.of(300)))).hasValue("ETA: 0s-1s (95% confidence)");
+        assertThat(formatRemainingTime(statsWithRemainingTime("RUNNING", OptionalLong.of(59_000), OptionalLong.of(7_500_000)))).hasValue("ETA: 59s-2h05m (95% confidence)");
+        assertThat(formatRemainingTime(statsWithRemainingTime("RUNNING", OptionalLong.of(59_000), OptionalLong.of(7_559_000)))).hasValue("ETA: 59s-2h06m (95% confidence)");
+        assertThat(formatRemainingTime(statsWithRemainingTime("RUNNING", OptionalLong.of(70_000), OptionalLong.of(140_000), "SPILLING", "REPLANNING"))).hasValue("ETA: 1m10s-2m20s (95% confidence)  [spilling] [replanning]");
+    }
+
+    private static StatementStats statsWithRemainingTime(String state, OptionalLong low, OptionalLong high, String... statusFlags)
+    {
+        return StatementStats.builder()
+                .setState(state)
+                .setProgressPercentage(OptionalDouble.empty())
+                .setRunningPercentage(OptionalDouble.empty())
+                .setProgressEstimate(new ProgressEstimate(state, 40, 0.95, low, low, high, ImmutableList.copyOf(statusFlags)))
+                .build();
     }
 }

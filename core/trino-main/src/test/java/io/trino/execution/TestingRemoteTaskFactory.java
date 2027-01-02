@@ -456,6 +456,12 @@ public class TestingRemoteTaskFactory
         }
 
         @Override
+        public long getAssignedPartitionedSplitsWeight()
+        {
+            return 0;
+        }
+
+        @Override
         public void failRemotely(Throwable cause)
         {
             taskStateMachine.failed(cause);

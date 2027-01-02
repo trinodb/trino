@@ -18,13 +18,17 @@ import com.google.common.base.Splitter;
 import com.google.common.primitives.Ints;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.trino.client.ProgressEstimate;
 import io.trino.client.Row;
+import io.trino.client.StatementStats;
 
 import java.math.RoundingMode;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalDouble;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.Iterables.partition;
@@ -216,6 +220,68 @@ public final class FormatUtils
         return " ".repeat(lower) +
                 "<" + "=".repeat(markerWidth - 2) + ">" +
                 " ".repeat(width - (lower + markerWidth));
+    }
+
+    /**
+     * Returns the progress of a query, preferably the one that considers how much work the splits are.
+     */
+    static OptionalDouble estimatedProgressPercentage(StatementStats stats)
+    {
+        ProgressEstimate estimate = stats.getProgressEstimate();
+        if (estimate == null) {
+            return stats.getProgressPercentage();
+        }
+        return OptionalDouble.of(estimate.getProgressPercentage());
+    }
+
+    /**
+     * Returns a line such as {@code ETA: 1m06s-5m01s (95% confidence)  [spilling]}, or empty if the server does not estimate the remaining time.
+     */
+    static Optional<String> formatRemainingTime(StatementStats stats)
+    {
+        ProgressEstimate estimate = stats.getProgressEstimate();
+        if (estimate == null) {
+            return Optional.empty();
+        }
+        String flags = estimate.getStatusFlags().stream()
+                .map(flag -> " [" + flag.toLowerCase(ENGLISH) + "]")
+                .collect(joining());
+        return Optional.of("ETA: " + formatRemainingTime(estimate) + (flags.isEmpty() ? "" : " " + flags));
+    }
+
+    private static String formatRemainingTime(ProgressEstimate estimate)
+    {
+        if (estimate.getRemainingTimeLowMillis().isPresent() && estimate.getRemainingTimeHighMillis().isPresent()) {
+            // the formatted range must contain the whole range
+            long highSeconds = (estimate.getRemainingTimeHighMillis().orElseThrow() + 999) / 1000;
+            if (highSeconds >= 3600) {
+                highSeconds += 59;
+            }
+            return format(
+                    "%s-%s (%.0f%% confidence)",
+                    formatSeconds(estimate.getRemainingTimeLowMillis().orElseThrow() / 1000),
+                    formatSeconds(highSeconds),
+                    estimate.getConfidenceLevel() * 100);
+        }
+        if (estimate.getState().equals("STALLED")) {
+            return "unknown, no progress";
+        }
+        if (estimate.getState().equals("CALIBRATING")) {
+            return "calibrating...";
+        }
+        return "estimating...";
+    }
+
+    private static String formatSeconds(long seconds)
+    {
+        if (seconds < 60) {
+            return seconds + "s";
+        }
+        long minutes = seconds / 60;
+        if (minutes < 60) {
+            return format("%dm%02ds", minutes, seconds % 60);
+        }
+        return format("%dh%02dm", minutes / 60, minutes % 60);
     }
 
     public static String formatProgressBar(int width, int progressPercentage, int runningPercentage)

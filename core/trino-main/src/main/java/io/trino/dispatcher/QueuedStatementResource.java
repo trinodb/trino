@@ -24,6 +24,7 @@ import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
+import io.trino.client.ProgressEstimate;
 import io.trino.client.QueryData;
 import io.trino.client.QueryError;
 import io.trino.client.QueryResults;
@@ -31,6 +32,7 @@ import io.trino.client.StatementStats;
 import io.trino.execution.ExecutionFailureInfo;
 import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.QueryState;
+import io.trino.execution.progress.QueryProgressEstimate;
 import io.trino.server.ExternalUriInfo;
 import io.trino.server.GoneException;
 import io.trino.server.HttpRequestSessionContextFactory;
@@ -93,6 +95,7 @@ import static io.trino.execution.QueryState.FAILED;
 import static io.trino.execution.QueryState.QUEUED;
 import static io.trino.server.ServletSecurityUtils.authenticatedIdentity;
 import static io.trino.server.ServletSecurityUtils.clearAuthenticatedIdentity;
+import static io.trino.server.protocol.ProtocolUtil.toProgressEstimate;
 import static io.trino.server.protocol.QueryInfoUrlFactory.getQueryInfoUri;
 import static io.trino.server.protocol.Slug.Context.EXECUTING_QUERY;
 import static io.trino.server.protocol.Slug.Context.QUEUED_QUERY;
@@ -124,6 +127,7 @@ public class QueuedStatementResource
     private final ScheduledExecutorService timeoutExecutor;
 
     private final boolean compressionEnabled;
+    private final boolean progressEstimatorEnabled;
     private final QueryManager queryManager;
 
     @Inject
@@ -143,6 +147,7 @@ public class QueuedStatementResource
         this.timeoutExecutor = executor.getScheduledExecutor();
         this.queryInfoUrlFactory = requireNonNull(queryInfoUrlTemplate, "queryInfoUrlTemplate is null");
         this.compressionEnabled = serverConfig.isQueryResultsCompressionEnabled();
+        this.progressEstimatorEnabled = queryManagerConfig.isProgressEstimatorEnabled();
         queryManager = new QueryManager(queryManagerConfig.getClientTimeout());
     }
 
@@ -194,7 +199,7 @@ public class QueuedStatementResource
         MultivaluedMap<String, String> headers = requestContext.getHeaders();
 
         SessionContext sessionContext = sessionContextFactory.createSessionContext(headers, remoteAddress, identity);
-        Query query = new Query(statement, sessionContext, dispatchManager, queryInfoUrlFactory, tracer);
+        Query query = new Query(statement, sessionContext, dispatchManager, queryInfoUrlFactory, tracer, progressEstimatorEnabled);
         queryManager.registerQuery(query);
 
         // the query now owns the identity, so the response filter must not destroy it
@@ -281,9 +286,14 @@ public class QueuedStatementResource
             ExternalUriInfo externalUriInfo,
             Optional<URI> queryInfoUrl,
             Duration elapsedTime,
-            Duration queuedTime)
+            Duration queuedTime,
+            boolean progressEstimatorEnabled)
     {
         QueryState state = queryError.map(_ -> FAILED).orElse(QUEUED);
+        ProgressEstimate progressEstimate = null;
+        if (progressEstimatorEnabled && state == QUEUED) {
+            progressEstimate = toProgressEstimate(QueryProgressEstimate.notStarted(true));
+        }
         return new QueryResults(
                 queryId.id(),
                 getQueryInfoUri(queryInfoUrl, queryId, externalUriInfo),
@@ -298,6 +308,7 @@ public class QueuedStatementResource
                         .setRunningPercentage(OptionalDouble.empty())
                         .setElapsedTimeMillis(elapsedTime.toMillis())
                         .setQueuedTimeMillis(queuedTime.toMillis())
+                        .setProgressEstimate(progressEstimate)
                         .build(),
                 queryError.orElse(null),
                 ImmutableList.of(),
@@ -320,6 +331,7 @@ public class QueuedStatementResource
         private final QueryId queryId;
         private final Optional<URI> queryInfoUrl;
         private final Span querySpan;
+        private final boolean progressEstimatorEnabled;
         private final Slug slug = Slug.createNew();
         private final AtomicLong lastToken = new AtomicLong();
 
@@ -327,7 +339,7 @@ public class QueuedStatementResource
         private final AtomicReference<SubmissionState> submissionGate = new AtomicReference<>(NOT_SUBMITTED);
         private final SettableFuture<Void> creationFuture = SettableFuture.create();
 
-        public Query(String query, SessionContext sessionContext, DispatchManager dispatchManager, QueryInfoUrlFactory queryInfoUrlFactory, Tracer tracer)
+        public Query(String query, SessionContext sessionContext, DispatchManager dispatchManager, QueryInfoUrlFactory queryInfoUrlFactory, Tracer tracer, boolean progressEstimatorEnabled)
         {
             this.query = requireNonNull(query, "query is null");
             this.sessionContext = requireNonNull(sessionContext, "sessionContext is null");
@@ -339,6 +351,7 @@ public class QueuedStatementResource
             this.querySpan = tracer.spanBuilder("query")
                     .setAttribute(TrinoAttributes.QUERY_ID, queryId.id())
                     .startSpan();
+            this.progressEstimatorEnabled = progressEstimatorEnabled;
         }
 
         public QueryId getQueryId()
@@ -439,7 +452,8 @@ public class QueuedStatementResource
                     externalUriInfo,
                     queryInfoUrl,
                     dispatchInfo.getElapsedTime(),
-                    dispatchInfo.getQueuedTime());
+                    dispatchInfo.getQueuedTime(),
+                    progressEstimatorEnabled);
         }
 
         private URI getNextUri(long token, ExternalUriInfo externalUriInfo, DispatchInfo dispatchInfo)

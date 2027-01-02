@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.trino.execution.progress.QueryProgressEstimate;
 import io.trino.operator.BlockedReason;
 import io.trino.operator.MergeWriterOperator;
 import io.trino.operator.OperatorStats;
@@ -32,6 +33,7 @@ import jakarta.annotation.Nullable;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.Set;
 
@@ -88,6 +90,7 @@ public class QueryStats
     private final boolean scheduled;
     private final OptionalDouble progressPercentage;
     private final OptionalDouble runningPercentage;
+    private final Optional<QueryProgressEstimate> progressEstimate;
     private final Duration totalScheduledTime;
     private final Duration failedScheduledTime;
     private final Duration totalCpuTime;
@@ -182,6 +185,7 @@ public class QueryStats
             @JsonProperty("scheduled") boolean scheduled,
             @JsonProperty("progressPercentage") OptionalDouble progressPercentage,
             @JsonProperty("runningPercentage") OptionalDouble runningPercentage,
+            @JsonProperty("progressEstimate") Optional<QueryProgressEstimate> progressEstimate,
             @JsonProperty("totalScheduledTime") Duration totalScheduledTime,
             @JsonProperty("failedScheduledTime") Duration failedScheduledTime,
             @JsonProperty("totalCpuTime") Duration totalCpuTime,
@@ -280,6 +284,7 @@ public class QueryStats
         this.scheduled = scheduled;
         this.progressPercentage = requireNonNull(progressPercentage, "progressPercentage is null");
         this.runningPercentage = requireNonNull(runningPercentage, "runningPercentage is null");
+        this.progressEstimate = requireNonNull(progressEstimate, "progressEstimate is null");
         this.totalScheduledTime = requireNonNull(totalScheduledTime, "totalScheduledTime is null");
         this.failedScheduledTime = requireNonNull(failedScheduledTime, "failedScheduledTime is null");
         this.totalCpuTime = requireNonNull(totalCpuTime, "totalCpuTime is null");
@@ -557,6 +562,15 @@ public class QueryStats
     public OptionalDouble getRunningPercentage()
     {
         return runningPercentage;
+    }
+
+    /**
+     * Cost-weighted progress with a range for the remaining time. Empty if the query is done, if it only changes metadata, or if the estimator is disabled.
+     */
+    @JsonProperty
+    public Optional<QueryProgressEstimate> getProgressEstimate()
+    {
+        return progressEstimate;
     }
 
     @JsonProperty
