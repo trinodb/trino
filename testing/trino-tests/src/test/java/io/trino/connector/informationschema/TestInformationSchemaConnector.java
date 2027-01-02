@@ -239,11 +239,7 @@ public class TestInformationSchemaConnector
                 "SELECT count(table_name), count(table_type) from test_catalog.information_schema.tables WHERE table_name LIKE 'test_t_ble1'",
                 "VALUES (2, 2)",
                 ImmutableMultiset.<String>builder()
-                        .add("ConnectorMetadata.listSchemaNames")
-                        .add("ConnectorMetadata.getRelationTypes(schema=test_schema1)")
-                        .add("ConnectorMetadata.getRelationTypes(schema=test_schema2)")
-                        .add("ConnectorMetadata.getRelationTypes(schema=test_schema3_empty)")
-                        .add("ConnectorMetadata.getRelationTypes(schema=test_schema4_empty)")
+                        .add("ConnectorMetadata.getRelationTypes")
                         .build());
         assertMetadataCalls(
                 "SELECT count(table_name), count(table_type) from test_catalog.information_schema.tables WHERE table_name LIKE 'test_t_ble1' AND table_name IN ('test_table1', 'test_table2')",
@@ -348,6 +344,90 @@ public class TestInformationSchemaConnector
                         .add("ConnectorMetadata.listSchemaNames")
                         .add("ConnectorMetadata.listTables(schema=test_schema1)")
                         // view-related methods such as listViews not being called
+                        .build());
+
+        // Table-prefix overflow preserves schema prefix instead of falling back to catalog-wide scan
+        assertMetadataCalls(
+                "SELECT count(table_name), count(table_type) from test_catalog.information_schema.tables WHERE table_schema = 'test_schema1' AND table_name IN " +
+                        IntStream.range(0, MAX_PREFIXES_COUNT + 1)
+                                .mapToObj(i -> "'test_table" + i + "'")
+                                .collect(joining(",", "(", ")")),
+                "VALUES (11, 11)",
+                ImmutableMultiset.<String>builder()
+                        .add("ConnectorMetadata.getRelationTypes(schema=test_schema1)")
+                        .build());
+        assertMetadataCalls(
+                "SELECT count(*) from test_catalog.information_schema.columns WHERE table_schema LIKE 'test_sch_ma1' AND table_name LIKE 'test_table1%'",
+                "VALUES 11100",
+                ImmutableMultiset.<String>builder()
+                        .add("ConnectorMetadata.listSchemaNames")
+                        .add("ConnectorMetadata.listTables(schema=test_schema1)")
+                        .add("ConnectorMetadata.streamRelationColumns(schema=test_schema1)")
+                        .build());
+
+        // Schema/column expressions without table_name filter stay bulk streamRelationColumns without listTables
+        assertMetadataCalls(
+                "SELECT count(*) from test_catalog.information_schema.columns WHERE table_schema LIKE 'test_sch_ma1'",
+                "VALUES 100000",
+                ImmutableMultiset.<String>builder()
+                        .add("ConnectorMetadata.listSchemaNames")
+                        .add("ConnectorMetadata.streamRelationColumns(schema=test_schema1)")
+                        .build());
+        assertMetadataCalls(
+                "SELECT count(*) from test_catalog.information_schema.columns WHERE table_schema LIKE 'test_sch_ma1' AND column_name LIKE '%_1'",
+                "VALUES 10000",
+                ImmutableMultiset.<String>builder()
+                        .add("ConnectorMetadata.listSchemaNames")
+                        .add("ConnectorMetadata.streamRelationColumns(schema=test_schema1)")
+                        .build());
+
+        // Non-equality and expression-based table_catalog filters prune with zero connector calls
+        assertMetadataCalls(
+                "SELECT count(*) from test_catalog.information_schema.columns WHERE table_catalog != 'test_catalog'",
+                "VALUES 0",
+                ImmutableMultiset.of());
+        assertMetadataCalls(
+                "SELECT count(*) from test_catalog.information_schema.columns WHERE table_catalog LIKE 'other%'",
+                "VALUES 0",
+                ImmutableMultiset.of());
+        assertMetadataCalls(
+                "SELECT count(*) from test_catalog.information_schema.columns WHERE table_catalog LIKE '%other%'",
+                "VALUES 0",
+                ImmutableMultiset.of());
+        assertMetadataCalls(
+                "SELECT count(table_name), count(table_type) from test_catalog.information_schema.tables WHERE table_catalog = 'other' OR table_schema = 'test_schema1'",
+                "VALUES (1000, 1000)",
+                ImmutableMultiset.<String>builder()
+                        .add("ConnectorMetadata.listSchemaNames")
+                        .add("ConnectorMetadata.getRelationTypes(schema=test_schema1)")
+                        .build());
+        assertMetadataCalls(
+                "SELECT count(*) from test_catalog.information_schema.columns WHERE (table_catalog = 'test_catalog' OR table_schema = 'test_schema1') AND table_name = 'test_table1'",
+                "VALUES 200",
+                ImmutableMultiset.<String>builder()
+                        .add("ConnectorMetadata.listSchemaNames")
+                        .addCopies("ConnectorMetadata.getSystemTable(schema=test_schema1, table=test_table1)", 4)
+                        .addCopies("ConnectorMetadata.getSystemTable(schema=test_schema2, table=test_table1)", 4)
+                        .addCopies("ConnectorMetadata.getSystemTable(schema=test_schema3_empty, table=test_table1)", 4)
+                        .addCopies("ConnectorMetadata.getSystemTable(schema=test_schema4_empty, table=test_table1)", 4)
+                        .add("ConnectorMetadata.getMaterializedView(schema=test_schema1, table=test_table1)")
+                        .add("ConnectorMetadata.getMaterializedView(schema=test_schema2, table=test_table1)")
+                        .add("ConnectorMetadata.getMaterializedView(schema=test_schema3_empty, table=test_table1)")
+                        .add("ConnectorMetadata.getMaterializedView(schema=test_schema4_empty, table=test_table1)")
+                        .add("ConnectorMetadata.getView(schema=test_schema1, table=test_table1)")
+                        .add("ConnectorMetadata.getView(schema=test_schema2, table=test_table1)")
+                        .add("ConnectorMetadata.getView(schema=test_schema3_empty, table=test_table1)")
+                        .add("ConnectorMetadata.getView(schema=test_schema4_empty, table=test_table1)")
+                        .add("ConnectorMetadata.redirectTable(schema=test_schema1, table=test_table1)")
+                        .add("ConnectorMetadata.redirectTable(schema=test_schema2, table=test_table1)")
+                        .add("ConnectorMetadata.redirectTable(schema=test_schema3_empty, table=test_table1)")
+                        .add("ConnectorMetadata.redirectTable(schema=test_schema4_empty, table=test_table1)")
+                        .add("ConnectorMetadata.getTableHandle(schema=test_schema1, table=test_table1)")
+                        .add("ConnectorMetadata.getTableHandle(schema=test_schema2, table=test_table1)")
+                        .add("ConnectorMetadata.getTableHandle(schema=test_schema3_empty, table=test_table1)")
+                        .add("ConnectorMetadata.getTableHandle(schema=test_schema4_empty, table=test_table1)")
+                        .add("ConnectorMetadata.getTableMetadata(handle=test_schema1.test_table1)")
+                        .add("ConnectorMetadata.getTableMetadata(handle=test_schema2.test_table1)")
                         .build());
     }
 
