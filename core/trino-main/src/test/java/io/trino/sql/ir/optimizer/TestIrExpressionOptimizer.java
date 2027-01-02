@@ -26,6 +26,7 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
 import io.trino.sql.ir.IrExpressions;
+import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Match;
@@ -74,7 +75,7 @@ final class TestIrExpressionOptimizer
     private static final IrExpressionOptimizer PARTIAL_EVALUATOR = IrExpressionOptimizer.newPartialEvaluator(PLANNER_CONTEXT);
 
     @Test
-    void testPreFlattenNormalForms()
+    void testNestedNormalForms()
     {
         Reference conditionA = new Reference(BOOLEAN, "a");
         Reference conditionB = new Reference(BOOLEAN, "b");
@@ -100,11 +101,11 @@ final class TestIrExpressionOptimizer
         assertThat(optimize(nestedIf)).isEqualTo(Optional.of(simplifiedNestedIf));
         assertThat(optimize(simplifiedNestedIf)).isEqualTo(Optional.empty());
 
-        // Top-down Logical flattening runs before SimplifyComplementaryLogicalTerms
+        // Rules apply to the outer conjunction before it is flattened, so SimplifyComplementaryLogicalTerms sees the complementary pair
         Expression innerAnd = new Logical(AND, ImmutableList.of(conditionA, conditionB));
         Expression negatedInnerAnd = not(PLANNER_CONTEXT.getMetadata(), CHAR_VARCHAR_COERCION, innerAnd);
         Expression nestedComplementaryAnd = new Logical(AND, ImmutableList.of(innerAnd, negatedInnerAnd));
-        Expression flattenedComplementaryAnd = new Logical(AND, ImmutableList.of(conditionA, conditionB, negatedInnerAnd));
+        Expression flattenedComplementaryAnd = new Logical(AND, ImmutableList.of(conditionA, conditionB, new IsNull(innerAnd)));
         assertThat(optimize(nestedComplementaryAnd)).isEqualTo(Optional.of(flattenedComplementaryAnd));
         assertThat(optimize(flattenedComplementaryAnd)).isEqualTo(Optional.empty());
 
@@ -293,7 +294,9 @@ final class TestIrExpressionOptimizer
     @Test
     void testFlattenConcatPreservesChunkBoundaries()
     {
+        // The outermost call is flattened first, so it takes as many trailing arguments as the limit allows
         int leafCount = FlattenConcat.MAX_ARGUMENTS + 5;
+        int innerCount = leafCount - (FlattenConcat.MAX_ARGUMENTS - 1);
         Expression input = new Reference(VARCHAR, "c0");
         ImmutableList.Builder<Expression> firstChunk = ImmutableList.builder();
         firstChunk.add(input);
@@ -301,7 +304,7 @@ final class TestIrExpressionOptimizer
         for (int i = 1; i < leafCount; i++) {
             Reference reference = new Reference(VARCHAR, "c" + i);
             input = concat(input, reference);
-            if (i < FlattenConcat.MAX_ARGUMENTS) {
+            if (i < innerCount) {
                 firstChunk.add(reference);
             }
             else {

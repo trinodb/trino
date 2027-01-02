@@ -128,36 +128,15 @@ public class IrExpressionOptimizer
     private final IrOptimizerRule[] referenceRules;
     private final IrOptimizerRule[] rowRules;
 
-    @Nullable
-    private final FlattenLogical flattenLogical;
-    @Nullable
-    private final FlattenCase flattenCase;
-    @Nullable
-    private final FlattenCoalesce flattenCoalesce;
-    @Nullable
-    private final FlattenMatch flattenMatch;
-
     private IrExpressionOptimizer(List<IrOptimizerRule> rules)
     {
         Map<Class<? extends Expression>, List<IrOptimizerRule>> rulesByType = new HashMap<>();
-        FlattenLogical flattenLogical = null;
-        FlattenCase flattenCase = null;
-        FlattenCoalesce flattenCoalesce = null;
-        FlattenMatch flattenMatch = null;
-
         for (IrOptimizerRule rule : rules) {
             Set<Class<? extends Expression>> types = rule.expressionTypes();
             checkArgument(!types.isEmpty(), "Rule %s must declare at least one expression type", rule.getClass().getSimpleName());
             for (Class<? extends Expression> type : types) {
                 checkArgument(SUPPORTED_RULE_TYPES.contains(type), "Rule %s declared unsupported expression type %s", rule.getClass().getSimpleName(), type.getSimpleName());
                 rulesByType.computeIfAbsent(type, _ -> new ArrayList<>()).add(rule);
-            }
-            switch (rule) {
-                case FlattenLogical flatten -> flattenLogical = flatten;
-                case FlattenCase flatten -> flattenCase = flatten;
-                case FlattenCoalesce flatten -> flattenCoalesce = flatten;
-                case FlattenMatch flatten -> flattenMatch = flatten;
-                default -> {}
             }
         }
 
@@ -175,10 +154,6 @@ public class IrExpressionOptimizer
         this.matchRules = toRuleArray(rulesByType, Match.class);
         this.referenceRules = toRuleArray(rulesByType, Reference.class);
         this.rowRules = toRuleArray(rulesByType, Row.class);
-        this.flattenLogical = flattenLogical;
-        this.flattenCase = flattenCase;
-        this.flattenCoalesce = flattenCoalesce;
-        this.flattenMatch = flattenMatch;
     }
 
     private static IrOptimizerRule[] toRuleArray(Map<Class<? extends Expression>, List<IrOptimizerRule>> rulesByType, Class<? extends Expression> type)
@@ -282,21 +257,6 @@ public class IrExpressionOptimizer
         }
 
         return new Optimization(session, symbolAllocator, bindings).process(expression, false);
-    }
-
-    // Pre-flatten Logical, Case, Coalesce, and Match before recursing into children so deep chains
-    // flatten in one pass instead of re-optimizing growing lists at every level. FlattenConcat stays
-    // bottom-up to preserve its 127-argument chunking. These rules also remain in the per-type rule
-    // lists so nested forms exposed by other rules still flatten.
-    private Optional<Expression> preFlatten(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
-    {
-        return switch (expression) {
-            case Logical _ when flattenLogical != null -> flattenLogical.apply(expression, session, symbolAllocator, bindings);
-            case Case _ when flattenCase != null -> flattenCase.apply(expression, session, symbolAllocator, bindings);
-            case Coalesce _ when flattenCoalesce != null -> flattenCoalesce.apply(expression, session, symbolAllocator, bindings);
-            case Match _ when flattenMatch != null -> flattenMatch.apply(expression, session, symbolAllocator, bindings);
-            default -> Optional.empty();
-        };
     }
 
     private Optional<Expression> applyRules(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
@@ -452,32 +412,29 @@ public class IrExpressionOptimizer
 
             boolean changed = false;
 
+            // Rules are tried on an expression before its children are optimized, and again after the
+            // children change. A rule that rewrites a whole nested structure at once, such as flattening
+            // a chain of conjuncts, therefore applies before the inner levels are optimized one at a time.
             while (true) {
-                Optional<Expression> flattened = preFlatten(expression, session, symbolAllocator, bindings);
-                if (flattened.isPresent()) {
-                    expression = flattened.get();
-                    changed = true;
-                }
-
-                Optional<Expression> optimized = processChildren(expression);
+                Optional<Expression> optimized = applyRules(expression, session, symbolAllocator, bindings);
                 if (optimized.isPresent()) {
                     expression = optimized.get();
                     changed = true;
+                    if (isFixedPointLeaf(expression, bindings) || (optimizedNodes != null && optimizedNodes.contains(expression))) {
+                        break;
+                    }
+                    continue;
                 }
 
-                optimized = applyRules(expression, session, symbolAllocator, bindings);
+                optimized = processChildren(expression);
                 if (optimized.isEmpty()) {
-                    // Children are already at a fixed point and no rule matched expression,
+                    // No rule matched expression and its children are at a fixed point,
                     // so another iteration cannot make further progress.
                     break;
                 }
 
                 expression = optimized.get();
                 changed = true;
-
-                if (isFixedPointLeaf(expression, bindings) || (optimizedNodes != null && optimizedNodes.contains(expression))) {
-                    break;
-                }
             }
 
             if (recordResult && !isFixedPointLeaf(expression, bindings)) {
