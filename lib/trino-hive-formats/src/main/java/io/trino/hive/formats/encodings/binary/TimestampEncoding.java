@@ -157,6 +157,10 @@ public class TimestampEncoding
             // The reversed nanoseconds value is still encoded in this VInt.
             nanos = -nanos - 1;
         }
+        if (nanos == 0) {
+            // a value with high seconds bits and no fraction of a second
+            return 0;
+        }
         int nanosDigits = (int) Math.floor(Math.log10(nanos)) + 1;
 
         // Reverse the nanos digits (base 10)

@@ -31,6 +31,7 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.LongStream;
 
 import static com.google.common.collect.Iterables.cycle;
 import static com.google.common.collect.Iterables.limit;
@@ -180,6 +181,18 @@ public abstract class AbstractTestRcFileReader
                 intsBetween(123_406_789, 123_456_789).stream()
                         .filter(i -> i % 19 == 0)
                         .map(timestamp -> sqlTimestampOf(3, timestamp))
+                        .collect(toList()));
+    }
+
+    @Test
+    public void testTimestampBeforeEpoch()
+            throws Exception
+    {
+        // values before 1970 store the high seconds bits, which the reader failed on when the nanos were zero
+        tester.testRoundTrip(
+                TIMESTAMP_MILLIS,
+                LongStream.of(-1, -999, -1_000, -1_001, -86_400_000, -315_619_200_000L, -2_208_988_800_000L)
+                        .mapToObj(millis -> sqlTimestampOf(3, millis))
                         .collect(toList()));
     }
 
