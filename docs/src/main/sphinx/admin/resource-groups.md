@@ -9,11 +9,79 @@ A resource group may have sub-groups or may accept queries, but may not do both.
 
 The resource groups and associated selection rules are configured by a manager, which is pluggable.
 
-You can use a file-based or a database-based resource group manager:
+You can use query pools, or a file-based or database-based resource group manager:
 
 - Add a file `etc/resource-groups.properties`
-- Set the `resource-groups.configuration-manager` property to `file` or `db`
+- Set the `resource-groups.configuration-manager` property to `pools`, `file`, or `db`
 - Add further configuration properties for the desired manager.
+
+(resource-group-pools)=
+## Query pools
+
+Query pools are the simplest way to limit concurrency. They need no JSON file and
+no selector rules, only a few properties in `etc/resource-groups.properties`:
+
+```text
+resource-groups.configuration-manager=pools
+resource-groups.pools=etl,bi,adhoc
+resource-groups.max-running=100
+
+resource-groups.pool.etl.max-running=20
+resource-groups.pool.etl.source=airflow.*
+
+resource-groups.pool.bi.max-running=80
+resource-groups.pool.bi.weight=3
+resource-groups.pool.bi.user-group=analysts
+
+resource-groups.pool.adhoc.max-running=30
+resource-groups.pool.adhoc.max-queued=200
+```
+
+A query runs in the first listed pool that it matches. The last pool takes all
+remaining queries and has no match properties. Each pool is a resource group below
+the `global` group, for example `global.etl`, so monitoring and
+{doc}`session-property-managers` work as they do with the other managers.
+
+:::{list-table} Query pool properties
+:widths: 40, 50, 10
+:header-rows: 1
+
+* - Property name
+  - Description
+  - Default value
+* - `resource-groups.pools`
+  - Comma-separated names of the pools, in the order they are matched. Required.
+  -
+* - `resource-groups.max-running`
+  - Maximum number of running queries in all pools together.
+  - Sum of the pool limits
+* - `resource-groups.pool.<name>.max-running`
+  - Maximum number of running queries in the pool. Required.
+  -
+* - `resource-groups.pool.<name>.max-queued`
+  - Maximum number of queued queries in the pool. New queries are rejected beyond
+    this limit.
+  - `5000`
+* - `resource-groups.pool.<name>.weight`
+  - Share of the running queries the pool gets while pools compete for
+    `resource-groups.max-running`.
+  - `1`
+* - `resource-groups.pool.<name>.user`
+  - Java regex to match against the username.
+  -
+* - `resource-groups.pool.<name>.user-group`
+  - Java regex to match against every user group of the user.
+  -
+* - `resource-groups.pool.<name>.source`
+  - Java regex to match against the source string.
+  -
+* - `resource-groups.pool.<name>.client-tags`
+  - Comma-separated tags that the client tags of the query must all contain.
+  -
+:::
+
+Use one of the following managers for nested groups, or for memory, CPU, or data
+scan limits.
 
 ## File resource group manager
 

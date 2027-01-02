@@ -69,7 +69,6 @@ public class FileResourceGroupConfigurationManager
         this(Optional.empty(), memoryPoolManager, parseManagerSpec(config));
     }
 
-    @VisibleForTesting
     FileResourceGroupConfigurationManager(ClusterMemoryPoolManager memoryPoolManager, ManagerSpec managerSpec)
     {
         this(Optional.empty(), memoryPoolManager, managerSpec);
