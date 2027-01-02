@@ -977,7 +977,6 @@
                 <artifactId>maven-surefire-plugin</artifactId>
                 <configuration>
                     <excludes combine.children="append">
-                        <exclude>**/Test*Avro*.java</exclude>
                         <exclude>**/Test*Floci*.java</exclude>
                         <exclude>**/TestIcebergS3AndGlueAws.java</exclude>
                         <exclude>io/trino/plugin/iceberg/cloud/**/*.java</exclude>
@@ -999,9 +998,19 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
-                            <!-- Keep in sync with the test-parquet and test-catalog profiles -->
+                            <!-- Keep in sync with the test-v2-parquet, test-v3-parquet, test-catalog-rest, and test-catalog-metastore profiles -->
                             <excludes combine.children="append">
-                                <exclude>io/trino/plugin/iceberg/catalog/**/*.java</exclude>
+                                <exclude>io/trino/plugin/iceberg/catalog/file/**/*.java</exclude>
+                                <exclude>io/trino/plugin/iceberg/catalog/glue/**/*.java</exclude>
+                                <exclude>io/trino/plugin/iceberg/catalog/hms/**/*.java</exclude>
+                                <exclude>io/trino/plugin/iceberg/catalog/jdbc/**/*.java</exclude>
+                                <exclude>io/trino/plugin/iceberg/catalog/nessie/**/*.java</exclude>
+                                <exclude>io/trino/plugin/iceberg/catalog/rest/**/*.java</exclude>
+                                <exclude>io/trino/plugin/iceberg/catalog/snowflake/**/*.java</exclude>
+                                <exclude>**/TestIcebergHiveRedirection.java</exclude>
+                                <exclude>**/TestIcebergMetastoreAccessOperations.java</exclude>
+                                <exclude>**/TestSharedHiveMetastore.java</exclude>
+                                <exclude>**/TestSharedHiveThriftMetastore.java</exclude>
                                 <exclude>**/TestIcebergV2ParquetConnectorTest.java</exclude>
                                 <exclude>**/TestIcebergV3ParquetConnectorTest.java</exclude>
                             </excludes>
@@ -1012,7 +1021,7 @@
         </profile>
 
         <profile>
-            <id>test-parquet</id>
+            <id>test-v2-parquet</id>
             <build>
                 <plugins>
                     <plugin>
@@ -1022,6 +1031,24 @@
                             <!-- Keep in sync with the test-core profile -->
                             <includes>
                                 <include>**/TestIcebergV2ParquetConnectorTest.java</include>
+                            </includes>
+                            <excludes combine.self="override" />
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-v3-parquet</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <!-- Keep in sync with the test-core profile -->
+                            <includes>
                                 <include>**/TestIcebergV3ParquetConnectorTest.java</include>
                             </includes>
                             <excludes combine.self="override" />
@@ -1032,7 +1059,7 @@
         </profile>
 
         <profile>
-            <id>test-catalog</id>
+            <id>test-catalog-rest</id>
             <build>
                 <plugins>
                     <plugin>
@@ -1041,7 +1068,34 @@
                         <configuration>
                             <!-- Keep in sync with the test-core profile -->
                             <includes>
-                                <include>io/trino/plugin/iceberg/catalog/**/*.java</include>
+                                <include>io/trino/plugin/iceberg/catalog/nessie/**/*.java</include>
+                                <include>io/trino/plugin/iceberg/catalog/rest/**/*.java</include>
+                            </includes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-catalog-metastore</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <!-- Keep in sync with the test-core profile -->
+                            <includes>
+                                <include>io/trino/plugin/iceberg/catalog/file/**/*.java</include>
+                                <include>io/trino/plugin/iceberg/catalog/glue/**/*.java</include>
+                                <include>io/trino/plugin/iceberg/catalog/hms/**/*.java</include>
+                                <include>io/trino/plugin/iceberg/catalog/jdbc/**/*.java</include>
+                                <include>io/trino/plugin/iceberg/catalog/snowflake/**/*.java</include>
+                                <include>**/TestIcebergHiveRedirection.java</include>
+                                <include>**/TestIcebergMetastoreAccessOperations.java</include>
+                                <include>**/TestSharedHiveMetastore.java</include>
+                                <include>**/TestSharedHiveThriftMetastore.java</include>
                             </includes>
                         </configuration>
                     </plugin>
@@ -1073,49 +1127,6 @@
         </profile>
 
         <profile>
-            <id>test-avro</id>
-            <build>
-                <plugins>
-                    <plugin>
-                        <groupId>org.apache.maven.plugins</groupId>
-                        <artifactId>maven-surefire-plugin</artifactId>
-                        <configuration>
-                            <!-- Keep in sync with the floci profile -->
-                            <includes>
-                                <include>**/Test*Avro*.java</include>
-                            </includes>
-                            <excludes combine.self="override">
-                                <!-- Keep Floci+Avro tests in the floci profile only -->
-                                <exclude>**/Test*Floci*Avro*.java</exclude>
-                                <exclude>**/Test*Avro*Floci*.java</exclude>
-                            </excludes>
-                        </configuration>
-                    </plugin>
-                </plugins>
-            </build>
-        </profile>
-
-        <profile>
-            <id>test-orc</id>
-            <build>
-                <plugins>
-                    <plugin>
-                        <groupId>org.apache.maven.plugins</groupId>
-                        <artifactId>maven-surefire-plugin</artifactId>
-                        <configuration>
-                            <!-- Keep in sync with the floci profile -->
-                            <includes>
-                                <include>**/TestIcebergV2FlociOrcConnectorTest.java</include>
-                                <include>**/TestIcebergV3FlociOrcConnectorTest.java</include>
-                            </includes>
-                            <excludes combine.self="override" />
-                        </configuration>
-                    </plugin>
-                </plugins>
-            </build>
-        </profile>
-
-        <profile>
             <id>floci</id>
             <build>
                 <plugins>
@@ -1123,15 +1134,10 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
-                            <!-- Keep in sync with the test-orc profile -->
                             <includes>
                                 <include>**/Test*Floci*.java</include>
                             </includes>
-                            <excludes combine.self="override">
-                                <!-- Run in test-orc to balance CI wall time -->
-                                <exclude>**/TestIcebergV2FlociOrcConnectorTest.java</exclude>
-                                <exclude>**/TestIcebergV3FlociOrcConnectorTest.java</exclude>
-                            </excludes>
+                            <excludes combine.self="override" />
                         </configuration>
                     </plugin>
                 </plugins>

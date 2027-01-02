@@ -14,6 +14,8 @@
 package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.io.Resources;
+import io.trino.Session;
 import io.trino.filesystem.Location;
 import io.trino.metastore.HiveMetastore;
 import io.trino.testing.QueryRunner;
@@ -23,17 +25,20 @@ import org.junit.jupiter.api.TestInstance;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.List;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.io.Resources.getResource;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getHiveMetastore;
 import static io.trino.tpch.TpchTable.NATION;
 import static io.trino.tpch.TpchTable.ORDERS;
 import static io.trino.tpch.TpchTable.REGION;
+import static java.lang.String.format;
 import static org.apache.iceberg.FileFormat.ORC;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
-// Redundant over TestIcebergOrcConnectorTest, but exists to exercise BaseConnectorSmokeTest
-// Some features like materialized views may be supported by Iceberg only.
+// Exercises BaseConnectorSmokeTest and ORC-specific behavior on Iceberg.
 @TestInstance(PER_CLASS)
 public class TestIcebergConnectorSmokeTest
         extends BaseIcebergConnectorSmokeTest
@@ -143,5 +148,55 @@ public class TestIcebergConnectorSmokeTest
                 WHEN NOT MATCHED THEN INSERT VALUES (%s)
                 """.formatted(mergeTable.getName(), table.getName(), matchedClause, notMatchedClause),
                 1);
+    }
+
+    @Test
+    public void testTinyintType()
+            throws Exception
+    {
+        testReadSingleIntegerColumnOrcFile("single-tinyint-column.orc", 127);
+    }
+
+    @Test
+    public void testSmallintType()
+            throws Exception
+    {
+        testReadSingleIntegerColumnOrcFile("single-smallint-column.orc", 32767);
+    }
+
+    private void testReadSingleIntegerColumnOrcFile(String orcFileResourceName, int expectedValue)
+            throws Exception
+    {
+        checkArgument(expectedValue != 0);
+        try (TestTable table = newTrinoTable("test_read_as_integer", "(\"_col0\") AS VALUES 0, NULL")) {
+            String orcFilePath = (String) computeScalar(format("SELECT DISTINCT file_path FROM \"%s$files\"", table.getName()));
+            byte[] orcFileData = Resources.toByteArray(getResource(orcFileResourceName));
+            fileSystem.newOutputFile(Location.of(orcFilePath)).createOrOverwrite(orcFileData);
+            fileSystem.deleteFiles(List.of(Location.of(orcFilePath.replaceAll("/([^/]*)$", ".$1.crc"))));
+
+            Session ignoreFileSizeFromMetadata = Session.builder(getSession())
+                    // The replaced and replacing file sizes may be different
+                    .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "use_file_size_from_metadata", "false")
+                    .build();
+            assertThat(query(ignoreFileSizeFromMetadata, "TABLE " + table.getName()))
+                    .matches("VALUES NULL, " + expectedValue);
+        }
+    }
+
+    @Test
+    public void testTimeType()
+    {
+        // Regression test for https://github.com/trinodb/trino/issues/15603
+        try (TestTable table = newTrinoTable("test_time", "(col time(6))")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (TIME '13:30:00'), (TIME '14:30:00'), (NULL)", 3);
+            assertQuery("SELECT * FROM " + table.getName(), "VALUES '13:30:00', '14:30:00', NULL");
+            assertQuery(
+                    "SHOW STATS FOR " + table.getName(),
+                    """
+                    VALUES
+                    ('col', null, 2.0, 0.33333333333, null, null, null),
+                    (null, null, null, null, 3, null, null)
+                    """);
+        }
     }
 }

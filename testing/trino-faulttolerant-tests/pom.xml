@@ -378,8 +378,8 @@
                             <!-- Keep in sync with the test-fault-tolerant-hive and test-fault-tolerant-hive-adaptive profiles -->
                             <excludes>
                                 <exclude>**/io/trino/faulttolerant/delta/Test*.java</exclude>
-                                <exclude>**/io/trino/faulttolerant/hive/Test*RuntimeAdaptivePartitioning*.java</exclude>
                                 <exclude>**/io/trino/faulttolerant/hive/TestHiveFaultTolerantExecution*Test.java</exclude>
+                                <exclude>**/io/trino/faulttolerant/hive/TestHiveRuntimeAdaptivePartitioningFaultTolerantExecutionConnectorTest.java</exclude>
                                 <exclude>**/io/trino/faulttolerant/iceberg/Test*.java</exclude>
                             </excludes>
                         </configuration>
@@ -420,9 +420,9 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
-                            <!-- Keep in sync with the test-fault-tolerant-hive profile -->
+                            <!-- Keep in sync with the default and test-fault-tolerant-hive profiles -->
                             <includes>
-                                <include>**/io/trino/faulttolerant/hive/Test*RuntimeAdaptivePartitioning*.java</include>
+                                <include>**/io/trino/faulttolerant/hive/TestHiveRuntimeAdaptivePartitioningFaultTolerantExecutionConnectorTest.java</include>
                             </includes>
                             <systemPropertyVariables>
                                 <junit.jupiter.execution.parallel.enabled>true</junit.jupiter.execution.parallel.enabled>
