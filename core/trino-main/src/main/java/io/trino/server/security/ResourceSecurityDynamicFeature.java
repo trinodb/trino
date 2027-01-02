@@ -34,9 +34,11 @@ import jakarta.ws.rs.container.DynamicFeature;
 import jakarta.ws.rs.container.ResourceInfo;
 import jakarta.ws.rs.core.FeatureContext;
 
+import java.io.IOException;
 import java.util.Optional;
 
 import static io.trino.server.ServletSecurityUtils.authenticatedIdentity;
+import static io.trino.server.ServletSecurityUtils.isForwardedRequest;
 import static io.trino.server.ServletSecurityUtils.setAuthenticatedIdentity;
 import static io.trino.server.security.ResourceSecurity.AccessType.MANAGEMENT_READ;
 import static io.trino.spi.StandardErrorCode.SERVER_STARTING_UP;
@@ -84,12 +86,12 @@ public class ResourceSecurityDynamicFeature
                 return;
             }
             case WEB_UI -> {
-                context.register(webUiAuthenticationFilter);
+                context.register(new ClientAuthenticationFilter(webUiAuthenticationFilter));
                 context.register(new DisposeIdentityResponseFilter());
                 return;
             }
             case AUTHENTICATED_USER -> {
-                context.register(authenticationFilter);
+                context.register(new ClientAuthenticationFilter(authenticationFilter));
                 context.register(new DisposeIdentityResponseFilter());
                 return;
             }
@@ -105,6 +107,28 @@ public class ResourceSecurityDynamicFeature
             }
         }
         throw new IllegalArgumentException("Unknown mode: " + accessType);
+    }
+
+    @Priority(Priorities.AUTHENTICATION)
+    private static class ClientAuthenticationFilter
+            implements ContainerRequestFilter
+    {
+        private final ContainerRequestFilter delegate;
+
+        public ClientAuthenticationFilter(ContainerRequestFilter delegate)
+        {
+            this.delegate = requireNonNull(delegate, "delegate is null");
+        }
+
+        @Override
+        public void filter(ContainerRequestContext request)
+                throws IOException
+        {
+            // the coordinator that forwarded the request authenticated the client
+            if (!isForwardedRequest(request)) {
+                delegate.filter(request);
+            }
+        }
     }
 
     @Priority(Priorities.AUTHENTICATION)

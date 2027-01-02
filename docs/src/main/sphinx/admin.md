@@ -19,6 +19,7 @@ admin/session-property-managers
 admin/dist-sort
 admin/dynamic-filtering
 admin/graceful-shutdown
+admin/coordinator-high-availability
 admin/fault-tolerant-execution
 ```
 

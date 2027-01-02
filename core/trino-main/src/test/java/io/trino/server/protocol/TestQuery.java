@@ -35,11 +35,13 @@ import io.trino.execution.BaseTestSqlTaskManager.MockLocationFactory;
 import io.trino.execution.BasicStageInfo;
 import io.trino.execution.BasicStagesInfo;
 import io.trino.execution.QueryExecution;
+import io.trino.execution.QueryIdGenerator;
 import io.trino.execution.QueryManager;
 import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.QueryState;
 import io.trino.execution.StageId;
 import io.trino.execution.StageState;
+import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.execution.scheduler.NodeSchedulerConfig;
@@ -314,7 +316,9 @@ class TestQuery
                 new NoneLowMemoryKiller(),
                 new ServerConfig(),
                 new MemoryManagerConfig(),
-                new NodeSchedulerConfig());
+                new NodeSchedulerConfig(),
+                new TaskManagerConfig(),
+                new QueryIdGenerator());
         RecordingQueryManager queryManager = new RecordingQueryManager(memoryManager, resultQueryInfo, callResult);
         ScheduledExecutorService timeoutExecutor = newSingleThreadScheduledExecutor();
         InMemoryExchangeDataSource dataSource = new InMemoryExchangeDataSource(pages);

@@ -32,6 +32,7 @@ import static jakarta.ws.rs.core.Response.Status.UNAUTHORIZED;
 public final class ServletSecurityUtils
 {
     private static final String AUTHENTICATED_IDENTITY = "trino.authenticated-identity";
+    private static final String FORWARDED_REQUEST = "trino.forwarded-request";
 
     private ServletSecurityUtils() {}
 
@@ -72,6 +73,22 @@ public final class ServletSecurityUtils
     public static void clearAuthenticatedIdentity(ContainerRequestContext request)
     {
         request.removeProperty(AUTHENTICATED_IDENTITY);
+    }
+
+    /**
+     * Returns whether another coordinator forwarded the request. The authenticated identity of such a
+     * request, if any, is the user that the other coordinator already authorized the client to act as.
+     */
+    public static boolean isForwardedRequest(ContainerRequestContext request)
+    {
+        return request.getProperty(FORWARDED_REQUEST) != null;
+    }
+
+    public static void setForwardedRequest(ContainerRequestContext request, Optional<Identity> authorizedIdentity)
+    {
+        request.setProperty(FORWARDED_REQUEST, true);
+        clearAuthenticatedIdentity(request);
+        authorizedIdentity.ifPresent(identity -> setAuthenticatedIdentity(request, identity));
     }
 
     public static void setAuthenticatedIdentity(ContainerRequestContext request, String username)

@@ -308,6 +308,9 @@ public class TestingTrinoServer
             addHttpClientDefaults(defaultProperties, properties, "worker-info");
             addHttpClientDefaults(defaultProperties, properties, "memory-manager");
             addHttpClientDefaults(defaultProperties, properties, "scheduler");
+            if (parseBoolean(properties.getOrDefault("coordinator.high-availability.enabled", "false"))) {
+                addHttpClientDefaults(defaultProperties, properties, "peer-coordinator");
+            }
             if (catalogMangerKind == CatalogMangerKind.DYNAMIC) {
                 addHttpClientDefaults(defaultProperties, properties, "catalog-prune");
                 defaultProperties.put("catalog.store", "memory");

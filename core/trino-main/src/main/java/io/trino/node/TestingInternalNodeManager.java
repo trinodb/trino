@@ -143,6 +143,12 @@ public class TestingInternalNodeManager
     }
 
     @Override
+    public Set<PeerCoordinator> getPeerCoordinators()
+    {
+        return ImmutableSet.of();
+    }
+
+    @Override
     public boolean isGone(HostAddress hostAddress)
     {
         return false;

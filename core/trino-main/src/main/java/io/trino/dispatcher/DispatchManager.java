@@ -380,6 +380,13 @@ public class DispatchManager
                 .orElse(0.0);
     }
 
+    public long getActiveQueryCount()
+    {
+        return queryTracker.getAllQueries().stream()
+                .filter(query -> !query.isDone())
+                .count();
+    }
+
     public boolean isQueryRegistered(QueryId queryId)
     {
         return queryTracker.hasQuery(queryId);

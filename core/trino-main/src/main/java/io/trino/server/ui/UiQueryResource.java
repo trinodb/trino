@@ -35,6 +35,8 @@ import io.trino.server.BasicQueryInfo;
 import io.trino.server.DisableHttpCache;
 import io.trino.server.GoneException;
 import io.trino.server.HttpRequestSessionContextFactory;
+import io.trino.server.ha.ForwardToQueryOwner;
+import io.trino.server.ha.PeerCoordinatorClient;
 import io.trino.server.security.ResourceSecurity;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
@@ -61,6 +63,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Optional;
 import java.util.function.Function;
 
 import static com.fasterxml.jackson.annotation.JsonIgnoreProperties.Value.forIgnoredProperties;
@@ -78,6 +81,7 @@ import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON_TYPE;
 import static java.util.Objects.requireNonNull;
 
 @Path("/ui/api/query")
+@ForwardToQueryOwner
 @ResourceSecurity(WEB_UI)
 @DisableHttpCache
 public class UiQueryResource
@@ -90,6 +94,7 @@ public class UiQueryResource
     private final Metadata metadata;
     private final FunctionManager functionManager;
     private final SessionPropertyManager sessionPropertyManager;
+    private final Optional<PeerCoordinatorClient> peerCoordinatorClient;
 
     @Inject
     public UiQueryResource(
@@ -99,7 +104,8 @@ public class UiQueryResource
             HttpRequestSessionContextFactory sessionContextFactory,
             Metadata metadata,
             FunctionManager functionManager,
-            SessionPropertyManager sessionPropertyManager)
+            SessionPropertyManager sessionPropertyManager,
+            Optional<PeerCoordinatorClient> peerCoordinatorClient)
     {
         this.queryInfoCodec = buildQueryInfoCodec(jsonMapper, false);
         this.prettyQueryInfoCodec = buildQueryInfoCodec(jsonMapper, true);
@@ -109,6 +115,7 @@ public class UiQueryResource
         this.metadata = requireNonNull(metadata, "metadata is null");
         this.functionManager = requireNonNull(functionManager, "functionManager is null");
         this.sessionPropertyManager = requireNonNull(sessionPropertyManager, "sessionPropertyManager is null");
+        this.peerCoordinatorClient = requireNonNull(peerCoordinatorClient, "peerCoordinatorClient is null");
     }
 
     @GET
@@ -116,7 +123,10 @@ public class UiQueryResource
     {
         QueryState expectedState = stateFilter == null ? null : QueryState.valueOf(stateFilter.toUpperCase(Locale.ENGLISH));
 
-        List<BasicQueryInfo> queries = dispatchManager.getQueries();
+        List<BasicQueryInfo> queries = ImmutableList.<BasicQueryInfo>builder()
+                .addAll(dispatchManager.getQueries())
+                .addAll(peerCoordinatorClient.map(PeerCoordinatorClient::getQueries).orElse(ImmutableList.of()))
+                .build();
         queries = filterQueries(sessionContextFactory.extractAuthorizedIdentity(requestContext), queries, accessControl);
 
         ImmutableList.Builder<TrimmedBasicQueryInfo> builder = ImmutableList.builder();

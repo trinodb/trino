@@ -25,6 +25,7 @@ import io.trino.execution.QueryManager;
 import io.trino.server.ExternalUriInfo;
 import io.trino.server.ForStatementResource;
 import io.trino.server.ServerConfig;
+import io.trino.server.ha.ForwardToQueryOwner;
 import io.trino.server.security.ResourceSecurity;
 import io.trino.spi.QueryId;
 import jakarta.annotation.PreDestroy;
@@ -62,6 +63,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 @Path("/v1/statement/executing")
+@ForwardToQueryOwner
 @ResourceSecurity(PUBLIC)
 public class ExecutingStatementResource
 {

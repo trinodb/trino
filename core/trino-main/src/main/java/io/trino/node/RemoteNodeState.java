@@ -72,7 +72,9 @@ public class RemoteNodeState
     private final URI infoUri;
     private final Ticker ticker;
     private final AtomicReference<InternalNode> internalNode = new AtomicReference<>();
+    private final AtomicReference<String> coordinatorId = new AtomicReference<>();
     private final AtomicReference<NodeState> nodeState = new AtomicReference<>(INACTIVE);
+    private final AtomicBoolean starting = new AtomicBoolean(false);
     private final AtomicBoolean hasBeenActive = new AtomicBoolean(false);
     private final AtomicBoolean lastReportedDrainedOrShuttingDown = new AtomicBoolean(false);
     private final AtomicReference<ListenableFuture<Boolean>> future = new AtomicReference<>();
@@ -99,9 +101,26 @@ public class RemoteNodeState
         return nodeState.get();
     }
 
+    /**
+     * Returns whether the process that last answered is still starting. It already reports to be active, but
+     * rejects all internal requests.
+     */
+    public boolean isStarting()
+    {
+        return starting.get();
+    }
+
     public Optional<InternalNode> getInternalNode()
     {
         return Optional.ofNullable(internalNode.get());
+    }
+
+    /**
+     * Returns the ID of the coordinator process that last answered, or empty when the node is not a coordinator.
+     */
+    public Optional<String> getCoordinatorId()
+    {
+        return Optional.ofNullable(coordinatorId.get());
     }
 
     public boolean hasBeenActive()
@@ -172,6 +191,8 @@ public class RemoteNodeState
                             String instanceId = nodeState == INVALID
                                     ? serverInfo.instanceId().orElse(UNKNOWN_INSTANCE_ID)
                                     : serverInfo.instanceId().orElseThrow(() -> new IllegalStateException("Node did not report instance id"));
+                            starting.set(serverInfo.starting());
+                            coordinatorId.set(serverInfo.coordinatorId().orElse(null));
                             internalNode.set(new InternalNode(
                                     serverInfo.nodeId(),
                                     instanceId,

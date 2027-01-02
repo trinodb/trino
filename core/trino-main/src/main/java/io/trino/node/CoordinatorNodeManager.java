@@ -39,6 +39,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -51,7 +52,10 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.trino.node.NodeState.ACTIVE;
 import static io.trino.node.NodeState.GONE;
+import static io.trino.node.NodeState.INACTIVE;
+import static io.trino.node.NodeState.INVALID;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
@@ -220,7 +224,7 @@ public final class CoordinatorNodeManager
         ImmutableSet.Builder<InternalNode> invalidNodesBuilder = ImmutableSet.builder();
         ImmutableSet.Builder<InternalNode> goneNodesBuilder = ImmutableSet.builder();
 
-        switch (currentNodeState.get()) {
+        switch (currentNodeState()) {
             case ACTIVE -> activeNodesBuilder.add(currentNode);
             // INVALID or GONE should never happen, but if it does, treat as INACTIVE to avoid exceptions
             case INACTIVE, INVALID, GONE -> inactiveNodesBuilder.add(currentNode);
@@ -275,10 +279,48 @@ public final class CoordinatorNodeManager
         }
     }
 
+    private NodeState currentNodeState()
+    {
+        NodeState state = currentNodeState.get();
+        if (!currentNode.isCoordinator()) {
+            return state;
+        }
+        return switch (state) {
+            // a coordinator that drains still schedules coordinator tasks of its remaining queries on itself
+            case DRAINING, DRAINED, SHUTTING_DOWN -> ACTIVE;
+            case ACTIVE, INACTIVE, INVALID, GONE -> state;
+        };
+    }
+
     @Override
     public synchronized AllNodes getAllNodes()
     {
         return allNodes;
+    }
+
+    @Override
+    public Set<PeerCoordinator> getPeerCoordinators()
+    {
+        ImmutableSet.Builder<PeerCoordinator> peers = ImmutableSet.builder();
+        for (RemoteNodeState remoteNodeState : nodeStates.values()) {
+            NodeState state = getPeerState(remoteNodeState);
+            Optional<InternalNode> node = remoteNodeState.getInternalNode();
+            Optional<String> coordinatorId = remoteNodeState.getCoordinatorId();
+            if (state != INVALID && node.isPresent() && node.get().isCoordinator() && coordinatorId.isPresent()) {
+                peers.add(new PeerCoordinator(node.get(), coordinatorId.get(), state));
+            }
+        }
+        return peers.build();
+    }
+
+    private static NodeState getPeerState(RemoteNodeState remoteNodeState)
+    {
+        NodeState state = remoteNodeState.getState();
+        // a coordinator that is starting already reports to be active, but it cannot answer other coordinators
+        if (state == ACTIVE && remoteNodeState.isStarting()) {
+            return INACTIVE;
+        }
+        return state;
     }
 
     @Managed

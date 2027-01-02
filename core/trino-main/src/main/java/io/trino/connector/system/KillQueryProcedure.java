@@ -22,11 +22,14 @@ import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.dispatcher.DispatchManager;
 import io.trino.dispatcher.DispatchQuery;
 import io.trino.security.AccessControl;
+import io.trino.server.ha.QueryForwarder;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.procedure.Procedure;
 import io.trino.spi.procedure.Procedure.Argument;
+import io.trino.spi.security.AccessDeniedException;
+import io.trino.spi.security.Identity;
 
 import java.lang.invoke.MethodHandle;
 import java.util.NoSuchElementException;
@@ -38,6 +41,7 @@ import static io.trino.plugin.base.util.Procedures.checkProcedureArgument;
 import static io.trino.security.AccessControlUtil.checkCanKillQueryOwnedBy;
 import static io.trino.spi.StandardErrorCode.ADMINISTRATIVELY_KILLED;
 import static io.trino.spi.StandardErrorCode.ADMINISTRATIVELY_PREEMPTED;
+import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
@@ -52,12 +56,14 @@ public class KillQueryProcedure
     private static final MethodHandle KILL_QUERY = methodHandle(KillQueryProcedure.class, "killQuery", String.class, String.class, ConnectorSession.class);
 
     private final Optional<DispatchManager> dispatchManager;
+    private final Optional<QueryForwarder> queryForwarder;
     private final AccessControl accessControl;
 
     @Inject
-    public KillQueryProcedure(Optional<DispatchManager> dispatchManager, AccessControl accessControl)
+    public KillQueryProcedure(Optional<DispatchManager> dispatchManager, Optional<QueryForwarder> queryForwarder, AccessControl accessControl)
     {
         this.dispatchManager = requireNonNull(dispatchManager, "dispatchManager is null");
+        this.queryForwarder = requireNonNull(queryForwarder, "queryForwarder is null");
         this.accessControl = requireNonNull(accessControl, "accessControl is null");
     }
 
@@ -67,6 +73,11 @@ public class KillQueryProcedure
         checkProcedureArgument(queryId != null, "query_id cannot be null");
 
         QueryId query = parseQueryId(queryId);
+
+        if (queryForwarder.isPresent() && queryForwarder.get().isOwnedByPeer(query)) {
+            killPeerQuery(queryForwarder.get(), query, message, ((FullConnectorSession) session).getSession().getIdentity());
+            return;
+        }
 
         try {
             checkState(dispatchManager.isPresent(), "No dispatch manager is set. kill_query procedure should be executed on coordinator.");
@@ -90,6 +101,18 @@ public class KillQueryProcedure
         }
         catch (NoSuchElementException e) {
             throw new TrinoException(NOT_FOUND, "Target query not found: " + queryId);
+        }
+    }
+
+    private static void killPeerQuery(QueryForwarder queryForwarder, QueryId queryId, String message, Identity identity)
+    {
+        int statusCode = queryForwarder.killQuery(queryId, message, identity);
+        switch (statusCode) {
+            case 202 -> {}
+            case 403 -> throw new AccessDeniedException("Cannot kill query " + queryId);
+            case 409 -> throw new TrinoException(NOT_SUPPORTED, "Target query is not running: " + queryId);
+            case 410 -> throw new TrinoException(NOT_FOUND, "Target query not found: " + queryId);
+            default -> throw new TrinoException(GENERIC_INTERNAL_ERROR, "Coordinator of query %s failed to kill it: HTTP status %s".formatted(queryId, statusCode));
         }
     }
 

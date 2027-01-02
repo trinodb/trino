@@ -15,10 +15,12 @@ package io.trino.memory;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
+import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Maps;
 import com.google.common.collect.Streams;
 import com.google.common.io.Closer;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
@@ -29,9 +31,11 @@ import io.airlift.log.Logger;
 import io.airlift.units.DataSize;
 import io.trino.execution.LocationFactory;
 import io.trino.execution.QueryExecution;
+import io.trino.execution.QueryIdGenerator;
 import io.trino.execution.QueryInfo;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskInfo;
+import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.scheduler.NodeSchedulerConfig;
 import io.trino.memory.ClusterMemoryLeakDetector.QueryStatus;
 import io.trino.memory.LowMemoryKiller.ForQueryLowMemoryKiller;
@@ -96,6 +100,7 @@ public class ClusterMemoryManager
 
     private final ExecutorService listenerExecutor = newSingleThreadExecutor(daemonThreadsNamed("cluster-memory-manager-listener-%s"));
     private final ClusterMemoryLeakDetector memoryLeakDetector = new ClusterMemoryLeakDetector();
+    private final PeerQueryTracker peerQueryTracker;
     private final InternalNodeManager nodeManager;
     private final LocationFactory locationFactory;
     private final HttpClient httpClient;
@@ -134,11 +139,14 @@ public class ClusterMemoryManager
             @ForQueryLowMemoryKiller LowMemoryKiller queryLowMemoryKiller,
             ServerConfig serverConfig,
             MemoryManagerConfig config,
-            NodeSchedulerConfig nodeSchedulerConfig)
+            NodeSchedulerConfig nodeSchedulerConfig,
+            TaskManagerConfig taskManagerConfig,
+            QueryIdGenerator queryIdGenerator)
     {
         checkState(serverConfig.isCoordinator(), "ClusterMemoryManager must not be bound on worker");
 
         this.nodeManager = requireNonNull(nodeManager, "nodeManager is null");
+        this.peerQueryTracker = new PeerQueryTracker(queryIdGenerator.getCoordinatorId(), nodeManager::getPeerCoordinators, taskManagerConfig.getClientTimeout(), Ticker.systemTicker());
         this.locationFactory = requireNonNull(locationFactory, "locationFactory is null");
         this.httpClient = requireNonNull(httpClient, "httpClient is null");
         this.exporter = requireNonNull(exporter, "exporter is null");
@@ -178,9 +186,11 @@ public class ClusterMemoryManager
     {
         // TODO revocable memory reservations can also leak and may need to be detected in the future
         // We are only concerned about the leaks in the memory pool.
+        Map<QueryId, Long> queryMemoryReservations = pool.getQueryMemoryReservations();
+        peerQueryTracker.update(queryMemoryReservations.keySet());
         memoryLeakDetector.checkForMemoryLeaks(
                 queryId -> queryLookup.apply(queryId).map(query -> new QueryStatus(query.getState(), query.getEndTime())),
-                pool.getQueryMemoryReservations());
+                Maps.filterKeys(queryMemoryReservations, queryId -> !peerQueryTracker.isOwnedByLivePeer(queryId)));
 
         boolean outOfMemory = isClusterOutOfMemory();
 
@@ -250,7 +260,7 @@ public class ClusterMemoryManager
                 .filter(entry -> entry.getValue().getInfo().isPresent())
                 .collect(toImmutableMap(
                         Entry::getKey,
-                        entry -> entry.getValue().getInfo().get()));
+                        entry -> peerQueryTracker.withoutAbandonedQueries(entry.getValue().getInfo().get())));
 
         for (LowMemoryKiller lowMemoryKiller : lowMemoryKillers) {
             List<MemoryInfo> nodeMemoryInfos = ImmutableList.copyOf(nodeMemoryInfosByNode.values());

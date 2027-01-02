@@ -29,6 +29,7 @@ import io.trino.security.AccessControl;
 import io.trino.server.ForWorkerInfo;
 import io.trino.server.GoneException;
 import io.trino.server.HttpRequestSessionContextFactory;
+import io.trino.server.ha.ForwardToQueryOwner;
 import io.trino.server.security.ResourceSecurity;
 import io.trino.spi.Node;
 import io.trino.spi.QueryId;
@@ -101,6 +102,7 @@ public class WorkerResource
 
     @GET
     @Path("{nodeId}/task/{taskId}")
+    @ForwardToQueryOwner
     public Response getThreads(
             @PathParam("taskId") TaskId task,
             @PathParam("nodeId") String nodeId,

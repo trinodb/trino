@@ -180,7 +180,9 @@ public class TestQueryManager
                 new NoneLowMemoryKiller(),
                 new ServerConfig().setCoordinator(true),
                 new MemoryManagerConfig(),
-                new NodeSchedulerConfig());
+                new NodeSchedulerConfig(),
+                new TaskManagerConfig(),
+                new QueryIdGenerator());
     }
 
     private static final class TestingQueryExecution

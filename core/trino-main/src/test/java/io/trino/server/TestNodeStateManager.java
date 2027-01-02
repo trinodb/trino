@@ -311,7 +311,8 @@ class TestNodeStateManager
                 serverConfig,
                 shutdownAction,
                 new LifeCycleManager("node-state-manager", ImmutableList.of(), null),
-                executor);
+                executor,
+                Optional.empty());
     }
 
     private static class TestTaskObservable

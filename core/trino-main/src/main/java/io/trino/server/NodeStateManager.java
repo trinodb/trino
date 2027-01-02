@@ -18,6 +18,7 @@ import com.google.inject.Inject;
 import io.airlift.bootstrap.LifeCycleManager;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
+import io.trino.dispatcher.DispatchManager;
 import io.trino.execution.SqlTaskManager;
 import io.trino.execution.StateMachine;
 import io.trino.execution.TaskId;
@@ -25,9 +26,11 @@ import io.trino.execution.TaskInfo;
 import io.trino.execution.TaskState;
 import io.trino.node.NodeState;
 import io.trino.server.NodeStateManager.CurrentNodeState.VersionedState;
+import io.trino.server.ha.CoordinatorHighAvailabilityConfig;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -36,6 +39,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -64,6 +68,7 @@ public class NodeStateManager
     private final SqlTasksObservable sqlTasksObservable;
     private final Supplier<List<TaskInfo>> taskInfoSupplier;
     private final boolean isCoordinator;
+    private final Optional<BooleanSupplier> hasActiveQueries;
     private final ShutdownAction shutdownAction;
     private final Duration gracePeriod;
 
@@ -81,7 +86,9 @@ public class NodeStateManager
             SqlTaskManager sqlTaskManager,
             ServerConfig serverConfig,
             ShutdownAction shutdownAction,
-            LifeCycleManager lifeCycleManager)
+            LifeCycleManager lifeCycleManager,
+            Optional<DispatchManager> dispatchManager,
+            CoordinatorHighAvailabilityConfig highAvailabilityConfig)
     {
         this(nodeState,
                 requireNonNull(sqlTaskManager, "sqlTaskManager is null")::addStateChangeListener,
@@ -89,9 +96,16 @@ public class NodeStateManager
                 serverConfig,
                 shutdownAction,
                 lifeCycleManager,
-                newSingleThreadScheduledExecutor(threadsNamed("drain-handler-%s")));
+                newSingleThreadScheduledExecutor(threadsNamed("drain-handler-%s")),
+                dispatchManager
+                        // clients of a single coordinator have nowhere to go while it drains
+                        .filter(_ -> highAvailabilityConfig.isEnabled())
+                        .map(manager -> () -> manager.getActiveQueryCount() > 0));
     }
 
+    /**
+     * @param hasActiveQueries whether this coordinator has unfinished queries, or empty when this node is a worker or a coordinator that cannot be drained
+     */
     @VisibleForTesting
     public NodeStateManager(
             CurrentNodeState nodeState,
@@ -100,7 +114,8 @@ public class NodeStateManager
             ServerConfig serverConfig,
             ShutdownAction shutdownAction,
             LifeCycleManager lifeCycleManager,
-            ScheduledExecutorService executor)
+            ScheduledExecutorService executor,
+            Optional<BooleanSupplier> hasActiveQueries)
     {
         this.nodeState = requireNonNull(nodeState, "nodeState is null");
         this.sqlTasksObservable = requireNonNull(sqlTasksObservable, "sqlTasksObservable is null");
@@ -110,6 +125,7 @@ public class NodeStateManager
         this.isCoordinator = serverConfig.isCoordinator();
         this.gracePeriod = serverConfig.getGracePeriod();
         this.executor = requireNonNull(executor, "executor is null");
+        this.hasActiveQueries = requireNonNull(hasActiveQueries, "hasActiveQueries is null");
     }
 
     public NodeState getServerState()
@@ -152,7 +168,7 @@ public class NodeStateManager
                 }
             }
             case SHUTTING_DOWN -> {
-                if (isCoordinator) {
+                if (isCoordinator && hasActiveQueries.isEmpty()) {
                     throw new UnsupportedOperationException("Cannot shutdown coordinator");
                 }
                 VersionedState shuttingDown = currState.toShuttingDown();
@@ -165,7 +181,7 @@ public class NodeStateManager
                 return;
             }
             case DRAINING -> {
-                if (isCoordinator) {
+                if (isCoordinator && hasActiveQueries.isEmpty()) {
                     throw new UnsupportedOperationException("Cannot drain coordinator");
                 }
                 if (currState.state() == ACTIVE && nodeState.compareAndSetVersion(currState, currState.toDraining())) {
@@ -256,8 +272,19 @@ public class NodeStateManager
         }
     }
 
+    private void waitActiveQueriesToFinish(VersionedState expectedState)
+    {
+        // A draining coordinator rejects new queries. A query it accepted just before is submitted when the client
+        // asks for its results, which happens during the grace period that precedes this wait.
+        while (nodeState.getVersion() == expectedState && hasActiveQueries.isPresent() && hasActiveQueries.get().getAsBoolean()) {
+            sleepUninterruptibly(100, MILLISECONDS);
+        }
+    }
+
     private void waitActiveTasksToFinish(VersionedState expectedState)
     {
+        waitActiveQueriesToFinish(expectedState);
+
         // At this point no new tasks should be scheduled by coordinator on this worker node.
         // Wait for all remaining tasks to finish.
         while (nodeState.getVersion() == expectedState) {

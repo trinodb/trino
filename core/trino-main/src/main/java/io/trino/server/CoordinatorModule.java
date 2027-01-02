@@ -120,6 +120,7 @@ import io.trino.server.protocol.ProtocolQueryFactory;
 import io.trino.server.protocol.QueryInfoUrlFactory;
 import io.trino.server.remotetask.RemoteTaskStats;
 import io.trino.server.remotetask.RuntimeConstraintPayloadStore;
+import io.trino.server.ui.ClusterStatsProvider;
 import io.trino.server.ui.WebUiModule;
 import io.trino.server.ui.WorkerResource;
 import io.trino.spi.VersionEmbedder;
@@ -175,6 +176,7 @@ public class CoordinatorModule
     protected void setup(Binder binder)
     {
         install(new WebUiModule());
+        binder.bind(ClusterStatsProvider.class).in(Scopes.SINGLETON);
 
         // statement resource
         jsonCodecBinder(binder).bindJsonCodec(TaskInfo.class);

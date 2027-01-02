@@ -18,6 +18,7 @@ import io.airlift.log.Logger;
 import io.airlift.node.NodeInfo;
 import io.trino.execution.QueryIdGenerator;
 import io.trino.node.NodeState;
+import io.trino.server.ha.PeerDiscovery;
 import io.trino.server.security.ResourceSecurity;
 import io.trino.spi.NodeVersion;
 import jakarta.ws.rs.BadRequestException;
@@ -27,11 +28,13 @@ import jakarta.ws.rs.NotFoundException;
 import jakarta.ws.rs.PUT;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.ServiceUnavailableException;
 import jakarta.ws.rs.core.Response;
 
 import java.util.Optional;
 
 import static io.airlift.units.Duration.nanosSince;
+import static io.trino.node.NodeState.ACTIVE;
 import static io.trino.server.security.ResourceSecurity.AccessType.MANAGEMENT_WRITE;
 import static io.trino.server.security.ResourceSecurity.AccessType.PUBLIC;
 import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
@@ -52,6 +55,7 @@ public class ServerInfoResource
     private final NodeStateManager nodeStateManager;
     private final StartupStatus startupStatus;
     private final Optional<QueryIdGenerator> queryIdGenerator;
+    private final Optional<PeerDiscovery> peerDiscovery;
     private final long startTime = System.nanoTime();
 
     @Inject
@@ -61,7 +65,8 @@ public class ServerInfoResource
             ServerConfig serverConfig,
             NodeStateManager nodeStateManager,
             StartupStatus startupStatus,
-            Optional<QueryIdGenerator> queryIdGenerator)
+            Optional<QueryIdGenerator> queryIdGenerator,
+            Optional<PeerDiscovery> peerDiscovery)
     {
         this.nodeId = nodeInfo.getNodeId();
         this.instanceId = nodeInfo.getInstanceId();
@@ -71,6 +76,7 @@ public class ServerInfoResource
         this.nodeStateManager = requireNonNull(nodeStateManager, "nodeStateManager is null");
         this.startupStatus = requireNonNull(startupStatus, "startupStatus is null");
         this.queryIdGenerator = requireNonNull(queryIdGenerator, "queryIdGenerator is null");
+        this.peerDiscovery = requireNonNull(peerDiscovery, "peerDiscovery is null");
     }
 
     @ResourceSecurity(PUBLIC)
@@ -125,6 +131,9 @@ public class ServerInfoResource
     public Response getServerCoordinator()
     {
         if (coordinator) {
+            if (nodeStateManager.getServerState() != ACTIVE || !peerDiscovery.map(PeerDiscovery::isReady).orElse(true)) {
+                throw new ServiceUnavailableException("Coordinator does not accept new queries");
+            }
             return Response.ok().build();
         }
         // return 404 to allow load balancers to only send traffic to the coordinator

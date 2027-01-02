@@ -32,7 +32,7 @@ import static java.util.Objects.requireNonNullElse;
  */
 public class ExternalUriInfo
 {
-    private static final String X_FORWARDED_PREFIX = "X-Forwarded-Prefix";
+    public static final String X_FORWARDED_PREFIX = "X-Forwarded-Prefix";
 
     private final UriInfo uriInfo;
     private final String forwardedPrefix;

@@ -38,6 +38,7 @@ import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
@@ -62,6 +63,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TestCoordinatorNodeManager
 {
     private static final JsonCodec<ServerInfo> SERVER_INFO_JSON_CODEC = JsonCodec.jsonCodec(ServerInfo.class);
+    private static final String COORDINATOR_ID = "abcde";
     private static final String EXPECTED_ENVIRONMENT = "test_1";
     private static final Duration GONE_HOST_RETENTION = new Duration(1, MINUTES);
 
@@ -232,14 +234,15 @@ class TestCoordinatorNodeManager
     @Test
     void testMarksOnlyNodesRefusingConnectionsAsGone()
     {
-        InternalNode node = new InternalNode("failing", "failing-instance", URI.create("https://192.0.6.1"), currentNode.getNodeVersion(), false);
+        InternalNode node = new InternalNode("failing", "failing-instance", URI.create("https://192.0.6.1"), currentNode.getNodeVersion(), true);
         AtomicReference<IOException> probeFailure = new AtomicReference<>();
+        AtomicBoolean starting = new AtomicBoolean();
         TestingHttpClient httpClient = new TestingHttpClient(_ -> {
             IOException failure = probeFailure.get();
             if (failure != null) {
                 throw failure;
             }
-            return serverInfoResponse(toServerInfo(node, ACTIVE, EXPECTED_ENVIRONMENT));
+            return serverInfoResponse(toServerInfo(node, ACTIVE, EXPECTED_ENVIRONMENT, starting.get()));
         });
         TestingTicker testingTicker = new TestingTicker();
         CoordinatorNodeManager manager = new CoordinatorNodeManager(
@@ -253,18 +256,21 @@ class TestCoordinatorNodeManager
         try {
             manager.refreshNodes(true);
             assertThat(manager.getAllNodes().activeNodes()).containsExactlyInAnyOrder(currentNode, node);
+            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, ACTIVE));
             assertThat(manager.isGone(node.getHostAndPort())).isFalse();
 
             probeFailure.set(new SocketTimeoutException("Read timed out"));
             testingTicker.increment(5, SECONDS);
             manager.refreshNodes(true);
             assertThat(manager.getAllNodes().inactiveNodes()).containsExactly(node);
+            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, INACTIVE));
             assertThat(manager.isGone(node.getHostAndPort())).isFalse();
 
             probeFailure.set(new ConnectException("Connection refused"));
             testingTicker.increment(5, SECONDS);
             manager.refreshNodes(true);
             assertThat(manager.getAllNodes().inactiveNodes()).isEmpty();
+            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, GONE));
             assertThat(manager.isGone(node.getHostAndPort())).isTrue();
 
             // A subsequent timeout keeps the node GONE until a process answers again
@@ -272,12 +278,21 @@ class TestCoordinatorNodeManager
             testingTicker.increment(5, SECONDS);
             manager.refreshNodes(true);
             assertThat(manager.getAllNodes().inactiveNodes()).isEmpty();
+            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, GONE));
             assertThat(manager.isGone(node.getHostAndPort())).isTrue();
 
+            // other coordinators cannot use the process that answers again until its startup is complete
             probeFailure.set(null);
+            starting.set(true);
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, INACTIVE));
+
+            starting.set(false);
             testingTicker.increment(5, SECONDS);
             manager.refreshNodes(true);
             assertThat(manager.getAllNodes().activeNodes()).containsExactlyInAnyOrder(currentNode, node);
+            assertThat(manager.getPeerCoordinators()).containsExactly(new PeerCoordinator(node, COORDINATOR_ID, ACTIVE));
             assertThat(manager.isGone(node.getHostAndPort())).isFalse();
         }
         finally {
@@ -575,6 +590,11 @@ class TestCoordinatorNodeManager
 
     private static ServerInfo toServerInfo(InternalNode inactiveNode, NodeState nodeState, String environment)
     {
+        return toServerInfo(inactiveNode, nodeState, environment, false);
+    }
+
+    private static ServerInfo toServerInfo(InternalNode inactiveNode, NodeState nodeState, String environment, boolean starting)
+    {
         return new ServerInfo(
                 inactiveNode.getNodeIdentifier(),
                 // a server running a different version may not report the instance id
@@ -583,8 +603,8 @@ class TestCoordinatorNodeManager
                 inactiveNode.getNodeVersion(),
                 environment,
                 inactiveNode.isCoordinator(),
-                Optional.empty(),
-                false,
+                Optional.of(COORDINATOR_ID).filter(_ -> inactiveNode.isCoordinator()),
+                starting,
                 Duration.ZERO);
     }
 }

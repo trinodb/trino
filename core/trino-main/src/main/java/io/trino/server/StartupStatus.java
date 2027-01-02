@@ -13,6 +13,7 @@
  */
 package io.trino.server;
 
+import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -20,14 +21,21 @@ import static com.google.common.base.Preconditions.checkState;
 public final class StartupStatus
 {
     private final AtomicBoolean startupComplete = new AtomicBoolean();
+    private volatile long startupCompleteNanos;
 
     public void startupComplete()
     {
+        startupCompleteNanos = System.nanoTime();
         checkState(startupComplete.compareAndSet(false, true), "Server startup already marked as complete");
     }
 
     public boolean isStartupComplete()
     {
         return startupComplete.get();
+    }
+
+    public boolean isStartupCompleteFor(Duration duration)
+    {
+        return startupComplete.get() && System.nanoTime() - startupCompleteNanos >= duration.toNanos();
     }
 }

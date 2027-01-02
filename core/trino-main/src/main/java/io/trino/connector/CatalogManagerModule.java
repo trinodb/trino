@@ -16,6 +16,7 @@ package io.trino.connector;
 import com.google.inject.Binder;
 import com.google.inject.Scopes;
 import io.airlift.configuration.AbstractConfigurationAwareModule;
+import io.trino.server.ha.CoordinatorHighAvailabilityConfig;
 
 import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 
@@ -33,7 +34,13 @@ public class CatalogManagerModule
         CatalogManagerConfig config = buildConfigObject(CatalogManagerConfig.class);
         switch (config.getCatalogMangerKind()) {
             case STATIC -> install(new StaticCatalogManagerModule());
-            case DYNAMIC -> install(new DynamicCatalogManagerModule());
+            case DYNAMIC -> {
+                if (buildConfigObject(CoordinatorHighAvailabilityConfig.class).isEnabled()) {
+                    // each coordinator prunes the worker catalogs that its own queries and catalogs do not use
+                    binder.addError("catalog.management=dynamic is not supported with coordinator.high-availability.enabled=true, because a coordinator removes catalogs that queries of the other coordinators use. Use catalog.management=static with the same catalogs on every node.");
+                }
+                install(new DynamicCatalogManagerModule());
+            }
         }
 
         install(new CatalogServiceProviderModule());
