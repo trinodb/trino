@@ -20,6 +20,7 @@ import io.trino.cache.CacheStatsMBean;
 import io.trino.plugin.iceberg.IcebergConfig;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.security.AccessDeniedException;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionSpec;
@@ -27,6 +28,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotParser;
 import org.apache.iceberg.SnapshotRef;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
@@ -47,7 +49,9 @@ import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.plugin.iceberg.IcebergUtil.buildSchemaIndexes;
+import static io.trino.plugin.iceberg.IcebergUtil.withPrivateMetadata;
 import static java.util.concurrent.TimeUnit.MINUTES;
+import static org.apache.iceberg.TableProperties.FORMAT_VERSION;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -195,6 +199,30 @@ final class TestTableMetadataReader
             TableMetadata first = reader.read(TABLE, fileIo, metadataLocation);
             assertThat(reader.read(TABLE, fileIo, metadataLocation)).isNotSameAs(first);
         }
+    }
+
+    // Snapshots that embed their manifests, as format version 1 allows, keep the file IO of the first query that loads them
+    @Test
+    void testNotSharedWithInlineManifests()
+    {
+        String metadataLocation = writeMetadataWithInlineManifests("memory:/table/metadata/manifest.avro");
+        TableMetadataReader reader = new TableMetadataReader(MAX_RETAINED_BYTES, new TestingTicker());
+
+        TableMetadata first = reader.read(TABLE, fileIo, metadataLocation);
+        assertThat(first.currentSnapshot().manifestListLocation()).isNull();
+        assertThat(reader.read(TABLE, fileIo, metadataLocation)).isNotSameAs(first);
+    }
+
+    // Serializing a snapshot that embeds its manifests leaves placeholders, which cannot read their length, for the manifests it did not load
+    @Test
+    void testPrivateMetadataWithInlineManifests()
+    {
+        String manifestLocation = "memory:/%s/metadata/manifest.avro".formatted(UUID.randomUUID());
+        fileIo.addFile(manifestLocation, new byte[10]);
+        Table table = new BaseTable(new StaticTableOperations(writeMetadataWithInlineManifests(manifestLocation), fileIo), "test_table");
+
+        withPrivateMetadata(table);
+        assertThat(table.currentSnapshot().allManifests(fileIo).getFirst().length()).isEqualTo(10);
     }
 
     @Test
@@ -434,6 +462,23 @@ final class TestTableMetadataReader
         String metadataLocation = "memory:/%s/metadata/00000-%s.metadata.json".formatted(UUID.randomUUID(), UUID.randomUUID());
         TableMetadata metadata = TableMetadata.newTableMetadata(SCHEMA, PartitionSpec.unpartitioned(), "memory:/table", ImmutableMap.of());
         TableMetadataParser.overwrite(withCurrentSnapshot(metadata, 1, "\"manifests-created\": \"%s\"".formatted(manifests)), fileIo.newOutputFile(metadataLocation));
+        return metadataLocation;
+    }
+
+    private String writeMetadataWithInlineManifests(String manifestLocation)
+    {
+        String metadataLocation = "memory:/%s/metadata/00000-%s.metadata.json".formatted(UUID.randomUUID(), UUID.randomUUID());
+        TableMetadata metadata = TableMetadata.newTableMetadata(SCHEMA, PartitionSpec.unpartitioned(), "memory:/table", ImmutableMap.of(FORMAT_VERSION, "1"));
+        Snapshot snapshot = SnapshotParser.fromJson(
+                """
+                {
+                  "snapshot-id": 1,
+                  "timestamp-ms": %s,
+                  "summary": {"operation": "append"},
+                  "manifests": ["%s"]
+                }
+                """.formatted(metadata.lastUpdatedMillis(), manifestLocation));
+        TableMetadataParser.overwrite(TableMetadata.buildFrom(metadata).setBranchSnapshot(snapshot, SnapshotRef.MAIN_BRANCH).build(), fileIo.newOutputFile(metadataLocation));
         return metadataLocation;
     }
 

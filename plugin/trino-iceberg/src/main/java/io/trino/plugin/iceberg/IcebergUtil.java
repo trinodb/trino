@@ -1672,6 +1672,14 @@ public final class IcebergUtil
     }
 
     /**
+     * Returns whether a snapshot embeds its manifests rather than a manifest list, as format version 1 allows.
+     */
+    public static boolean hasInlineManifests(TableMetadata metadata)
+    {
+        return metadata.snapshots().stream().anyMatch(snapshot -> snapshot.manifestListLocation() == null);
+    }
+
+    /**
      * Returns the table with its own copy of the metadata, for scans that load the manifest lists of snapshots
      * other than the current one, which would otherwise stay in the metadata that queries share.
      */
@@ -1679,6 +1687,11 @@ public final class IcebergUtil
     {
         BaseTable table = (BaseTable) icebergTable;
         TableMetadata metadata = table.operations().current();
+        // Serializing a snapshot that embeds its manifests replaces those it did not load with placeholders, whose
+        // length cannot be read. Such metadata is not shared, so the table can load the manifests itself.
+        if (hasInlineManifests(metadata)) {
+            return icebergTable;
+        }
         TableMetadata copy = TableMetadataParser.fromJson(metadata.metadataFileLocation(), TableMetadataParser.toJson(metadata));
         return new BaseTable(new StaticTableOperations(copy, table.io()), table.name(), table.reporter());
     }

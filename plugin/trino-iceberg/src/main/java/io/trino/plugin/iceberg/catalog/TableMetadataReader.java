@@ -42,12 +42,14 @@ import java.io.InputStream;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static io.trino.cache.CacheUtils.invalidateAllIf;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.plugin.iceberg.IcebergUtil.buildSchemaIndexes;
+import static io.trino.plugin.iceberg.IcebergUtil.hasInlineManifests;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
@@ -108,13 +110,21 @@ public final class TableMetadataReader
         if (cache.isEmpty()) {
             return TableMetadataParser.read(file);
         }
+        AtomicReference<TableMetadata> notShared = new AtomicReference<>();
+        CachedMetadata cached;
         try {
-            return uncheckedCacheGet(cache.get(), new CacheKey(this, table, metadataLocation), () -> load(file)).metadata();
+            cached = uncheckedCacheGet(cache.get(), new CacheKey(this, table, metadataLocation), () -> load(file, notShared));
         }
         catch (UncheckedExecutionException e) {
             throwIfUnchecked(e.getCause());
             throw e;
         }
+        if (cached.metadata().isPresent()) {
+            return cached.metadata().get();
+        }
+        // Metadata that is not shared goes to the query that parsed it, and other queries parse their own copy
+        TableMetadata metadata = notShared.get();
+        return metadata != null ? metadata : TableMetadataParser.read(file);
     }
 
     /**
@@ -155,15 +165,21 @@ public final class TableMetadataReader
     }
 
     // Parses the file like TableMetadataParser.read, and counts the bytes of its JSON, which the file can compress.
-    // The weigher runs under the cache lock, so the weight is computed here.
-    private static CachedMetadata load(InputFile file)
+    // The weigher runs under the cache lock, so the weight is computed here. Metadata that is not shared is set in
+    // notShared, and the entry records only that.
+    private static CachedMetadata load(InputFile file, AtomicReference<TableMetadata> notShared)
     {
         boolean compressed = Codec.fromFileName(file.location()) == Codec.GZIP;
         try (InputStream stream = file.newStream();
                 CountingInputStream json = new CountingInputStream(compressed ? new GZIPInputStream(stream) : stream)) {
             // Iceberg builds the indexes on first use without synchronization, so they are built before queries share the metadata
             TableMetadata metadata = buildSchemaIndexes(TableMetadataParser.fromJson(file, JsonUtil.mapper().readValue(json, JsonNode.class)));
-            return new CachedMetadata(metadata, estimatedRetainedBytes(metadata, json.getCount()));
+            // A snapshot that embeds its manifests loads them with the file IO of the first query that plans it
+            if (hasInlineManifests(metadata)) {
+                notShared.set(metadata);
+                return CachedMetadata.NOT_SHARED;
+            }
+            return new CachedMetadata(Optional.of(metadata), estimatedRetainedBytes(metadata, json.getCount()));
         }
         catch (IOException e) {
             throw new RuntimeIOException(e, "Failed to read file: %s", file.location());
@@ -211,8 +227,11 @@ public final class TableMetadataReader
         }
     }
 
-    private record CachedMetadata(TableMetadata metadata, int estimatedRetainedBytes)
+    private record CachedMetadata(Optional<TableMetadata> metadata, int estimatedRetainedBytes)
     {
+        // Records that the metadata at the location is not shared, and weighs nothing, as it keeps no metadata
+        private static final CachedMetadata NOT_SHARED = new CachedMetadata(Optional.empty(), 0);
+
         private CachedMetadata
         {
             requireNonNull(metadata, "metadata is null");
