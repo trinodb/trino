@@ -127,12 +127,14 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Sets.intersection;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SystemSessionProperties.SPILL_ENABLED;
 import static io.trino.block.BlockAssertions.createStringsBlock;
+import static io.trino.execution.SplitRunner.BlockedReason.MEMORY;
 import static io.trino.execution.SqlTask.createSqlTask;
 import static io.trino.execution.TaskTestUtils.PLAN_FRAGMENT;
 import static io.trino.execution.TaskTestUtils.SPLIT;
@@ -182,7 +184,10 @@ final class TestAdaptiveOutput
     private static final long ROW_BYTES = Long.BYTES + Byte.BYTES;
     private static final DataSize AMPLE_MEMORY = DataSize.of(40, MEGABYTE);
     // Too little for the rows of every split
-    private static final DataSize SMALL_MEMORY = DataSize.of(3, MEGABYTE);
+    private static final DataSize SPILL_MEMORY = DataSize.of(3, MEGABYTE);
+    // Without spill the copied rows get only a quarter of this, still too little for all of them.
+    // The rest must hold a partitioner for each driver thread.
+    private static final DataSize NO_SPILL_MEMORY = DataSize.of(6, MEGABYTE);
     private static final DataSize BUFFER_SIZE = DataSize.of(256, KILOBYTE);
 
     // What the task has done when the coordinator chooses the output type
@@ -392,6 +397,66 @@ final class TestAdaptiveOutput
     }
 
     @Test
+    @Timeout(20)
+    void testWritersWaitForDrain()
+            throws Exception
+    {
+        try (V2DriverHarness harness = V2DriverHarness.create()) {
+            TaskContext task = harness.budgetedTask(AMPLE_MEMORY, AMPLE_MEMORY, MaintenanceHeadroom.NONE, new SpillSpaceTracker(DataSize.ofBytes(0)));
+            LazyOutputBuffer outputBuffer = undecidedBuffer(task);
+            List<String> events = new CopyOnWriteArrayList<>();
+            AdaptiveOutput output = new AdaptiveOutput(
+                    task,
+                    outputBuffer.getUndecidedOutput().orElseThrow(),
+                    ImmutableList.of(BIGINT),
+                    _ -> V2DriverHarness.sink(1, _ -> {
+                        events.add("sink created");
+                        return new Sink()
+                        {
+                            @Override
+                            public boolean emit(Batch input)
+                            {
+                                return true;
+                            }
+
+                            @Override
+                            public void close()
+                            {
+                                events.add("sink closed");
+                            }
+                        };
+                    }),
+                    Optional.empty(),
+                    DataSize.of(1, MEGABYTE).toBytes());
+            output.drained().addListener(() -> events.add("writers released"), directExecutor());
+            buffer(output, new Page(longs(0, 1)));
+            outputBuffer.setOutputBuffers(PipelinedOutputBuffers.createInitial(BROADCAST));
+
+            TestingExchangeDriver writer = harness.submit(
+                    task.addPipelineContext(0, true, true, false).addDriverContext(),
+                    V2DriverHarness.values(ImmutableList.of(new Page(longs(1, 1)))),
+                    ImmutableList.of(),
+                    output.writerFactory(1, TABLE_SCAN_NODE_ID, new int[] {0}),
+                    Optional.empty());
+            // The type is already chosen, so the writer can only wait for the buffered page to be sent
+            writer.assertBlocked(MEMORY);
+            assertThat(events).isEmpty();
+
+            TestingExchangeDriver drain = harness.submit(
+                    task.addPipelineContext(1, true, true, false).addDriverContext(),
+                    output.drainSourceFactory(TABLE_SCAN_NODE_ID),
+                    ImmutableList.of(),
+                    output.drainSinkFactory(TABLE_SCAN_NODE_ID),
+                    Optional.empty());
+            drain.awaitSuccess();
+            writer.awaitSuccess();
+            // The writers' sinks could need the memory that the drain's sink gives back when it closes
+            assertThat(events).containsExactly("sink created", "sink closed", "writers released", "sink created", "sink closed");
+            assertThat(task.getMemoryReservation().toBytes()).isZero();
+        }
+    }
+
+    @Test
     void testSpillSplitsByDecodedSize()
     {
         // Small as written, but reading it back whole would need more than 2 GiB
@@ -455,17 +520,7 @@ final class TestAdaptiveOutput
         };
         try (V2DriverHarness harness = V2DriverHarness.create()) {
             TaskContext task = harness.budgetedTask(AMPLE_MEMORY, AMPLE_MEMORY, headroom, new SpillSpaceTracker(AMPLE_MEMORY));
-            LazyOutputBuffer outputBuffer = new LazyOutputBuffer(
-                    task.getTaskId(),
-                    0,
-                    executor,
-                    BUFFER_SIZE,
-                    BUFFER_SIZE,
-                    Lazy.from(() -> new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "output buffer")),
-                    () -> {},
-                    new ExchangeManagerRegistry(OpenTelemetry.noop(), noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
-                    Optional.empty());
-            outputBuffer.setOutputBuffers(undecided());
+            LazyOutputBuffer outputBuffer = undecidedBuffer(task);
             List<Page> sent = new CopyOnWriteArrayList<>();
             AdaptiveOutput output = new AdaptiveOutput(
                     task,
@@ -528,6 +583,22 @@ final class TestAdaptiveOutput
             }
             assertThat(task.getMemoryReservation().toBytes()).isZero();
         }
+    }
+
+    private LazyOutputBuffer undecidedBuffer(TaskContext task)
+    {
+        LazyOutputBuffer outputBuffer = new LazyOutputBuffer(
+                task.getTaskId(),
+                0,
+                executor,
+                BUFFER_SIZE,
+                BUFFER_SIZE,
+                Lazy.from(() -> new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "output buffer")),
+                () -> {},
+                new ExchangeManagerRegistry(OpenTelemetry.noop(), noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
+                Optional.empty());
+        outputBuffer.setOutputBuffers(undecided());
+        return outputBuffer;
     }
 
     private static void buffer(AdaptiveOutput output, Page page)
@@ -705,7 +776,11 @@ final class TestAdaptiveOutput
             pool = memoryManager.getMemoryPool();
             queryContext = new QueryContext(
                     session.getQueryId(),
-                    moment == Moment.OUT_OF_MEMORY || moment == Moment.SPILLED ? SMALL_MEMORY : AMPLE_MEMORY,
+                    switch (moment) {
+                        case OUT_OF_MEMORY -> NO_SPILL_MEMORY;
+                        case SPILLED -> SPILL_MEMORY;
+                        default -> AMPLE_MEMORY;
+                    },
                     pool,
                     new TestingGcMonitor(),
                     executor,
@@ -771,7 +846,7 @@ final class TestAdaptiveOutput
                     assertThat(awaitOutput(UndecidedOutputStatus::cannotBufferMore).inputFinished()).isFalse();
                     // The rest of the memory is for the join and the probe
                     assertThat(pool.getTaggedMemoryAllocations(session.getQueryId()).get(AdaptiveOutput.class.getSimpleName()))
-                            .isBetween(1L, SMALL_MEMORY.toBytes() / 4);
+                            .isBetween(1L, NO_SPILL_MEMORY.toBytes() / 4);
                 }
                 case SPILLED -> {
                     awaitAllBuffered();
