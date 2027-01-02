@@ -78,6 +78,8 @@ When spill encryption is enabled (`spill-encryption-enabled` property in
 of spilling to disk, but can protect spilled data from being recovered from spill files.
 Consider reducing the value of `memory-revoking-threshold` when spill
 encryption is enabled, to account for the increase in latency of spilling.
+That property has no effect on queries that run with V2 execution, which
+`experimental.v2-execution-enabled` turns on.
 A query fails when it reads an encrypted spilled page that was corrupted or
 altered.
 
