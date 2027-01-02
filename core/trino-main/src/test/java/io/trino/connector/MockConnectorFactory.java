@@ -118,6 +118,7 @@ public class MockConnectorFactory
     private final Function<SchemaTableName, Optional<String>> getComment;
     private final Optional<Function<SchemaTableName, List<MockConnectorColumnHandle>>> getColumnHandles;
     private final Function<SchemaTableName, TableStatistics> getTableStatistics;
+    private final Function<SchemaTableName, Set<ColumnHandle>> getPartitionColumns;
     private final Function<SchemaTableName, List<String>> checkConstraints;
     private final ApplyProjection applyProjection;
     private final ApplyAggregation applyAggregation;
@@ -187,6 +188,7 @@ public class MockConnectorFactory
             Function<SchemaTableName, Optional<String>> getComment,
             Optional<Function<SchemaTableName, List<MockConnectorColumnHandle>>> getColumnHandles,
             Function<SchemaTableName, TableStatistics> getTableStatistics,
+            Function<SchemaTableName, Set<ColumnHandle>> getPartitionColumns,
             Function<SchemaTableName, List<String>> checkConstraints,
             ApplyProjection applyProjection,
             ApplyAggregation applyAggregation,
@@ -252,6 +254,7 @@ public class MockConnectorFactory
         this.getComment = requireNonNull(getComment, "getComment is null");
         this.getColumnHandles = requireNonNull(getColumnHandles, "getColumnHandles is null");
         this.getTableStatistics = requireNonNull(getTableStatistics, "getTableStatistics is null");
+        this.getPartitionColumns = requireNonNull(getPartitionColumns, "getPartitionColumns is null");
         this.checkConstraints = requireNonNull(checkConstraints, "checkConstraints is null");
         this.applyProjection = requireNonNull(applyProjection, "applyProjection is null");
         this.applyAggregation = requireNonNull(applyAggregation, "applyAggregation is null");
@@ -327,6 +330,7 @@ public class MockConnectorFactory
                 getComment,
                 getColumnHandles,
                 getTableStatistics,
+                getPartitionColumns,
                 checkConstraints,
                 applyProjection,
                 applyAggregation,
@@ -498,6 +502,7 @@ public class MockConnectorFactory
         private Function<SchemaTableName, Optional<String>> getComment = _ -> Optional.empty();
         private Optional<Function<SchemaTableName, List<MockConnectorColumnHandle>>> getColumnHandles = Optional.empty();
         private Function<SchemaTableName, TableStatistics> getTableStatistics = _ -> empty();
+        private Function<SchemaTableName, Set<ColumnHandle>> getPartitionColumns = _ -> ImmutableSet.of();
         private Function<SchemaTableName, List<String>> checkConstraints = _ -> ImmutableList.of();
         private ApplyProjection applyProjection = (_, _, _, _) -> Optional.empty();
         private ApplyAggregation applyAggregation = (_, _, _, _, _) -> Optional.empty();
@@ -672,6 +677,12 @@ public class MockConnectorFactory
         public Builder withGetTableStatistics(Function<SchemaTableName, TableStatistics> getTableStatistics)
         {
             this.getTableStatistics = requireNonNull(getTableStatistics, "getColumns is null");
+            return this;
+        }
+
+        public Builder withGetPartitionColumns(Function<SchemaTableName, Set<ColumnHandle>> getPartitionColumns)
+        {
+            this.getPartitionColumns = requireNonNull(getPartitionColumns, "getPartitionColumns is null");
             return this;
         }
 
@@ -1003,6 +1014,7 @@ public class MockConnectorFactory
                     getComment,
                     getColumnHandles,
                     getTableStatistics,
+                    getPartitionColumns,
                     checkConstraints,
                     applyProjection,
                     applyAggregation,

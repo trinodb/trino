@@ -1067,6 +1067,15 @@ public class DeltaLakeMetadata
     }
 
     @Override
+    public Set<ColumnHandle> getPartitionColumns(ConnectorSession session, ConnectorTableHandle tableHandle)
+    {
+        DeltaLakeTableHandle table = checkValidTableHandle(tableHandle);
+        return getColumns(table.getMetadataEntry(), table.getProtocolEntry()).stream()
+                .filter(column -> column.columnType() == PARTITION_KEY)
+                .collect(toImmutableSet());
+    }
+
+    @Override
     public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table)
     {
         DeltaLakeTableHandle tableHandle = checkValidTableHandle(table);

@@ -363,7 +363,10 @@ public class DefaultJdbcMetadata
                     .filter(column -> !column.getColumnName().equals(MERGE_ROW_ID))
                     .filter(column -> !column.getColumnName().equals(DELETE_ROW_ID))
                     .collect(toImmutableSet());
-            verify(tableColumnSet.containsAll(newPhysicalColumns), "applyProjection called with columns %s and some are not available in existing query: %s", newPhysicalColumns, tableColumnSet);
+            if (!tableColumnSet.containsAll(newPhysicalColumns)) {
+                // The engine may ask for columns that an earlier projection removed. They may not be available in the existing query.
+                return Optional.empty();
+            }
         }
 
         return Optional.of(new ProjectionApplicationResult<>(

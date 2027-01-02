@@ -14,7 +14,16 @@
 package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import io.trino.metadata.Metadata;
+import io.trino.metadata.QualifiedObjectName;
+import io.trino.metadata.TableHandle;
+import io.trino.metadata.TableVersion;
+import io.trino.spi.connector.ColumnHandle;
+import io.trino.spi.connector.PointerType;
+import io.trino.spi.expression.FieldDereference;
+import io.trino.spi.expression.Variable;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.MaterializedRow;
 import io.trino.testing.QueryRunner;
@@ -22,8 +31,14 @@ import io.trino.tpch.TpchTable;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.RowType.field;
+import static io.trino.spi.type.RowType.rowType;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.lang.Math.toIntExact;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -94,6 +109,55 @@ public class TestIcebergPartitionEvolution
         assertQuery("SELECT * FROM " + tableName, "SELECT * FROM nation");
         // Most partitions have one record each. regionkey=2, trunc_name=I has two records, and 15 records are unpartitioned
         assertQuery("SELECT record_count, count(*) FROM \"" + tableName + "$partitions\" GROUP BY record_count", "VALUES (1, 8), (2, 1), (15, 1)");
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testGetPartitionColumns()
+    {
+        String tableName = "test_get_partition_columns_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " (a bigint, b bigint, ts timestamp(6), parent row(child bigint), unused bigint, event_date date, new_date date) " +
+                "WITH (partitioning = ARRAY['a', 'day(ts)', '\"parent.child\"', 'void(unused)'])");
+        assertUpdate("ALTER TABLE " + tableName + " SET PROPERTIES partitioning = ARRAY['bucket(b, 4)']");
+
+        inTransaction(session -> {
+            Metadata metadata = getQueryRunner().getPlannerContext().getMetadata();
+            TableHandle table = metadata.getTableHandle(session, new QualifiedObjectName(session.getCatalog().orElseThrow(), session.getSchema().orElseThrow(), tableName)).orElseThrow();
+            Map<String, ColumnHandle> columns = metadata.getColumnHandles(session, table);
+            // the handle that a scan uses for the nested field
+            ColumnHandle child = getOnlyElement(metadata.applyProjection(
+                            session,
+                            table,
+                            ImmutableList.of(new FieldDereference(BIGINT, new Variable("parent", rowType(field("child", BIGINT))), 0)),
+                            ImmutableMap.of("parent", columns.get("parent")))
+                    .orElseThrow()
+                    .getAssignments())
+                    .getColumn();
+
+            assertThat(metadata.getPartitionColumns(session, table)).containsExactlyInAnyOrder(columns.get("a"), columns.get("b"), columns.get("ts"), child);
+        });
+
+        // one partition column has the name of another column in the old snapshot, and the other one is missing there
+        assertUpdate("INSERT INTO " + tableName + " (a) VALUES 1", 1);
+        long snapshotId = (long) computeScalar("SELECT snapshot_id FROM \"" + tableName + "$history\" ORDER BY made_current_at DESC LIMIT 1");
+        assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN event_date");
+        assertUpdate("ALTER TABLE " + tableName + " RENAME COLUMN new_date TO event_date");
+        assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN added bigint");
+        assertUpdate("ALTER TABLE " + tableName + " SET PROPERTIES partitioning = ARRAY['event_date', 'added']");
+        inTransaction(session -> {
+            Metadata metadata = getQueryRunner().getPlannerContext().getMetadata();
+            TableHandle table = metadata.getTableHandle(
+                            session,
+                            new QualifiedObjectName(session.getCatalog().orElseThrow(), session.getSchema().orElseThrow(), tableName),
+                            Optional.empty(),
+                            Optional.of(new TableVersion(PointerType.TARGET_ID, BIGINT, snapshotId)))
+                    .orElseThrow();
+            Map<String, ColumnHandle> columns = metadata.getColumnHandles(session, table);
+
+            assertThat(metadata.getPartitionColumns(session, table))
+                    .contains(columns.get("new_date"))
+                    .doesNotContain(columns.get("event_date"));
+        });
         assertUpdate("DROP TABLE " + tableName);
     }
 

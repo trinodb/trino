@@ -20,6 +20,7 @@ import io.trino.cost.TaskCountEstimator;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
 import io.trino.metadata.FunctionResolver;
+import io.trino.metadata.GlobalFunctionCatalog;
 import io.trino.metadata.Metadata;
 import io.trino.security.AllowAllAccessControl;
 import io.trino.spi.function.CatalogSchemaFunctionName;
@@ -35,18 +36,23 @@ import io.trino.sql.planner.optimizations.SymbolMapper;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Aggregation;
 import io.trino.sql.planner.plan.Assignments;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.GroupIdNode;
+import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.tree.QualifiedName;
 
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
@@ -57,7 +63,10 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.IrExpressions.comparison;
+import static io.trino.sql.ir.IrUtils.and;
+import static io.trino.sql.ir.IrUtils.or;
 import static io.trino.sql.planner.OptimizerConfig.DistinctAggregationsStrategy.AUTOMATIC;
 import static io.trino.sql.planner.OptimizerConfig.DistinctAggregationsStrategy.PRE_AGGREGATE;
 import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
@@ -82,6 +91,20 @@ import static java.util.function.Function.identity;
  *        GROUP-ID GROUPING SETS ((a1, a2,..., an, b1, b2, ... ,bn), (a1, a2,..., an, c1), ..., ((a1, a2,..., an, ck)))
  *      GROUP BY a1, a2,..., an, c1,..., ck, group
  *  GROUP BY a1, a2,..., an
+ *
+ * A global aggregation may also have masks. Non-distinct aggregations keep their mask in the inner aggregation. For every mask m of a distinct
+ * aggregation, the inner aggregation counts the rows that pass it, so the outer aggregation sees which values of c passed the mask at least once:
+ *
+ *  SELECT F1(b1) FILTER (WHERE m1), F2(distinct c1) FILTER (WHERE m2) FROM Table
+ *
+ *  INTO
+ *
+ *  SELECT arbitrary(f1) FILTER (WHERE group=0), F2(c1) FILTER (WHERE group=1 AND h2 > 0) FROM
+ *      SELECT F1(b1) FILTER (WHERE m1) as f1, count(*) FILTER (WHERE m2) as h2, c1, group FROM
+ *        SELECT b1, c1, m1, m2, group FROM Table
+ *        GROUP-ID GROUPING SETS ((b1, m1), (c1, m2))
+ *      WHERE group=0 OR (group=1 AND m2)
+ *      GROUP BY c1, group
  */
 public class OptimizeMixedDistinctAggregations
         implements Rule<AggregationNode>
@@ -90,16 +113,41 @@ public class OptimizeMixedDistinctAggregations
     private static final CatalogSchemaFunctionName COUNT_IF_NAME = builtinFunctionName("count_if");
     private static final CatalogSchemaFunctionName APPROX_DISTINCT_NAME = builtinFunctionName("approx_distinct");
 
+    // The outer aggregation returns NULL for non-distinct aggregations when there are no input rows at all.
+    // This is the correct result for the functions below. A plugin function may return something else, which we have no way to find out.
+    private static final Set<CatalogSchemaFunctionName> NULL_ON_EMPTY_INPUT_FUNCTIONS = Stream.of(
+                    "any_value",
+                    "approx_percentile",
+                    "array_agg",
+                    "avg",
+                    "bool_and",
+                    "bool_or",
+                    "corr",
+                    "covar_pop",
+                    "covar_samp",
+                    "geometric_mean",
+                    "max",
+                    "max_by",
+                    "min",
+                    "min_by",
+                    "stddev",
+                    "stddev_pop",
+                    "sum",
+                    "var_pop",
+                    "variance")
+            .map(GlobalFunctionCatalog::builtinFunctionName)
+            .collect(toImmutableSet());
+
     private static final Pattern<AggregationNode> PATTERN = aggregation()
             .matching(OptimizeMixedDistinctAggregations::canUsePreAggregate);
 
     public static boolean canUsePreAggregate(AggregationNode aggregationNode)
     {
-        // single distinct can be supported in this rule, but it is already supported by SingleDistinctAggregationToGroupBy, which produces simpler plans (without group-id)
-        return (hasMultipleDistincts(aggregationNode) || hasMixedDistinctAndNonDistincts(aggregationNode)) &&
+        // single distinct without a mask can be supported in this rule, but it is already supported by SingleDistinctAggregationToGroupBy, which produces simpler plans (without group-id)
+        return (hasMultipleDistincts(aggregationNode) || hasMixedDistinctAndNonDistincts(aggregationNode) || hasMaskedDistinct(aggregationNode)) &&
                 allDistinctAggregationsHaveSingleArgument(aggregationNode) &&
                 noFilters(aggregationNode) &&
-                noMasks(aggregationNode) &&
+                (noMasks(aggregationNode) || canPreAggregateWithMasks(aggregationNode)) &&
                 !aggregationNode.hasOrderings() &&
                 aggregationNode.getStep().equals(SINGLE);
     }
@@ -130,6 +178,29 @@ public class OptimizeMixedDistinctAggregations
         return distincts > 0 && distincts < aggregationNode.getAggregations().size();
     }
 
+    static boolean hasMaskedDistinct(AggregationNode aggregationNode)
+    {
+        return aggregationNode.getAggregations()
+                .values().stream()
+                .anyMatch(aggregation -> aggregation.isDistinct() && aggregation.getMask().isPresent());
+    }
+
+    // Limited to a global aggregation, where a distinct aggregation with a mask otherwise runs on a single thread
+    private static boolean canPreAggregateWithMasks(AggregationNode aggregationNode)
+    {
+        return aggregationNode.hasSingleGlobalAggregation() &&
+                aggregationNode.getAggregations()
+                        .values().stream()
+                        .filter(aggregation -> !aggregation.isDistinct())
+                        .map(aggregation -> aggregation.getResolvedFunction().signature().getName())
+                        .allMatch(name -> isZeroOnEmptyInput(name) || NULL_ON_EMPTY_INPUT_FUNCTIONS.contains(name));
+    }
+
+    private static boolean isZeroOnEmptyInput(CatalogSchemaFunctionName name)
+    {
+        return name.equals(COUNT_NAME) || name.equals(COUNT_IF_NAME) || name.equals(APPROX_DISTINCT_NAME);
+    }
+
     private static boolean allDistinctAggregationsHaveSingleArgument(AggregationNode aggregation)
     {
         return aggregation.getAggregations()
@@ -145,7 +216,7 @@ public class OptimizeMixedDistinctAggregations
                 .noneMatch(aggregation -> aggregation.getFilter().isPresent());
     }
 
-    private static boolean noMasks(AggregationNode aggregationNode)
+    static boolean noMasks(AggregationNode aggregationNode)
     {
         return aggregationNode.getAggregations()
                 .values().stream()
@@ -220,9 +291,38 @@ public class OptimizeMixedDistinctAggregations
                     new Constant(BIGINT, 0L)));
         }
 
+        // The masks of distinct aggregations are part of the grouping set of every distinct argument. They need their own output symbols,
+        // because a mask can also be a distinct argument.
+        Map<Symbol, Symbol> groupIdMasks = new LinkedHashMap<>();
+        for (Aggregation aggregation : node.getAggregations().values()) {
+            if (aggregation.isDistinct()) {
+                aggregation.getMask().ifPresent(mask -> groupIdMasks.computeIfAbsent(mask, _ -> symbolAllocator.newSymbol(mask)));
+            }
+        }
+        groupIdMasks.forEach((mask, groupIdMask) -> groupIdOutputToInputColumnMapping.put(groupIdMask, mask));
+
+        ImmutableMap.Builder<Symbol, Aggregation> innerAggregations = ImmutableMap.builder();
+        // for every mask of a distinct aggregation, the number of rows of the inner group that pass the mask
+        Map<Symbol, Symbol> maskedRowCounts = new HashMap<>();
+        for (Aggregation aggregation : node.getAggregations().values()) {
+            if (aggregation.isDistinct() && aggregation.getMask().isPresent()) {
+                maskedRowCounts.computeIfAbsent(aggregation.getMask().get(), mask -> {
+                    Symbol maskedRowCount = symbolAllocator.newSymbol("masked_row_count", BIGINT);
+                    innerAggregations.put(maskedRowCount, new Aggregation(
+                            metadata.resolveBuiltinFunction(getCharVarcharCoercion(context.getSession()), "count", ImmutableList.of()),
+                            ImmutableList.of(),
+                            false,
+                            Optional.empty(),
+                            Optional.empty(),
+                            Optional.of(groupIdMasks.get(mask))));
+                    return maskedRowCount;
+                });
+            }
+        }
+
         ImmutableMap.Builder<Symbol, Aggregation> outerAggregations = ImmutableMap.builder();
         // for de-duplication of group id filters
-        Map<Integer, Symbol> groupIdFilterSymbolByGroupId = new HashMap<>();
+        Map<DistinctInput, Symbol> groupIdFilterSymbols = new HashMap<>();
         // prepare outer aggregations and filter expression, symbol for distinct aggregations
         for (Entry<Symbol, Aggregation> entry : node.getAggregations().entrySet()) {
             Aggregation originalAggregation = entry.getValue();
@@ -230,14 +330,23 @@ public class OptimizeMixedDistinctAggregations
                 // for the outer aggregation node, replace distinct aggregation with non-distinct aggregation with FILTER (WHERE group_id=X)
                 Symbol aggregationInput = Symbol.from(originalAggregation.getArguments().getFirst());
                 Integer groupId = distinctAggregationArgumentToGroupIdMap.get(aggregationInput);
-                Symbol groupIdFilterSymbol = groupIdFilterSymbolByGroupId.computeIfAbsent(groupId, _ -> {
+                Symbol groupIdFilterSymbol = groupIdFilterSymbols.computeIfAbsent(new DistinctInput(groupId, originalAggregation.getMask()), _ -> {
                     Symbol filterSymbol = symbolAllocator.newSymbol("gid-filter-" + groupId, BOOLEAN);
-                    groupIdFilters.put(filterSymbol, comparison(
+                    Expression groupIdFilter = comparison(
                             metadata,
                             getCharVarcharCoercion(context.getSession()),
                             EQUAL,
                             groupSymbol.toSymbolReference(),
-                            new Constant(BIGINT, (long) groupId)));
+                            new Constant(BIGINT, (long) groupId));
+                    if (originalAggregation.getMask().isPresent()) {
+                        groupIdFilter = and(groupIdFilter, comparison(
+                                metadata,
+                                getCharVarcharCoercion(context.getSession()),
+                                GREATER_THAN,
+                                maskedRowCounts.get(originalAggregation.getMask().get()).toSymbolReference(),
+                                new Constant(BIGINT, 0L)));
+                    }
+                    groupIdFilters.put(filterSymbol, groupIdFilter);
                     return filterSymbol;
                 });
 
@@ -251,11 +360,11 @@ public class OptimizeMixedDistinctAggregations
             }
         }
 
-        ImmutableMap.Builder<Symbol, Aggregation> innerAggregations = ImmutableMap.builder();
         // Add coalesce projection node to handle count(), count_if(), approx_distinct() functions return a non-null result without any input
         ImmutableMap.Builder<Symbol, Symbol> coalesceSymbolsBuilder = ImmutableMap.builder();
-        // each non-distinct aggregation argument gets a new GroupIdNode output, so it is aggregated in grouping set 0 but never grouped by,
-        // even if a later optimizer finds the argument equal to a distinct aggregation argument (e.g. through a join condition)
+        // each column that a non-distinct aggregation reads, including its mask, gets a new GroupIdNode output, so it is aggregated in
+        // grouping set 0 but never grouped by, even if a later optimizer finds the column equal to a distinct aggregation argument
+        // (e.g. through a join condition)
         Map<Symbol, Symbol> nonDistinctArgumentToGroupIdOutput = node.getAggregations().values().stream()
                 .filter(aggregation -> !aggregation.isDistinct())
                 .flatMap(aggregation -> extractUnique(aggregation).stream())
@@ -290,8 +399,7 @@ public class OptimizeMixedDistinctAggregations
                             Optional.empty());
                     Symbol outerAggregationOutputSymbol = origalAggregationOutputSymbol;
                     // handle 0 on empty input aggregations
-                    CatalogSchemaFunctionName name = originalAggregation.getResolvedFunction().signature().getName();
-                    if (name.equals(COUNT_NAME) || name.equals(COUNT_IF_NAME) || name.equals(APPROX_DISTINCT_NAME)) {
+                    if (isZeroOnEmptyInput(originalAggregation.getResolvedFunction().signature().getName())) {
                         Symbol coalesceSymbol = symbolAllocator.newSymbol("coalesce_expr", origalAggregationOutputSymbol.type());
                         outerAggregationOutputSymbol = coalesceSymbol;
                         coalesceSymbolsBuilder.put(coalesceSymbol, origalAggregationOutputSymbol);
@@ -308,12 +416,16 @@ public class OptimizeMixedDistinctAggregations
         GroupIdNode groupIdNode = new GroupIdNode(
                 context.getIdAllocator().getNextId(),
                 node.getSource(),
-                createGroups(node.getGroupingKeys(), nonDistinctArgumentToGroupIdOutput.values(), hasNonDistinctAggregation, distinctAggregationArgumentToGroupIdMap),
+                createGroups(node.getGroupingKeys(), groupIdMasks.values(), nonDistinctArgumentToGroupIdOutput.values(), hasNonDistinctAggregation, distinctAggregationArgumentToGroupIdMap),
                 groupIdOutputToInputColumnMapping.buildKeepingLast(), // not buildOrThrow: a distinct aggregation argument can be a grouping key
                 ImmutableList.of(),
                 groupSymbol);
+        PlanNode innerAggregationSource = createMaskFilter(context, node, groupSymbol, hasNonDistinctAggregation, distinctAggregationArgumentToGroupIdMap, groupIdMasks)
+                .<PlanNode>map(filter -> new FilterNode(context.getIdAllocator().getNextId(), groupIdNode, filter))
+                .orElse(groupIdNode);
 
-        // 2. Add inner Aggregation node which has aggregations on non-distinct symbols from the original plan. Generates
+        // 2. Add inner Aggregation node which has aggregations on non-distinct symbols from the original plan,
+        // and for every mask of a distinct aggregation the number of rows that pass the mask. Generates
         //      SELECT a1, a2,..., an, F1(b1) as f1, F2(b2) as f2,...., Fm(bm) as fm, c1,...., (ck), group
         // part in the optimized plan mentioned above.
         //
@@ -326,7 +438,7 @@ public class OptimizeMixedDistinctAggregations
                 .add(groupSymbol).build();
         AggregationNode innerAggregationNode = new AggregationNode(
                 context.getIdAllocator().getNextId(),
-                groupIdNode,
+                innerAggregationSource,
                 innerAggregations.buildOrThrow(),
                 singleGroupingSet(ImmutableList.copyOf(innerAggregationGropingKeys)),
                 ImmutableList.of(),
@@ -367,11 +479,59 @@ public class OptimizeMixedDistinctAggregations
         return Result.ofPlanNode(new ProjectNode(context.getIdAllocator().getNextId(), outerAggregationNode, outputSymbols.build()));
     }
 
+    /**
+     * Removes the rows with values of distinct arguments that no mask accepts, so that they are not aggregated.
+     */
+    private Optional<Expression> createMaskFilter(
+            Context context,
+            AggregationNode node,
+            Symbol groupSymbol,
+            boolean hasNonDistinctAggregation,
+            Map<Symbol, Integer> distinctAggregationArgumentToGroupIdMap,
+            Map<Symbol, Symbol> groupIdMasks)
+    {
+        // masks of the distinct aggregations by group, without the groups that have a distinct aggregation without a mask
+        Map<Integer, Set<Expression>> groupMasks = new HashMap<>();
+        Set<Integer> unmaskedGroups = new HashSet<>();
+        for (Aggregation aggregation : node.getAggregations().values()) {
+            if (aggregation.isDistinct()) {
+                int groupId = distinctAggregationArgumentToGroupIdMap.get(Symbol.from(aggregation.getArguments().getFirst()));
+                if (aggregation.getMask().isPresent()) {
+                    groupMasks.computeIfAbsent(groupId, _ -> new LinkedHashSet<>()).add(groupIdMasks.get(aggregation.getMask().get()).toSymbolReference());
+                }
+                else {
+                    unmaskedGroups.add(groupId);
+                }
+            }
+        }
+        groupMasks.keySet().removeAll(unmaskedGroups);
+        if (groupMasks.isEmpty()) {
+            return Optional.empty();
+        }
+
+        ImmutableList.Builder<Expression> groupFilters = ImmutableList.builder();
+        int groupCount = distinctAggregationArgumentToGroupIdMap.size() + (hasNonDistinctAggregation ? 1 : 0);
+        for (int groupId = 0; groupId < groupCount; groupId++) {
+            Expression groupFilter = comparison(
+                    metadata,
+                    getCharVarcharCoercion(context.getSession()),
+                    EQUAL,
+                    groupSymbol.toSymbolReference(),
+                    new Constant(BIGINT, (long) groupId));
+            if (groupMasks.containsKey(groupId)) {
+                groupFilter = and(groupFilter, or(groupMasks.get(groupId)));
+            }
+            groupFilters.add(groupFilter);
+        }
+        return Optional.of(or(groupFilters.build()));
+    }
+
     // non-distinct group = {grouping keys + nonDistinctAggregationArguments}
-    // distinct groups = {grouping keys + distinct aggregation argument}
+    // distinct groups = {grouping keys + distinct masks + distinct aggregation argument}
     // symbols present in Group_i will be set, rest will be Null
     private static List<List<Symbol>> createGroups(
             List<Symbol> groupingKeys,
+            Collection<Symbol> distinctMasks,
             Collection<Symbol> nonDistinctAggregationArguments,
             boolean hasNonDistinctAggregation,
             Map<Symbol, Integer> distinctAggregationArgumentToGroupIdMap)
@@ -390,8 +550,10 @@ public class OptimizeMixedDistinctAggregations
                 .sorted(comparingByValue()) // sorting is necessary because group id is based on the order of grouping sets and must match the id in distinctAggregationArgumentToGroupIdMap
                 .forEach(entry -> {
                     Symbol distinctAggregationInput = entry.getKey();
-                    groups.add(ImmutableList.copyOf(ImmutableSet.<Symbol>builder().addAll(groupingKeys).add(distinctAggregationInput).build()));
+                    groups.add(ImmutableList.copyOf(ImmutableSet.<Symbol>builder().addAll(groupingKeys).addAll(distinctMasks).add(distinctAggregationInput).build()));
                 });
         return groups.build();
     }
+
+    private record DistinctInput(int groupId, Optional<Symbol> mask) {}
 }

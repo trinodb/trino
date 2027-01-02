@@ -327,6 +327,15 @@ public class TracingMetadata
     }
 
     @Override
+    public Set<ColumnHandle> getPartitionColumns(Session session, TableHandle tableHandle)
+    {
+        Span span = startSpan("getPartitionColumns", tableHandle);
+        try (var _ = scopedSpan(span)) {
+            return delegate.getPartitionColumns(session, tableHandle);
+        }
+    }
+
+    @Override
     public TableSchema getTableSchema(Session session, TableHandle tableHandle)
     {
         Span span = startSpan("getTableSchema", tableHandle);

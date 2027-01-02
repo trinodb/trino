@@ -36,6 +36,7 @@ import io.trino.spi.connector.SaveMode;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.connector.TableScanRedirectApplicationResult;
+import io.trino.spi.expression.Variable;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.session.PropertyMetadata;
@@ -345,6 +346,22 @@ public class TestDefaultJdbcMetadata
 
         assertTrinoExceptionThrownBy(() -> metadata.getTableMetadata(SESSION, tableHandle))
                 .hasErrorCode(NOT_FOUND);
+    }
+
+    @Test
+    public void testApplyProjectionWithColumnMissingFromTableHandle()
+    {
+        ConnectorSession session = TestingConnectorSession.builder()
+                .setPropertyMetadata(new JdbcMetadataSessionProperties(new JdbcMetadataConfig(), Optional.empty()).getSessionProperties())
+                .build();
+        Map<String, ColumnHandle> columns = metadata.getColumnHandles(session, tableHandle);
+        Variable text = new Variable("text", VARCHAR);
+        Variable value = new Variable("value", BIGINT);
+
+        ConnectorTableHandle textOnly = metadata.applyProjection(session, tableHandle, ImmutableList.of(text), ImmutableMap.of("text", columns.get("text"))).orElseThrow().getHandle();
+
+        assertThat(metadata.applyProjection(session, textOnly, ImmutableList.of(text, value), ImmutableMap.of("text", columns.get("text"), "value", columns.get("value"))))
+                .isEmpty();
     }
 
     @Test

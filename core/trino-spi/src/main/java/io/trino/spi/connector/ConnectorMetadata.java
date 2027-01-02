@@ -257,6 +257,20 @@ public interface ConnectorMetadata
     }
 
     /**
+     * Return the columns whose predicates the connector can use to skip partitions of the table. This includes
+     * the source columns of partition transforms, such as {@code ts} of a table that is partitioned by {@code day(ts)}.
+     * The handles of top-level columns are equal to those of {@link #getColumnHandles}. A source column that is nested in
+     * a row is returned as a projected column.
+     * <p>
+     * This method is called during planning, so it must answer from the metadata of the table, and must never list
+     * partitions or files. The result is empty when the table has no partition columns, or when the connector does not know them.
+     */
+    default Set<ColumnHandle> getPartitionColumns(ConnectorSession session, ConnectorTableHandle table)
+    {
+        return Set.of();
+    }
+
+    /**
      * Return table schema definition for the specified table handle.
      * This method is useful when getting full table metadata is expensive.
      *
@@ -1490,6 +1504,10 @@ public interface ConnectorMetadata
      * <b>Note</b>: it's critical for connectors to return Optional.empty() if calling this method has no effect for that
      * invocation, even if the connector generally supports pushdown. Doing otherwise can cause the optimizer
      * to loop indefinitely.
+     * </p>
+     * <p>
+     * The assignments may contain columns that the table handle does not currently have, for example because an earlier
+     * call to this method removed them. A connector that cannot provide such columns must return {@link Optional#empty()}.
      * </p>
      * <p>
      * If the method returns a result, the list of projections in the result *replaces* the existing ones, and the

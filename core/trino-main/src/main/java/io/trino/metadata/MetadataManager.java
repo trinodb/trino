@@ -553,6 +553,14 @@ public final class MetadataManager
     }
 
     @Override
+    public Set<ColumnHandle> getPartitionColumns(Session session, TableHandle tableHandle)
+    {
+        CatalogHandle catalogHandle = tableHandle.catalogHandle();
+        ConnectorMetadata metadata = getMetadata(session, catalogHandle);
+        return metadata.getPartitionColumns(session.toConnectorSession(catalogHandle), tableHandle.connectorHandle());
+    }
+
+    @Override
     public TableSchema getTableSchema(Session session, TableHandle tableHandle)
     {
         CatalogHandle catalogHandle = tableHandle.catalogHandle();

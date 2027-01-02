@@ -42,17 +42,38 @@ create them.
 - **Default value:** `AUTOMATIC`
 - **Session property:** `distinct_aggregations_strategy`
 
-The strategy to use for multiple distinct aggregations.
+The strategy to use for multiple distinct aggregations, for a mix of distinct and non-distinct
+aggregations, and for global distinct aggregations with a filter.
 - `SINGLE_STEP` Computes distinct aggregations in single-step without any pre-aggregations.
 This strategy will perform poorly if the number of distinct grouping keys is small.
 - `MARK_DISTINCT` uses `MarkDistinct` for multiple distinct aggregations or for mix of distinct and non-distinct aggregations.
-- `PRE_AGGREGATE` Computes distinct aggregations using a combination of aggregation and pre-aggregation steps.
+- `PRE_AGGREGATE` Computes distinct aggregations, and non-distinct aggregations mixed with them, using a combination of aggregation and pre-aggregation steps.
+This includes global distinct aggregations with a filter.
 - `SPLIT_TO_SUBQUERIES` Splits the aggregation input to independent sub-queries, where each subquery computes single distinct aggregation thus improving parallelism
 - `AUTOMATIC` chooses the strategy automatically.
 
 Single-step strategy is preferred. However, for cases with limited concurrency due to
 a small number of distinct grouping keys, it will choose an alternative strategy
 based on input data statistics.
+
+## `optimizer.fuse-global-aggregations.enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `true`
+- **Session property:** `fuse_global_aggregations_enabled`
+
+Compute several global aggregations over the same table with a single scan of the
+table. This speeds up queries such as reports made of scalar subqueries, which
+otherwise read the table once for each aggregation. The scans stay separate when a
+single scan would read more data.
+
+Aggregations over the same inner join are also computed together, when at most one
+of the joined tables has a different filter for each aggregation. In this case, a
+table can be read more than by the separate joins, but at most once in full. This
+applies to the table with the different filters, and to a table that is sorted, but
+not partitioned, by the join key. It also applies to a partitioned table that is
+smaller than the combined rows that it is joined to. Such a table can become the
+build side of the join, which does not receive a dynamic filter.
 
 ## `optimizer.push-aggregation-through-outer-join`
 

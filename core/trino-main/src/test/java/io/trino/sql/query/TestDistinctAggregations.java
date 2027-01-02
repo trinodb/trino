@@ -310,6 +310,54 @@ public class TestDistinctAggregations
     }
 
     @Test
+    public void testDistinctWithOverlappingFilters()
+    {
+        // y is NULL for one row, and no row has y > 100
+        String input = "(VALUES (1, 1), (1, 2), (2, 2), (2, 2), (NULL, 2), (3, 3), (4, NULL)) t (x, y)";
+
+        assertThat(assertions.query(
+                """
+                SELECT
+                    count(DISTINCT x) FILTER (WHERE y <= 2),
+                    count(DISTINCT x) FILTER (WHERE y >= 2),
+                    cardinality(array_agg(DISTINCT x) FILTER (WHERE y >= 2)),
+                    count(DISTINCT x) FILTER (WHERE y > 100)
+                FROM\s""" + input))
+                .matches("VALUES (BIGINT '2', BIGINT '3', BIGINT '4', BIGINT '0')");
+
+        assertThat(assertions.query(
+                """
+                SELECT
+                    count(DISTINCT x) FILTER (WHERE y <= 2),
+                    count(DISTINCT y),
+                    count(x) FILTER (WHERE y <= 2),
+                    sum(x),
+                    count(DISTINCT x) FILTER (WHERE y > 100),
+                    count(*) FILTER (WHERE y > 100),
+                    sum(x) FILTER (WHERE y > 100)
+                FROM\s""" + input))
+                .matches("VALUES (BIGINT '2', BIGINT '3', BIGINT '4', BIGINT '13', BIGINT '0', BIGINT '0', CAST(NULL AS BIGINT))");
+
+        // no row passes any filter
+        assertThat(assertions.query(
+                """
+                SELECT
+                    count(DISTINCT x) FILTER (WHERE y > 100),
+                    count(*) FILTER (WHERE y > 200),
+                    sum(x) FILTER (WHERE y > 200)
+                FROM\s""" + input))
+                .matches("VALUES (BIGINT '0', BIGINT '0', CAST(NULL AS BIGINT))");
+
+        // no input rows
+        assertThat(assertions.query("SELECT count(DISTINCT x) FILTER (WHERE y <= 2), count(*), sum(x) FROM " + input + " WHERE x > 100"))
+                .matches("VALUES (BIGINT '0', BIGINT '0', CAST(NULL AS BIGINT))");
+
+        // the filter is also the argument
+        assertThat(assertions.query("SELECT count(DISTINCT b) FILTER (WHERE b), count(b) FROM (VALUES true, true, false, NULL) t (b)"))
+                .matches("VALUES (BIGINT '1', BIGINT '3')");
+    }
+
+    @Test
     public void testUuidDistinct()
     {
         assertThat(assertions.query(

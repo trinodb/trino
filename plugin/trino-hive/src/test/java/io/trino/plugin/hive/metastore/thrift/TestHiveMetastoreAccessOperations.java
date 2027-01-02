@@ -16,8 +16,12 @@ package io.trino.plugin.hive.metastore.thrift;
 import com.google.common.collect.ImmutableMultiset;
 import com.google.common.collect.Multiset;
 import io.trino.Session;
+import io.trino.metadata.Metadata;
+import io.trino.metadata.QualifiedObjectName;
+import io.trino.metadata.TableHandle;
 import io.trino.plugin.hive.HiveQueryRunner;
 import io.trino.plugin.hive.metastore.MetastoreMethod;
+import io.trino.spi.connector.ColumnHandle;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.services.junit.SequentialMethods;
@@ -26,6 +30,7 @@ import org.junit.jupiter.api.Test;
 
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
 import static io.trino.plugin.hive.metastore.MetastoreInvocations.assertMetastoreInvocationsForQuery;
+import static io.trino.plugin.hive.metastore.MetastoreInvocations.filterInvocations;
 import static io.trino.plugin.hive.metastore.MetastoreMethod.ALTER_PARTITION;
 import static io.trino.plugin.hive.metastore.MetastoreMethod.CREATE_TABLE;
 import static io.trino.plugin.hive.metastore.MetastoreMethod.GET_DATABASE;
@@ -39,6 +44,7 @@ import static io.trino.plugin.hive.metastore.MetastoreMethod.REPLACE_TABLE;
 import static io.trino.plugin.hive.metastore.MetastoreMethod.UPDATE_PARTITION_STATISTICS;
 import static io.trino.plugin.hive.metastore.MetastoreMethod.UPDATE_TABLE_STATISTICS;
 import static io.trino.testing.TestingNames.randomNameSuffix;
+import static org.assertj.core.api.Assertions.assertThat;
 
 @SequentialMethods // metastore invocation counters shares mutable state so can't be run from many threads simultaneously
 public class TestHiveMetastoreAccessOperations
@@ -181,6 +187,23 @@ public class TestHiveMetastoreAccessOperations
                         .add(GET_PARTITION_NAMES_BY_FILTER)
                         .add(GET_PARTITIONS_BY_NAMES)
                         .build());
+    }
+
+    @Test
+    public void testGetPartitionColumns()
+    {
+        assertUpdate("CREATE TABLE test_get_partition_columns WITH (partitioned_by = ARRAY['part']) AS SELECT 1 AS data, 10 AS part", 1);
+
+        inTransaction(session -> {
+            Metadata metadata = getQueryRunner().getPlannerContext().getMetadata();
+            TableHandle table = metadata.getTableHandle(session, new QualifiedObjectName(session.getCatalog().orElseThrow(), session.getSchema().orElseThrow(), "test_get_partition_columns")).orElseThrow();
+            ColumnHandle partitionColumn = metadata.getColumnHandles(session, table).get("part");
+            Multiset<MetastoreMethod> invocations = filterInvocations(getQueryRunner().getSpans());
+
+            assertThat(metadata.getPartitionColumns(session, table)).containsExactly(partitionColumn);
+            // the partitions are not listed
+            assertThat(filterInvocations(getQueryRunner().getSpans())).isEqualTo(invocations);
+        });
     }
 
     @Test

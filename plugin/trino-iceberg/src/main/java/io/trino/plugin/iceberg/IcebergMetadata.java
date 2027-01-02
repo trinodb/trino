@@ -393,7 +393,6 @@ import static io.trino.plugin.iceberg.IcebergUtil.getFileScanPartitionSpec;
 import static io.trino.plugin.iceberg.IcebergUtil.getHiveCompressionCodec;
 import static io.trino.plugin.iceberg.IcebergUtil.getIcebergTableProperties;
 import static io.trino.plugin.iceberg.IcebergUtil.getPartitionColumn;
-import static io.trino.plugin.iceberg.IcebergUtil.getPartitionColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.getPartitionKeys;
 import static io.trino.plugin.iceberg.IcebergUtil.getPartitionValues;
 import static io.trino.plugin.iceberg.IcebergUtil.getProjectedColumns;
@@ -890,7 +889,7 @@ public class IcebergMetadata
 
         IcebergPartitioningHandle partitioningHandle = IcebergPartitioningHandle.create(partitionSpec, typeManager);
 
-        Map<Integer, IcebergColumnHandle> partitionColumnById = getPartitionColumns(icebergTable, typeManager).stream()
+        Map<Integer, IcebergColumnHandle> partitionColumnById = IcebergUtil.getPartitionColumns(icebergTable, typeManager).stream()
                 .collect(toImmutableMap(IcebergColumnHandle::getId, identity()));
         List<IcebergColumnHandle> partitionColumns = partitionSpec.fields().stream()
                 .map(PartitionField::sourceId)
@@ -1226,6 +1225,23 @@ public class IcebergMetadata
             return corruptedTableHandle.schemaTableName();
         }
         return getSchemaTableName(table);
+    }
+
+    @Override
+    public Set<ColumnHandle> getPartitionColumns(ConnectorSession session, ConnectorTableHandle tableHandle)
+    {
+        IcebergTableHandle table = checkValidTableHandle(tableHandle);
+        Schema schema = SchemaParser.fromJson(table.getTableSchemaJson());
+        // The specs belong to the table, and the schema to the snapshot that is read
+        Schema specSchema = table.getPartitionSpecSchemaJson().map(SchemaParser::fromJson).orElse(schema);
+        // Files keep the partition spec that they were written with, so the older specs count too
+        Set<Integer> sourceIds = table.getPartitionSpecJsons().values().stream()
+                .flatMap(partitionSpec -> PartitionSpecParser.fromJson(specSchema, partitionSpec).fields().stream())
+                .filter(field -> !field.transform().isVoid())
+                .map(PartitionField::sourceId)
+                .filter(sourceId -> schema.findField(sourceId) != null)
+                .collect(toImmutableSet());
+        return ImmutableSet.copyOf(getProjectedColumns(schema, typeManager, sourceIds));
     }
 
     @Override
@@ -2055,7 +2071,7 @@ public class IcebergMetadata
                 table.spec().specId(),
                 sortInfo.supportedSortFields(),
                 sortInfo.sortOrderId(),
-                getPartitionColumns(table, typeManager),
+                IcebergUtil.getPartitionColumns(table, typeManager),
                 table.location(),
                 getFileFormat(table),
                 table.properties());
@@ -2285,7 +2301,7 @@ public class IcebergMetadata
                         tableHandle.getSnapshotId(),
                         tableSchemaJson,
                         tableHandle.getPartitionSpecJsons().get(specId),
-                        getPartitionColumns(icebergTable, typeManager),
+                        IcebergUtil.getPartitionColumns(icebergTable, typeManager),
                         sortInfo.supportedSortFields(),
                         sortInfo.sortOrderId(),
                         getFileFormat(tableHandle.getStorageProperties()),

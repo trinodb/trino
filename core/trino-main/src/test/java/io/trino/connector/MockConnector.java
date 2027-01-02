@@ -111,6 +111,7 @@ import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.transaction.IsolationLevel;
 import io.trino.spi.type.Type;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
@@ -162,6 +163,7 @@ public class MockConnector
     private final Function<SchemaTableName, Optional<String>> getComment;
     private final Optional<Function<SchemaTableName, List<MockConnectorColumnHandle>>> getColumnHandles;
     private final Function<SchemaTableName, TableStatistics> getTableStatistics;
+    private final Function<SchemaTableName, Set<ColumnHandle>> getPartitionColumns;
     private final Function<SchemaTableName, List<String>> checkConstraints;
     private final MockConnectorFactory.ApplyProjection applyProjection;
     private final MockConnectorFactory.ApplyAggregation applyAggregation;
@@ -227,6 +229,7 @@ public class MockConnector
             Function<SchemaTableName, Optional<String>> getComment,
             Optional<Function<SchemaTableName, List<MockConnectorColumnHandle>>> getColumnHandles,
             Function<SchemaTableName, TableStatistics> getTableStatistics,
+            Function<SchemaTableName, Set<ColumnHandle>> getPartitionColumns,
             Function<SchemaTableName, List<String>> checkConstraints,
             ApplyProjection applyProjection,
             ApplyAggregation applyAggregation,
@@ -291,6 +294,7 @@ public class MockConnector
         this.getComment = requireNonNull(getComment, "getComment is null");
         this.getColumnHandles = requireNonNull(getColumnHandles, "getColumnHandles is null");
         this.getTableStatistics = requireNonNull(getTableStatistics, "getTableStatistics is null");
+        this.getPartitionColumns = requireNonNull(getPartitionColumns, "getPartitionColumns is null");
         this.checkConstraints = requireNonNull(checkConstraints, "checkConstraints is null");
         this.applyProjection = requireNonNull(applyProjection, "applyProjection is null");
         this.applyAggregation = requireNonNull(applyAggregation, "applyAggregation is null");
@@ -641,6 +645,12 @@ public class MockConnector
         {
             MockConnectorTableHandle table = (MockConnectorTableHandle) tableHandle;
             return getTableStatistics.apply(table.getTableName());
+        }
+
+        @Override
+        public Set<ColumnHandle> getPartitionColumns(ConnectorSession session, ConnectorTableHandle tableHandle)
+        {
+            return getPartitionColumns.apply(((MockConnectorTableHandle) tableHandle).getTableName());
         }
 
         @Override
@@ -1263,7 +1273,7 @@ public class MockConnector
             Map<String, Integer> columnIndexes = getColumnIndexes(tableName);
             List<List<?>> records = data.apply(tableName, split).stream()
                     .map(record -> {
-                        ImmutableList.Builder<Object> projectedRow = ImmutableList.builder();
+                        List<Object> projectedRow = new ArrayList<>(); // the values can be null
                         for (MockConnectorColumnHandle column : projection) {
                             String columnName = column.name();
                             if (columnName.equals(DELETE_ROW_ID) || columnName.equals(UPDATE_ROW_ID) || columnName.equals(MERGE_ROW_ID)) {
@@ -1274,7 +1284,7 @@ public class MockConnector
                             requireNonNull(index, "index is null");
                             projectedRow.add(record.get(index));
                         }
-                        return projectedRow.build();
+                        return projectedRow;
                     })
                     .collect(toImmutableList());
             return new MockConnectorPageSource(new RecordPageSource(new InMemoryRecordSet(types, records), memoryContext), metrics.apply(tableName));

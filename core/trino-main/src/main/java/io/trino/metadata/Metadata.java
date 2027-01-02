@@ -167,6 +167,12 @@ public interface Metadata
     CatalogSchemaTableName getTableName(Session session, TableHandle tableHandle);
 
     /**
+     * Return the columns whose predicates the connector can use to skip partitions of the table.
+     * The result is empty when the connector does not know them.
+     */
+    Set<ColumnHandle> getPartitionColumns(Session session, TableHandle tableHandle);
+
+    /**
      * Return table schema definition for the specified table handle.
      * Table schema definition is a set of information
      * required by semantic analyzer to analyze the query.
