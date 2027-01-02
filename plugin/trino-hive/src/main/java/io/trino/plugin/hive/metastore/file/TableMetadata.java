@@ -83,7 +83,7 @@ public class TableMetadata
         this.storageFormat = requireNonNull(storageFormat, "storageFormat is null");
         this.originalStorageFormat = requireNonNull(originalStorageFormat, "originalStorageFormat is null");
         this.bucketProperty = requireNonNull(bucketProperty, "bucketProperty is null");
-        this.serdeParameters = requireNonNull(serdeParameters, "serdeParameters is null");
+        this.serdeParameters = ImmutableMap.copyOf(requireNonNull(serdeParameters, "serdeParameters is null"));
         this.externalLocation = requireNonNull(externalLocation, "externalLocation is null");
         if (tableType.equals(EXTERNAL_TABLE.name())) {
             checkArgument(externalLocation.isPresent(), "External location is required for external tables");

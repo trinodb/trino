@@ -67,7 +67,7 @@ public class PartitionMetadata
 
         this.storageFormat = requireNonNull(storageFormat, "storageFormat is null");
         this.bucketProperty = requireNonNull(bucketProperty, "bucketProperty is null");
-        this.serdeParameters = requireNonNull(serdeParameters, "serdeParameters is null");
+        this.serdeParameters = ImmutableMap.copyOf(requireNonNull(serdeParameters, "serdeParameters is null"));
 
         this.externalLocation = requireNonNull(externalLocation, "externalLocation is null");
         this.columnStatistics = ImmutableMap.copyOf(requireNonNull(columnStatistics, "columnStatistics is null"));

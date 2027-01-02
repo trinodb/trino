@@ -15,6 +15,14 @@ package io.trino.plugin.hive.metastore.file;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.Resources;
+import io.trino.filesystem.ForwardingTrinoFileSystem;
+import io.trino.filesystem.ForwardingTrinoInputFile;
+import io.trino.filesystem.Location;
+import io.trino.filesystem.TrinoFileSystem;
+import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.filesystem.TrinoInputFile;
+import io.trino.filesystem.TrinoInputStream;
+import io.trino.filesystem.VersionedContent;
 import io.trino.filesystem.local.LocalFileSystemFactory;
 import io.trino.metastore.Column;
 import io.trino.metastore.Database;
@@ -24,6 +32,7 @@ import io.trino.metastore.StorageFormat;
 import io.trino.metastore.Table;
 import io.trino.plugin.hive.metastore.AbstractTestHiveMetastore;
 import io.trino.spi.NodeVersion;
+import io.trino.spi.security.ConnectorIdentity;
 import io.trino.spi.security.RoleGrant;
 import io.trino.spi.security.TrinoPrincipal;
 import org.junit.jupiter.api.AfterAll;
@@ -35,7 +44,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.google.common.hash.Hashing.sha256;
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static io.trino.hive.formats.HiveClassNames.HUDI_PARQUET_INPUT_FORMAT;
@@ -65,9 +76,14 @@ final class TestFileHiveMetastore
 
     private static HiveMetastore createMetastore(Path directory)
     {
+        return createMetastore(new LocalFileSystemFactory(directory));
+    }
+
+    private static HiveMetastore createMetastore(TrinoFileSystemFactory fileSystemFactory)
+    {
         return new FileHiveMetastore(
                 new NodeVersion("testversion"),
-                new LocalFileSystemFactory(directory),
+                fileSystemFactory,
                 false,
                 new FileHiveMetastoreConfig()
                         .setCatalogDirectory("local:///")
@@ -109,6 +125,47 @@ final class TestFileHiveMetastore
     }
 
     @Test
+    void testUnchangedTableIsNotReadAgain()
+    {
+        VersionedFileSystem fileSystem = new VersionedFileSystem(new LocalFileSystemFactory(tempDir).create(ConnectorIdentity.ofUser("test")));
+        HiveMetastore metastore = createMetastore(_ -> fileSystem);
+        HiveMetastore otherCluster = createMetastore(_ -> fileSystem);
+        otherCluster.createDatabase(Database.builder()
+                .setDatabaseName("versioned_database")
+                .setOwnerName(Optional.empty())
+                .setOwnerType(Optional.empty())
+                .build());
+        otherCluster.createTable(
+                Table.builder()
+                        .setDatabaseName("versioned_database")
+                        .setTableName("table")
+                        .setTableType(EXTERNAL_TABLE.name())
+                        .setOwner(Optional.of("public"))
+                        .withStorage(storage -> storage
+                                .setStorageFormat(StorageFormat.NULL_STORAGE_FORMAT)
+                                .setLocation("file:///dev/null"))
+                        .build(),
+                NO_PRIVILEGES);
+
+        Table table = metastore.getTable("versioned_database", "table").orElseThrow();
+        int fullReads = fileSystem.fullReads.get();
+        assertThat(metastore.getTable("versioned_database", "table")).contains(table);
+        assertThat(fileSystem.fullReads).hasValue(fullReads);
+
+        // A change made by another cluster is visible to the next lookup
+        otherCluster.commentTable("versioned_database", "table", Optional.of("changed"));
+        assertThat(metastore.getTable("versioned_database", "table").orElseThrow().getParameters()).containsEntry("comment", "changed");
+        fullReads = fileSystem.fullReads.get();
+        assertThat(metastore.getTable("versioned_database", "table").orElseThrow().getParameters()).containsEntry("comment", "changed");
+        assertThat(fileSystem.fullReads).hasValue(fullReads);
+
+        otherCluster.dropTable("versioned_database", "table", false);
+        assertThat(metastore.getTable("versioned_database", "table")).isEmpty();
+
+        otherCluster.dropDatabase("versioned_database", false);
+    }
+
+    @Test
     public void testPreserveHudiInputFormat()
     {
         String databaseName = "test_database_" + randomNameSuffix();
@@ -144,5 +201,48 @@ final class TestFileHiveMetastore
         metastore.dropTable(databaseName, tableName, false);
 
         getMetastore().dropDatabase(databaseName, false);
+    }
+
+    /**
+     * Identifies the content of files by its hash, as S3 does.
+     */
+    private static class VersionedFileSystem
+            extends ForwardingTrinoFileSystem
+    {
+        private final AtomicInteger fullReads = new AtomicInteger();
+
+        public VersionedFileSystem(TrinoFileSystem delegate)
+        {
+            super(delegate);
+        }
+
+        @Override
+        public TrinoInputFile newInputFile(Location location)
+        {
+            TrinoInputFile delegate = super.newInputFile(location);
+            return new ForwardingTrinoInputFile(delegate)
+            {
+                @Override
+                public TrinoInputStream newStream()
+                        throws IOException
+                {
+                    fullReads.incrementAndGet();
+                    return delegate.newStream();
+                }
+
+                @Override
+                public VersionedContent readIfChanged(Optional<String> knownVersion)
+                        throws IOException
+                {
+                    byte[] data = delegate.readIfChanged(Optional.empty()).data().orElseThrow();
+                    Optional<String> version = Optional.of(sha256().hashBytes(data).toString());
+                    if (version.equals(knownVersion)) {
+                        return new VersionedContent(version, Optional.empty());
+                    }
+                    fullReads.incrementAndGet();
+                    return new VersionedContent(version, Optional.of(data));
+                }
+            };
+        }
     }
 }
