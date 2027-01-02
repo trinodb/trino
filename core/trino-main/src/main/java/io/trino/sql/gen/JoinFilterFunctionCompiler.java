@@ -15,7 +15,6 @@ package io.trino.sql.gen;
 
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
 import io.airlift.classfile.BytecodeExpression;
@@ -39,10 +38,7 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.ir.Expression;
-import io.trino.sql.ir.ExpressionRewriter;
-import io.trino.sql.ir.ExpressionTreeRewriter;
 import io.trino.sql.ir.Lambda;
-import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
@@ -52,20 +48,19 @@ import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
 import java.lang.reflect.Constructor;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.function.BiFunction;
 
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.classfile.BytecodeExpressions.constantFalse;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
 import static io.airlift.classfile.Parameter.arg;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
+import static io.trino.sql.gen.CanonicalReferences.canonicalizeLayout;
+import static io.trino.sql.gen.CanonicalReferences.canonicalizeReferences;
 import static io.trino.sql.gen.LambdaBytecodeGenerator.generateMethodsForLambda;
 import static io.trino.util.CompilerUtils.isClassDumpEnabled;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
@@ -338,63 +333,6 @@ public class JoinFilterFunctionCompiler
                     rightPosition,
                     wasNull);
         };
-    }
-
-    /**
-     * Replaces Reference names with their layout field positions, except names bound by an
-     * enclosing lambda or LET, so cache keys depend on field positions, not symbol names.
-     */
-    private static Expression canonicalizeReferences(Expression expression, Map<Symbol, Integer> layout)
-    {
-        return ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<Set<String>>()
-        {
-            @Override
-            public Expression rewriteReference(Reference node, Set<String> boundNames, ExpressionTreeRewriter<Set<String>> treeRewriter)
-            {
-                if (boundNames.contains(node.name())) {
-                    return node;
-                }
-                Integer field = layout.get(Symbol.from(node));
-                if (field != null) {
-                    return new Reference(node.type(), String.valueOf(field));
-                }
-                return node;
-            }
-
-            @Override
-            public Expression rewriteLambda(Lambda node, Set<String> boundNames, ExpressionTreeRewriter<Set<String>> treeRewriter)
-            {
-                Set<String> nested = ImmutableSet.<String>builder()
-                        .addAll(boundNames)
-                        .addAll(node.arguments().stream().map(Symbol::name).collect(toImmutableList()))
-                        .build();
-                return treeRewriter.defaultRewrite(node, nested);
-            }
-
-            @Override
-            public Expression rewriteLet(Let node, Set<String> boundNames, ExpressionTreeRewriter<Set<String>> treeRewriter)
-            {
-                Expression value = treeRewriter.rewrite(node.value(), boundNames);
-                Set<String> nested = ImmutableSet.<String>builder()
-                        .addAll(boundNames)
-                        .add(node.name().name())
-                        .build();
-                Expression body = treeRewriter.rewrite(node.body(), nested);
-                if (value == node.value() && body == node.body()) {
-                    return node;
-                }
-                return new Let(node.name(), value, body);
-            }
-        }, expression, ImmutableSet.of());
-    }
-
-    private static Map<Symbol, Integer> canonicalizeLayout(Map<Symbol, Integer> layout)
-    {
-        Map<Symbol, Integer> canonicalLayout = new HashMap<>(layout.size());
-        for (Map.Entry<Symbol, Integer> entry : layout.entrySet()) {
-            canonicalLayout.put(new Symbol(entry.getKey().type(), String.valueOf(entry.getValue())), entry.getValue());
-        }
-        return canonicalLayout;
     }
 
     private record JoinFilterCacheKey(Expression filter, int leftBlocksSize, CharVarcharCoercion charVarcharCoercion)

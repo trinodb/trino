@@ -468,6 +468,35 @@ public class TestColumnarFilterCompiler
     }
 
     @Test
+    public void testCacheWithDifferentSymbolNames()
+    {
+        // The same filter over other symbols and channels shares the class, and each use still reads its own channels
+        ColumnarFilterCompiler compiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler(100);
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(BIGINT, "a"), 0,
+                new Symbol(BIGINT, "b"), 1,
+                new Symbol(BIGINT, "c"), 2);
+        SourcePage sourcePage = SourcePage.create(new Page(
+                createLongsBlock(0, 1, 2, 3, 4),
+                createLongsBlock(4, 3, 2, 1, 0),
+                createLongsBlock(9, 9, 9, 9, 9)));
+
+        assertThat(selectedPositions(compiler, comparison(GREATER_THAN, new Reference(BIGINT, "a"), new Reference(BIGINT, "b")), layout, sourcePage)).containsExactly(3, 4);
+        assertThat(selectedPositions(compiler, comparison(GREATER_THAN, new Reference(BIGINT, "b"), new Reference(BIGINT, "a")), layout, sourcePage)).containsExactly(0, 1);
+        assertThat(selectedPositions(compiler, comparison(GREATER_THAN, new Reference(BIGINT, "c"), new Reference(BIGINT, "b")), layout, sourcePage)).containsExactly(0, 1, 2, 3, 4);
+        assertThat(compiler.getFilterCache().getRequestCount()).isEqualTo(3);
+        assertThat(compiler.getFilterCache().getLoadCount()).isEqualTo(1);
+    }
+
+    private static int[] selectedPositions(ColumnarFilterCompiler compiler, Expression expression, Map<Symbol, Integer> layout, SourcePage sourcePage)
+    {
+        ColumnarFilter filter = compiler.generateFilter(CHAR_VARCHAR_COERCION, expression, layout).orElseThrow().get();
+        int[] output = new int[sourcePage.getPositionCount()];
+        int count = filter.filterPositionsRange(SESSION, output, 0, sourcePage.getPositionCount(), filter.getInputChannels().getInputChannels(sourcePage));
+        return Arrays.copyOf(output, count);
+    }
+
+    @Test
     public void testNoCache()
     {
         ColumnarFilterCompiler compiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler();
