@@ -4096,45 +4096,48 @@ public final class V2LocalExecutionPlanner
 
         private void bindAggregate(AggregationNode node, Pipeline input, boolean general)
         {
+            input.builder.add(aggregation(input.nextOperatorId++, node, input.layout, general));
+            input.layout = new ChannelLayout(node.getOutputSymbols());
+        }
+
+        private OperatorFactory aggregation(int operatorId, AggregationNode node, ChannelLayout input, boolean general)
+        {
             List<Symbol> keys = node.getGroupingKeys();
             List<AggregatorFactory> factories = node.getAggregations().entrySet().stream()
                     .map(entry -> general
-                            ? generalAggregator(entry.getKey(), entry.getValue(), node.getStep(), input.layout, session)
-                            : aggregator(entry.getValue(), node.getStep(), input.layout, session, !keys.isEmpty()))
+                            ? generalAggregator(entry.getKey(), entry.getValue(), node.getStep(), input, session)
+                            : aggregator(entry.getValue(), node.getStep(), input, session, !keys.isEmpty()))
                     .collect(toImmutableList());
             if (keys.isEmpty()) {
-                input.builder.add(GlobalAggregationOperator.createOperatorFactory(input.nextOperatorId++, node.getId(), factories, general));
+                return GlobalAggregationOperator.createOperatorFactory(operatorId, node.getId(), factories, general);
             }
-            else {
-                Optional<PartialAggregationController> partialAggregationController =
-                        node.getStep().isOutputPartial() && isAdaptivePartialAggregationEnabled(session)
-                                ? Optional.of(new PartialAggregationController(
-                                maxPartialMemory,
-                                getAdaptivePartialAggregationUniqueRowsRatioThreshold(session)))
-                                : Optional.empty();
-                boolean decomposable = !general || node.getAggregations().values().stream()
-                        .allMatch(aggregation -> plannerContext.getFunctionManager()
-                                .getAggregationImplementation(aggregation.getResolvedFunction())
-                                .getCombineFunction()
-                                .isPresent());
-                input.builder.add(HashAggregationOperator.createOperatorFactory(
-                        input.nextOperatorId++,
-                        node.getId(),
-                        types(keys),
-                        input.layout.channels(keys),
-                        node.hasDefaultOutput() ? node.getGlobalGroupingSets() : ImmutableSet.of(),
-                        node.getGroupIdSymbol().map(id -> OptionalInt.of(keys.indexOf(id))).orElse(OptionalInt.empty()),
-                        node.getStep(),
-                        factories,
-                        10_000,
-                        maxPartialMemory,
-                        hashStrategyCompiler,
-                        fusedAggregationCompiler,
-                        decomposable ? spillStorage.orElse(null) : null,
-                        partialAggregationController,
-                        general));
-            }
-            input.layout = new ChannelLayout(node.getOutputSymbols());
+            Optional<PartialAggregationController> partialAggregationController =
+                    node.getStep().isOutputPartial() && isAdaptivePartialAggregationEnabled(session)
+                            ? Optional.of(new PartialAggregationController(
+                            maxPartialMemory,
+                            getAdaptivePartialAggregationUniqueRowsRatioThreshold(session)))
+                            : Optional.empty();
+            boolean decomposable = !general || node.getAggregations().values().stream()
+                    .allMatch(aggregation -> plannerContext.getFunctionManager()
+                            .getAggregationImplementation(aggregation.getResolvedFunction())
+                            .getCombineFunction()
+                            .isPresent());
+            return HashAggregationOperator.createOperatorFactory(
+                    operatorId,
+                    node.getId(),
+                    types(keys),
+                    input.channels(keys),
+                    node.hasDefaultOutput() ? node.getGlobalGroupingSets() : ImmutableSet.of(),
+                    node.getGroupIdSymbol().map(id -> OptionalInt.of(keys.indexOf(id))).orElse(OptionalInt.empty()),
+                    node.getStep(),
+                    factories,
+                    10_000,
+                    maxPartialMemory,
+                    hashStrategyCompiler,
+                    fusedAggregationCompiler,
+                    decomposable ? spillStorage.orElse(null) : null,
+                    partialAggregationController,
+                    general);
         }
 
         private void filter(FilterNode node, Pipeline input)
@@ -4414,12 +4417,8 @@ public final class V2LocalExecutionPlanner
             return orderingCompiler.compilePageWithPositionComparator(types(ordering.orderBy()), layout.channels(ordering.orderBy()), ordering.orderingList());
         }
 
-        private Pipeline exchange(ExchangeNode node, int readers, List<Prepared> inputs)
+        private LocalExchange localExchange(ExchangeNode node, ChannelLayout layout, int buffers, DataSize bufferSize)
         {
-            List<Pipeline> producers = inputs.stream().map(input -> input.bind(this)).collect(toImmutableList());
-            // A merge has one reader and one ordered stream per producer driver.
-            int buffers = node.getOrderingScheme().isPresent() ? producers.getFirst().drivers.orElseThrow() : readers;
-            ChannelLayout layout = new ChannelLayout(node.getOutputSymbols());
             var scheme = node.getPartitioningScheme();
             List<Symbol> keys = scheme.getPartitioning().getArguments().stream().map(argument -> argument.getColumn()).collect(toImmutableList());
             List<Integer> channels = layout.channels(keys);
@@ -4431,12 +4430,22 @@ public final class V2LocalExecutionPlanner
                     scheme.getBucketCount(),
                     channels,
                     types(keys),
-                    exchangeBufferSize(buffers),
+                    bufferSize,
                     task.aggregateUserMemoryContext(),
                     hashCompiler,
                     getWriterScalingMinDataProcessed(session),
                     () -> task.getQueryMemoryReservation().toBytes());
             checkState(exchange.getBufferCount() == buffers, "Unexpected exchange buffer count");
+            return exchange;
+        }
+
+        private Pipeline exchange(ExchangeNode node, int readers, List<Prepared> inputs)
+        {
+            List<Pipeline> producers = inputs.stream().map(input -> input.bind(this)).collect(toImmutableList());
+            // A merge has one reader and one ordered stream per producer driver.
+            int buffers = node.getOrderingScheme().isPresent() ? producers.getFirst().drivers.orElseThrow() : readers;
+            ChannelLayout layout = new ChannelLayout(node.getOutputSymbols());
+            LocalExchange exchange = localExchange(node, layout, buffers, exchangeBufferSize(buffers));
             EndpointFactory<Source> source;
             if (node.getOrderingScheme().isPresent()) {
                 source = LocalExchangeEndpoints.mergeSource(0, node.getId(), exchange, layout.types(), comparator(node.getOrderingScheme().orElseThrow(), layout));
