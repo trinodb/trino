@@ -13,10 +13,8 @@
  */
 package io.trino.plugin.hive.util;
 
-import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ComparisonChain;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ListMultimap;
 import io.trino.filesystem.FileEntry;
 import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
@@ -29,12 +27,12 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.Multimaps.asMap;
 import static io.trino.hive.thrift.metastore.hive_metastoreConstants.TABLE_IS_TRANSACTIONAL;
 import static io.trino.hive.thrift.metastore.hive_metastoreConstants.TABLE_TRANSACTIONAL_PROPERTIES;
 import static io.trino.plugin.hive.fs.HiveFileIterator.isHiddenOrWithinHiddenParentDirectory;
@@ -48,6 +46,8 @@ import static java.util.Objects.requireNonNull;
 // based on org.apache.hadoop.hive.ql.io.AcidUtils
 public final class AcidTables
 {
+    private static final String METADATA_FILE = "_metadata_acid";
+
     private AcidTables() {}
 
     public static boolean isInsertOnlyTable(Map<String, String> parameters)
@@ -119,21 +119,31 @@ public final class AcidTables
         // name = base_00001
         // baseDir = /hive/data/abc/base_00001
 
-        ListMultimap<String, FileEntry> groupedFiles = ArrayListMultimap.create();
+        Map<String, List<FileEntry>> groupedFiles = new HashMap<>();
         List<FileEntry> originalFiles = new ArrayList<>();
 
-        for (FileEntry file : listFiles(fileSystem, directory)) {
+        FileIterator iterator = fileSystem.listFiles(directory);
+        while (iterator.hasNext()) {
+            FileEntry file = iterator.next();
             String suffix = listingSuffix(directory.toString(), file.location().toString());
 
             int slash = suffix.indexOf('/');
             String name = (slash == -1) ? "" : suffix.substring(0, slash);
+
+            if (isHiddenOrWithinHiddenParentDirectory(file.location(), directory)) {
+                // Hive TRUNCATE keeps the old files and writes a base directory that contains only the metadata file
+                if (name.startsWith("base_") && suffix.equals(name + "/" + METADATA_FILE)) {
+                    groupedFiles.computeIfAbsent(name, _ -> new ArrayList<>());
+                }
+                continue;
+            }
 
             if (name.startsWith("base_") || name.startsWith("delta_") || name.startsWith("delete_delta_")) {
                 if (suffix.indexOf('/', slash + 1) != -1) {
                     // Ignore nested delta directories
                     continue;
                 }
-                groupedFiles.put(name, file);
+                groupedFiles.computeIfAbsent(name, _ -> new ArrayList<>()).add(file);
             }
             else if (file.length() > 0) {
                 originalFiles.add(file);
@@ -141,13 +151,13 @@ public final class AcidTables
         }
 
         List<ParsedDelta> workingDeltas = new ArrayList<>();
-        String oldestBase = null;
-        long oldestBaseWriteId = Long.MAX_VALUE;
+        String oldestCompactedBase = null;
+        long oldestCompactedBaseWriteId = Long.MAX_VALUE;
         String bestBasePath = null;
         long bestBaseWriteId = 0;
         List<FileEntry> bestBaseFiles = ImmutableList.of();
 
-        for (var entry : asMap(groupedFiles).entrySet()) {
+        for (var entry : groupedFiles.entrySet()) {
             String name = entry.getKey();
             String baseDir = directory + "/" + name;
             List<FileEntry> files = entry.getValue();
@@ -155,15 +165,17 @@ public final class AcidTables
             if (name.startsWith("base_")) {
                 ParsedBase base = parseBase(name);
                 long writeId = base.writeId();
-                if (oldestBaseWriteId > writeId) {
-                    oldestBase = baseDir;
-                    oldestBaseWriteId = writeId;
-                }
-                if (((bestBasePath == null) || (bestBaseWriteId < writeId)) &&
-                        isValidBase(base, writeIdList, fileSystem, baseDir)) {
-                    bestBasePath = baseDir;
-                    bestBaseWriteId = writeId;
-                    bestBaseFiles = files;
+                if ((bestBasePath == null) || (bestBaseWriteId < writeId)) {
+                    boolean compacted = (base.visibilityId() > 0) || isCompacted(fileSystem, baseDir);
+                    if (isValidBase(base, compacted, writeIdList)) {
+                        bestBasePath = baseDir;
+                        bestBaseWriteId = writeId;
+                        bestBaseFiles = files;
+                    }
+                    else if (compacted && (oldestCompactedBaseWriteId > writeId)) {
+                        oldestCompactedBase = baseDir;
+                        oldestCompactedBaseWriteId = writeId;
+                    }
                 }
             }
             else {
@@ -175,11 +187,13 @@ public final class AcidTables
             }
         }
 
-        if ((oldestBase != null) && (bestBasePath == null)) {
+        // Only compaction erases the history. A base written by INSERT OVERWRITE or TRUNCATE is ignored
+        // like a delta when its write is open or aborted, because the older files are still there.
+        if ((oldestCompactedBase != null) && (bestBasePath == null)) {
             long[] exceptions = writeIdList.getInvalidWriteIds();
             String minOpenWriteId = ((exceptions != null) && (exceptions.length > 0)) ? String.valueOf(exceptions[0]) : "x";
             throw new IOException("Not enough history available for (%s,%s). Oldest available base: %s"
-                    .formatted(writeIdList.getHighWatermark(), minOpenWriteId, oldestBase));
+                    .formatted(writeIdList.getHighWatermark(), minOpenWriteId, oldestCompactedBase));
         }
 
         if (bestBasePath != null) {
@@ -220,14 +234,13 @@ public final class AcidTables
         return new AcidState(baseDirectory, bestBaseFiles, deltas, originalFiles);
     }
 
-    private static boolean isValidBase(ParsedBase base, ValidWriteIdList writeIdList, TrinoFileSystem fileSystem, String baseDir)
-            throws IOException
+    private static boolean isValidBase(ParsedBase base, boolean compacted, ValidWriteIdList writeIdList)
     {
         if (base.writeId() == Long.MIN_VALUE) {
             return true;
         }
 
-        if ((base.visibilityId() > 0) || isCompacted(fileSystem, baseDir)) {
+        if (compacted) {
             return writeIdList.isValidBase(base.writeId());
         }
 
@@ -237,7 +250,7 @@ public final class AcidTables
     private static boolean isCompacted(TrinoFileSystem fileSystem, String baseDir)
             throws IOException
     {
-        Location location = Location.of(baseDir).appendPath("_metadata_acid");
+        Location location = Location.of(baseDir).appendPath(METADATA_FILE);
         TrinoInputFile file = fileSystem.newInputFile(location);
         if (!file.exists()) {
             return false;
@@ -256,12 +269,12 @@ public final class AcidTables
             throw new IOException("Unexpected ACID metadata version: " + version);
         }
 
-        String format = metadata.get("dataFormat");
-        if (!"compacted".equals(format)) {
-            throw new IOException("Unexpected value for ACID dataFormat: " + format);
-        }
-
-        return true;
+        return switch (metadata.get("dataFormat")) {
+            case "compacted" -> true;
+            // written by Hive TRUNCATE and DROP PARTITION
+            case "truncated", "dropped" -> false;
+            case null, default -> throw new IOException("Unexpected value for ACID dataFormat: " + metadata.get("dataFormat"));
+        };
     }
 
     public static ParsedDelta parseDelta(String path, String deltaPrefix, List<FileEntry> files)
@@ -302,20 +315,6 @@ public final class AcidTables
         return new ParsedBase(
                 parseLong(name.substring(0, index)),
                 parseLong(name.substring(index + 2)));
-    }
-
-    private static List<FileEntry> listFiles(TrinoFileSystem fileSystem, Location directory)
-            throws IOException
-    {
-        List<FileEntry> files = new ArrayList<>();
-        FileIterator iterator = fileSystem.listFiles(directory);
-        while (iterator.hasNext()) {
-            FileEntry file = iterator.next();
-            if (!isHiddenOrWithinHiddenParentDirectory(file.location(), directory)) {
-                files.add(file);
-            }
-        }
-        return files;
     }
 
     private static String listingSuffix(String directory, String file)
