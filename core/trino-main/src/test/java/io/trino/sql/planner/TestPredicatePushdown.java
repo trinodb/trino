@@ -25,9 +25,11 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.plan.ExchangeNode;
+import io.trino.sql.planner.plan.JoinType;
 import org.junit.jupiter.api.Test;
 
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -51,6 +53,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.assertions.SemiJoinDynamicFilterProducer.dynamicFilter;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
+import static io.trino.sql.planner.plan.JoinType.RIGHT;
 
 public class TestPredicatePushdown
         extends AbstractPredicatePushdownTest
@@ -255,6 +258,38 @@ public class TestPredicatePushdown
                                                 filter(
                                                         not(getPlanTester().getPlannerContext().getMetadata(), getCharVarcharCoercion(TEST_SESSION), new IsNull(new Reference(VARCHAR, "c_name"))),
                                                         tableScan("customer", ImmutableMap.of("c_custkey", "custkey", "c_name", "name"))))))));
+    }
+
+    @Test
+    public void testNormalizeFullJoin()
+    {
+        assertFullJoinBecomes(LEFT, "orders.orderdate IS NOT NULL");
+        assertFullJoinBecomes(RIGHT, "customer.name IS NOT NULL");
+        assertFullJoinBecomes(INNER, "orders.orderdate IS NOT NULL AND customer.name IS NOT NULL");
+    }
+
+    private void assertFullJoinBecomes(JoinType expectedType, String predicate)
+    {
+        // Keep the optimizer from swapping the sides, which turns a right join into a left join
+        Session keepJoinSides = Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "NONE")
+                .setSystemProperty(JOIN_DISTRIBUTION_TYPE, "PARTITIONED")
+                .build();
+        assertPlan(
+                "SELECT customer.name, orders.orderdate " +
+                        "FROM orders " +
+                        "FULL JOIN customer ON orders.custkey = customer.custkey " +
+                        "WHERE " + predicate,
+                keepJoinSides,
+                anyTree(
+                        join(expectedType, builder -> builder
+                                .equiCriteria("o_custkey", "c_custkey")
+                                .left(
+                                        anyTree(
+                                                tableScan("orders", ImmutableMap.of("o_custkey", "custkey"))))
+                                .right(
+                                        anyTree(
+                                                tableScan("customer", ImmutableMap.of("c_custkey", "custkey")))))));
     }
 
     @Test
