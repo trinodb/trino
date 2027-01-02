@@ -15,6 +15,7 @@ package io.trino.plugin.hudi;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.metastore.Column;
@@ -34,8 +35,8 @@ import io.trino.spi.connector.ConnectorTableVersion;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.RelationColumnsMetadata;
+import io.trino.spi.connector.RelationCommentMetadata;
 import io.trino.spi.connector.SchemaTableName;
-import io.trino.spi.connector.SchemaTablePrefix;
 import io.trino.spi.connector.SystemTable;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.predicate.TupleDomain;
@@ -46,6 +47,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
@@ -253,18 +255,23 @@ public class HudiMetadata
             Optional<String> schemaName,
             UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
-        SchemaTablePrefix prefix = schemaName.map(SchemaTablePrefix::new)
-                .orElseGet(SchemaTablePrefix::new);
-        List<SchemaTableName> tables = prefix.getTable()
-                .map(_ -> List.of(prefix.toSchemaTableName()))
-                .orElseGet(() -> listTables(session, prefix.getSchema()));
-
-        Map<SchemaTableName, RelationColumnsMetadata> relationColumns = tables.stream()
+        Set<SchemaTableName> allowedTables = relationFilter.apply(ImmutableSet.copyOf(listTables(session, schemaName)));
+        return allowedTables.stream()
                 .map(table -> getTableColumnMetadata(session, table))
                 .flatMap(Optional::stream)
-                .collect(toImmutableMap(RelationColumnsMetadata::name, Function.identity()));
-        return relationFilter.apply(relationColumns.keySet()).stream()
-                .map(relationColumns::get)
+                .iterator();
+    }
+
+    @Override
+    public Iterator<RelationCommentMetadata> streamRelationComments(
+            ConnectorSession session,
+            Optional<String> schemaName,
+            UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        Set<SchemaTableName> allowedTables = relationFilter.apply(ImmutableSet.copyOf(listTables(session, schemaName)));
+        return allowedTables.stream()
+                .map(this::getRelationCommentMetadata)
+                .filter(Objects::nonNull)
                 .iterator();
     }
 
@@ -309,6 +316,23 @@ public class HudiMetadata
         }
         catch (TableNotFoundException _) {
             return Optional.empty();
+        }
+    }
+
+    private RelationCommentMetadata getRelationCommentMetadata(SchemaTableName tableName)
+    {
+        try {
+            Optional<Table> table = metastore.getTable(tableName.getSchemaName(), tableName.getTableName());
+            if (table.isEmpty()) {
+                return null;
+            }
+            if (!isHudiTable(table.get())) {
+                return RelationCommentMetadata.forRelation(tableName, Optional.empty());
+            }
+            return RelationCommentMetadata.forRelation(tableName, Optional.ofNullable(table.get().getParameters().get(TABLE_COMMENT)));
+        }
+        catch (RuntimeException _) {
+            return RelationCommentMetadata.forRelation(tableName, Optional.empty());
         }
     }
 
