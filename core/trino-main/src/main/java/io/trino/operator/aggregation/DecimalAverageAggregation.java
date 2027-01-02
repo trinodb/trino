@@ -110,19 +110,20 @@ public final class DecimalAverageAggregation
     @VisibleForTesting
     public static Int128 average(LongDecimalWithOverflowAndLongState state, DecimalType type)
     {
-        long high = state.getDecimalHigh();
-        long low = state.getDecimalLow();
+        return average(state.getDecimalHigh(), state.getDecimalLow(), state.getOverflow(), state.getLong(), type);
+    }
 
-        long overflow = state.getOverflow();
+    /// @param overflow the number of times the sum passed 128 bits
+    public static Int128 average(long high, long low, long overflow, long count, DecimalType type)
+    {
         if (overflow != 0) {
             BigDecimal sum = new BigDecimal(Int128.valueOf(high, low).toBigInteger(), type.getScale());
             sum = sum.add(new BigDecimal(OVERFLOW_MULTIPLIER.multiply(BigInteger.valueOf(overflow)), type.getScale()));
 
-            BigDecimal count = BigDecimal.valueOf(state.getLong());
-            return Decimals.encodeScaledValue(sum.divide(count, type.getScale(), HALF_UP), type.getScale());
+            return Decimals.encodeScaledValue(sum.divide(BigDecimal.valueOf(count), type.getScale(), HALF_UP), type.getScale());
         }
 
-        Int128 result = divideRoundUp(high, low, 0, 0, state.getLong(), 0);
+        Int128 result = divideRoundUp(high, low, 0, 0, count, 0);
         if (overflows(result)) {
             throw new ArithmeticException("Decimal overflow");
         }

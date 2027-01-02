@@ -67,6 +67,7 @@ public final class ExecutionEvidence
             "TaskOutputSink",
             "PartitionedOutputSink",
             "LocalExchangeSink",
+            "RadixAggregationSink",
             "HashBuilderSink",
             "HashBuildStagingSink",
             "HashBuildFinalizer",

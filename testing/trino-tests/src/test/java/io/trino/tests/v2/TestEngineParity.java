@@ -170,6 +170,7 @@ import static io.trino.connector.MockConnector.MockConnectorSplit.MOCK_CONNECTOR
 import static io.trino.execution.TaskState.FAILED;
 import static io.trino.execution.TaskState.FINISHED;
 import static io.trino.execution.v2.V2SessionProperties.V2_EXECUTION_ENABLED;
+import static io.trino.execution.v2.V2SessionProperties.V2_RADIX_AGGREGATION_ENABLED;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.join.JoinUtils.isBuildSideReplicated;
 import static io.trino.plugin.base.util.Closables.closeAllSuppress;
@@ -2455,8 +2456,29 @@ public class TestEngineParity
                                 "INSERT INTO iceberg.default.v2_bucketed_multi_file_groups VALUES (1, 10), (2, 10), (3, 10), (4, 10)",
                                 "INSERT INTO iceberg.default.v2_bucketed_multi_file_groups VALUES (1, 20), (2, 20), (3, 20), (4, 20)")
                         .session(TASK_CONCURRENCY, "4")
+                        .session(V2_RADIX_AGGREGATION_ENABLED, "false")
                         .operators("LocalExchangeSinkOperator", "LocalExchangeSourceOperator", "HashAggregationOperator")
                         .runsOnV2("TableScanBatchSource", "LocalExchangeSink", "LocalExchangeSource", "HashAggregationOperator")
+                        .build(),
+                // The radix aggregation takes the place of the local exchange and the final aggregation
+                statement("radix_aggregation_over_bucketed_multi_file_table", AGGREGATION, "SELECT k, count(*), sum(v) FROM iceberg.default.v2_radix_bucketed_multi_file_groups GROUP BY k")
+                        .setup(
+                                "DROP TABLE IF EXISTS iceberg.default.v2_radix_bucketed_multi_file_groups",
+                                "CREATE TABLE iceberg.default.v2_radix_bucketed_multi_file_groups (k bigint, v bigint) WITH (partitioning = ARRAY['bucket(k, 4)'])",
+                                "INSERT INTO iceberg.default.v2_radix_bucketed_multi_file_groups VALUES (1, 10), (2, 10), (3, 10), (4, 10)",
+                                "INSERT INTO iceberg.default.v2_radix_bucketed_multi_file_groups VALUES (1, 20), (2, 20), (3, 20), (4, 20)")
+                        .session(TASK_CONCURRENCY, "4")
+                        .session(SPILL_ENABLED, "true")
+                        .session(V2_RADIX_AGGREGATION_ENABLED, "true")
+                        .operators("LocalExchangeSinkOperator", "LocalExchangeSourceOperator", "HashAggregationOperator")
+                        .runsOnV2("TableScanBatchSource", "RadixAggregationSink", "RadixAggregationOperator")
+                        .build(),
+                statement("radix_aggregation", AGGREGATION, "SELECT partkey, suppkey, count(*), sum(linenumber), max(shipdate), avg(quantity) FROM lineitem GROUP BY partkey, suppkey")
+                        .session(TASK_CONCURRENCY, "4")
+                        .session(SPILL_ENABLED, "true")
+                        .session(V2_RADIX_AGGREGATION_ENABLED, "true")
+                        .operators("LocalExchangeSinkOperator", "LocalExchangeSourceOperator", "HashAggregationOperator")
+                        .runsOnV2("TableScanBatchSource", "HashAggregationOperator", "RadixAggregationSink", "RadixAggregationOperator")
                         .build(),
                 statement("aggregation_over_partitioned_scan_group_id", AGGREGATION, "SELECT orderkey, partkey, suppkey, linenumber, sum(CAST(quantity AS BIGINT)) FROM lineitem WHERE orderkey < 100 GROUP BY orderkey, partkey, ROLLUP (suppkey, linenumber)")
                         .session(TASK_CONCURRENCY, "4")

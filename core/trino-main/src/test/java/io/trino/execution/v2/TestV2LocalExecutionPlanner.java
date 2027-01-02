@@ -199,7 +199,6 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
-import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED;
 import static io.trino.SystemSessionProperties.ADAPTIVE_PARTIAL_AGGREGATION_UNIQUE_ROWS_RATIO_THRESHOLD;
 import static io.trino.SystemSessionProperties.COLUMNAR_FILTER_EVALUATION_ENABLED;
@@ -233,6 +232,7 @@ import static io.trino.execution.TaskTestUtils.PLAN_FRAGMENT;
 import static io.trino.execution.TaskTestUtils.SPLIT;
 import static io.trino.execution.TaskTestUtils.SYMBOL;
 import static io.trino.execution.TaskTestUtils.TABLE_SCAN_NODE_ID;
+import static io.trino.execution.TestingV2Tasks.v2SessionPropertyManager;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.execution.v2.TestingMergeTargets.mergeTarget;
@@ -247,6 +247,7 @@ import static io.trino.execution.v2.V2LocalExecutionPlanner.prepare;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.operator.project.PageProcessorMetrics.DYNAMIC_FILTER_OUTPUT_POSITIONS;
+import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
 import static io.trino.spi.StandardErrorCode.DIVISION_BY_ZERO;
 import static io.trino.spi.StandardErrorCode.SUBQUERY_MULTIPLE_ROWS;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
@@ -319,6 +320,7 @@ import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
 import static io.trino.sql.planner.plan.WindowNode.Frame.DEFAULT_FRAME;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
 import static io.trino.testing.TestingHandles.TEST_TABLE_HANDLE;
+import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
@@ -337,6 +339,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class TestV2LocalExecutionPlanner
 {
+    static final Session TEST_SESSION = testSessionBuilder(v2SessionPropertyManager())
+            .setCatalog("tpch")
+            .setSchema(TINY_SCHEMA_NAME)
+            .build();
     static final OutputBufferId BUFFER_ID = new OutputBufferId(0);
     private static final DataSize BUFFER_SIZE = DataSize.of(1, MEGABYTE);
     static final Symbol FIRST = new Symbol(BIGINT, "first");

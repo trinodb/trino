@@ -67,6 +67,18 @@ interface SpillRuntime
             }
 
             @Override
+            public long availableLimitBytes()
+            {
+                return budget == null ? Long.MAX_VALUE : budget.availableLimitBytes();
+            }
+
+            @Override
+            public boolean hasSpareMemory()
+            {
+                return budget == null || budget.hasSpareMemory();
+            }
+
+            @Override
             public long maxHeadroomTicketBytes()
             {
                 return headroom.maxTicketBytes();
@@ -104,6 +116,19 @@ interface SpillRuntime
     default ListenableFuture<Void> whenAllowedToGrow()
     {
         return immediateVoidFuture();
+    }
+
+    /// The most memory the query can use now, or [Long#MAX_VALUE] without a budget
+    default long availableLimitBytes()
+    {
+        return Long.MAX_VALUE;
+    }
+
+    /// Whether the query uses less than half the memory it can use now, so an operator can buffer
+    /// more rows before it spills
+    default boolean hasSpareMemory()
+    {
+        return true;
     }
 
     default long maxHeadroomTicketBytes()
