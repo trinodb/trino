@@ -23,6 +23,8 @@ import io.trino.server.protocol.PreparedStatementEncoder;
 import io.trino.server.protocol.spooling.QueryDataEncoder;
 import io.trino.spi.security.Identity;
 import io.trino.spi.security.SelectedRole;
+import io.trino.sql.parser.SqlParser;
+import io.trino.sql.tree.Statement;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.MultivaluedHashMap;
 import jakarta.ws.rs.core.MultivaluedMap;
@@ -30,6 +32,7 @@ import org.assertj.core.api.AbstractThrowableAssert;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.MAX_HASH_PARTITION_COUNT;
@@ -37,6 +40,7 @@ import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY;
 import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
 import static io.trino.client.ProtocolHeaders.createProtocolHeaders;
 import static io.trino.metadata.TestingMetadataManager.createTestingMetadataManager;
+import static io.trino.server.HttpRequestSessionContextFactory.MAX_CACHED_PREPARED_STATEMENT_LENGTH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -178,6 +182,96 @@ public class TestHttpRequestSessionContextFactory
     }
 
     @Test
+    public void testPreparedStatementValidationCache()
+    {
+        CountingSqlParser sqlParser = new CountingSqlParser();
+        HttpRequestSessionContextFactory factory = sessionContextFactory(TRINO_HEADERS, sqlParser);
+
+        MultivaluedMap<String, String> headers = new GuavaMultivaluedMap<>(ImmutableListMultimap.<String, String>builder()
+                .put(TRINO_HEADERS.requestUser(), "testUser")
+                .put(TRINO_HEADERS.requestPreparedStatement(), "query1=select * from foo,query2=select * from bar")
+                .build());
+
+        SessionContext first = factory.createSessionContext(headers, Optional.of("testRemote"), Optional.empty());
+        assertThat(first.getPreparedStatements()).isEqualTo(ImmutableMap.of("query1", "select * from foo", "query2", "select * from bar"));
+        assertThat(sqlParser.parseCount()).isEqualTo(2);
+
+        SessionContext second = factory.createSessionContext(headers, Optional.of("testRemote"), Optional.empty());
+        assertThat(second.getPreparedStatements()).isEqualTo(ImmutableMap.of("query1", "select * from foo", "query2", "select * from bar"));
+        assertThat(sqlParser.parseCount()).isEqualTo(2);
+
+        MultivaluedMap<String, String> duplicateAndNewHeaders = new GuavaMultivaluedMap<>(ImmutableListMultimap.<String, String>builder()
+                .put(TRINO_HEADERS.requestUser(), "testUser")
+                .put(TRINO_HEADERS.requestPreparedStatement(), "query3=select * from foo,query4=select 1")
+                .build());
+
+        SessionContext third = factory.createSessionContext(duplicateAndNewHeaders, Optional.of("testRemote"), Optional.empty());
+        assertThat(third.getPreparedStatements()).isEqualTo(ImmutableMap.of("query3", "select * from foo", "query4", "select 1"));
+        assertThat(sqlParser.parseCount()).isEqualTo(3);
+    }
+
+    @Test
+    public void testInvalidPreparedStatementIsNotCached()
+    {
+        CountingSqlParser sqlParser = new CountingSqlParser();
+        HttpRequestSessionContextFactory factory = sessionContextFactory(TRINO_HEADERS, sqlParser);
+
+        MultivaluedMap<String, String> headers = new GuavaMultivaluedMap<>(ImmutableListMultimap.<String, String>builder()
+                .put(TRINO_HEADERS.requestUser(), "testUser")
+                .put(TRINO_HEADERS.requestPreparedStatement(), "query1=abcdefg")
+                .build());
+
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            assertThatThrownBy(() -> factory.createSessionContext(headers, Optional.of("testRemote"), Optional.empty()))
+                    .isInstanceOf(WebApplicationException.class)
+                    .matches(e -> ((WebApplicationException) e).getResponse().getStatus() == 400)
+                    .hasMessageMatching("Invalid " + TRINO_HEADERS.requestPreparedStatement() + " header: line 1:1: mismatched input 'abcdefg'. Expecting: .*");
+            assertThat(sqlParser.parseCount()).isEqualTo(attempt);
+        }
+    }
+
+    @Test
+    public void testOversizedPreparedStatementIsValidatedWithoutCaching()
+    {
+        CountingSqlParser sqlParser = new CountingSqlParser();
+        HttpRequestSessionContextFactory factory = sessionContextFactory(TRINO_HEADERS, sqlParser);
+
+        String prefix = "select '";
+        String suffix = "'";
+        int maxLiteralLength = MAX_CACHED_PREPARED_STATEMENT_LENGTH - prefix.length() - suffix.length();
+        String maxCachedSql = prefix + "a".repeat(maxLiteralLength) + suffix;
+        String oversizedSql = prefix + "a".repeat(maxLiteralLength + 1) + suffix;
+        assertThat(maxCachedSql).hasSize(MAX_CACHED_PREPARED_STATEMENT_LENGTH);
+        assertThat(oversizedSql).hasSize(MAX_CACHED_PREPARED_STATEMENT_LENGTH + 1);
+
+        MultivaluedMap<String, String> maxCachedHeaders = new GuavaMultivaluedMap<>(ImmutableListMultimap.<String, String>builder()
+                .put(TRINO_HEADERS.requestUser(), "testUser")
+                .put(TRINO_HEADERS.requestPreparedStatement(), "boundary=" + maxCachedSql)
+                .build());
+        MultivaluedMap<String, String> oversizedHeaders = new GuavaMultivaluedMap<>(ImmutableListMultimap.<String, String>builder()
+                .put(TRINO_HEADERS.requestUser(), "testUser")
+                .put(TRINO_HEADERS.requestPreparedStatement(), "oversized=" + oversizedSql)
+                .build());
+
+        assertThat(factory.createSessionContext(maxCachedHeaders, Optional.of("testRemote"), Optional.empty()).getPreparedStatements())
+                .containsEntry("boundary", maxCachedSql);
+        assertThat(factory.createSessionContext(maxCachedHeaders, Optional.of("testRemote"), Optional.empty()).getPreparedStatements())
+                .containsEntry("boundary", maxCachedSql);
+        assertThat(sqlParser.parseCount()).isEqualTo(1);
+
+        assertThat(factory.createSessionContext(oversizedHeaders, Optional.of("testRemote"), Optional.empty()).getPreparedStatements())
+                .containsEntry("oversized", oversizedSql);
+        assertThat(factory.createSessionContext(oversizedHeaders, Optional.of("testRemote"), Optional.empty()).getPreparedStatements())
+                .containsEntry("oversized", oversizedSql);
+        assertThat(sqlParser.parseCount()).isEqualTo(3);
+
+        // Oversized statement validation must not evict previously cached statements
+        assertThat(factory.createSessionContext(maxCachedHeaders, Optional.of("testRemote"), Optional.empty()).getPreparedStatements())
+                .containsEntry("boundary", maxCachedSql);
+        assertThat(sqlParser.parseCount()).isEqualTo(3);
+    }
+
+    @Test
     public void testInternalExtraCredentialName()
     {
         MultivaluedMap<String, String> headers = new GuavaMultivaluedMap<>(ImmutableListMultimap.<String, String>builder()
@@ -250,6 +344,11 @@ public class TestHttpRequestSessionContextFactory
 
     private static HttpRequestSessionContextFactory sessionContextFactory(ProtocolHeaders headers)
     {
+        return sessionContextFactory(headers, new SqlParser());
+    }
+
+    private static HttpRequestSessionContextFactory sessionContextFactory(ProtocolHeaders headers, SqlParser sqlParser)
+    {
         return new HttpRequestSessionContextFactory(
                 new PreparedStatementEncoder(new ProtocolConfig()),
                 createTestingMetadataManager(),
@@ -257,6 +356,25 @@ public class TestHttpRequestSessionContextFactory
                 new AllowAllAccessControl(),
                 new ProtocolConfig()
                         .setAlternateHeaderName(headers.getProtocolName()),
-                QueryDataEncoder.EncoderSelector.noEncoder());
+                QueryDataEncoder.EncoderSelector.noEncoder(),
+                sqlParser);
+    }
+
+    private static final class CountingSqlParser
+            extends SqlParser
+    {
+        private final AtomicInteger parseCount = new AtomicInteger();
+
+        @Override
+        public Statement createStatement(String sql)
+        {
+            parseCount.incrementAndGet();
+            return super.createStatement(sql);
+        }
+
+        public int parseCount()
+        {
+            return parseCount.get();
+        }
     }
 }

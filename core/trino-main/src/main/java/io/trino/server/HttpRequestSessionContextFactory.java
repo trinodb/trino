@@ -13,7 +13,9 @@
  */
 package io.trino.server;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Splitter;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -22,6 +24,7 @@ import com.google.inject.Inject;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.Session.ResourceEstimateBuilder;
+import io.trino.cache.NonEvictableCache;
 import io.trino.client.ProtocolDetectionException;
 import io.trino.client.ProtocolHeaders;
 import io.trino.metadata.Metadata;
@@ -56,23 +59,36 @@ import static com.google.common.base.Strings.nullToEmpty;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.net.HttpHeaders.USER_AGENT;
+import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.client.ProtocolHeaders.detectProtocol;
 import static io.trino.server.ServletSecurityUtils.authenticatedIdentity;
 import static io.trino.spi.security.AccessDeniedException.denySetRole;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.time.Duration.ofHours;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
 
 public class HttpRequestSessionContextFactory
 {
+    @VisibleForTesting
+    static final int MAX_CACHED_PREPARED_STATEMENT_LENGTH = 16 * 1024;
+    private static final long MAX_VALIDATED_PREPARED_STATEMENTS_CACHE_WEIGHT = 8 * 1024 * 1024;
+    private static final int VALIDATED_PREPARED_STATEMENT_ENTRY_OVERHEAD = 128;
+
     private final PreparedStatementEncoder preparedStatementEncoder;
     private final Metadata metadata;
     private final GroupProvider groupProvider;
     private final AccessControl accessControl;
     private final Optional<String> alternateHeaderName;
     private final QueryDataEncoder.EncoderSelector encoderSelector;
+    private final SqlParser sqlParser;
+    private final NonEvictableCache<String, Boolean> validatedPreparedStatements = buildNonEvictableCache(
+            CacheBuilder.newBuilder()
+                    .maximumWeight(MAX_VALIDATED_PREPARED_STATEMENTS_CACHE_WEIGHT)
+                    .weigher((String sql, Boolean _) -> VALIDATED_PREPARED_STATEMENT_ENTRY_OVERHEAD + sql.length() * Character.BYTES)
+                    .expireAfterAccess(ofHours(1)));
 
     @Inject
     public HttpRequestSessionContextFactory(
@@ -81,7 +97,8 @@ public class HttpRequestSessionContextFactory
             GroupProvider groupProvider,
             AccessControl accessControl,
             ProtocolConfig protocolConfig,
-            QueryDataEncoder.EncoderSelector encoderSelector)
+            QueryDataEncoder.EncoderSelector encoderSelector,
+            SqlParser sqlParser)
     {
         this.alternateHeaderName = protocolConfig.getAlternateHeaderName();
         this.preparedStatementEncoder = requireNonNull(preparedStatementEncoder, "preparedStatementEncoder is null");
@@ -89,6 +106,7 @@ public class HttpRequestSessionContextFactory
         this.groupProvider = requireNonNull(groupProvider, "groupProvider is null");
         this.accessControl = requireNonNull(accessControl, "accessControl is null");
         this.encoderSelector = requireNonNull(encoderSelector, "encoderSelector is null");
+        this.sqlParser = requireNonNull(sqlParser, "sqlParser is null");
     }
 
     public SessionContext createSessionContext(
@@ -439,19 +457,31 @@ public class HttpRequestSessionContextFactory
             }
             String sqlString = preparedStatementEncoder.decodePreparedStatementFromHeader(value);
 
-            // Validate statement
-            SqlParser sqlParser = new SqlParser();
-            try {
-                sqlParser.createStatement(sqlString);
-            }
-            catch (ParsingException e) {
-                throw new BadRequestException(format("Invalid %s header: %s", protocolHeaders.requestPreparedStatement(), e.getMessage()));
-            }
+            validatePreparedStatement(protocolHeaders, sqlString);
 
             preparedStatements.put(statementName, sqlString);
         });
 
         return preparedStatements.buildOrThrow();
+    }
+
+    private void validatePreparedStatement(ProtocolHeaders protocolHeaders, String sqlString)
+    {
+        boolean cacheable = sqlString.length() <= MAX_CACHED_PREPARED_STATEMENT_LENGTH;
+        if (cacheable && validatedPreparedStatements.getIfPresent(sqlString) != null) {
+            return;
+        }
+
+        try {
+            sqlParser.createStatement(sqlString);
+        }
+        catch (ParsingException e) {
+            throw new BadRequestException(format("Invalid %s header: %s", protocolHeaders.requestPreparedStatement(), e.getMessage()));
+        }
+
+        if (cacheable) {
+            validatedPreparedStatements.put(sqlString, Boolean.TRUE);
+        }
     }
 
     private static Optional<TransactionId> parseTransactionId(String transactionId)

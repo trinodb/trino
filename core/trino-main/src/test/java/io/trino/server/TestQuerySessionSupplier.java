@@ -33,6 +33,7 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.connector.CatalogSchemaName;
 import io.trino.sql.SqlEnvironmentConfig;
 import io.trino.sql.SqlPath;
+import io.trino.sql.parser.SqlParser;
 import io.trino.transaction.TransactionManager;
 import jakarta.ws.rs.core.MultivaluedMap;
 import org.junit.jupiter.api.Test;
@@ -74,7 +75,8 @@ public class TestQuerySessionSupplier
             ImmutableSet::of,
             new AllowAllAccessControl(),
             new ProtocolConfig(),
-            QueryDataEncoder.EncoderSelector.noEncoder());
+            QueryDataEncoder.EncoderSelector.noEncoder(),
+            new SqlParser());
 
     @Test
     public void testCreateSession()

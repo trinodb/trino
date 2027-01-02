@@ -40,6 +40,7 @@ import io.trino.server.testing.TestingTrinoServer;
 import io.trino.spi.security.AccessDeniedException;
 import io.trino.spi.security.BasicPrincipal;
 import io.trino.spi.security.Identity;
+import io.trino.sql.parser.SqlParser;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.Context;
@@ -1328,7 +1329,8 @@ public class TestResourceSecurity
                     _ -> ImmutableSet.of(),
                     accessControl,
                     new ProtocolConfig(),
-                    QueryDataEncoder.EncoderSelector.noEncoder());
+                    QueryDataEncoder.EncoderSelector.noEncoder(),
+                    new SqlParser());
         }
 
         @ResourceSecurity(AUTHENTICATED_USER)
