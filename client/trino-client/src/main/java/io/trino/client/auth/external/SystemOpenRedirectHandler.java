@@ -51,6 +51,11 @@ public class SystemOpenRedirectHandler
     public void redirectTo(URI uri)
             throws RedirectException
     {
+        // The server chooses the URI, and the system command also opens local files and other applications
+        if (!"http".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(uri.getScheme())) {
+            throw new RedirectException(format("Could not open uri %s, because it is not an absolute http or https uri", uri));
+        }
+
         String operatingSystem = System.getProperty("os.name").toLowerCase(ENGLISH);
 
         try {
