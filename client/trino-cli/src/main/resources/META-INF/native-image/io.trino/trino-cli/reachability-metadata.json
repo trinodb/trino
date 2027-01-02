@@ -1,0 +1,21 @@
+{
+  "reflection": [
+    {
+      "type": "io.trino.cli.ClientOptions",
+      "allDeclaredConstructors": true,
+      "allDeclaredFields": true
+    },
+    {
+      "type": "io.trino.cli.ClientOptions$ClientTagsConverter",
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "io.trino.cli.Console",
+      "allDeclaredFields": true
+    },
+    {
+      "type": "io.trino.cli.Trino$VersionProvider",
+      "allDeclaredConstructors": true
+    }
+  ]
+}
