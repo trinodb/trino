@@ -26,7 +26,6 @@ import io.airlift.http.client.Request;
 import io.airlift.json.JsonCodec;
 import io.airlift.log.Logger;
 import io.trino.server.ServerInfo;
-import io.trino.spi.NodeVersion;
 
 import java.net.ConnectException;
 import java.net.URI;
@@ -67,12 +66,14 @@ public class RemoteNodeState
 
     private final URI serverUri;
     private final String expectedNodeEnvironment;
-    private final NodeVersion expectedNodeVersion;
+    private final Cohort expectedCohort;
     private final HttpClient httpClient;
     private final URI infoUri;
     private final Ticker ticker;
     private final AtomicReference<InternalNode> internalNode = new AtomicReference<>();
     private final AtomicReference<String> coordinatorId = new AtomicReference<>();
+    private final AtomicReference<Cohort> cohort = new AtomicReference<>();
+    private final AtomicReference<NodeState> stateInCohort = new AtomicReference<>(INACTIVE);
     private final AtomicReference<NodeState> nodeState = new AtomicReference<>(INACTIVE);
     private final AtomicBoolean starting = new AtomicBoolean(false);
     private final AtomicBoolean hasBeenActive = new AtomicBoolean(false);
@@ -82,11 +83,11 @@ public class RemoteNodeState
     private final AtomicLong lastUpdateNanos;
     private final AtomicLong lastWarningLogged;
 
-    public RemoteNodeState(URI serverUri, String expectedNodeEnvironment, NodeVersion expectedNodeVersion, HttpClient httpClient, Ticker ticker)
+    public RemoteNodeState(URI serverUri, String expectedNodeEnvironment, Cohort expectedCohort, HttpClient httpClient, Ticker ticker)
     {
         this.serverUri = requireNonNull(serverUri, "serverUri is null");
         this.expectedNodeEnvironment = requireNonNull(expectedNodeEnvironment, "expectedNodeEnvironment is null");
-        this.expectedNodeVersion = requireNonNull(expectedNodeVersion, "expectedNodeVersion is null");
+        this.expectedCohort = requireNonNull(expectedCohort, "expectedCohort is null");
         this.httpClient = requireNonNull(httpClient, "httpClient is null");
         this.infoUri = uriBuilderFrom(serverUri).appendPath("/v1/info").build();
         this.ticker = requireNonNull(ticker, "ticker is null");
@@ -99,6 +100,27 @@ public class RemoteNodeState
     public NodeState getState()
     {
         return nodeState.get();
+    }
+
+    /**
+     * Returns the state the node has for the nodes of its own cohort. It differs from {@link #getState()}, which is
+     * {@link NodeState#INVALID} for a node of another cohort, because no query of this coordinator may use it.
+     */
+    public NodeState getStateInCohort()
+    {
+        NodeState state = nodeState.get();
+        if (state == INVALID) {
+            return stateInCohort.get();
+        }
+        return state;
+    }
+
+    /**
+     * Returns the cohort of the process that last answered, or empty when the node has not answered yet.
+     */
+    public Optional<Cohort> getCohort()
+    {
+        return Optional.ofNullable(cohort.get());
     }
 
     /**
@@ -129,9 +151,9 @@ public class RemoteNodeState
     }
 
     /**
-     * Returns whether the last response from the expected environment and version reported the node
+     * Returns whether the last response from the expected environment and cohort reported the node
      * as drained or shutting down. Unlike {@link #getState()}, it is not overwritten when the node stops
-     * responding or a process of another version answers in its place.
+     * responding or a process of another cohort answers in its place.
      */
     public boolean lastReportedDrainedOrShuttingDown()
     {
@@ -172,14 +194,21 @@ public class RemoteNodeState
                         else {
                             ServerInfo serverInfo = result.getValue();
 
-                            // Set state to INVALID if the node is not in the expected environment or version
+                            Cohort nodeCohort = new Cohort(serverInfo.nodeVersion(), serverInfo.cohort());
+                            Cohort previousCohort = cohort.getAndSet(nodeCohort);
+                            stateInCohort.set(serverInfo.state());
+
+                            // Set state to INVALID if the node is not in the expected environment or cohort
                             // This prevents the node from being visible outside the node manager
                             if (!serverInfo.environment().equals(expectedNodeEnvironment)) {
                                 logWarning("Node environment mismatch: expected %s, got %s", expectedNodeEnvironment, serverInfo.environment());
                                 nodeState = INVALID;
+                                stateInCohort.set(INVALID);
                             }
-                            else if (!serverInfo.nodeVersion().equals(expectedNodeVersion)) {
-                                logWarning("Node version mismatch: expected %s, got %s", expectedNodeVersion, serverInfo.nodeVersion());
+                            else if (!nodeCohort.equals(expectedCohort)) {
+                                if (!nodeCohort.equals(previousCohort)) {
+                                    log.warn("Node %s does not run queries of this coordinator, because its cohort is %s instead of %s", serverUri, nodeCohort.id(), expectedCohort.id());
+                                }
                                 nodeState = INVALID;
                             }
                             else {

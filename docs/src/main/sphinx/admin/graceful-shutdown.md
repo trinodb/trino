@@ -50,5 +50,6 @@ Once the API is called, the worker performs the following steps:
   tasks are complete.
 - Shutdown the application.
 
-A coordinator immediately rejects new queries, and additionally blocks until all
-its queries are complete before it waits for tasks.
+A coordinator immediately sends new queries to another coordinator, or rejects
+them when there is none. It additionally blocks until all its queries are
+complete before it waits for tasks.

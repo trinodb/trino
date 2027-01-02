@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.testing.TestingTicker;
 import io.airlift.units.Duration;
+import io.trino.node.Cohort;
 import io.trino.node.InternalNode;
 import io.trino.node.PeerCoordinator;
 import io.trino.spi.NodeVersion;
@@ -54,7 +55,7 @@ class TestPeerQueryTracker
         List<MemoryInfo> memory = toNodeMemoryInfoList(10, reservations);
 
         InternalNode peerNode = new InternalNode("peer", "peer-instance", URI.create("http://192.0.2.1"), new NodeVersion("1"), true);
-        AtomicReference<Set<PeerCoordinator>> peers = new AtomicReference<>(ImmutableSet.of(new PeerCoordinator(peerNode, "bbbbb", ACTIVE)));
+        AtomicReference<Set<PeerCoordinator>> peers = new AtomicReference<>(ImmutableSet.of(new PeerCoordinator(peerNode, "bbbbb", new Cohort(peerNode.getNodeVersion(), Optional.empty()), ACTIVE)));
         TestingTicker ticker = new TestingTicker();
         PeerQueryTracker tracker = new PeerQueryTracker("aaaaa", peers::get, new Duration(15, SECONDS), ticker);
 
@@ -67,7 +68,7 @@ class TestPeerQueryTracker
         assertThat(chooseQueryToKill(tracker, memory)).contains(new QueryId(PEER_QUERY));
 
         // the workers are about to free the memory of the dead peer
-        peers.set(ImmutableSet.of(new PeerCoordinator(peerNode, "bbbbb", GONE)));
+        peers.set(ImmutableSet.of(new PeerCoordinator(peerNode, "bbbbb", new Cohort(peerNode.getNodeVersion(), Optional.empty()), GONE)));
         tracker.update(queries);
         ticker.increment(15, SECONDS);
         tracker.update(queries);

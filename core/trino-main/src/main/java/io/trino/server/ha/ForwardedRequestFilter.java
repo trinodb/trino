@@ -78,7 +78,7 @@ public class ForwardedRequestFilter
             return;
         }
 
-        setForwardedRequest(request, forwardedRequest.identity().map(ForwardedIdentity::toIdentity));
+        setForwardedRequest(request, forwardedRequest.identity().map(ForwardedIdentity::toIdentity), forwardedRequest.clientAddress());
 
         URI requestUri = request.getUriInfo().getRequestUri();
         URI externalBaseUri = forwardedRequest.externalBaseUri();

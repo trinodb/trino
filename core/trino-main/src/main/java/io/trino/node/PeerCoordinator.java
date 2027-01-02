@@ -22,12 +22,13 @@ import static java.util.Objects.requireNonNull;
  * @param coordinatorId the suffix of the IDs of the queries the coordinator process created
  * @param state the last known state, which is never {@link NodeState#INVALID}. The queries of a {@link NodeState#GONE} coordinator are lost.
  */
-public record PeerCoordinator(InternalNode node, String coordinatorId, NodeState state)
+public record PeerCoordinator(InternalNode node, String coordinatorId, Cohort cohort, NodeState state)
 {
     public PeerCoordinator
     {
         requireNonNull(node, "node is null");
         requireNonNull(coordinatorId, "coordinatorId is null");
+        requireNonNull(cohort, "cohort is null");
         requireNonNull(state, "state is null");
         checkArgument(node.isCoordinator(), "node is not a coordinator: %s", node);
     }

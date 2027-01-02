@@ -50,10 +50,16 @@ public interface InternalNodeManager
     AllNodes getAllNodes();
 
     /**
-     * Returns the other coordinators of this cluster. A coordinator that stopped responding, or
+     * Returns the other coordinators of this cluster, which can belong to other cohorts. A coordinator that stopped responding, or
      * whose address refuses connections, stays in the set until the node is no longer announced.
      */
     Set<PeerCoordinator> getPeerCoordinators();
+
+    /**
+     * Returns the nodes of this cluster, including this node and the nodes that cannot run queries of this
+     * coordinator because they belong to another cohort.
+     */
+    Set<CohortNode> getNodesOfAllCohorts();
 
     /**
      * Returns the given node as it is currently known. A node selected some time ago, for example

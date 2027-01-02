@@ -20,6 +20,7 @@ admin/dist-sort
 admin/dynamic-filtering
 admin/graceful-shutdown
 admin/coordinator-high-availability
+admin/rolling-upgrade
 admin/fault-tolerant-execution
 ```
 

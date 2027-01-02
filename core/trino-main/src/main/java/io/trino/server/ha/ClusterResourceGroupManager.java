@@ -22,6 +22,7 @@ import io.trino.execution.ManagedQueryExecution;
 import io.trino.execution.QueryIdGenerator;
 import io.trino.execution.resourcegroups.InternalResourceGroupManager;
 import io.trino.execution.resourcegroups.ResourceGroupManager;
+import io.trino.node.Cohort;
 import io.trino.node.InternalNode;
 import io.trino.node.InternalNodeManager;
 import io.trino.node.PeerCoordinator;
@@ -93,6 +94,8 @@ public class ClusterResourceGroupManager
     private final InternalNode currentNode;
     private final CurrentNodeState currentNodeState;
     private final String coordinatorId;
+    private final Cohort cohort;
+    private final CohortMemoryPools memoryPools;
     private final HttpClient httpClient;
 
     private final ExecutorService executor = newFixedThreadPool(2, daemonThreadsNamed("cluster-admission-%s"));
@@ -114,6 +117,8 @@ public class ClusterResourceGroupManager
             InternalNodeManager nodeManager,
             InternalNode currentNode,
             CurrentNodeState currentNodeState,
+            Cohort cohort,
+            CohortMemoryPools memoryPools,
             QueryIdGenerator queryIdGenerator,
             @ForPeerCoordinators HttpClient httpClient)
     {
@@ -123,6 +128,8 @@ public class ClusterResourceGroupManager
         this.currentNode = requireNonNull(currentNode, "currentNode is null");
         this.currentNodeState = requireNonNull(currentNodeState, "currentNodeState is null");
         this.coordinatorId = queryIdGenerator.getCoordinatorId();
+        this.cohort = requireNonNull(cohort, "cohort is null");
+        this.memoryPools = requireNonNull(memoryPools, "memoryPools is null");
         this.httpClient = requireNonNull(httpClient, "httpClient is null");
         connection.set(connect(localOwner()));
     }
@@ -233,7 +240,7 @@ public class ClusterResourceGroupManager
 
         AdmissionDecisions decisions;
         try {
-            decisions = connection.admissionOwner().report(new AdmissionReport(coordinatorId, sequence++, reportedQueries));
+            decisions = connection.admissionOwner().report(new AdmissionReport(coordinatorId, cohort.id(), memoryPools.getLocalBytes(), sequence++, reportedQueries));
         }
         catch (RuntimeException e) {
             handleFailure(connection, e);

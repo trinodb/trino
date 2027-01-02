@@ -14,11 +14,15 @@
 package io.trino.node;
 
 import com.google.inject.Binder;
+import com.google.inject.Provides;
 import com.google.inject.Scopes;
+import com.google.inject.Singleton;
 import io.airlift.configuration.AbstractConfigurationAwareModule;
 import io.airlift.units.Duration;
 import io.trino.server.ServerConfig;
+import io.trino.spi.NodeVersion;
 
+import static io.airlift.configuration.ConfigBinder.configBinder;
 import static io.trino.server.InternalCommunicationHttpClientModule.internalHttpClientModule;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.weakref.jmx.guice.ExportBinder.newExporter;
@@ -36,6 +40,8 @@ public class NodeManagerModule
     @Override
     protected void setup(Binder binder)
     {
+        configBinder(binder).bindConfig(CohortConfig.class);
+
         ServerConfig serverConfig = buildConfigObject(ServerConfig.class);
         if (serverConfig.isCoordinator()) {
             binder.bind(CoordinatorNodeManager.class).in(Scopes.SINGLETON);
@@ -56,5 +62,12 @@ public class NodeManagerModule
             case ANNOUNCE -> install(new AnnounceNodeInventoryModule());
             case DNS -> install(new DnsNodeInventoryModule());
         }
+    }
+
+    @Provides
+    @Singleton
+    public static Cohort currentCohort(NodeVersion nodeVersion, CohortConfig cohortConfig)
+    {
+        return new Cohort(nodeVersion, cohortConfig.getCohort());
     }
 }

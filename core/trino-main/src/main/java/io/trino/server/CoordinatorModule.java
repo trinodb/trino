@@ -237,7 +237,7 @@ public class CoordinatorModule
 
         // cluster memory manager
         binder.bind(ClusterMemoryManager.class).in(Scopes.SINGLETON);
-        binder.bind(ClusterMemoryPoolManager.class).to(ClusterMemoryManager.class);
+        OptionalBinder.newOptionalBinder(binder, ClusterMemoryPoolManager.class).setDefault().to(ClusterMemoryManager.class);
         install(internalHttpClientModule("memory-manager", ForMemoryManager.class)
                 .withConfigDefaults(config -> {
                     config.setIdleTimeout(new Duration(30, SECONDS));

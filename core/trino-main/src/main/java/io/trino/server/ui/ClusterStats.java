@@ -13,7 +13,11 @@
  */
 package io.trino.server.ui;
 
+/**
+ * @param cohort cohort of the coordinators and workers that are counted
+ */
 public record ClusterStats(
+        String cohort,
         long runningQueries,
         long blockedQueries,
         long queuedQueries,
@@ -27,11 +31,12 @@ public record ClusterStats(
         long totalCpuTimeSecs)
 {
     /**
-     * Adds the queries of another coordinator. All coordinators see the same nodes, so these are not added.
+     * Adds the queries of another coordinator. All coordinators of a cohort see the same nodes, so these are not added.
      */
     ClusterStats withQueriesOf(ClusterStats other)
     {
         return new ClusterStats(
+                cohort,
                 runningQueries + other.runningQueries,
                 blockedQueries + other.blockedQueries,
                 queuedQueries + other.queuedQueries,
@@ -43,5 +48,22 @@ public record ClusterStats(
                 totalInputRows + other.totalInputRows,
                 totalInputBytes + other.totalInputBytes,
                 totalCpuTimeSecs + other.totalCpuTimeSecs);
+    }
+
+    ClusterStats withNodesOf(ClusterStats other)
+    {
+        return new ClusterStats(
+                cohort,
+                runningQueries,
+                blockedQueries,
+                queuedQueries,
+                activeCoordinators + other.activeCoordinators,
+                activeWorkers + other.activeWorkers,
+                runningDrivers,
+                totalAvailableProcessors + other.totalAvailableProcessors,
+                reservedMemory,
+                totalInputRows,
+                totalInputBytes,
+                totalCpuTimeSecs);
     }
 }

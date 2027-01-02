@@ -34,6 +34,12 @@ public class WorkerInternalNodeManager
     }
 
     @Override
+    public Set<CohortNode> getNodesOfAllCohorts()
+    {
+        throw new UnsupportedOperationException("Nodes cannot be listed on a worker node");
+    }
+
+    @Override
     public boolean isGone(HostAddress hostAddress)
     {
         throw new UnsupportedOperationException("Nodes cannot be listed on a worker node");

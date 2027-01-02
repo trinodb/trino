@@ -54,6 +54,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -73,6 +74,7 @@ import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static java.util.stream.Collectors.toMap;
 
 /**
  * Applies the resource groups of this coordinator to the queries of all coordinators that report to it.
@@ -91,6 +93,7 @@ public class ClusterAdmissionManager
     private final InternalResourceGroupManager<?> resourceGroupManager;
     private final String localCoordinatorId;
     private final Supplier<Set<PeerCoordinator>> peerCoordinators;
+    private final LongConsumer clusterMemoryListener;
     private final long leaseNanos;
     private final Ticker ticker;
     private final ScheduledExecutorService executor = newSingleThreadScheduledExecutor(daemonThreadsNamed("admission-leases-%s"));
@@ -111,21 +114,24 @@ public class ClusterAdmissionManager
             InternalResourceGroupManager resourceGroupManager,
             QueryIdGenerator queryIdGenerator,
             InternalNodeManager nodeManager,
+            CohortMemoryPools memoryPools,
             CoordinatorHighAvailabilityConfig config)
     {
-        this(resourceGroupManager, queryIdGenerator.getCoordinatorId(), nodeManager::getPeerCoordinators, config.getAdmissionLeaseDuration(), Ticker.systemTicker());
+        this(resourceGroupManager, queryIdGenerator.getCoordinatorId(), nodeManager::getPeerCoordinators, memoryPools::setBytesOfAllCohorts, config.getAdmissionLeaseDuration(), Ticker.systemTicker());
     }
 
     ClusterAdmissionManager(
             InternalResourceGroupManager<?> resourceGroupManager,
             String localCoordinatorId,
             Supplier<Set<PeerCoordinator>> peerCoordinators,
+            LongConsumer clusterMemoryListener,
             Duration leaseDuration,
             Ticker ticker)
     {
         this.resourceGroupManager = requireNonNull(resourceGroupManager, "resourceGroupManager is null");
         this.localCoordinatorId = requireNonNull(localCoordinatorId, "localCoordinatorId is null");
         this.peerCoordinators = requireNonNull(peerCoordinators, "peerCoordinators is null");
+        this.clusterMemoryListener = requireNonNull(clusterMemoryListener, "clusterMemoryListener is null");
         this.leaseNanos = leaseDuration.roundTo(NANOSECONDS);
         this.ticker = requireNonNull(ticker, "ticker is null");
     }
@@ -170,6 +176,9 @@ public class ClusterAdmissionManager
             if (report.sequence() > lease.sequence) {
                 lease.sequence = report.sequence();
                 lease.renewedAt = ticker.read();
+                lease.cohort = report.cohort();
+                lease.cohortMemoryBytes = report.cohortMemoryBytes();
+                updateClusterMemory();
                 update(lease, report.queries(), selections);
             }
             submitQueries();
@@ -220,7 +229,21 @@ public class ClusterAdmissionManager
                 log.info("Coordinator %s no longer reports to this coordinator. Released its %s queries.", entry.getKey(), queries.size());
             }
         }
+        if (!leases.isEmpty()) {
+            updateClusterMemory();
+        }
         submitQueries();
+    }
+
+    @GuardedBy("this")
+    private void updateClusterMemory()
+    {
+        // all coordinators of a cohort see the same workers
+        clusterMemoryListener.accept(leases.values().stream()
+                .collect(toMap(lease -> lease.cohort, lease -> lease.cohortMemoryBytes, Math::max))
+                .values().stream()
+                .mapToLong(Long::longValue)
+                .sum());
     }
 
     @GuardedBy("this")
@@ -353,6 +376,8 @@ public class ClusterAdmissionManager
         // guarded by the admission manager
         private long sequence = -1;
         private long renewedAt;
+        private String cohort;
+        private long cohortMemoryBytes;
 
         @GuardedBy("this")
         private final Map<QueryId, PeerQuery> queries = new LinkedHashMap<>();

@@ -31,6 +31,7 @@ import io.trino.execution.QueryState;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.v2.control.ForV2ControlPlane;
 import io.trino.node.Announcer;
+import io.trino.node.Cohort;
 import io.trino.node.InternalNodeManager;
 import io.trino.node.NodeState;
 import io.trino.node.PeerCoordinator;
@@ -72,7 +73,9 @@ import java.util.concurrent.Future;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static io.airlift.http.client.Request.Builder.prepareGet;
@@ -96,6 +99,7 @@ import static java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.data.Offset.offset;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
@@ -108,6 +112,7 @@ class TestMultiCoordinatorHa
 {
     private static final JsonCodec<Map<String, Object>> JSON_OBJECT_CODEC = mapJsonCodec(String.class, Object.class);
     private static final JsonCodec<List<Object>> JSON_LIST_CODEC = listJsonCodec(Object.class);
+    private static final JsonCodec<List<Map<String, Object>>> COHORTS_CODEC = listJsonCodec(JSON_OBJECT_CODEC);
 
     private static final String USER = "alice";
     private static final Session SESSION = testSessionBuilder()
@@ -165,10 +170,7 @@ class TestMultiCoordinatorHa
 
         // every worker ran tasks of both coordinators
         for (TestingTrinoServer worker : cluster.workers) {
-            Set<String> coordinatorIds = worker.getTaskManager().getAllTaskInfo(true).stream()
-                    .map(task -> coordinatorId(task.taskStatus().taskId().queryId()))
-                    .collect(toImmutableSet());
-            assertThat(coordinatorIds).contains(cluster.coordinatorId(cluster.first), cluster.coordinatorId(cluster.second));
+            assertThat(coordinatorsOfTasks(worker)).contains(cluster.coordinatorId(cluster.first), cluster.coordinatorId(cluster.second));
         }
     }
 
@@ -375,10 +377,10 @@ class TestMultiCoordinatorHa
             assertThat(get(cluster.first, "/v1/info/coordinator").getStatusCode()).isEqualTo(200);
             cluster.first.getNodeStateManager().transitionState(SHUTTING_DOWN);
 
-            // the load balancer stops sending queries, and a query that still arrives is not admitted
+            // the load balancer stops sending queries, and the other coordinator runs a query that still arrives
             assertThat(get(cluster.first, "/v1/info/coordinator").getStatusCode()).isEqualTo(503);
-            assertThat(execute(postStatement(cluster.first, "SELECT 1")).getStatusCode()).isEqualTo(503);
-            runToCompletion(cluster.second, cluster.second, "SELECT 1");
+            String lateQuery = runToCompletion(cluster.first, cluster.first, "SELECT 1");
+            assertThat(coordinatorId(new QueryId(lateQuery))).isEqualTo(cluster.coordinatorId(cluster.second));
             // only this coordinator can finish its transaction
             Statement commit = finish(cluster.first, readStatement(inTransaction(postStatement(cluster.first, "COMMIT"), transactionId)));
             assertThat(commit.error()).isEmpty();
@@ -397,6 +399,181 @@ class TestMultiCoordinatorHa
             shutdownAction.waitForShutdownComplete(30_000);
             assertThat(shutdownAction.isWorkerShutdown()).isTrue();
         }
+    }
+
+    @Test
+    void testNewCoordinatorWaitsForOthers()
+            throws Exception
+    {
+        int port;
+        try (ServerSocket socket = new ServerSocket(0)) {
+            port = socket.getLocalPort();
+        }
+        try (TestingTrinoServer coordinator = Cluster.startCoordinator(ImmutableMap.of("coordinator.high-availability.enabled", "true"), port)) {
+            // it cannot know whether the other coordinators only need more time to announce themselves
+            assertThat(get(coordinator, "/v1/info/coordinator").getStatusCode()).isEqualTo(503);
+            assertThat(execute(postStatement(coordinator, "SELECT 1")).getStatusCode()).isEqualTo(503);
+            assertThat(get(coordinator, "/v1/query/20200101_000000_00000_other").getStatusCode()).isEqualTo(503);
+        }
+    }
+
+    /**
+     * The first coordinator and all workers belong to cohort A, and the second coordinator to cohort B. An operator
+     * replaces the workers one by one, while the load balancer keeps sending half of the requests to each coordinator.
+     */
+    @Test
+    @Timeout(300)
+    void testRollingUpgrade()
+            throws Exception
+    {
+        try (Cluster cluster = new Cluster(ImmutableMap.of("shutdown.grace-period", "1s"), Optional.of("a"), Optional.of("b"), 4);
+                ExecutorService executor = newVirtualThreadPerTaskExecutor()) {
+            String cohortA = cluster.cohortId(cluster.first);
+            String cohortB = cluster.cohortId(cluster.second);
+            List<Object> expected = finishOnAnyCoordinator(cluster, submit(cluster.first, JOIN_QUERY));
+            assertThat(expected).hasSize(5);
+
+            // a coordinator without workers hands over all queries
+            assertCohort(cluster, cohortA, 4, 100, "ACTIVE");
+            assertCohort(cluster, cohortB, 0, 0, "UNAVAILABLE");
+            cluster.createSlowTable(cluster.first, 50);
+            Statement longQuery = runUntilRunning(cluster.second, cluster.second, SLOW_QUERY);
+            for (TestingTrinoServer coordinator : cluster.coordinators()) {
+                assertThat(cohort(coordinator, cohortA)).containsEntry("activeQueries", 1);
+                assertThat(cohort(coordinator, cohortB)).containsEntry("activeQueries", 0);
+            }
+
+            List<Future<List<Object>>> results = new ArrayList<>();
+            List<TestingTrinoServer> oldWorkers = cluster.workers;
+            List<TestingTrinoServer> newWorkers = new ArrayList<>();
+            results.addAll(submitThroughLoadBalancer(cluster, executor, 40, 0));
+
+            // the queries of every step run while the next worker is replaced
+            replaceWorker(cluster, oldWorkers.get(0), newWorkers);
+            assertCohort(cluster, cohortA, 3, 75, "ACTIVE");
+            assertCohort(cluster, cohortB, 1, 25, "ACTIVE");
+            results.addAll(submitThroughLoadBalancer(cluster, executor, 40, 10));
+
+            replaceWorker(cluster, oldWorkers.get(1), newWorkers);
+            assertCohort(cluster, cohortA, 2, 50, "ACTIVE");
+            assertCohort(cluster, cohortB, 2, 50, "ACTIVE");
+            results.addAll(submitThroughLoadBalancer(cluster, executor, 40, 20));
+
+            // the operator sends less to the new version than its workers could run, and changes the decision again
+            assertThat(updateCohort(cluster.first, cohortB, "{\"weight\": 10}")).isEqualTo(200);
+            assertCohort(cluster, cohortA, 2, 90, "ACTIVE");
+            assertCohort(cluster, cohortB, 2, 10, "ACTIVE");
+            results.addAll(submitThroughLoadBalancer(cluster, executor, 40, 4));
+            assertThat(updateCohort(cluster.second, cohortB, "{}")).isEqualTo(200);
+            assertCohort(cluster, cohortB, 2, 50, "ACTIVE");
+            assertThat(updateCohort(cluster.first, cohortB, "{\"weight\": 101}")).isEqualTo(400);
+            assertThat(updateCohort(cluster.first, "unknown", "{}")).isEqualTo(404);
+
+            // cohort A finishes its queries before its last workers stop
+            assertThat(updateCohort(cluster.second, cohortA, "{\"state\": \"DRAINING\"}")).isEqualTo(200);
+            assertCohort(cluster, cohortA, 2, 0, "DRAINING");
+            assertCohort(cluster, cohortB, 2, 100, "ACTIVE");
+            results.addAll(submitThroughLoadBalancer(cluster, executor, 40, 40));
+            assertThat(finishOnAnyCoordinator(cluster, longQuery)).hasSize(1);
+            assertEventually(new Duration(60, SECONDS), () -> assertCohort(cluster, cohortA, 2, 0, "DRAINED"));
+            replaceWorker(cluster, oldWorkers.get(2), newWorkers);
+            replaceWorker(cluster, oldWorkers.get(3), newWorkers);
+            assertCohort(cluster, cohortA, 0, 0, "DRAINED");
+            assertCohort(cluster, cohortB, 4, 100, "ACTIVE");
+            results.addAll(submitThroughLoadBalancer(cluster, executor, 40, 40));
+
+            for (Future<List<Object>> result : results) {
+                assertThat(result.get()).isEqualTo(expected);
+            }
+            for (TestingTrinoServer worker : oldWorkers) {
+                assertThat(coordinatorsOfTasks(worker)).containsExactly(cluster.coordinatorId(cluster.first));
+            }
+            for (TestingTrinoServer worker : newWorkers) {
+                assertThat(coordinatorsOfTasks(worker)).containsExactly(cluster.coordinatorId(cluster.second));
+            }
+        }
+    }
+
+    /**
+     * Sends every other query to the other coordinator, and checks how many queries run in cohort B.
+     */
+    private List<Future<List<Object>>> submitThroughLoadBalancer(Cluster cluster, ExecutorService executor, int queries, int expectedInCohortB)
+    {
+        List<Statement> statements = new ArrayList<>();
+        for (int i = 0; i < queries; i++) {
+            statements.add(submit(cluster.coordinators().get(i % 2), JOIN_QUERY));
+        }
+        long inCohortB = statements.stream()
+                .filter(statement -> coordinatorId(new QueryId(statement.queryId())).equals(cluster.coordinatorId(cluster.second)))
+                .count();
+        // each coordinator rounds on its own
+        assertThat(inCohortB).isCloseTo(expectedInCohortB, offset(2L));
+        return statements.stream()
+                .map(statement -> executor.submit(() -> finishOnAnyCoordinator(cluster, statement)))
+                .collect(toImmutableList());
+    }
+
+    private List<Object> finishOnAnyCoordinator(Cluster cluster, Statement statement)
+    {
+        List<Object> rows = new ArrayList<>(statement.rows());
+        for (int request = 0; statement.nextUri().isPresent(); request++) {
+            statement = poll(cluster.coordinators().get(request % 2), statement.nextUri().get());
+            rows.addAll(statement.rows());
+        }
+        assertThat(statement.error()).isEmpty();
+        return rows;
+    }
+
+    private void replaceWorker(Cluster cluster, TestingTrinoServer oldWorker, List<TestingTrinoServer> newWorkers)
+            throws Exception
+    {
+        newWorkers.add(cluster.startWorker(Optional.of("b")));
+        StringResponse response = execute(preparePut()
+                .setUri(oldWorker.resolve("/v1/info/state"))
+                .setHeader("X-Trino-User", USER)
+                .setHeader("Content-Type", "application/json")
+                .setBodyGenerator(createStaticBodyGenerator("\"SHUTTING_DOWN\"", UTF_8))
+                .build());
+        assertThat(response.getStatusCode()).isEqualTo(200);
+        TestShutdownAction shutdownAction = (TestShutdownAction) oldWorker.getShutdownAction();
+        shutdownAction.waitForShutdownComplete(60_000);
+        assertThat(shutdownAction.isWorkerShutdown()).isTrue();
+        cluster.waitForActiveNodes(6);
+    }
+
+    private int updateCohort(TestingTrinoServer coordinator, String cohortId, String update)
+    {
+        return execute(preparePut()
+                .setUri(coordinator.resolve("/v1/cluster/cohort/" + cohortId))
+                .setHeader("X-Trino-User", USER)
+                .setHeader("Content-Type", "application/json")
+                .setBodyGenerator(createStaticBodyGenerator(update, UTF_8))
+                .build()).getStatusCode();
+    }
+
+    private void assertCohort(Cluster cluster, String cohortId, int workers, double effectiveWeight, String state)
+    {
+        for (TestingTrinoServer coordinator : cluster.coordinators()) {
+            assertThat(cohort(coordinator, cohortId))
+                    .containsEntry("coordinators", 1)
+                    .containsEntry("workers", workers)
+                    .containsEntry("effectiveWeight", effectiveWeight)
+                    .containsEntry("state", state);
+        }
+    }
+
+    private Map<String, Object> cohort(TestingTrinoServer coordinator, String cohortId)
+    {
+        return COHORTS_CODEC.fromJson(get(coordinator, "/v1/cluster/cohorts").getBody()).stream()
+                .filter(cohort -> cohort.get("id").equals(cohortId))
+                .collect(onlyElement());
+    }
+
+    private static Set<String> coordinatorsOfTasks(TestingTrinoServer worker)
+    {
+        return worker.getTaskManager().getAllTaskInfo(true).stream()
+                .map(task -> coordinatorId(task.taskStatus().taskId().queryId()))
+                .collect(toImmutableSet());
     }
 
     private Statement submit(TestingTrinoServer coordinator, String sql)
@@ -531,8 +708,18 @@ class TestMultiCoordinatorHa
         private final TestingTrinoServer first;
         private final TestingTrinoServer second;
         private final List<TestingTrinoServer> workers;
+        private final Map<String, String> properties;
 
         Cluster(Map<String, String> extraProperties)
+                throws Exception
+        {
+            this(extraProperties, Optional.empty(), Optional.empty(), 2);
+        }
+
+        /**
+         * Starts a coordinator in each of the cohorts, and the workers in the first one.
+         */
+        Cluster(Map<String, String> extraProperties, Optional<String> firstCohort, Optional<String> secondCohort, int workerCount)
                 throws Exception
         {
             Path catalogDirectory = Files.createTempDirectory("catalogs");
@@ -547,7 +734,7 @@ class TestMultiCoordinatorHa
                 firstPort = firstSocket.getLocalPort();
                 secondPort = secondSocket.getLocalPort();
             }
-            Map<String, String> properties = ImmutableMap.<String, String>builder()
+            properties = ImmutableMap.<String, String>builder()
                     .put("coordinator.high-availability.enabled", "true")
                     .put("discovery.uri", "http://127.0.0.1:%s,http://127.0.0.1:%s".formatted(firstPort, secondPort))
                     .put("catalog.config-dir", catalogDirectory.toString())
@@ -556,26 +743,57 @@ class TestMultiCoordinatorHa
 
             try {
                 // a server waits until it announced itself to both coordinators
-                CompletableFuture<TestingTrinoServer> firstFuture = CompletableFuture.supplyAsync(() -> startCoordinator(properties, firstPort));
-                CompletableFuture<TestingTrinoServer> secondFuture = CompletableFuture.supplyAsync(() -> startCoordinator(properties, secondPort));
+                CompletableFuture<TestingTrinoServer> firstFuture = CompletableFuture.supplyAsync(() -> startCoordinator(inCohort(firstCohort), firstPort));
+                CompletableFuture<TestingTrinoServer> secondFuture = CompletableFuture.supplyAsync(() -> startCoordinator(inCohort(secondCohort), secondPort));
                 first = closer.register(firstFuture.get());
                 second = closer.register(secondFuture.get());
-                workers = ImmutableList.of(
-                        closer.register(startServer(properties, false)),
-                        closer.register(startServer(properties, false)));
-                assertEventually(new Duration(30, SECONDS), () -> {
-                    for (TestingTrinoServer coordinator : ImmutableList.of(first, second)) {
-                        coordinator.refreshNodes();
-                        assertThat(coordinator.getInstance(Key.get(InternalNodeManager.class)).getNodes(ACTIVE)).hasSize(4);
-                        assertThat(coordinator.getInstance(Key.get(PeerDiscovery.class)).isReady()).isTrue();
-                    }
-                });
+                ImmutableList.Builder<TestingTrinoServer> workers = ImmutableList.builder();
+                for (int i = 0; i < workerCount; i++) {
+                    workers.add(startWorker(firstCohort));
+                }
+                this.workers = workers.build();
+                waitForActiveNodes(workerCount + 2);
             }
             catch (Throwable e) {
                 try (closer) {
                     throw e;
                 }
             }
+        }
+
+        private Map<String, String> inCohort(Optional<String> cohort)
+        {
+            ImmutableMap.Builder<String, String> cohortProperties = ImmutableMap.<String, String>builder().putAll(properties);
+            cohort.ifPresent(label -> cohortProperties.put("node.cohort", label));
+            return cohortProperties.buildOrThrow();
+        }
+
+        TestingTrinoServer startWorker(Optional<String> cohort)
+        {
+            return closer.register(startServer(inCohort(cohort), false));
+        }
+
+        void waitForActiveNodes(int count)
+        {
+            assertEventually(new Duration(30, SECONDS), () -> {
+                for (TestingTrinoServer coordinator : coordinators()) {
+                    coordinator.refreshNodes();
+                    assertThat(coordinator.getInstance(Key.get(InternalNodeManager.class)).getNodesOfAllCohorts())
+                            .filteredOn(node -> node.state() == ACTIVE)
+                            .hasSize(count);
+                    assertThat(coordinator.getInstance(Key.get(PeerDiscovery.class)).isReady()).isTrue();
+                }
+            });
+        }
+
+        List<TestingTrinoServer> coordinators()
+        {
+            return ImmutableList.of(first, second);
+        }
+
+        String cohortId(TestingTrinoServer coordinator)
+        {
+            return coordinator.getInstance(Key.get(Cohort.class)).id();
         }
 
         private static TestingTrinoServer startCoordinator(Map<String, String> properties, int port)

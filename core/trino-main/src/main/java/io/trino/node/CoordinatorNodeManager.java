@@ -76,6 +76,7 @@ public final class CoordinatorNodeManager
     private final ScheduledExecutorService nodeStateUpdateExecutor;
     private final ExecutorService nodeStateEventExecutor;
     private final InternalNode currentNode;
+    private final Cohort currentCohort;
     private final long goneHostRetentionNanos;
     // Hosts of gone nodes that are no longer tracked, with the retention deadline starting when the entry is dropped
     private final ConcurrentHashMap<HostAddress, Long> untrackedGoneHosts = new ConcurrentHashMap<>();
@@ -98,6 +99,7 @@ public final class CoordinatorNodeManager
             NodeInventory nodeInventory,
             NodeInfo nodeInfo,
             InternalNode currentNode,
+            Cohort currentCohort,
             CurrentNodeState currentNodeState,
             @ForNodeManager HttpClient httpClient,
             QueryManagerConfig queryManagerConfig,
@@ -105,6 +107,7 @@ public final class CoordinatorNodeManager
     {
         this(nodeInventory,
                 currentNode,
+                currentCohort,
                 currentNodeState,
                 nodeInfo.getEnvironment(),
                 httpClient,
@@ -117,6 +120,7 @@ public final class CoordinatorNodeManager
     CoordinatorNodeManager(
             NodeInventory nodeInventory,
             InternalNode currentNode,
+            Cohort currentCohort,
             Supplier<NodeState> currentNodeState,
             String expectedNodeEnvironment,
             HttpClient httpClient,
@@ -125,6 +129,7 @@ public final class CoordinatorNodeManager
     {
         this.nodeInventory = requireNonNull(nodeInventory, "nodeInventory is null");
         this.currentNode = requireNonNull(currentNode, "currentNode is null");
+        this.currentCohort = requireNonNull(currentCohort, "currentCohort is null");
         this.currentNodeState = requireNonNull(currentNodeState, "currentNodeState is null");
         this.expectedNodeEnvironment = requireNonNull(expectedNodeEnvironment, "expectedNodeEnvironment is null");
         this.httpClient = requireNonNull(httpClient, "httpClient is null");
@@ -174,7 +179,7 @@ public final class CoordinatorNodeManager
                     _ -> new RemoteNodeState(
                             uri,
                             expectedNodeEnvironment,
-                            currentNode.getNodeVersion(),
+                            currentCohort,
                             httpClient,
                             ticker));
             remoteNodeState.setSeen();
@@ -186,7 +191,7 @@ public final class CoordinatorNodeManager
         for (var entry : nodeStates.entrySet()) {
             RemoteNodeState remoteNodeState = entry.getValue();
             NodeState state = remoteNodeState.getState();
-            if (remoteNodeState.isMissing() || (!listedNodes.contains(entry.getKey()) && canRemoveOnceUnlisted(state))) {
+            if (remoteNodeState.isMissing() || (!listedNodes.contains(entry.getKey()) && canRemoveOnceUnlisted(remoteNodeState.getStateInCohort()))) {
                 if (remoteNodeState.hasBeenActive() && !remoteNodeState.lastReportedDrainedOrShuttingDown()) {
                     log.info("Previously active node is missing: %s", entry.getKey());
                 }
@@ -304,10 +309,11 @@ public final class CoordinatorNodeManager
         ImmutableSet.Builder<PeerCoordinator> peers = ImmutableSet.builder();
         for (RemoteNodeState remoteNodeState : nodeStates.values()) {
             NodeState state = getPeerState(remoteNodeState);
+            Optional<Cohort> cohort = remoteNodeState.getCohort();
             Optional<InternalNode> node = remoteNodeState.getInternalNode();
             Optional<String> coordinatorId = remoteNodeState.getCoordinatorId();
-            if (state != INVALID && node.isPresent() && node.get().isCoordinator() && coordinatorId.isPresent()) {
-                peers.add(new PeerCoordinator(node.get(), coordinatorId.get(), state));
+            if (state != INVALID && node.isPresent() && node.get().isCoordinator() && coordinatorId.isPresent() && cohort.isPresent()) {
+                peers.add(new PeerCoordinator(node.get(), coordinatorId.get(), cohort.get(), state));
             }
         }
         return peers.build();
@@ -315,12 +321,28 @@ public final class CoordinatorNodeManager
 
     private static NodeState getPeerState(RemoteNodeState remoteNodeState)
     {
-        NodeState state = remoteNodeState.getState();
+        NodeState state = remoteNodeState.getStateInCohort();
         // a coordinator that is starting already reports to be active, but it cannot answer other coordinators
         if (state == ACTIVE && remoteNodeState.isStarting()) {
             return INACTIVE;
         }
         return state;
+    }
+
+    @Override
+    public Set<CohortNode> getNodesOfAllCohorts()
+    {
+        ImmutableSet.Builder<CohortNode> nodes = ImmutableSet.builder();
+        nodes.add(new CohortNode(currentNode, currentCohort, currentNodeState.get()));
+        for (RemoteNodeState remoteNodeState : nodeStates.values()) {
+            NodeState state = getPeerState(remoteNodeState);
+            Optional<Cohort> cohort = remoteNodeState.getCohort();
+            Optional<InternalNode> node = remoteNodeState.getInternalNode();
+            if (state != INVALID && node.isPresent() && cohort.isPresent()) {
+                nodes.add(new CohortNode(node.get(), cohort.get(), state));
+            }
+        }
+        return nodes.build();
     }
 
     @Managed

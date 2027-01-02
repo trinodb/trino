@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
 import com.google.inject.Inject;
 import io.airlift.http.client.HttpClient;
+import io.airlift.http.client.HttpClient.HttpResponseFuture;
 import io.airlift.http.client.Request;
 import io.airlift.http.client.Response;
 import io.airlift.http.client.ResponseHandler;
@@ -40,6 +41,8 @@ import java.time.Instant;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 
 import static com.google.common.base.Throwables.getCausalChain;
 import static io.airlift.http.client.StaticBodyGenerator.createStaticBodyGenerator;
@@ -52,6 +55,7 @@ import static jakarta.ws.rs.core.MediaType.TEXT_PLAIN;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 /**
  * Sends client requests to the coordinator that can answer them. A request about a query goes to the
@@ -61,6 +65,9 @@ public class QueryForwarder
 {
     private static final Logger log = Logger.get(QueryForwarder.class);
     private static final JsonCodec<CoordinatorError> ERROR_CODEC = jsonCodec(CoordinatorError.class);
+
+    // Another coordinator can take a new query, so a client does not have to wait for one that hangs
+    private static final long SHORT_REQUEST_TIMEOUT_SECONDS = 10;
 
     private static final Set<String> HOP_BY_HOP_HEADERS = ImmutableSet.of(
             "connection", "content-length", "expect", "host", "http2-settings", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade");
@@ -102,7 +109,7 @@ public class QueryForwarder
                 "/v1/query/" + queryId + "/killed",
                 ImmutableListMultimap.of(CONTENT_TYPE, TEXT_PLAIN),
                 requireNonNullElse(message, "").getBytes(UTF_8),
-                new ForwardedRequest(localBaseUri, Optional.empty(), Optional.of(ForwardedIdentity.from(identity)))).statusCode();
+                new ForwardedRequest(localBaseUri, Optional.empty(), Optional.of(ForwardedIdentity.from(identity)), Optional.empty())).statusCode();
     }
 
     /**
@@ -124,7 +131,7 @@ public class QueryForwarder
 
         InternalNode ownerNode = owner.get().node();
         try {
-            return forward(ownerNode, method, rawPathAndQuery, headers, body, forwardedRequest);
+            return httpClient.execute(createRequest(ownerNode, method, rawPathAndQuery, headers, body, forwardedRequest), new ForwardedResponseHandler());
         }
         catch (RuntimeException e) {
             if (getCausalChain(e).stream().anyMatch(ConnectException.class::isInstance)) {
@@ -138,9 +145,27 @@ public class QueryForwarder
     }
 
     /**
-     * Returns the answer of the given coordinator, or throws when it does not answer.
+     * Returns the answer of the given coordinator to a short request, or throws when it does not answer.
      */
     ForwardedResponse forward(InternalNode coordinator, String method, String rawPathAndQuery, ListMultimap<String, String> headers, byte[] body, ForwardedRequest forwardedRequest)
+    {
+        Request request = createRequest(coordinator, method, rawPathAndQuery, headers, body, forwardedRequest);
+        HttpResponseFuture<ForwardedResponse> response = httpClient.executeAsync(request, new ForwardedResponseHandler());
+        try {
+            return response.get(SHORT_REQUEST_TIMEOUT_SECONDS, SECONDS);
+        }
+        catch (ExecutionException | TimeoutException e) {
+            response.cancel(true);
+            throw new RuntimeException("Request to coordinator %s failed".formatted(coordinator), e);
+        }
+        catch (InterruptedException e) {
+            response.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Interrupted while waiting for coordinator %s".formatted(coordinator), e);
+        }
+    }
+
+    private static Request createRequest(InternalNode coordinator, String method, String rawPathAndQuery, ListMultimap<String, String> headers, byte[] body, ForwardedRequest forwardedRequest)
     {
         URI coordinatorUri = coordinator.getInternalUri();
         Request.Builder request = Request.builder()
@@ -158,7 +183,7 @@ public class QueryForwarder
             request.setBodyGenerator(createStaticBodyGenerator(body));
         }
 
-        return httpClient.execute(request.build(), new ForwardedResponseHandler());
+        return request.build();
     }
 
     static ForwardedResponse coordinatorUnavailable(QueryId queryId)
