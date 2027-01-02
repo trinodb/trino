@@ -84,6 +84,8 @@ import static io.airlift.units.DataSize.succinctBytes;
 import static io.airlift.units.Duration.succinctDuration;
 import static io.trino.execution.DynamicFiltersCollector.INITIAL_DYNAMIC_FILTERS_VERSION;
 import static io.trino.execution.DynamicFiltersCollector.INITIAL_DYNAMIC_FILTER_DOMAINS;
+import static io.trino.execution.TaskState.ABORTING;
+import static io.trino.execution.TaskState.CANCELING;
 import static io.trino.execution.TaskState.FAILED;
 import static io.trino.execution.TaskState.FAILING;
 import static io.trino.execution.TaskState.FINISHED;
@@ -255,7 +257,7 @@ public class SqlTask
                         if (!taskHolder.isFinished()) {
                             runtimeConstraintManager = taskHolder.getRuntimeConstraintManager();
                             TaskHolder newHolder = new TaskHolder(
-                                    withoutOutputSkew(createTaskInfo(taskHolder, false)),
+                                    withoutOutputSkew(createTaskInfo(taskHolder, true, false)),
                                     taskHolder.getIoTotals(),
                                     taskHolder.getDynamicFilterDomains(),
                                     taskHolder.getAbandonedRemoteSources(),
@@ -370,14 +372,14 @@ public class SqlTask
     public TaskInfo getTaskInfo(boolean summarize)
     {
         try (SetThreadName _ = new SetThreadName("Task-" + taskId)) {
-            return withoutOutputSkew(createTaskInfo(taskHolderReference.get(), summarize));
+            return withoutOutputSkew(createTaskInfo(taskHolderReference.get(), false, summarize));
         }
     }
 
     public TaskStatus getTaskStatus()
     {
         try (SetThreadName _ = new SetThreadName("Task-" + taskId)) {
-            return createTaskStatus(taskHolderReference.get());
+            return createTaskStatus(taskHolderReference.get(), false);
         }
     }
 
@@ -418,7 +420,7 @@ public class SqlTask
         taskStatusVersionChange.complete(null, taskNotificationExecutor);
     }
 
-    private TaskStatus createTaskStatus(TaskHolder taskHolder)
+    private TaskStatus createTaskStatus(TaskHolder taskHolder, boolean freezing)
     {
         // Obtain task status version before building actual TaskStatus object.
         // This way any task updates won't be lost since all updates happen
@@ -491,13 +493,17 @@ public class SqlTask
             runtimeConstraintContributionsSequence = taskContext.getRuntimeConstraintContributionsSequence();
             runtimeConstraintUpdateAcknowledgement = taskContext.getRuntimeConstraintUpdateAcknowledgement();
         }
-        else if (state == FINISHED) {
-            // if task FINISHED successfully but taskHolder is not yet updated with SqlTaskExecution or FinalTaskInfo
-            // we are masking the state and return RUNNING. This is important so coordinator would not consider incomplete
-            // task information (e.g. missing proper dynamicFiltersVersion as final).
-            // This covers only short time window between call to SqlTaskExecution.start() and updating taskHolder reference in tryCreateSqlTaskExecution,
-            // so it will not add any noticable delays.
-            state = RUNNING;
+        else if (state.isDone() && !freezing) {
+            // The task ended, but taskHolder has no SqlTaskExecution or final TaskInfo yet, so pipeline statistics and the proper
+            // dynamicFiltersVersion are missing. The coordinator never updates the information of a done task, so report the state
+            // before the end until tryCreateSqlTaskExecution publishes the execution or the done notification freezes the final TaskInfo.
+            state = switch (state) {
+                case FINISHED -> RUNNING;
+                case CANCELED -> CANCELING;
+                case ABORTED -> ABORTING;
+                case FAILED -> FAILING;
+                case PLANNED, RUNNING, FLUSHING, CANCELING, ABORTING, FAILING -> throw new IllegalStateException("Unexpected done state: " + state);
+            };
         }
 
         return new TaskStatus(
@@ -560,10 +566,10 @@ public class SqlTask
         return ImmutableSet.of();
     }
 
-    private TaskInfo createTaskInfo(TaskHolder taskHolder, boolean summarize)
+    private TaskInfo createTaskInfo(TaskHolder taskHolder, boolean freezing, boolean summarize)
     {
         // create task status first to prevent potentially seeing incomplete stats for a done task state
-        TaskStatus taskStatus = createTaskStatus(taskHolder);
+        TaskStatus taskStatus = createTaskStatus(taskHolder, freezing);
         boolean summarizeRunning = summarize && !taskStatus.state().isDone();
         TaskStats taskStats = getTaskStats(taskHolder, summarizeRunning);
         OutputBufferInfo outputBufferInfo = summarizeRunning ? outputBuffer.getSummarizedInfo() : outputBuffer.getInfo();
@@ -684,7 +690,7 @@ public class SqlTask
         }
 
         // Only the coordinator sees this response, and it takes the hot keys from it
-        return createTaskInfo(taskHolderReference.get(), summarize);
+        return createTaskInfo(taskHolderReference.get(), false, summarize);
     }
 
     @Nullable
@@ -735,7 +741,7 @@ public class SqlTask
             // concurrent update without being fully initialized
             checkState(taskHolderReference.compareAndSet(taskHolder, new TaskHolder(execution)), "unsynchronized concurrent task holder update");
         }
-        if (taskStateMachine.getState() == FINISHED) {
+        if (taskStateMachine.getState().isDone()) {
             // Bump task status version as otherwise it could not be observed by coordinator due to
             // status masking logic in createTaskStatus for case when neither SqlExecution nor
             // FinalTaskInfo is set in TaskHolder.

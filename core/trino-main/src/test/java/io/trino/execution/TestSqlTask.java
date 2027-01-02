@@ -17,6 +17,7 @@ import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.ForwardingExecutorService;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
@@ -84,6 +85,7 @@ import java.net.URI;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
@@ -745,10 +747,60 @@ public class TestSqlTask
             assertThat(finalInfo.taskStatus().state()).isEqualTo(testCase.terminalState);
             assertThat(finalInfo.stats().userMemoryReservation().toBytes()).isZero();
             assertThat(sqlTask.getQueryContext().getMemoryPool().getReservedBytes()).isZero();
+            // getTaskInfo reads the current state again, but a late update returns the stored final info, which must hold the terminal state too
+            assertThat(updateTask(sqlTask, EMPTY_SPLIT_ASSIGNMENTS, outputBuffers).taskStatus().state()).isEqualTo(testCase.terminalState);
         }
         finally {
             releaseCleanup.countDown();
         }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TaskState.class, names = {"ABORTING", "CANCELING", "FAILING"})
+    @Timeout(30)
+    public void testTaskTerminatedDuringCreationReportsPipelines(TaskState terminatingState)
+    {
+        AtomicReference<SqlTask> taskRef = new AtomicReference<>();
+        List<TaskInfo> taskInfos = new CopyOnWriteArrayList<>();
+        // The task submits its notifications as it changes state, so this reads the task right after each change
+        ExecutorService notificationExecutor = new ForwardingExecutorService()
+        {
+            @Override
+            protected ExecutorService delegate()
+            {
+                return taskNotificationExecutor;
+            }
+
+            @Override
+            public void execute(Runnable command)
+            {
+                if (taskRef.get() != null) {
+                    taskInfos.add(taskRef.get().getTaskInfo());
+                }
+                super.execute(command);
+            }
+        };
+        SqlTask sqlTask = createInitialTask(
+                notificationExecutor,
+                _ -> {
+                    switch (terminatingState) {
+                        case ABORTING -> taskRef.get().abort();
+                        case CANCELING -> taskRef.get().cancel();
+                        case FAILING -> taskRef.get().failed(new Exception("test"));
+                        default -> throw new IllegalArgumentException("Unexpected terminating state: " + terminatingState);
+                    }
+                },
+                _ -> {});
+        taskRef.set(sqlTask);
+
+        updateTask(sqlTask, EMPTY_SPLIT_ASSIGNMENTS, PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds());
+        assertEventually(new Duration(10, SECONDS), () -> assertThat(sqlTask.getTaskInfo().taskStatus().state().isDone()).isTrue());
+        taskInfos.add(sqlTask.getTaskInfo());
+        // the coordinator keeps the first info of a done task, so each one must have the pipelines
+        assertThat(taskInfos)
+                .filteredOn(taskInfo -> taskInfo.taskStatus().state().isDone())
+                .isNotEmpty()
+                .allSatisfy(taskInfo -> assertThat(taskInfo.stats().pipelines()).isNotEmpty());
     }
 
     @Test
