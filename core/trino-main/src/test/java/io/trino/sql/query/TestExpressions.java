@@ -367,4 +367,43 @@ public class TestExpressions
                 """))
                 .matches("VALUES (true, true, true, true, true, true)");
     }
+
+    @Test
+    public void testStackedCasts()
+    {
+        // Widening inner REINTERPRET cast followed by widening/narrowing/round-trip outer cast (validated by TypeValidator)
+        assertThat(assertions.query(
+                """
+                SELECT
+                    CAST(CAST(x AS varchar(20)) AS varchar(10)),
+                    CAST(CAST(x AS varchar(20)) AS varchar(3)),
+                    CAST(CAST(x AS varchar(20)) AS varchar(5)),
+                    CAST(CAST(d AS decimal(12, 2)) AS decimal(14, 2))
+                FROM (VALUES (CAST('hello' AS varchar(5)), DECIMAL '123.45'), (CAST(NULL AS varchar(5)), CAST(NULL AS decimal(10, 2)))) t(x, d)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (CAST('hello' AS varchar(10)), CAST('hel' AS varchar(3)), CAST('hello' AS varchar(5)), DECIMAL '123.45'),
+                            (CAST(NULL AS varchar(10)), CAST(NULL AS varchar(3)), CAST(NULL AS varchar(5)), CAST(NULL AS decimal(14, 2)))
+                        """);
+
+        // ROW field renaming is a REINTERPRET cast that affects CAST(... AS JSON) and must not be collapsed
+        assertThat(assertions.query(
+                """
+                SELECT json_format(CAST(CAST(r AS ROW(a bigint, b bigint)) AS json))
+                FROM (VALUES ROW(ROW(BIGINT '1', BIGINT '2')), ROW(ROW(BIGINT '3', BIGINT '4'))) t(r)
+                """))
+                .matches("VALUES CAST('{\"a\":1,\"b\":2}' AS varchar), CAST('{\"a\":3,\"b\":4}' AS varchar)");
+
+        // Interval qualifier widening is a REINTERPRET cast that affects CAST(... AS VARCHAR) and must not be collapsed
+        assertThat(assertions.query(
+                """
+                SELECT
+                    CAST(CAST(ym AS INTERVAL YEAR TO MONTH) AS varchar),
+                    CAST(CAST(dt AS INTERVAL MINUTE TO SECOND(3)) AS varchar)
+                FROM (VALUES (INTERVAL '12' MONTH, INTERVAL '90' SECOND(2, 0)), (INTERVAL '1' MONTH, INTERVAL '5' SECOND(2, 0))) t(ym, dt)
+                """))
+                .matches("VALUES (CAST('1-0' AS varchar), CAST('1:30.000' AS varchar)), (CAST('0-1' AS varchar), CAST('0:05.000' AS varchar))");
+    }
 }
