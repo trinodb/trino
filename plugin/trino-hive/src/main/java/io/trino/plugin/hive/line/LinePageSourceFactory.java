@@ -35,6 +35,7 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.EmptyPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.predicate.TupleDomain;
 
 import java.io.InputStream;
@@ -84,7 +85,8 @@ public abstract class LinePageSourceFactory
             List<HiveColumnHandle> columns,
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
-            AcidTransaction transaction)
+            AcidTransaction transaction,
+            MemoryContext memoryContext)
     {
         if (!lineReaderFactory.getHiveInputFormatClassNames().contains(schema.serdeProperties().get(FILE_INPUT_FORMAT)) ||
                 !lineDeserializerFactory.getHiveSerDeClassNames().contains(schema.serializationLibraryName())) {
@@ -93,7 +95,7 @@ public abstract class LinePageSourceFactory
 
         checkArgument(acidInfo.isEmpty(), "Acid is not supported");
 
-        return Optional.of(projectColumnDereferences(columns, baseColumns -> createPageSource(session, path, start, length, estimatedFileSize, fileModifiedTime, schema, baseColumns)));
+        return Optional.of(projectColumnDereferences(columns, baseColumns -> createPageSource(session, path, start, length, estimatedFileSize, fileModifiedTime, schema, baseColumns, memoryContext)));
     }
 
     private ConnectorPageSource createPageSource(
@@ -104,7 +106,8 @@ public abstract class LinePageSourceFactory
             long estimatedFileSize,
             long fileModifiedTime,
             Schema schema,
-            List<HiveColumnHandle> columns)
+            List<HiveColumnHandle> columns,
+            MemoryContext memoryContext)
     {
         // get header and footer counts
         int headerCount = getHeaderCount(schema.serdeProperties());
@@ -151,7 +154,7 @@ public abstract class LinePageSourceFactory
             if (lineReader.isClosed()) {
                 return new EmptyPageSource();
             }
-            return new LinePageSource(lineReader, lineDeserializer, lineReaderFactory.createLineBuffer(), path, smallFileReadTimeNanos);
+            return new LinePageSource(lineReader, lineDeserializer, lineReaderFactory.createLineBuffer(), path, smallFileReadTimeNanos, memoryContext);
         }
         catch (TrinoException e) {
             throw e;

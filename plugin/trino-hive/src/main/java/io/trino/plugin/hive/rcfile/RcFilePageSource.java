@@ -24,6 +24,7 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.Type;
 import jakarta.annotation.Nullable;
@@ -51,6 +52,7 @@ public class RcFilePageSource
     private static final long GUESSED_MEMORY_USAGE = DataSize.of(16, DataSize.Unit.MEGABYTE).toBytes();
 
     private final RcFileReader rcFileReader;
+    private final MemoryContext memoryContext;
 
     private final List<String> columnNames;
     private final List<Type> types;
@@ -62,12 +64,13 @@ public class RcFilePageSource
 
     private boolean closed;
 
-    public RcFilePageSource(RcFileReader rcFileReader, List<HiveColumnHandle> columns)
+    public RcFilePageSource(RcFileReader rcFileReader, List<HiveColumnHandle> columns, MemoryContext memoryContext)
     {
         requireNonNull(rcFileReader, "rcFileReader is null");
         requireNonNull(columns, "columns is null");
 
         this.rcFileReader = rcFileReader;
+        this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
 
         int size = columns.size();
 
@@ -92,6 +95,14 @@ public class RcFilePageSource
         }
         types = typesBuilder.build();
         columnNames = namesBuilder.build();
+
+        try {
+            memoryContext.setBytes(GUESSED_MEMORY_USAGE);
+        }
+        catch (RuntimeException e) {
+            // the reader is already open, so it must not leak when the memory limit is exceeded
+            throw closeAllSuppress(e, rcFileReader);
+        }
     }
 
     @Override
@@ -153,6 +164,7 @@ public class RcFilePageSource
         closed = true;
 
         rcFileReader.close();
+        memoryContext.setBytes(0);
     }
 
     @Override
@@ -162,12 +174,6 @@ public class RcFilePageSource
                 .add("columnNames", columnNames)
                 .add("types", types)
                 .toString();
-    }
-
-    @Override
-    public long getMemoryUsage()
-    {
-        return GUESSED_MEMORY_USAGE;
     }
 
     private final class RcFileSourcePage

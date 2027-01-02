@@ -21,6 +21,7 @@ import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 
 import java.io.IOException;
@@ -42,19 +43,28 @@ public class LinePageSource
     private final LineBuffer lineBuffer;
     private final Location filePath;
     private final long smallFileReadTimeNanos;
+    private final MemoryContext memoryContext;
 
     private final PageBuilder pageBuilder;
     private long completedPositions;
 
-    public LinePageSource(LineReader lineReader, LineDeserializer deserializer, LineBuffer lineBuffer, Location filePath, long smallFileReadTimeNanos)
+    public LinePageSource(LineReader lineReader, LineDeserializer deserializer, LineBuffer lineBuffer, Location filePath, long smallFileReadTimeNanos, MemoryContext memoryContext)
     {
         this.lineReader = requireNonNull(lineReader, "lineReader is null");
         this.deserializer = requireNonNull(deserializer, "deserializer is null");
         this.lineBuffer = requireNonNull(lineBuffer, "lineBuffer is null");
         this.filePath = requireNonNull(filePath, "filePath is null");
         this.smallFileReadTimeNanos = smallFileReadTimeNanos;
+        this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
 
         this.pageBuilder = new PageBuilder(deserializer.getTypes());
+        try {
+            updateMemoryUsage();
+        }
+        catch (RuntimeException e) {
+            // the line reader is already open, so it must not leak when the memory limit is exceeded
+            throw closeAllSuppress(e, lineReader);
+        }
     }
 
     @Override
@@ -67,6 +77,7 @@ public class LinePageSource
             Page page = pageBuilder.build();
             completedPositions += page.getPositionCount();
             pageBuilder.reset();
+            updateMemoryUsage();
             return SourcePage.create(page);
         }
         catch (TrinoException e) {
@@ -110,9 +121,8 @@ public class LinePageSource
         return smallFileReadTimeNanos + lineReader.getReadTimeNanos();
     }
 
-    @Override
-    public long getMemoryUsage()
+    private void updateMemoryUsage()
     {
-        return INSTANCE_SIZE + lineReader.getRetainedSize() + lineBuffer.getRetainedSize() + pageBuilder.getRetainedSizeInBytes();
+        memoryContext.setBytes(INSTANCE_SIZE + lineReader.getRetainedSize() + lineBuffer.getRetainedSize() + pageBuilder.getRetainedSizeInBytes());
     }
 }

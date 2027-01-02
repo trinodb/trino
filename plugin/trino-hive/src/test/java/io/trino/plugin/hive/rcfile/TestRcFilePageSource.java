@@ -15,28 +15,48 @@ package io.trino.plugin.hive.rcfile;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.units.DataSize;
+import io.trino.filesystem.Location;
+import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.local.LocalInputFile;
+import io.trino.filesystem.memory.MemoryFileSystemFactory;
+import io.trino.filesystem.memory.MemoryInputFile;
 import io.trino.hive.formats.encodings.binary.BinaryColumnEncodingFactory;
 import io.trino.hive.formats.rcfile.RcFileReader;
 import io.trino.hive.formats.rcfile.RcFileWriter;
 import io.trino.plugin.hive.HiveColumnHandle;
+import io.trino.plugin.hive.HiveConfig;
+import io.trino.plugin.hive.Schema;
 import io.trino.spi.Page;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.predicate.TupleDomain;
 import org.joda.time.DateTimeZone;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 
+import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.hive.formats.HiveClassNames.LAZY_BINARY_COLUMNAR_SERDE_CLASS;
 import static io.trino.metastore.HiveType.HIVE_LONG;
 import static io.trino.plugin.hive.HiveColumnHandle.ColumnType.REGULAR;
+import static io.trino.plugin.hive.HiveTestUtils.SESSION;
+import static io.trino.plugin.hive.acid.AcidTransaction.NO_ACID_TRANSACTION;
+import static io.trino.spi.StandardErrorCode.EXCEEDED_LOCAL_MEMORY_LIMIT;
+import static io.trino.spi.connector.MemoryContext.NO_LIMIT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -44,6 +64,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 final class TestRcFilePageSource
 {
     private static final int ROW_COUNT = 100;
+    private static final long GUESSED_MEMORY_USAGE = DataSize.of(16, MEGABYTE).toBytes();
+    private static final BinaryColumnEncodingFactory ENCODING = new BinaryColumnEncodingFactory(DateTimeZone.UTC);
+    private static final List<HiveColumnHandle> COLUMNS = ImmutableList.of(
+            HiveColumnHandle.createBaseColumn("columna", 0, HIVE_LONG, BIGINT, REGULAR, Optional.empty()),
+            HiveColumnHandle.createBaseColumn("columnb", 1, HIVE_LONG, BIGINT, REGULAR, Optional.empty()));
 
     @Test
     void testSelectPositionsOnLoadedBlocks(@TempDir Path tempDir)
@@ -85,8 +110,89 @@ final class TestRcFilePageSource
         }
     }
 
+    @Test
+    void testReportsMemoryUsageToMemoryContext()
+            throws IOException
+    {
+        TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
+        Location location = Location.of("memory:///test.rc");
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        writeRcFile(output);
+        byte[] data = output.toByteArray();
+        fileSystemFactory.create(SESSION).newOutputFile(location).createOrOverwrite(data);
+
+        AtomicLong reportedBytes = new AtomicLong(-1);
+        ConnectorPageSource pageSource = new RcFilePageSourceFactory(fileSystemFactory, new HiveConfig()).createPageSource(
+                        SESSION,
+                        location,
+                        0,
+                        data.length,
+                        data.length,
+                        0,
+                        new Schema(LAZY_BINARY_COLUMNAR_SERDE_CLASS, false, ImmutableMap.of()),
+                        COLUMNS,
+                        TupleDomain.all(),
+                        Optional.empty(),
+                        NO_ACID_TRANSACTION,
+                        reportedBytes::set)
+                .orElseThrow();
+        try (pageSource) {
+            assertThat(reportedBytes).hasValue(GUESSED_MEMORY_USAGE);
+            // the memory must not be accounted for again when getMemoryUsage is polled
+            assertThat(pageSource.getMemoryUsage()).isZero();
+
+            SourcePage page = pageSource.getNextSourcePage();
+            assertThat(page.getPositionCount()).isEqualTo(ROW_COUNT);
+            assertThat(reportedBytes).hasValue(GUESSED_MEMORY_USAGE);
+
+            // the reader is closed after the last page, which releases its memory
+            assertThat(pageSource.getNextSourcePage()).isNull();
+            assertThat(pageSource.isFinished()).isTrue();
+            assertThat(reportedBytes).hasValue(0);
+        }
+        assertThat(reportedBytes).hasValue(0);
+    }
+
+    @Test
+    void testMemoryLimitExceededOnCreation()
+            throws IOException
+    {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        writeRcFile(output);
+        RcFileReader reader = new RcFileReader(
+                new MemoryInputFile(Location.of("memory:///test.rc"), wrappedBuffer(output.toByteArray())),
+                ENCODING,
+                ImmutableMap.of(0, BIGINT, 1, BIGINT),
+                0,
+                output.size());
+        TrinoException memoryLimitExceeded = new TrinoException(EXCEEDED_LOCAL_MEMORY_LIMIT, "Exceeded memory limit");
+
+        assertThatThrownBy(() -> new RcFilePageSource(reader, COLUMNS, _ -> {
+            throw memoryLimitExceeded;
+        }))
+                .isSameAs(memoryLimitExceeded);
+        // the reader was opened before the reservation failed, so it must be closed
+        assertThat(reader.advance()).isEqualTo(-1);
+    }
+
     // columnA has row number values, columnB has row number * 10
     private static RcFilePageSource createPageSource(File file)
+            throws IOException
+    {
+        try (FileOutputStream outputStream = new FileOutputStream(file)) {
+            writeRcFile(outputStream);
+        }
+
+        RcFileReader reader = new RcFileReader(
+                new LocalInputFile(file),
+                ENCODING,
+                ImmutableMap.of(0, BIGINT, 1, BIGINT),
+                0,
+                file.length());
+        return new RcFilePageSource(reader, COLUMNS, NO_LIMIT);
+    }
+
+    private static void writeRcFile(OutputStream outputStream)
             throws IOException
     {
         BlockBuilder columnA = BIGINT.createFixedSizeBlockBuilder(ROW_COUNT);
@@ -95,29 +201,15 @@ final class TestRcFilePageSource
             BIGINT.writeLong(columnA, i);
             BIGINT.writeLong(columnB, i * 10L);
         }
-        BinaryColumnEncodingFactory encoding = new BinaryColumnEncodingFactory(DateTimeZone.UTC);
-        try (FileOutputStream outputStream = new FileOutputStream(file)) {
-            RcFileWriter writer = new RcFileWriter(
-                    outputStream,
-                    ImmutableList.of(BIGINT, BIGINT),
-                    encoding,
-                    Optional.empty(),
-                    ImmutableMap.of(),
-                    true);
-            writer.write(new Page(ROW_COUNT, columnA.build(), columnB.build()));
-            writer.close();
-        }
-
-        RcFileReader reader = new RcFileReader(
-                new LocalInputFile(file),
-                encoding,
-                ImmutableMap.of(0, BIGINT, 1, BIGINT),
-                0,
-                file.length());
-        List<HiveColumnHandle> columns = ImmutableList.of(
-                HiveColumnHandle.createBaseColumn("columna", 0, HIVE_LONG, BIGINT, REGULAR, Optional.empty()),
-                HiveColumnHandle.createBaseColumn("columnb", 1, HIVE_LONG, BIGINT, REGULAR, Optional.empty()));
-        return new RcFilePageSource(reader, columns);
+        RcFileWriter writer = new RcFileWriter(
+                outputStream,
+                ImmutableList.of(BIGINT, BIGINT),
+                ENCODING,
+                Optional.empty(),
+                ImmutableMap.of(),
+                true);
+        writer.write(new Page(ROW_COUNT, columnA.build(), columnB.build()));
+        writer.close();
     }
 
     private static List<Long> blockValues(Block block)

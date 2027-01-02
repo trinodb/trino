@@ -30,6 +30,7 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.EmptyPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.predicate.TupleDomain;
 
 import java.io.InputStream;
@@ -70,7 +71,8 @@ public class EsriPageSourceFactory
             List<HiveColumnHandle> columns,
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
-            AcidTransaction transaction)
+            AcidTransaction transaction,
+            MemoryContext memoryContext)
     {
         EsriDeserializer.Format format;
         if (ESRI_SERDE_CLASS.equals(schema.serializationLibraryName())
@@ -100,6 +102,7 @@ public class EsriPageSourceFactory
         TrinoInputFile inputFile = trinoFileSystem.newInputFile(path);
 
         // TODO: optimization for small files that should just be read into memory. Consider it later.
+        EsriReader esriReader;
         try {
             InputStream inputStream = inputFile.newStream();
 
@@ -108,13 +111,12 @@ public class EsriPageSourceFactory
                     .collect(toImmutableList());
 
             EsriDeserializer esriDeserializer = new EsriDeserializer(decoderColumns, format);
-            EsriReader esriReader = new EsriReader(inputStream, esriDeserializer);
-            EsriPageSource pageSource = new EsriPageSource(esriReader, columns, path);
-
-            return Optional.of(pageSource);
+            esriReader = new EsriReader(inputStream, esriDeserializer);
         }
         catch (Exception e) {
             throw new TrinoException(HIVE_CANNOT_OPEN_SPLIT, splitError(e, path, start, length), e);
         }
+        // created outside the try block, so that exceeding the memory limit is not reported as a failure to open the split
+        return Optional.of(new EsriPageSource(esriReader, columns, path, memoryContext));
     }
 }
