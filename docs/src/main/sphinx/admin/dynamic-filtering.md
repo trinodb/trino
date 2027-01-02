@@ -226,6 +226,11 @@ especially when a range of values is selected from the build side of the join.
 The limits for min-max filters collection are defined by the properties
 based on `range-row-limit-per-driver`.
 
+A task sends its collected dynamic filters to the coordinator together. When
+they take more than about 32 MB, Trino reduces the largest ones to the min-max
+filter. It drops a filter that has no min-max filter, such as one on a map, or
+whose min and max values are themselves too large.
+
 ## Waiting for dynamic filters
 
 Before the coordinator enumerates the splits of a table scan, it can wait for

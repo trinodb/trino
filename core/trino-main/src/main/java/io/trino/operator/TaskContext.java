@@ -69,6 +69,7 @@ import static com.google.common.collect.Iterables.transform;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.airlift.units.Duration.succinctDuration;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
+import static io.trino.execution.DynamicFiltersCollector.MAX_TASK_DOMAINS_SERIALIZED_SIZE;
 import static java.lang.Math.max;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
@@ -192,7 +193,7 @@ public class TaskContext
         this.timeoutExecutor = requireNonNull(timeoutExecutor, "timeoutExecutor is null");
         this.session = session;
         this.taskMemoryContext = requireNonNull(taskMemoryContext, "taskMemoryContext is null");
-        this.dynamicFiltersCollector = new DynamicFiltersCollector(notifyStatusChanged);
+        this.dynamicFiltersCollector = new DynamicFiltersCollector(notifyStatusChanged, MAX_TASK_DOMAINS_SERIALIZED_SIZE.toBytes());
         this.notifyStatusChanged = requireNonNull(notifyStatusChanged, "notifyStatusChanged is null");
         this.hotKeyTracker = new HotKeyTracker(notifyStatusChanged);
         this.localDynamicFiltersCollector = new LocalDynamicFiltersCollector(session);

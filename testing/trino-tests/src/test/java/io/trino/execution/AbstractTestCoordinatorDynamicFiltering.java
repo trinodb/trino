@@ -49,6 +49,7 @@ import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.transaction.IsolationLevel;
 import io.trino.sql.planner.OptimizerConfig.JoinDistributionType;
 import io.trino.testing.AbstractTestQueryFramework;
+import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.TestingMetadata;
 import io.trino.testing.TestingPageSinkProvider;
 import io.trino.testing.TestingTransactionHandle;
@@ -523,14 +524,24 @@ public abstract class AbstractTestCoordinatorDynamicFiltering
             Set<ColumnHandle> expectedColumnsCovered,
             Consumer<TupleDomain<ColumnHandle>> expectedTupleDomainAssertion)
     {
+        return assertQueryDynamicFilters(getDistributedQueryRunner(), session, query, expectedColumnsCovered, expectedTupleDomainAssertion);
+    }
+
+    protected QueryId assertQueryDynamicFilters(
+            DistributedQueryRunner queryRunner,
+            Session session,
+            @Language("SQL") String query,
+            Set<ColumnHandle> expectedColumnsCovered,
+            Consumer<TupleDomain<ColumnHandle>> expectedTupleDomainAssertion)
+    {
         expectedDynamicFilterColumnsCovered = expectedColumnsCovered;
         expectedCoordinatorDynamicFilterAssertion = expectedTupleDomainAssertion;
         expectedTableScanDynamicFilterAssertion = expectedTupleDomainAssertion;
 
-        return getDistributedQueryRunner().executeWithPlan(session, query).queryId();
+        return queryRunner.executeWithPlan(session, query).queryId();
     }
 
-    private class TestingPlugin
+    protected class TestingPlugin
             implements Plugin
     {
         public TestingPlugin() {}
