@@ -35,6 +35,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.OptionalInt;
 import java.util.SplittableRandom;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -72,7 +73,8 @@ import static java.util.Objects.requireNonNull;
  * strictly under G1's 512 KiB humongous threshold. If the first page's stored row width exceeds
  * {@link #WIDE_VAR_THRESHOLD} (64 B) and the format has output-only columns, output-only columns
  * overflow into a single contiguous variable-width entry per row while keys and residual filter
- * columns remain inline. If variable-width chunks exceed {@link JoinVariableWidthData#maxPackedChunks()},
+ * columns remain inline. Builders that {@link Builder#shareOverflow share} this decision all follow
+ * the first page of any of them. If variable-width chunks exceed {@link JoinVariableWidthData#maxPackedChunks()},
  * subsequent Pass 1 rows switch seamlessly to an 8-byte pointer staging record store without rewriting
  * earlier slabs, and Pass 2 unifies all records into one uniform-width table.
  * <p>
@@ -97,8 +99,9 @@ public final class UnchainedJoinTable
     // but -1 (0xFFFFFFFF) can never occur because normal offsets are < MAX_CHUNK_SIZE < 2^19 - 1 and jumbo chunks start at 0.
     public static final int NO_POINTER = -1;
 
-    // A build overflows output-only columns into variable-width storage when the first page's
-    // stored row width exceeds this threshold; 0 always overflows, NEVER_OVERFLOW never does.
+    // A build overflows output-only columns into variable-width storage when the stored row width of its first page, or
+    // of the first page of any build it shares the decision with, exceeds this threshold; 0 always overflows,
+    // NEVER_OVERFLOW never does.
     public static final int WIDE_VAR_THRESHOLD = 64;
     public static final int NEVER_OVERFLOW = Integer.MAX_VALUE;
 
@@ -932,17 +935,17 @@ public final class UnchainedJoinTable
 
     /**
      * Writes up to {@code max} unmatched build row ids starting at {@code fromRow} (inclusive,
-     * preserving its high-bit partition tag) into {@code out[0 .. written)} and returns the count
-     * written. Covers trailing NULL-key rows. Caller must run after all probe threads finish.
+     * preserving its high-bit partition tag) into {@code out} from {@code offset} on, and returns
+     * the count written. Covers trailing NULL-key rows. Caller must run after all probe threads finish.
      */
-    public int unmatched(long fromRow, long[] out, int max)
+    public int unmatched(long fromRow, long[] out, int offset, int max)
     {
         checkNotReleased();
         checkState(matchedRows != null, "match tracking not enabled");
         long rowTag = fromRow & ROW_TAG_MASK;
         int start = (int) fromRow;
         checkArgument(start >= 0, "fromRow local index is negative: %s", start);
-        return matchedRows.unmarked(start, rowTag, out, max);
+        return matchedRows.unmarked(start, rowTag, out, offset, max);
     }
 
     @VisibleForTesting
@@ -1240,6 +1243,8 @@ public final class UnchainedJoinTable
         @Nullable
         private JoinRowFormat compactFormat;
         private int overflowThreshold;
+        @Nullable
+        private AtomicReference<Boolean> sharedOverflow;
         private FixedSizeRecords records;
         @Nullable
         private FixedSizeRecords wideRecords;
@@ -1434,7 +1439,8 @@ public final class UnchainedJoinTable
 
         /**
          * Sound upper bound on peak additional bytes {@link #addPage(Page)} will allocate, computed
-         * without allocating any storage.
+         * without allocating any storage. While a {@link #shareOverflow shared} overflow decision is
+         * open, this page decides it for all the builders that share it.
          */
         public long bytesToAdd(Page page)
         {
@@ -1468,7 +1474,7 @@ public final class UnchainedJoinTable
             JoinRowFormat effectiveFormat = format;
             boolean switchesOverflow = false;
             if (rowCount() == 0 && overflowThreshold > 0 && overflowThreshold < NEVER_OVERFLOW && format.hasOverflowableColumns()) {
-                if (format.estimateRowWidth(page) > overflowThreshold) {
+                if (overflows(page)) {
                     effectiveFormat = format.withOverflow();
                     switchesOverflow = true;
                 }
@@ -1798,8 +1804,8 @@ public final class UnchainedJoinTable
         }
 
         /**
-         * Drops all staged arrays and resets this builder to empty. The first page's
-         * overflow decision stays, so rows staged after a spill share the layout of the spilled ones.
+         * Drops all staged arrays and resets this builder to empty. The overflow decision stays, so
+         * rows staged after a spill share the layout of the spilled ones.
          */
         public void clear()
         {
@@ -1904,7 +1910,7 @@ public final class UnchainedJoinTable
 
         /**
          * Hands every staged array to a new unit and starts this builder over with empty ones, so no array is reachable
-         * from both. The first page's overflow decision and the page hash scratch stay.
+         * from both. The overflow decision and the page hash scratch stay.
          */
         private StagedRows takeStagedRows()
         {
@@ -1924,14 +1930,36 @@ public final class UnchainedJoinTable
             return staged;
         }
 
+        /**
+         * Shares the decision to overflow output-only columns with the builders of the join's other partitions. The first
+         * page that any of them sizes or adds decides for all.
+         */
+        public void shareOverflow(AtomicReference<Boolean> sharedOverflow)
+        {
+            checkState(rowCount() == 0, "Builder has rows");
+            this.sharedOverflow = requireNonNull(sharedOverflow, "sharedOverflow is null");
+        }
+
+        // The answer sizes the reservation for the page, so a shared decision is fixed here, before another partition can
+        // decide otherwise
+        private boolean overflows(Page page)
+        {
+            if (sharedOverflow == null) {
+                return format.estimateRowWidth(page) > overflowThreshold;
+            }
+            if (sharedOverflow.get() == null) {
+                sharedOverflow.compareAndSet(null, format.estimateRowWidth(page) > overflowThreshold);
+            }
+            return sharedOverflow.get();
+        }
+
         private void decideOverflow(Page page)
         {
             if (overflowThreshold == 0 || overflowThreshold == NEVER_OVERFLOW) {
                 return;
             }
             stateEpoch++;
-            long rowWidth = format.estimateRowWidth(page);
-            if (rowWidth > overflowThreshold && format.hasOverflowableColumns()) {
+            if (overflows(page)) {
                 format = format.withOverflow();
                 records.release();
                 records = new FixedSizeRecords(format.recordSize(), expectedRows);

@@ -63,6 +63,7 @@ import java.util.Optional;
 import java.util.SplittableRandom;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
@@ -325,7 +326,7 @@ final class TestUnchainedJoinTable
         long[] match = {UnchainedJoinTable.NO_ROW};
         table.probeBatch(probe, new int[] {0}, hashes, null, 0, 1, 0, match, new ProbeScratch());
         assertThat(match[0]).isEqualTo(UnchainedJoinTable.NO_ROW);
-        assertThat(table.unmatched(0, new long[rows], rows)).isEqualTo(rows);
+        assertThat(table.unmatched(0, new long[rows], 0, rows)).isEqualTo(rows);
         table.release();
     }
 
@@ -1460,6 +1461,40 @@ final class TestUnchainedJoinTable
         table.release();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testPartitionsShareOverflowDecision(boolean wideFirst)
+    {
+        // Partition 0 is sized first, so its page decides the layout of both. Partition 1 adds its page first, and each
+        // page still fits in the bytes reserved for it.
+        Page narrowPage = new Page(bigintBlock(1L, 2L), varcharBlock(List.of("a", "b")));
+        Page widePage = new Page(bigintBlock(3L, 4L), varcharBlock(List.of("x".repeat(80), "y".repeat(80))));
+        AtomicReference<Boolean> sharedOverflow = new AtomicReference<>();
+        UnchainedJoinTable.Builder[] builders = new UnchainedJoinTable.Builder[2];
+        for (int partition = 0; partition < 2; partition++) {
+            builders[partition] = new UnchainedJoinTable.Builder(
+                    STRATEGY_COMPILER,
+                    List.of(BIGINT, VARCHAR),
+                    List.of(0),
+                    List.of(),
+                    List.of(0, 1),
+                    0,
+                    1,
+                    UnchainedJoinTable.WIDE_VAR_THRESHOLD);
+            builders[partition].shareOverflow(sharedOverflow);
+        }
+        Page[] pages = wideFirst ? new Page[] {widePage, narrowPage} : new Page[] {narrowPage, widePage};
+        long[] reserved = new long[2];
+        for (int partition = 0; partition < 2; partition++) {
+            reserved[partition] = builders[partition].retainedSizeInBytes() + builders[partition].bytesToAdd(pages[partition]);
+        }
+        for (int partition = 1; partition >= 0; partition--) {
+            builders[partition].addPage(pages[partition]);
+            assertThat(builders[partition].retainedSizeInBytes()).isLessThanOrEqualTo(reserved[partition]);
+            assertThat(builders[partition].format().overflow()).isEqualTo(wideFirst);
+        }
+    }
+
     private static void assertSingleMatchPayload(UnchainedJoinTable table, long key, String expectedPayload, ProbeScratch probeScratch)
     {
         Block keyBlock = bigintBlock(key);
@@ -1701,7 +1736,7 @@ final class TestUnchainedJoinTable
             long fromRow = rowTag;
             List<Page> unmatchedPages = new ArrayList<>();
             while (true) {
-                int written = table.unmatched(fromRow, out, out.length);
+                int written = table.unmatched(fromRow, out, 0, out.length);
                 if (written == 0) {
                     break;
                 }
@@ -2842,7 +2877,7 @@ final class TestUnchainedJoinTable
 
         // Unmatched scan must return every build row (including all NULL/NaN sort rows and NULL-key row)
         long[] unmatchedRows = new long[keys.size()];
-        int unmatchedCount = table.unmatched(0L, unmatchedRows, unmatchedRows.length);
+        int unmatchedCount = table.unmatched(0L, unmatchedRows, 0, unmatchedRows.length);
         assertThat(unmatchedCount).isEqualTo(keys.size());
         BlockBuilder sortOut = sortCase.type.createBlockBuilder(null, unmatchedCount);
         BlockBuilder idOut = BIGINT.createBlockBuilder(null, unmatchedCount);

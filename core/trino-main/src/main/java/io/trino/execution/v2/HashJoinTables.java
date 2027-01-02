@@ -16,6 +16,7 @@ package io.trino.execution.v2;
 import com.google.common.annotations.VisibleForTesting;
 import io.trino.execution.v2.HashJoin.ProbeBound;
 import io.trino.execution.v2.HashJoin.SortedSearchSpec;
+import io.trino.execution.v2.join.ColumnarGather;
 import io.trino.execution.v2.join.JoinKeyHasher;
 import io.trino.execution.v2.join.JoinRowFormat;
 import io.trino.execution.v2.join.JoinRowFormat.GatherScratch;
@@ -27,6 +28,7 @@ import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.FixedWidthType;
@@ -44,7 +46,6 @@ import static io.airlift.slice.SizeOf.sizeOfByteArray;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.trino.execution.v2.HashJoin.ROW_BITS;
-import static io.trino.execution.v2.HashJoin.UNMATCHED_BATCH_ROWS;
 import static io.trino.execution.v2.HashJoin.blockBuilders;
 import static io.trino.execution.v2.join.UnchainedJoinTable.NO_POINTER;
 import static io.trino.execution.v2.join.UnchainedJoinTable.NO_ROW;
@@ -69,14 +70,13 @@ final class HashJoinTables
     private final PartitionRouter router;
     private final boolean partitioned;
     private final int onlyPartition;
-    private final int outputChannelCount;
     private final long rowCount;
     @Nullable
     private final JoinRowFormat sharedPackedFormat;
 
-    HashJoinTables(UnchainedJoinTable[] tables, @Nullable PartitionRouter router, boolean partitioned, int onlyPartition, int outputChannelCount)
+    HashJoinTables(UnchainedJoinTable[] tables, @Nullable PartitionRouter router, boolean partitioned, int onlyPartition)
     {
-        this(tables, router, partitioned, onlyPartition, outputChannelCount, sumRowCount(tables), sharedPackedFormat(tables));
+        this(tables, router, partitioned, onlyPartition, sumRowCount(tables), sharedPackedFormat(tables));
     }
 
     HashJoinTables(
@@ -84,7 +84,6 @@ final class HashJoinTables
             @Nullable PartitionRouter router,
             boolean partitioned,
             int onlyPartition,
-            int outputChannelCount,
             long rowCount,
             @Nullable JoinRowFormat sharedPackedFormat)
     {
@@ -92,7 +91,6 @@ final class HashJoinTables
         this.router = router;
         this.partitioned = partitioned;
         this.onlyPartition = onlyPartition;
-        this.outputChannelCount = outputChannelCount;
         this.rowCount = rowCount;
         this.sharedPackedFormat = sharedPackedFormat;
     }
@@ -354,9 +352,25 @@ final class HashJoinTables
         table(row).markMatched(row);
     }
 
-    UnmatchedScan unmatchedScan()
+    /// Whether {@link ColumnarGather} can copy the output columns of these tables
+    private boolean gathersByColumn()
     {
-        return new UnmatchedScan(this);
+        return sharedPackedFormat != null && ColumnarGather.supports(sharedPackedFormat);
+    }
+
+    /// The caller reserves {@link #unmatchedScanBytes()} first
+    UnmatchedScan unmatchedScan(List<Type> outputTypes)
+    {
+        return new UnmatchedScan(this, outputTypes);
+    }
+
+    /// The row ids and gather buffers an {@link #unmatchedScan} holds
+    long unmatchedScanBytes()
+    {
+        long gatherBytes = gathersByColumn()
+                ? ColumnarGather.retainedBytes(tables) + ColumnarGather.Scratch.retainedBytes(MAX_BATCH_SIZE)
+                : GatherScratch.retainedSizeInBytes();
+        return sizeOfLongArray(MAX_BATCH_SIZE) + gatherBytes;
     }
 
     UnchainedJoinTable table(long row)
@@ -606,55 +620,119 @@ final class HashJoinTables
         }
     }
 
-    /// The build rows no probe matched, NULL-key rows included, a partition at a time.
-    /// Runs after every probe has finished.
+    /// The build rows no probe matched, NULL-key rows included, a page at a time, from one partition
+    /// after another. Runs after every probe has finished.
     static final class UnmatchedScan
     {
+        // A scan that copies through block builders appends at most this many rows at a time
+        private static final int UNMATCHED_BATCH_ROWS = 128;
+
         private final HashJoinTables tables;
-        private final long[] rows = new long[UNMATCHED_BATCH_ROWS];
-        private final GatherScratch gatherScratch = new GatherScratch();
-        private final GatherTiles tiles = new GatherTiles(UNMATCHED_BATCH_ROWS);
+        private final List<Type> outputTypes;
+        private final long[] rows = new long[MAX_BATCH_SIZE];
+        // Rows at the front of the array that did not fit in the last page
+        private int pendingRows;
         private int partition;
         private long nextRow;
+        // Copies the output columns without block builders, when the tables share a packed format
+        @Nullable
+        private final ColumnarGather gather;
+        @Nullable
+        private final ColumnarGather.Scratch columnarScratch;
+        // Builds the pages through block builders otherwise
+        @Nullable
+        private final PageBuilder pageBuilder;
+        @Nullable
+        private final GatherScratch gatherScratch;
+        @Nullable
+        private final GatherTiles tiles;
 
-        private UnmatchedScan(HashJoinTables tables)
+        private UnmatchedScan(HashJoinTables tables, List<Type> outputTypes)
         {
             this.tables = tables;
-        }
-
-        /// The batch of row ids and gather tile buffers a scan holds
-        static long retainedBytes()
-        {
-            return sizeOfLongArray(UNMATCHED_BATCH_ROWS) + GatherScratch.retainedSizeInBytes();
-        }
-
-        /// Appends unmatched rows until the builder is full or holds a batch. Returns false
-        /// once no unmatched row remains.
-        boolean appendTo(PageBuilder pageBuilder)
-        {
-            BlockBuilder[] builders = blockBuilders(pageBuilder, tables.outputChannelCount);
-            while (!pageBuilder.isFull() && pageBuilder.getPositionCount() < MAX_BATCH_SIZE) {
-                int tile = tiles.rows(DEFAULT_MAX_PAGE_SIZE_IN_BYTES - pageBuilder.getSizeInBytes());
-                int count = next(min(tile, MAX_BATCH_SIZE - pageBuilder.getPositionCount()));
-                if (count == 0) {
-                    return false;
-                }
-                long bytes = pageBuilder.getSizeInBytes();
-                tables.appendOutput(rows, 0, count, builders, gatherScratch);
-                pageBuilder.declarePositions(count);
-                tiles.gathered(pageBuilder.getSizeInBytes() - bytes, count);
+            this.outputTypes = requireNonNull(outputTypes, "outputTypes is null");
+            if (tables.gathersByColumn()) {
+                gather = ColumnarGather.create(tables.sharedPackedFormat, tables.tables);
+                columnarScratch = new ColumnarGather.Scratch(MAX_BATCH_SIZE);
+                pageBuilder = null;
+                gatherScratch = null;
+                tiles = null;
             }
-            return true;
+            else {
+                gather = null;
+                columnarScratch = null;
+                pageBuilder = new PageBuilder(outputTypes);
+                gatherScratch = new GatherScratch();
+                tiles = new GatherTiles(UNMATCHED_BATCH_ROWS);
+            }
         }
 
-        private int next(int max)
+        /// The next unmatched rows, or null once none remains
+        @Nullable
+        Page nextPage()
+        {
+            int count = pendingRows;
+            while (count < MAX_BATCH_SIZE) {
+                int found = next(count, MAX_BATCH_SIZE - count);
+                if (found == 0) {
+                    break;
+                }
+                count += found;
+            }
+            if (count == 0) {
+                return null;
+            }
+            Page page = gather == null ? buildPage(count) : gatherPage(count);
+            pendingRows = count - page.getPositionCount();
+            System.arraycopy(rows, page.getPositionCount(), rows, 0, pendingRows);
+            return page;
+        }
+
+        /// Whether no row remains after the last page, so that the caller need not wait for output to learn it.
+        /// A last page that took a full batch of rows can leave this false.
+        boolean finished()
+        {
+            return pendingRows == 0 && partition == tables.tables.length;
+        }
+
+        private Page gatherPage(int count)
+        {
+            Block[] blocks = new Block[outputTypes.size()];
+            int gathered = gather.gather(rows, count, DEFAULT_MAX_PAGE_SIZE_IN_BYTES, columnarScratch, blocks);
+            for (int i = 0; i < blocks.length; i++) {
+                if (blocks[i] == null) {
+                    blocks[i] = RunLengthEncodedBlock.create(outputTypes.get(i).createNullBlock(), gathered);
+                }
+            }
+            return new Page(gathered, blocks);
+        }
+
+        private Page buildPage(int count)
+        {
+            BlockBuilder[] builders = blockBuilders(pageBuilder, outputTypes.size());
+            int built = 0;
+            while (built < count && !pageBuilder.isFull()) {
+                long bytes = pageBuilder.getSizeInBytes();
+                int tile = min(count - built, tiles.rows(DEFAULT_MAX_PAGE_SIZE_IN_BYTES - bytes));
+                tables.appendOutput(rows, built, tile, builders, gatherScratch);
+                pageBuilder.declarePositions(tile);
+                tiles.gathered(pageBuilder.getSizeInBytes() - bytes, tile);
+                built += tile;
+            }
+            Page page = pageBuilder.build();
+            pageBuilder.reset();
+            return page;
+        }
+
+        // Adds rows of one partition from `offset` on, and returns how many
+        private int next(int offset, int max)
         {
             while (partition < tables.tables.length) {
                 UnchainedJoinTable table = tables.tables[partition];
                 if (table != null) {
-                    int count = table.unmatched(nextRow, rows, max);
+                    int count = table.unmatched(nextRow, rows, offset, max);
                     if (count > 0) {
-                        nextRow = rows[count - 1] + 1;
+                        nextRow = rows[offset + count - 1] + 1;
                         return count;
                     }
                 }

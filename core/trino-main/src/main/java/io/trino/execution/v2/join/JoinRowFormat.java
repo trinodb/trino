@@ -87,6 +87,7 @@ import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static it.unimi.dsi.fastutil.HashCommon.murmurHash3;
 import static java.lang.Math.addExact;
 import static java.lang.Math.min;
@@ -135,7 +136,7 @@ public final class JoinRowFormat
     private static final VarHandle DOUBLE_HANDLE = MethodHandles.byteArrayViewVarHandle(double[].class, LITTLE_ENDIAN);
     private static final VarHandle INT_BE_HANDLE = MethodHandles.byteArrayViewVarHandle(int[].class, BIG_ENDIAN);
 
-    private static final int MAX_SHORT_FLAT_LENGTH = 3;
+    static final int MAX_SHORT_FLAT_LENGTH = 3;
     static final int TILE_ROWS = 128;
     private static final int MIN_TILED_OVERFLOW_ROWS = 4;
 
@@ -567,6 +568,36 @@ public final class JoinRowFormat
         };
     }
 
+    /**
+     * The types to store the build columns as, so that rows can pack more of them. A table reads the values of a column
+     * only if it is a key or the sort column, so any other column can be stored as the packed type with the same blocks:
+     * BIGINT, INTEGER or VARCHAR. The blocks of DOUBLE hold longs too, but DOUBLE is packed as it is. Keep this in line
+     * with the types {@link #columnKind} packs.
+     */
+    public static List<Type> packedTypes(List<Type> types, List<Integer> keyChannels, int sortChannel)
+    {
+        ImmutableList.Builder<Type> packed = ImmutableList.builder();
+        for (int channel = 0; channel < types.size(); channel++) {
+            Type type = types.get(channel);
+            if (keyChannels.contains(channel) || channel == sortChannel || type.equals(DOUBLE)) {
+                packed.add(type);
+            }
+            else if (type.getValueBlockType() == LongArrayBlock.class) {
+                packed.add(BIGINT);
+            }
+            else if (type.getValueBlockType() == IntArrayBlock.class) {
+                packed.add(INTEGER);
+            }
+            else if (type.getValueBlockType() == VariableWidthBlock.class) {
+                packed.add(VARCHAR);
+            }
+            else {
+                packed.add(type);
+            }
+        }
+        return packed.build();
+    }
+
     private static ColumnKind columnKind(Type type)
     {
         if (type.equals(BIGINT)) {
@@ -903,6 +934,75 @@ public final class JoinRowFormat
     public int variableWidthPointerOffset()
     {
         return variableWidthPointerOffset;
+    }
+
+    boolean outputNeedsRecordSlab()
+    {
+        return outputNeedsRecordSlab;
+    }
+
+    boolean outputHasVariableWidth()
+    {
+        return outputHasVariableWidth;
+    }
+
+    // Where the variable-width values of a row start in its entry
+    int keyVariableBase()
+    {
+        return keyVariableBase;
+    }
+
+    // The output channels that read a stored column
+    int[] outputTargets(int column)
+    {
+        return outputTargetsByColumn[column];
+    }
+
+    // Whether the fixed part of a stored column is in the record, not in the row's entry
+    boolean isInRecord(int column)
+    {
+        return !overflow || column < inlineColumnCount;
+    }
+
+    int nullOffset(int column)
+    {
+        return nullOffsets[column];
+    }
+
+    int nullBit(int column)
+    {
+        return nullBits[column] & 0xFF;
+    }
+
+    int valueOffset(int column)
+    {
+        return valueOffsets[column];
+    }
+
+    boolean isIntWidth(int column)
+    {
+        return columnKinds[column] == ColumnKind.INT;
+    }
+
+    boolean isVariableWidth(int column)
+    {
+        return columnKinds[column] == ColumnKind.VARCHAR || columnKinds[column] == ColumnKind.PACKED_VARCHAR;
+    }
+
+    // Whether a variable-width column has the layout of a key, with short values in the record
+    boolean isKeyLayout(int column)
+    {
+        return columnKinds[column] == ColumnKind.VARCHAR;
+    }
+
+    // Bytes of an output row of a packed format, counting four for the length of a variable-width value but not its bytes
+    int outputFixedBytes()
+    {
+        int bytes = 0;
+        for (int column : outputColumns) {
+            bytes += columnKinds[column] == ColumnKind.LONG || columnKinds[column] == ColumnKind.DOUBLE ? Long.BYTES : Integer.BYTES;
+        }
+        return bytes;
     }
 
     /**

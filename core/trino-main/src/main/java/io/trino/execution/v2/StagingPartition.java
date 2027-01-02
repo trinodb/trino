@@ -88,7 +88,7 @@ final class StagingPartition
     StagingPartition(HashJoin join, LocalMemoryContext memory)
     {
         this.join = requireNonNull(join, "join is null");
-        this.builder = join.newBuilder();
+        this.builder = join.newPartitionBuilder();
         this.memory = requireNonNull(memory, "memory is null");
     }
 

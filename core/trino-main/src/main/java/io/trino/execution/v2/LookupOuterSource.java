@@ -17,7 +17,6 @@ import io.trino.execution.v2.HashJoinTables.UnmatchedScan;
 import io.trino.execution.v2.OperatorMemory.Allocation;
 import io.trino.execution.v2.scheduler.DriverScheduler.DownstreamFinishedException;
 import io.trino.spi.Page;
-import io.trino.spi.PageBuilder;
 import io.trino.spi.type.Type;
 
 import java.util.List;
@@ -37,8 +36,7 @@ final class LookupOuterSource
     private final OperatorMemory memory;
     private final Allocation activePage;
     private final Allocation unmatchedRows;
-    private final PageBuilder pageBuilder;
-    private final int buildColumns;
+    private final List<Type> buildOutputTypes;
     private final Batch.Column[] probeNulls;
     private final int[] outputLayout;
     private boolean closed;
@@ -50,11 +48,9 @@ final class LookupOuterSource
         memory = OperatorMemory.create(context);
         activePage = memory.allocate("active page");
         unmatchedRows = memory.allocate("unmatched rows");
-        List<Type> buildOutputTypes = join.outputTypes;
-        pageBuilder = new PageBuilder(buildOutputTypes);
-        buildColumns = buildOutputTypes.size();
+        buildOutputTypes = join.outputTypes;
         probeNulls = nullColumns(probeOutputTypes);
-        outputLayout = outerLayout(probeNulls.length, buildColumns);
+        outputLayout = outerLayout(probeNulls.length, buildOutputTypes.size());
     }
 
     @Override
@@ -72,22 +68,18 @@ final class LookupOuterSource
             }
             context.await(join.ready, OPERATOR);
             context.await(join.lent, OPERATOR);
-            unmatchedRows.reserve(UnmatchedScan.retainedBytes());
-            UnmatchedScan scan = join.lentTables().unmatchedScan();
+            HashJoinTables tables = join.lentTables();
+            unmatchedRows.reserve(tables.unmatchedScanBytes());
+            UnmatchedScan scan = tables.unmatchedScan(buildOutputTypes);
 
-            boolean finished = false;
-            while (!finished) {
+            do {
                 context.checkpoint();
-                finished = !scan.appendTo(pageBuilder);
-                if (pageBuilder.isEmpty()) {
-                    return;
-                }
-                Page buildPage = pageBuilder.build();
-                pageBuilder.reset();
-                if (!emit(output, buildPage)) {
+                Page buildPage = scan.nextPage();
+                if (buildPage == null || !emit(output, buildPage)) {
                     return;
                 }
             }
+            while (!scan.finished());
         }
         catch (Throwable failure) {
             if (join.spillStorage != null && !(failure instanceof CancellationException) && !(failure instanceof DownstreamFinishedException)) {
@@ -111,7 +103,7 @@ final class LookupOuterSource
         context.waitForMemory();
         Batch batch = probeNulls.length == 0
                 ? Batch.stable(buildPage)
-                : Batch.stable(buildPage).project(buildColumns, outputLayout, probeNulls);
+                : Batch.stable(buildPage).project(buildOutputTypes.size(), outputLayout, probeNulls);
         try {
             return output.emitFinal(batch);
         }
