@@ -242,18 +242,32 @@ public abstract class BaseMySqlTypeMappingTest
     {
         SqlDataTypeTest.create()
                 .addRoundTrip("varchar(10)", "'text_a'", createVarcharType(255), "CAST('text_a' AS varchar(255))")
-                .addRoundTrip("varchar(255)", "'text_b'", createVarcharType(255), "CAST('text_b' AS varchar(255))")
-                .addRoundTrip("varchar(256)", "'text_c'", createVarcharType(65535), "CAST('text_c' AS varchar(65535))")
-                .addRoundTrip("varchar(65535)", "'text_d'", createVarcharType(65535), "CAST('text_d' AS varchar(65535))")
-                .addRoundTrip("varchar(65536)", "'text_e'", createVarcharType(16777215), "CAST('text_e' AS varchar(16777215))")
-                .addRoundTrip("varchar(16777215)", "'text_f'", createVarcharType(16777215), "CAST('text_f' AS varchar(16777215))")
-                .addRoundTrip("varchar(16777216)", "'text_g'", createUnboundedVarcharType(), "CAST('text_g' AS varchar)")
-                .addRoundTrip("varchar(2147483646)", "'text_h'", createUnboundedVarcharType(), "CAST('text_h' AS varchar)")
+                .addRoundTrip("varchar(63)", "'text_b'", createVarcharType(255), "CAST('text_b' AS varchar(255))")
+                .addRoundTrip("varchar(64)", "'text_c'", createVarcharType(65535), "CAST('text_c' AS varchar(65535))")
+                .addRoundTrip("varchar(255)", "'text_d'", createVarcharType(65535), "CAST('text_d' AS varchar(65535))")
+                .addRoundTrip("varchar(16383)", "'text_e'", createVarcharType(65535), "CAST('text_e' AS varchar(65535))")
+                .addRoundTrip("varchar(16384)", "'text_f'", createVarcharType(16777215), "CAST('text_f' AS varchar(16777215))")
+                .addRoundTrip("varchar(4194303)", "'text_g'", createVarcharType(16777215), "CAST('text_g' AS varchar(16777215))")
+                .addRoundTrip("varchar(4194304)", "'text_h'", createUnboundedVarcharType(), "CAST('text_h' AS varchar)")
+                .addRoundTrip("varchar(2147483646)", "'text_i'", createUnboundedVarcharType(), "CAST('text_i' AS varchar)")
                 .addRoundTrip("varchar", "'unbounded'", createUnboundedVarcharType(), "CAST('unbounded' AS varchar)")
                 .addRoundTrip("varchar(10)", "NULL", createVarcharType(255), "CAST(NULL AS varchar(255))")
                 .addRoundTrip("varchar", "NULL", createUnboundedVarcharType(), "CAST(NULL AS varchar)")
                 .execute(getQueryRunner(), trinoCreateAsSelect("trino_test_parameterized_varchar"))
                 .execute(getQueryRunner(), trinoCreateAndInsert("trino_test_parameterized_varchar"));
+    }
+
+    @Test
+    public void testTrinoCreatedParameterizedVarcharUnicode()
+    {
+        SqlDataTypeTest.create()
+                .addRoundTrip("varchar(63)", "lpad('', 63, '😂')", createVarcharType(255), "CAST(lpad('', 63, '😂') AS varchar(255))")
+                .addRoundTrip("varchar(64)", "lpad('', 64, '😂')", createVarcharType(65535), "CAST(lpad('', 64, '😂') AS varchar(65535))")
+                .addRoundTrip("varchar(255)", "lpad('', 255, '日')", createVarcharType(65535), "CAST(lpad('', 255, '日') AS varchar(65535))")
+                .addRoundTrip("varchar(16383)", "lpad('', 16383, '😂')", createVarcharType(65535), "CAST(lpad('', 16383, '😂') AS varchar(65535))")
+                .addRoundTrip("varchar(16384)", "lpad('', 16384, '😂')", createVarcharType(16777215), "CAST(lpad('', 16384, '😂') AS varchar(16777215))")
+                .execute(getQueryRunner(), trinoCreateAsSelect("trino_test_parameterized_varchar_unicode"))
+                .execute(getQueryRunner(), trinoCreateAndInsert("trino_test_parameterized_varchar_unicode"));
     }
 
     @Test

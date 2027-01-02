@@ -240,6 +240,8 @@ public class MySqlClient
     private static final int ZERO_PRECISION_TIMESTAMP_COLUMN_SIZE = 19;
     // MySQL driver returns width of time types instead of precision, same as the above timestamp type.
     private static final int ZERO_PRECISION_TIME_COLUMN_SIZE = 8;
+    // MySQL text types are limited in bytes, and a utf8mb4 character takes up to 4 bytes
+    private static final int MAX_BYTES_PER_CHARACTER = 4;
 
     // An empty character means that the table doesn't have a comment in MySQL
     private static final String NO_COMMENT = "";
@@ -964,13 +966,13 @@ public class MySqlClient
             if (varcharType.isUnbounded()) {
                 dataType = "longtext";
             }
-            else if (varcharType.getBoundedLength() <= 255) {
+            else if ((long) varcharType.getBoundedLength() * MAX_BYTES_PER_CHARACTER <= 255) {
                 dataType = "tinytext";
             }
-            else if (varcharType.getBoundedLength() <= 65535) {
+            else if ((long) varcharType.getBoundedLength() * MAX_BYTES_PER_CHARACTER <= 65535) {
                 dataType = "text";
             }
-            else if (varcharType.getBoundedLength() <= 16777215) {
+            else if ((long) varcharType.getBoundedLength() * MAX_BYTES_PER_CHARACTER <= 16777215) {
                 dataType = "mediumtext";
             }
             else {
