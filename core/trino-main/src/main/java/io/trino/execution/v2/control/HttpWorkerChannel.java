@@ -27,6 +27,7 @@ import io.airlift.http.client.HeaderName;
 import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.Request;
 import io.airlift.http.client.ResponseHandler;
+import io.airlift.http.client.ResponseTooLargeException;
 import io.airlift.http.client.StatusResponseHandler.StatusResponse;
 import io.airlift.log.Logger;
 import io.airlift.stats.CounterStat;
@@ -95,6 +96,7 @@ import static io.trino.execution.v2.control.ControlFrames.MAX_PAYLOAD_BYTES;
 import static io.trino.execution.v2.control.ControlFrames.TASK_FILTERS;
 import static io.trino.execution.v2.control.ControlFrames.TASK_STATUS;
 import static io.trino.execution.v2.control.ControlFrames.WELCOME;
+import static io.trino.execution.v2.control.ControlFrames.workerPayloadTask;
 import static io.trino.execution.v2.control.V2ControlResource.CONTROL_STREAM_TYPE;
 import static io.trino.execution.v2.control.V2ControlResource.COORDINATOR_ID_HEADER;
 import static io.trino.execution.v2.control.V2ControlResource.COORDINATOR_INSTANCE_HEADER;
@@ -627,7 +629,7 @@ public final class HttpWorkerChannel
      * Hands the frames of a stream on in the order they came. A payload too large for a frame comes on its own
      * request, and the frames behind it wait for it, since a done status must not overtake the filters ahead of
      * it. A payload that cannot be fetched breaks the stream, and the worker sends its current state again on the
-     * next one.
+     * next one. A payload larger than the coordinator accepts would break that one too, so it ends its task instead.
      */
     private void payload(Stream stream, Frame frame, Consumer<byte[]> consumer)
     {
@@ -641,8 +643,9 @@ public final class HttpWorkerChannel
                 return;
             }
         }
-        ListenableFuture<byte[]> bytes;
+        ListenableFuture<Optional<byte[]>> bytes;
         if (frame.isExternal()) {
+            // TODO bound the payloads held here: they are all fetched at once, while each waits for the ones ahead of it
             String payloadId = new String(frame.payload(), UTF_8);
             Request request = prepareGet()
                     .setUri(uriBuilderFrom(controlUri).appendPath("payload").appendPath(payloadId).build())
@@ -651,11 +654,17 @@ public final class HttpWorkerChannel
             bytes = sideClient.executeAsync(request, new BytesResponseHandler());
         }
         else {
-            bytes = immediateFuture(frame.payload());
+            bytes = immediateFuture(Optional.of(frame.payload()));
         }
         ListenableFuture<Void> previous = stream.delivered;
         ListenableFuture<Void> delivered = Futures.whenAllSucceed(previous, bytes).call(() -> {
-            consumer.accept(Futures.getDone(bytes));
+            Optional<byte[]> payload = Futures.getDone(bytes);
+            if (payload.isPresent()) {
+                consumer.accept(payload.get());
+            }
+            else {
+                onPayloadTooLarge(new String(frame.payload(), UTF_8));
+            }
             return null;
         }, executor);
         stream.delivered = delivered;
@@ -674,6 +683,20 @@ public final class HttpWorkerChannel
                 stream.abort(t);
             }
         }, directExecutor());
+    }
+
+    private void onPayloadTooLarge(String payloadId)
+    {
+        TaskId taskId = workerPayloadTask(payloadId)
+                .orElseThrow(() -> new TrinoException(REMOTE_TASK_ERROR, "Welcome of node %s is larger than v2-control.http-client.max-response-content-length of the coordinator".formatted(nodeId)));
+        TaskListener listener = listener(taskId);
+        if (listener == null) {
+            // the task was lost or released
+            return;
+        }
+        // the worker forgets a released task, so it does not send the message again on the next stream
+        send(new ReleaseTaskCommand(taskId));
+        listener.lost(new TrinoException(REMOTE_TASK_ERROR, "Control message for task %s from node %s is larger than v2-control.http-client.max-response-content-length of the coordinator".formatted(taskId, nodeId)));
     }
 
     private void onStatus(TaskStatusMessage status)
@@ -1069,23 +1092,29 @@ public final class HttpWorkerChannel
         }
     }
 
+    /**
+     * Reads a payload, or returns empty if it is larger than the client accepts.
+     */
     private static final class BytesResponseHandler
-            implements ResponseHandler<byte[], RuntimeException>
+            implements ResponseHandler<Optional<byte[]>, RuntimeException>
     {
         @Override
-        public byte[] handleException(Request request, Exception exception)
+        public Optional<byte[]> handleException(Request request, Exception exception)
         {
+            if (exception instanceof ResponseTooLargeException) {
+                return Optional.empty();
+            }
             throw new TrinoException(REMOTE_TASK_ERROR, "Failed to fetch control payload", exception);
         }
 
         @Override
-        public byte[] handle(Request request, io.airlift.http.client.Response response)
+        public Optional<byte[]> handle(Request request, io.airlift.http.client.Response response)
         {
             if (response.getStatusCode() != 200) {
                 throw new TrinoException(GENERIC_INTERNAL_ERROR, "Fetching control payload failed with status " + response.getStatusCode());
             }
             try {
-                return response.getInputStream().readAllBytes();
+                return Optional.of(response.getInputStream().readAllBytes());
             }
             catch (IOException e) {
                 throw new TrinoException(REMOTE_TASK_ERROR, "Failed to read control payload", e);

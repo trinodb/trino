@@ -48,7 +48,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ScheduledExecutorService;
@@ -67,6 +66,7 @@ import static io.trino.execution.v2.control.ControlFrames.TASK_FILTERS;
 import static io.trino.execution.v2.control.ControlFrames.TASK_STATUS;
 import static io.trino.execution.v2.control.ControlFrames.WELCOME;
 import static io.trino.execution.v2.control.ControlFrames.isCommand;
+import static io.trino.execution.v2.control.ControlFrames.workerPayloadId;
 import static java.lang.Math.max;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
@@ -219,9 +219,10 @@ public final class WorkerControlService
     }
 
     /**
-     * Hands a coordinator a payload the worker sent in place of a frame, and drops it. A fetch that
-     * fails breaks the stream, and the worker sends its messages again with new payloads on the stream
-     * that replaces it, so nothing fetches a payload twice.
+     * Hands a coordinator a payload the worker sent in place of a frame, and drops it, since nothing
+     * fetches a payload twice. A fetch that fails breaks the stream, and the worker sends its messages
+     * again with new payloads on the next one. A payload too large for the coordinator ends its task
+     * instead.
      */
     public Optional<byte[]> takePayload(String coordinatorId, String payloadId)
     {
@@ -557,9 +558,9 @@ public final class WorkerControlService
             return current;
         }
 
-        public String keepPayload(byte[] payload)
+        public String keepPayload(Optional<TaskId> taskId, byte[] payload)
         {
-            String payloadId = UUID.randomUUID().toString();
+            String payloadId = workerPayloadId(taskId);
             sentPayloads.put(payloadId, new StoredPayload(payload, ticker.read() + payloadRetentionNanos));
             sentPayloadBytes.addAndGet(payload.length);
             return payloadId;
@@ -853,7 +854,7 @@ public final class WorkerControlService
                     .start(() -> read(input));
             try {
                 // the welcome goes first, so the coordinator learns which commands to send again before anything else
-                write(output, frame(WELCOME, codecs.encodeWelcome(new Welcome(nodeId, instanceId, generation, v2ExecutionAvailable, host.inventory(owner.key)))));
+                write(output, frame(WELCOME, Optional.empty(), codecs.encodeWelcome(new Welcome(nodeId, instanceId, generation, v2ExecutionAvailable, host.inventory(owner.key)))));
                 output.flush();
                 host.replay(owner.key);
                 writeLoop(output);
@@ -903,7 +904,7 @@ public final class WorkerControlService
                     write(output, frame.frame());
                 }
                 for (TaskStatusMessage status : drained) {
-                    write(output, frame(TASK_STATUS, codecs.encodeTaskStatus(status)));
+                    write(output, frame(TASK_STATUS, Optional.of(status.taskId()), codecs.encodeTaskStatus(status)));
                 }
                 if (heartbeat >= 0) {
                     write(output, codecs.heartbeat(HEARTBEAT_ACK, heartbeat));
@@ -1012,13 +1013,13 @@ public final class WorkerControlService
 
         private QueuedFrame filtersFrame(TaskFiltersMessage filters)
         {
-            return new QueuedFrame(frame(TASK_FILTERS, codecs.encodeTaskFilters(filters)), Optional.empty());
+            return new QueuedFrame(frame(TASK_FILTERS, Optional.of(filters.taskId()), codecs.encodeTaskFilters(filters)), Optional.empty());
         }
 
         @Override
         public void commandRejected(CommandRejected rejected)
         {
-            if (!enqueue(new QueuedFrame(frame(COMMAND_REJECTED, codecs.encodeCommandRejected(rejected)), Optional.of(rejected)))) {
+            if (!enqueue(new QueuedFrame(frame(COMMAND_REJECTED, Optional.of(rejected.taskId()), codecs.encodeCommandRejected(rejected)), Optional.of(rejected)))) {
                 // the stream closed meanwhile, and the next one carries the rejection
                 owner.deliver(rejected);
             }
@@ -1040,12 +1041,12 @@ public final class WorkerControlService
         /**
          * A payload too large for a frame waits for the coordinator to fetch it on its own request.
          */
-        private Frame frame(int type, byte[] payload)
+        private Frame frame(int type, Optional<TaskId> taskId, byte[] payload)
         {
             if (payload.length <= MAX_PAYLOAD_BYTES) {
                 return new Frame(type, 0, payload);
             }
-            return new Frame(type, FLAG_EXTERNAL, owner.keepPayload(payload).getBytes(UTF_8));
+            return new Frame(type, FLAG_EXTERNAL, owner.keepPayload(taskId, payload).getBytes(UTF_8));
         }
 
         /**

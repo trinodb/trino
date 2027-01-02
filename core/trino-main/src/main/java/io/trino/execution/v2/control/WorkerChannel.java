@@ -82,7 +82,8 @@ public interface WorkerChannel
         void rejected(CommandRejected rejected);
 
         /**
-         * The worker restarted, or cannot be reached for longer than the channel waits, so the task is gone.
+         * The worker restarted, cannot be reached for longer than the channel waits, or cannot exchange a
+         * message of the task with the coordinator, so the task is gone.
          */
         void lost(TrinoException cause);
     }
