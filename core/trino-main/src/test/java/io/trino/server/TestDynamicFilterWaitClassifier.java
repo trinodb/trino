@@ -22,6 +22,7 @@ import io.trino.cost.PlanNodeStatsEstimate;
 import io.trino.cost.StatsAndCosts;
 import io.trino.cost.SymbolStatsEstimate;
 import io.trino.execution.DynamicFilterConfig;
+import io.trino.execution.DynamicFilterLimits;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.server.DynamicFilterBenefitEstimator.Benefit;
 import io.trino.server.DynamicFilterBenefitEstimator.BenefitParameters;
@@ -118,7 +119,7 @@ public class TestDynamicFilterWaitClassifier
     private static final DynamicFilterId DATE_FILTER = new DynamicFilterId("date");
     private static final DynamicFilterId PROMOTED_ITEM_FILTER = new DynamicFilterId("promoted_item");
     private static final DynamicFilterId PREFERRED_CUSTOMER_FILTER = new DynamicFilterId("preferred_customer");
-    private static final BenefitParameters PARAMETERS = benefitParameters(0.25, DataSize.of(100, MEGABYTE).toBytes(), new DynamicFilterConfig().getPartitionedMaxDistinctValuesPerDriver());
+    private static final BenefitParameters PARAMETERS = benefitParameters(0.25, DataSize.of(100, MEGABYTE).toBytes(), new DynamicFilterConfig());
     // lineitem aggregated per part and supplier, so the filtered part side of the join is the build
     @Language("SQL")
     private static final String SUPPLIED_PARTS = "SELECT partkey, suppkey, sum(quantity) quantity FROM lineitem GROUP BY partkey, suppkey";
@@ -181,16 +182,19 @@ public class TestDynamicFilterWaitClassifier
         assertThat(benefit.probeWork()).isGreaterThan(benefit.buildWork());
 
         // a build with more distinct values than the filter collects
-        assertThat(onlyPath(plan, benefitParameters(0.25, PARAMETERS.streamingMinProbeWorkBytes(), 0)).tier()).isEqualTo(DynamicFilterWaitTier.CONNECTOR_BUDGET);
+        DynamicFilterConfig noDistinctValues = new DynamicFilterConfig()
+                .setMaxDistinctValuesPerDriver(0)
+                .setPartitionedMaxDistinctValuesPerDriver(0);
+        assertThat(onlyPath(plan, benefitParameters(0.25, PARAMETERS.streamingMinProbeWorkBytes(), noDistinctValues)).tier()).isEqualTo(DynamicFilterWaitTier.CONNECTOR_BUDGET);
     }
 
     @Test
     public void testInvalidBenefitParameters()
     {
         // a cost ratio that is not a number, or a negative streaming probe to build ratio
-        assertThatThrownBy(() -> benefitParameters(Double.NaN, PARAMETERS.streamingMinProbeWorkBytes(), 0))
+        assertThatThrownBy(() -> benefitParameters(Double.NaN, PARAMETERS.streamingMinProbeWorkBytes(), new DynamicFilterConfig()))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new BenefitParameters(0.5, 0.25, PARAMETERS.streamingMinProbeWorkBytes(), -0.01, PARAMETERS.gatedMinProbeWorkBytes(), 3, 32, 0, 0, 0))
+        assertThatThrownBy(() -> new BenefitParameters(0.5, 0.25, PARAMETERS.streamingMinProbeWorkBytes(), -0.01, PARAMETERS.gatedMinProbeWorkBytes(), 3, 32, PARAMETERS.limits(), PARAMETERS.partitionedLimits(), PARAMETERS.maxSizePerFilter()))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -234,17 +238,41 @@ public class TestDynamicFilterWaitClassifier
                 planBuilder.symbol("match", BOOLEAN),
                 Optional.empty(),
                 Optional.of(FILTER));
-        assertThat(distinctValuesLimit(semiJoin, ImmutableSet.of(), PARAMETERS)).isEqualTo(3.0 * PARAMETERS.partitionedMaxDistinctValuesPerDriver());
+        // 200kB per driver holds a hash table of 16,384 slots of a value and a control byte, which is at most 15/16 full
+        assertThat(distinctValuesLimit(semiJoin, ImmutableSet.of(), PARAMETERS)).isEqualTo(3 * 15_360);
         // in a stage with a single task, as when the build has no remote exchange, only that task collects the filter
-        assertThat(distinctValuesLimit(semiJoin, ImmutableSet.of(FILTER), PARAMETERS)).isEqualTo(1.0 * PARAMETERS.partitionedMaxDistinctValuesPerDriver());
+        assertThat(distinctValuesLimit(semiJoin, ImmutableSet.of(FILTER), PARAMETERS)).isEqualTo(15_360);
+        // only the slots of the table, each with the offset, pointer and control byte of a varchar value, have a power of two
+        // capacity: 131,072 of them leave the rest of the 5MB for the bytes of the values, by default 50 each
+        Symbol name = planBuilder.symbol("name", VARCHAR);
+        Symbol filteringName = planBuilder.symbol("filtering_name", VARCHAR);
+        SemiJoinNode varcharSemiJoin = planBuilder.semiJoin(
+                aggregation(planBuilder, FINAL, consume(planBuilder, planBuilder.tableScan(ImmutableList.of(name), false))),
+                planBuilder.tableScan(ImmutableList.of(filteringName), false),
+                name,
+                filteringName,
+                planBuilder.symbol("varchar_match", BOOLEAN),
+                Optional.empty(),
+                Optional.of(FILTER));
+        BenefitParameters varcharLimits = benefitParameters(0.25, PARAMETERS.streamingMinProbeWorkBytes(), new DynamicFilterConfig()
+                .setPartitionedMaxDistinctValuesPerDriver(100_000)
+                .setPartitionedMaxSizePerDriver(DataSize.of(5, MEGABYTE))
+                .setPartitionedMaxSizePerOperator(DataSize.of(10, MEGABYTE)));
+        assertThat(distinctValuesLimit(varcharSemiJoin, ImmutableSet.of(FILTER), varcharLimits)).isEqualTo((DataSize.of(5, MEGABYTE).toBytes() - 131_072 * 13) / 50.0);
 
         // a join collects its filter with every driver of the task, in a single task for a replicated build and in each
-        // task for a partitioned one, with the limit per driver of each, which binds here before the size limit
-        BenefitParameters joinLimits = new BenefitParameters(0.5, 0.25, PARAMETERS.streamingMinProbeWorkBytes(), 0.05, PARAMETERS.gatedMinProbeWorkBytes(), 3, 32, 1000, 100, DataSize.of(10, MEGABYTE).toBytes());
+        // task for a partitioned one, with the limit per driver of each, which binds here before the size limits
+        BenefitParameters joinLimits = benefitParameters(0.25, PARAMETERS.streamingMinProbeWorkBytes(), new DynamicFilterConfig()
+                .setMaxDistinctValuesPerDriver(1000)
+                .setPartitionedMaxDistinctValuesPerDriver(100));
         JoinNode replicatedJoin = join(planBuilder, consume(planBuilder, scan(planBuilder, "probe")), replicatedExchange(new PlanNodeId("replicated"), REMOTE, scan(planBuilder, "build")));
         assertThat(distinctValuesLimit(replicatedJoin, ImmutableSet.of(), joinLimits)).isEqualTo(32.0 * 1000);
         JoinNode partitionedJoin = join(planBuilder, consume(planBuilder, scan(planBuilder, "probe")), scan(planBuilder, "build"));
         assertThat(distinctValuesLimit(partitionedJoin, ImmutableSet.of(), joinLimits)).isEqualTo(3.0 * 32 * 100);
+        // by default the 5MB limit of the task binds for a replicated build, and the 10MB limit of the coordinator for a
+        // partitioned one, over a list that can retain 1.5 times the size of its values
+        assertThat(distinctValuesLimit(replicatedJoin, ImmutableSet.of(), PARAMETERS)).isEqualTo(DataSize.of(5, MEGABYTE).toBytes() / (1.5 * Long.BYTES));
+        assertThat(distinctValuesLimit(partitionedJoin, ImmutableSet.of(), PARAMETERS)).isEqualTo(DataSize.of(10, MEGABYTE).toBytes() / (1.5 * Long.BYTES));
 
         // a build of long varchar values, of which the filter collects fewer than the drivers could before it reaches its size limit
         TableScanNode probe = planBuilder.tableScan(ImmutableList.of(planBuilder.symbol("probe_name", VARCHAR)), false);
@@ -261,8 +289,8 @@ public class TestDynamicFilterWaitClassifier
                         .addSymbolStatistics(buildKey, SymbolStatsEstimate.builder().setDistinctValuesCount(1e5).setAverageRowSize(1000).build())
                         .build()));
         Benefit benefit = scanPath(root, statistics, probe).benefit().orElseThrow();
-        // each value is a range of two bounds with the value bytes, an offset and a null flag, and an inclusive flag each
-        assertThat(getOnlyElement(benefit.filters()).distinctValuesLimit()).isEqualTo(DataSize.of(10, MEGABYTE).toBytes() / (2 * (1000.0 + Integer.BYTES + Byte.BYTES) + 2));
+        // each value takes its bytes and an offset
+        assertThat(getOnlyElement(benefit.filters()).distinctValuesLimit()).isEqualTo(DataSize.of(10, MEGABYTE).toBytes() / (1.5 * (1000 + Integer.BYTES)));
         // the collected filter degrades to a range, which keeps every probe row by the estimate
         assertThat(benefit.kept()).isEqualTo(1.0);
     }
@@ -682,7 +710,7 @@ public class TestDynamicFilterWaitClassifier
         assertThat(path.pathClass()).isEqualTo(STREAMING);
         assertThat(path.benefit().orElseThrow().probeWork()).isLessThan(PARAMETERS.streamingMinProbeWorkBytes());
         assertThat(path.tier()).isEqualTo(DynamicFilterWaitTier.CONNECTOR_BUDGET);
-        BenefitParameters noFloor = benefitParameters(0.25, 0, PARAMETERS.partitionedMaxDistinctValuesPerDriver());
+        BenefitParameters noFloor = benefitParameters(0.25, 0, new DynamicFilterConfig());
         assertThat(onlyPath(plan, noFloor).tier()).isEqualTo(DynamicFilterWaitTier.STREAMING);
 
         // a probe scan with no statistics
@@ -768,7 +796,7 @@ public class TestDynamicFilterWaitClassifier
             DynamicFilterWaitTier itemTier,
             DynamicFilterWaitTier gateTier)
     {
-        BenefitParameters parameters = benefitParameters(0.25, PARAMETERS.streamingMinProbeWorkBytes(), DataSize.valueOf(gatedMinProbeWork).toBytes(), PARAMETERS.partitionedMaxDistinctValuesPerDriver());
+        BenefitParameters parameters = benefitParameters(0.25, PARAMETERS.streamingMinProbeWorkBytes(), DataSize.valueOf(gatedMinProbeWork).toBytes(), new DynamicFilterConfig());
         Plan plan = storeSalesPlan(itemAggregation, catalogBuild, nullMatchingGate, bestCustomers, itemJoinRows, false, false);
         List<ScanPath> paths = DynamicFilterWaitClassifier.analyze(plan.getRoot(), plan.getStatsAndCosts(), ImmutableSet.of(), parameters);
         assertThat(filterTiers(paths)).isEqualTo(ImmutableMap.of(
@@ -789,7 +817,7 @@ public class TestDynamicFilterWaitClassifier
         // The best customers come from a scan that the preferred customers, which the statistics cannot estimate, filter
         // from above, so the customer filter, which the statistics predict to remove no catalog sales, is judged again once
         // the preferred customer filter resolves. The catalog sales probe is below the default floor for gated paths.
-        BenefitParameters noGatedFloor = benefitParameters(0.25, PARAMETERS.streamingMinProbeWorkBytes(), 0, PARAMETERS.partitionedMaxDistinctValuesPerDriver());
+        BenefitParameters noGatedFloor = benefitParameters(0.25, PARAMETERS.streamingMinProbeWorkBytes(), 0, new DynamicFilterConfig());
         Plan plan = storeSalesPlan(false, CatalogBuild.SCAN, false, 1e4, 1e4, false, true);
         assertThat(filterTiers(DynamicFilterWaitClassifier.analyze(plan.getRoot(), plan.getStatsAndCosts(), ImmutableSet.of(), noGatedFloor))).isEqualTo(ImmutableMap.of(
                 ITEM_FILTER, DynamicFilterWaitTier.CONNECTOR_BUDGET,
@@ -1031,18 +1059,17 @@ public class TestDynamicFilterWaitClassifier
     }
 
     /**
-     * The default minimum benefit, streaming probe to build ratio, gated probe work floor and filter size, with 3 tasks
-     * of 32 drivers that each collect up to the given number of distinct values, for both replicated and partitioned
-     * builds.
+     * The default minimum benefit, streaming probe to build ratio and gated probe work floor, with 3 tasks of 32 drivers
+     * that collect up to the configured limits.
      */
-    private static BenefitParameters benefitParameters(double costRatio, long streamingMinProbeWorkBytes, long distinctValuesPerDriver)
+    private static BenefitParameters benefitParameters(double costRatio, long streamingMinProbeWorkBytes, DynamicFilterConfig config)
     {
-        return benefitParameters(costRatio, streamingMinProbeWorkBytes, DataSize.of(1, GIGABYTE).toBytes(), distinctValuesPerDriver);
+        return benefitParameters(costRatio, streamingMinProbeWorkBytes, DataSize.of(1, GIGABYTE).toBytes(), config);
     }
 
-    private static BenefitParameters benefitParameters(double costRatio, long streamingMinProbeWorkBytes, long gatedMinProbeWorkBytes, long distinctValuesPerDriver)
+    private static BenefitParameters benefitParameters(double costRatio, long streamingMinProbeWorkBytes, long gatedMinProbeWorkBytes, DynamicFilterConfig config)
     {
-        return new BenefitParameters(0.5, costRatio, streamingMinProbeWorkBytes, 0.05, gatedMinProbeWorkBytes, 3, 32, distinctValuesPerDriver, distinctValuesPerDriver, DataSize.of(10, MEGABYTE).toBytes());
+        return new BenefitParameters(0.5, costRatio, streamingMinProbeWorkBytes, 0.05, gatedMinProbeWorkBytes, 3, 32, DynamicFilterLimits.create(config, false), DynamicFilterLimits.create(config, true), config.getMaxSizePerFilter());
     }
 
     private static StatsAndCosts statistics(Map<PlanNode, PlanNodeStatsEstimate> statistics)

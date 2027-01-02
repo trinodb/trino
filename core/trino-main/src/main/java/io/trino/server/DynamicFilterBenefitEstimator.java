@@ -18,7 +18,10 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
 import io.trino.cost.PlanNodeStatsEstimate;
 import io.trino.cost.StatsAndCosts;
+import io.trino.execution.DynamicFilterLimits;
+import io.trino.operator.JoinDomainBuilder;
 import io.trino.spi.type.FixedWidthType;
+import io.trino.spi.type.Type;
 import io.trino.split.DynamicFilterWaitTier;
 import io.trino.sql.DynamicFilters;
 import io.trino.sql.ir.Reference;
@@ -46,6 +49,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.cost.PlanNodeStatsEstimate.DEFAULT_DATA_SIZE_PER_COLUMN;
+import static io.trino.operator.AppendOnlyVariableWidthData.POINTER_SIZE;
 import static io.trino.operator.join.JoinUtils.isBuildSideReplicated;
 import static io.trino.server.DynamicFilterService.getDynamicFilterSymbolsProducedInPlanNode;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
@@ -95,7 +99,6 @@ final class DynamicFilterBenefitEstimator
             List<PlanNode> path)
     {
         boolean singleTask = singleTaskDynamicFilters.containsAll(filters.keySet());
-        double distinctValuesLimit = distinctValuesLimit(producer, singleTask);
         PlanNodeStatsEstimate buildStats = stats(statsAndCosts, buildSource(producer));
         PlanNodeStatsEstimate consumerStats = stats(statsAndCosts, consumer);
 
@@ -110,26 +113,53 @@ final class DynamicFilterBenefitEstimator
                     .map(descriptor -> Symbol.from(descriptor.getInput()))
                     .distinct()
                     .collect(toImmutableMap(identity(), scanSymbol -> probeDistinctValues(producer, buildSymbol, scanSymbol, path, consumerStats)));
-            double sizeLimit = (double) parameters.maxSizePerFilterBytes() / bytesPerValue(buildSymbol, buildStats);
-            estimates.add(new FilterEstimate(filterId, buildDistinctValues, probeDistinctValues, min(distinctValuesLimit, sizeLimit)));
+            estimates.add(new FilterEstimate(filterId, buildDistinctValues, probeDistinctValues, distinctValuesLimit(producer, buildSymbol, buildStats, singleTask)));
         });
         return estimates.build();
     }
 
     /**
-     * The most distinct values the build collects for a dynamic filter, from the limit per driver that
-     * collects it. Each task of a partitioned build collects its own values, while a replicated build and a
-     * build in a stage with a single task collect them in one task. A join collects with every driver of the
-     * task, and a semi join with a single driver.
+     * The most distinct values the build collects for a dynamic filter, from the limits of each driver and task that
+     * collects it, and of the coordinator for the whole filter. Each task of a partitioned build collects its own values,
+     * while a replicated build and a build in a stage with a single task collect them in one task. A join collects with
+     * every driver of the task, and a semi join with a single driver.
+     * <p>
+     * The filters of a join share the size limit of the task, but each is judged as if it had the whole limit, since a
+     * filter that gives up its list takes no space. So a scan can wait for filters that are only ranges when several large
+     * keys exceed the limit together.
      */
-    private double distinctValuesLimit(PlanNode producer, boolean singleTask)
+    private double distinctValuesLimit(PlanNode producer, Symbol buildSymbol, PlanNodeStatsEstimate buildStats, boolean singleTask)
     {
         boolean replicated = isBuildSideReplicated(producer);
-        long limitPerDriver = replicated ? parameters.maxDistinctValuesPerDriver() : parameters.partitionedMaxDistinctValuesPerDriver();
+        DynamicFilterLimits limits = replicated ? parameters.limits() : parameters.partitionedLimits();
         int tasks = replicated || singleTask ? 1 : parameters.estimatedTasks();
         int drivers = producer instanceof SemiJoinNode ? 1 : parameters.taskConcurrency();
-        // a double product, so that large settings cannot overflow into a negative limit
-        return (double) tasks * drivers * limitPerDriver;
+        double bytesPerListValue = bytesPerListValue(buildSymbol, buildStats);
+        // double products, so that large settings cannot overflow into a negative limit
+        double valuesPerTask = min(drivers * valuesPerDriver(limits, buildSymbol, buildStats), limits.maxSizePerOperator().toBytes() / bytesPerListValue);
+        return min(tasks * valuesPerTask, parameters.maxSizePerFilter().toBytes() / bytesPerListValue);
+    }
+
+    /**
+     * The most distinct values a build driver collects. {@link JoinDomainBuilder} keeps them in a hash table with a flat
+     * record and a control byte per slot, whose capacity is a power of two and which is at most 15/16 full. The bytes of
+     * variable width values are outside the table.
+     */
+    private static double valuesPerDriver(DynamicFilterLimits limits, Symbol buildSymbol, PlanNodeStatsEstimate buildStats)
+    {
+        Type type = buildSymbol.type();
+        long maxSize = limits.maxSizePerDriver().toBytes();
+        int bytesPerSlot = type.getFlatFixedSize() + Byte.BYTES + (type.isFlatVariableWidth() ? POINTER_SIZE : 0);
+        long maxCapacity = Long.highestOneBit(maxSize / bytesPerSlot);
+        double values = maxCapacity * 15.0 / 16;
+        if (type.isFlatVariableWidth()) {
+            // a smaller table leaves more space for the bytes of the values
+            values = 0;
+            for (long capacity = maxCapacity; capacity > 0; capacity /= 2) {
+                values = max(values, min(capacity * 15.0 / 16, (maxSize - capacity * bytesPerSlot) / averageSize(buildSymbol, buildStats)));
+            }
+        }
+        return min(limits.maxDistinctValuesPerDriver(), values);
     }
 
     static boolean isUnion(PlanNode node)
@@ -319,25 +349,24 @@ final class DynamicFilterBenefitEstimator
     }
 
     /**
-     * Estimates the retained size of one value of a collected dynamic filter. The coordinator keeps the
-     * filter as a sorted range set, which stores each value as a range with two bounds, each one a block
-     * position with a null flag, and an inclusive flag per bound.
+     * Estimates the size that one value of a collected dynamic filter takes. The tasks and the coordinator keep the filter
+     * as a sorted range set, which stores a set of single values as one block of the values without nulls. The size limits
+     * apply to the memory the block retains, and the block builder grows by half when it is full, so the block can retain
+     * up to 1.5 times the size of its values.
      */
-    private static double bytesPerValue(Symbol buildSymbol, PlanNodeStatsEstimate buildStats)
+    private static double bytesPerListValue(Symbol buildSymbol, PlanNodeStatsEstimate buildStats)
     {
-        double boundSize;
         if (buildSymbol.type() instanceof FixedWidthType fixedWidthType) {
-            boundSize = fixedWidthType.getFixedSize() + Byte.BYTES;
+            return 1.5 * fixedWidthType.getFixedSize();
         }
-        else {
-            double averageSize = buildStats.getSymbolStatistics(buildSymbol).getAverageRowSize();
-            if (!Double.isFinite(averageSize)) {
-                averageSize = DEFAULT_DATA_SIZE_PER_COLUMN;
-            }
-            // value bytes, offset and null flag
-            boundSize = averageSize + Integer.BYTES + Byte.BYTES;
-        }
-        return 2 * boundSize + 2;
+        // value bytes and offset
+        return 1.5 * (averageSize(buildSymbol, buildStats) + Integer.BYTES);
+    }
+
+    private static double averageSize(Symbol buildSymbol, PlanNodeStatsEstimate buildStats)
+    {
+        double averageSize = buildStats.getSymbolStatistics(buildSymbol).getAverageRowSize();
+        return Double.isFinite(averageSize) ? averageSize : DEFAULT_DATA_SIZE_PER_COLUMN;
     }
 
     /**
@@ -355,6 +384,9 @@ final class DynamicFilterBenefitEstimator
      *         counts it, for the scan to wait until the coordinator judges the path again once its gates resolve
      * @param estimatedTasks the estimated number of tasks of a hash partitioned stage
      * @param taskConcurrency the number of drivers per task that collect a dynamic filter of a join
+     * @param limits how much a replicated build collects
+     * @param partitionedLimits how much each task of a partitioned build collects
+     * @param maxSizePerFilter the largest dynamic filter the coordinator keeps
      */
     record BenefitParameters(
             double minBenefit,
@@ -364,9 +396,9 @@ final class DynamicFilterBenefitEstimator
             long gatedMinProbeWorkBytes,
             int estimatedTasks,
             int taskConcurrency,
-            long maxDistinctValuesPerDriver,
-            long partitionedMaxDistinctValuesPerDriver,
-            long maxSizePerFilterBytes)
+            DynamicFilterLimits limits,
+            DynamicFilterLimits partitionedLimits,
+            DataSize maxSizePerFilter)
     {
         static final double MIN_BENEFIT = 0.5;
         static final double COST_RATIO = 0.25;
@@ -382,9 +414,9 @@ final class DynamicFilterBenefitEstimator
             checkArgument(gatedMinProbeWorkBytes >= 0, "gatedMinProbeWorkBytes is negative");
             checkArgument(estimatedTasks > 0, "estimatedTasks must be positive");
             checkArgument(taskConcurrency > 0, "taskConcurrency must be positive");
-            checkArgument(maxDistinctValuesPerDriver >= 0, "maxDistinctValuesPerDriver is negative");
-            checkArgument(partitionedMaxDistinctValuesPerDriver >= 0, "partitionedMaxDistinctValuesPerDriver is negative");
-            checkArgument(maxSizePerFilterBytes >= 0, "maxSizePerFilterBytes is negative");
+            requireNonNull(limits, "limits is null");
+            requireNonNull(partitionedLimits, "partitionedLimits is null");
+            requireNonNull(maxSizePerFilter, "maxSizePerFilter is null");
         }
 
         /**
@@ -394,9 +426,9 @@ final class DynamicFilterBenefitEstimator
                 long gatedMinProbeWorkBytes,
                 int estimatedTasks,
                 int taskConcurrency,
-                long maxDistinctValuesPerDriver,
-                long partitionedMaxDistinctValuesPerDriver,
-                long maxSizePerFilterBytes)
+                DynamicFilterLimits limits,
+                DynamicFilterLimits partitionedLimits,
+                DataSize maxSizePerFilter)
         {
             return new BenefitParameters(
                     MIN_BENEFIT,
@@ -406,9 +438,9 @@ final class DynamicFilterBenefitEstimator
                     gatedMinProbeWorkBytes,
                     estimatedTasks,
                     taskConcurrency,
-                    maxDistinctValuesPerDriver,
-                    partitionedMaxDistinctValuesPerDriver,
-                    maxSizePerFilterBytes);
+                    limits,
+                    partitionedLimits,
+                    maxSizePerFilter);
         }
     }
 

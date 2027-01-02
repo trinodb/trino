@@ -33,6 +33,7 @@ import io.trino.Session;
 import io.trino.cost.StatsAndCosts;
 import io.trino.cost.TaskCountEstimator;
 import io.trino.execution.DynamicFilterConfig;
+import io.trino.execution.DynamicFilterLimits;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.metadata.FunctionManager;
@@ -107,6 +108,7 @@ import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.MoreFutures.toCompletableFuture;
 import static io.airlift.concurrent.MoreFutures.unmodifiableFuture;
 import static io.airlift.concurrent.MoreFutures.whenAnyComplete;
+import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.SystemSessionProperties.getDynamicFilteringBlockingMaxWait;
 import static io.trino.SystemSessionProperties.getDynamicFilteringGatedMinProbeWork;
 import static io.trino.SystemSessionProperties.getDynamicFilteringMaxWait;
@@ -114,6 +116,8 @@ import static io.trino.SystemSessionProperties.getDynamicFilteringWaitPolicy;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
 import static io.trino.SystemSessionProperties.getTaskConcurrency;
 import static io.trino.execution.DynamicFilterConfig.DynamicFilterWaitPolicy.ADAPTIVE;
+import static io.trino.execution.TaskManagerConfig.DEFAULT_TASK_CONCURRENCY;
+import static io.trino.execution.TaskManagerConfig.MAX_DEFAULT_TASK_CONCURRENCY;
 import static io.trino.spi.connector.DynamicFilter.EMPTY;
 import static io.trino.spi.predicate.Domain.union;
 import static io.trino.sql.DynamicFilters.collapseConsecutiveValues;
@@ -134,8 +138,8 @@ public class DynamicFilterService
     private final FunctionManager functionManager;
     private final TypeManager typeManager;
     private final DataSize maxSizePerFilter;
-    private final int maxDistinctValuesPerDriver;
-    private final int partitionedMaxDistinctValuesPerDriver;
+    private final DynamicFilterLimits limits;
+    private final DynamicFilterLimits partitionedLimits;
     private final TaskCountEstimator taskCountEstimator;
     private final Map<QueryId, DynamicFilterContext> dynamicFilterContexts = new ConcurrentHashMap<>();
 
@@ -157,8 +161,8 @@ public class DynamicFilterService
         this.functionManager = requireNonNull(functionManager, "functionManager is null");
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.maxSizePerFilter = dynamicFilterConfig.getMaxSizePerFilter();
-        this.maxDistinctValuesPerDriver = dynamicFilterConfig.getMaxDistinctValuesPerDriver();
-        this.partitionedMaxDistinctValuesPerDriver = dynamicFilterConfig.getPartitionedMaxDistinctValuesPerDriver();
+        this.limits = DynamicFilterLimits.create(dynamicFilterConfig, false);
+        this.partitionedLimits = DynamicFilterLimits.create(dynamicFilterConfig, true);
         this.taskCountEstimator = requireNonNull(taskCountEstimator, "taskCountEstimator is null");
     }
 
@@ -263,10 +267,33 @@ public class DynamicFilterService
         return BenefitParameters.withDefaultThresholds(
                 getDynamicFilteringGatedMinProbeWork(session).toBytes(),
                 taskCountEstimator.estimateHashedTaskCount(session),
-                getTaskConcurrency(session),
-                maxDistinctValuesPerDriver,
-                partitionedMaxDistinctValuesPerDriver,
-                maxSizePerFilter.toBytes());
+                estimateBuildDrivers(session),
+                limits,
+                partitionedLimits,
+                maxSizePerFilter);
+    }
+
+    /**
+     * The number of drivers of a join build in each task. A task concurrency set for the session applies on every worker,
+     * and one configured on the coordinator is assumed to be configured on the workers too. Otherwise each node uses its
+     * own default, which follows from its cores, and a coordinator often has fewer cores than its workers, so this assumes
+     * the default of a large worker. It also does so for a concurrency configured to the coordinator's own default, which
+     * cannot be told from the default.
+     * <p>
+     * With fewer drivers than assumed, the scan can wait for a filter that the build cannot collect. A driver drops the
+     * distinct values of a filter that exceed its limits. It collects no range once it reads more rows than the range row
+     * limit, nor for a type without one: a type that is not orderable, REAL, DOUBLE or NUMBER. The wait ends early when a
+     * driver collects neither for any filter of the join. Otherwise the scan can wait until the build ends, for a filter
+     * that is at most a range.
+     */
+    @VisibleForTesting
+    static int estimateBuildDrivers(Session session)
+    {
+        int taskConcurrency = getTaskConcurrency(session);
+        if (session.getSystemProperties().containsKey(TASK_CONCURRENCY) || taskConcurrency != DEFAULT_TASK_CONCURRENCY) {
+            return taskConcurrency;
+        }
+        return MAX_DEFAULT_TASK_CONCURRENCY;
     }
 
     private static boolean isAdaptiveWait(Session session)

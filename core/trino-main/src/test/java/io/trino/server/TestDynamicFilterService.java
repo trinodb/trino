@@ -18,12 +18,20 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.trino.FeaturesConfig;
 import io.trino.Session;
+import io.trino.SystemSessionProperties;
 import io.trino.connector.TestingColumnHandle;
 import io.trino.cost.StatsAndCosts;
 import io.trino.execution.DynamicFilterConfig;
+import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
+import io.trino.execution.TaskManagerConfig;
+import io.trino.execution.scheduler.NodeSchedulerConfig;
+import io.trino.memory.MemoryManagerConfig;
+import io.trino.memory.NodeMemoryConfig;
+import io.trino.metadata.SessionPropertyManager;
 import io.trino.operator.RetryPolicy;
 import io.trino.server.DynamicFilterBenefitEstimator.Benefit;
 import io.trino.server.DynamicFilterBenefitEstimator.ConditionalBenefit;
@@ -34,6 +42,7 @@ import io.trino.server.DynamicFilterService.DynamicFiltersStats;
 import io.trino.server.DynamicFilterWaitClassifier.Classification;
 import io.trino.server.DynamicFilterWaitClassifier.PathClass;
 import io.trino.server.DynamicFilterWaitClassifier.ScanPath;
+import io.trino.server.protocol.spooling.SpoolingEnabledConfig;
 import io.trino.spi.QueryId;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.DynamicFilter;
@@ -47,6 +56,7 @@ import io.trino.split.DynamicFilterWaitTier;
 import io.trino.sql.DynamicFilters;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.planner.OptimizerConfig;
 import io.trino.sql.planner.Partitioning;
 import io.trino.sql.planner.PartitioningHandle;
 import io.trino.sql.planner.PartitioningScheme;
@@ -92,8 +102,10 @@ import static io.trino.SystemSessionProperties.DYNAMIC_FILTERING_GATED_MIN_PROBE
 import static io.trino.SystemSessionProperties.DYNAMIC_FILTERING_WAIT_POLICY;
 import static io.trino.SystemSessionProperties.FUNCTION_PREIMAGES_ENABLED;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
+import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.execution.DynamicFilterConfig.DynamicFilterWaitPolicy.ADAPTIVE;
+import static io.trino.execution.TaskManagerConfig.MAX_DEFAULT_TASK_CONCURRENCY;
 import static io.trino.metadata.TestingMetadataManager.createTestingMetadataManager;
 import static io.trino.server.DynamicFilterService.getLazyDynamicFilters;
 import static io.trino.server.DynamicFilterService.getOutboundDynamicFilters;
@@ -118,6 +130,7 @@ import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPLICATE;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.testing.TestingHandles.TEST_TABLE_HANDLE;
+import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.type.Reals.toReal;
 import static io.trino.util.DynamicFiltersTestUtil.closedRange;
 import static io.trino.util.DynamicFiltersTestUtil.getSimplifiedDomainString;
@@ -1231,6 +1244,35 @@ public class TestDynamicFilterService
                 .hasMessageContaining("retry attempt 1 has not been registered");
         // the query was removed or does not use dynamic filters
         dynamicFilterService.abandonStageDynamicFilters(new QueryId("unknown"), 0, fragment.getId());
+    }
+
+    @Test
+    public void testEstimatedBuildDrivers()
+    {
+        // the default follows from the cores of each node, so the workers can have more drivers than a small coordinator
+        Session defaultConcurrency = taskConcurrencySession(new TaskManagerConfig());
+        assertThat(DynamicFilterService.estimateBuildDrivers(defaultConcurrency)).isEqualTo(MAX_DEFAULT_TASK_CONCURRENCY);
+        // a configured concurrency, which 1 always is as the default is at least 2, and one set for the session apply on every worker
+        assertThat(DynamicFilterService.estimateBuildDrivers(taskConcurrencySession(new TaskManagerConfig().setTaskConcurrency(1)))).isEqualTo(1);
+        Session lowConcurrency = Session.builder(defaultConcurrency)
+                .setSystemProperty(TASK_CONCURRENCY, "4")
+                .build();
+        assertThat(DynamicFilterService.estimateBuildDrivers(lowConcurrency)).isEqualTo(4);
+    }
+
+    private static Session taskConcurrencySession(TaskManagerConfig taskManagerConfig)
+    {
+        return testSessionBuilder(new SessionPropertyManager(new SystemSessionProperties(
+                new QueryManagerConfig(),
+                new SpoolingEnabledConfig(),
+                taskManagerConfig,
+                new MemoryManagerConfig(),
+                new FeaturesConfig(),
+                new OptimizerConfig(),
+                new NodeMemoryConfig(),
+                new DynamicFilterConfig(),
+                new NodeSchedulerConfig())))
+                .build();
     }
 
     @Test
