@@ -54,8 +54,8 @@ import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
 
 /**
- * Sends a request about a query to the coordinator that runs it. The coordinator is known from the
- * query ID, so any coordinator can answer for any query without shared state.
+ * Sends client requests to the coordinator that can answer them. A request about a query goes to the
+ * coordinator that the query ID names, so any coordinator can answer for any query without shared state.
  */
 public class QueryForwarder
 {
@@ -122,10 +122,30 @@ public class QueryForwarder
             return coordinatorUnavailable(queryId);
         }
 
-        URI ownerUri = owner.get().node().getInternalUri();
+        InternalNode ownerNode = owner.get().node();
+        try {
+            return forward(ownerNode, method, rawPathAndQuery, headers, body, forwardedRequest);
+        }
+        catch (RuntimeException e) {
+            if (getCausalChain(e).stream().anyMatch(ConnectException.class::isInstance)) {
+                // no process listens at the address, so the state of the query is lost
+                log.warn("Coordinator %s of query %s refused a connection", ownerNode, queryId);
+                return coordinatorUnavailable(queryId);
+            }
+            log.warn(e, "Failed to forward a request for query %s to coordinator %s", queryId, ownerNode);
+            return coordinatorNotResponding(queryId);
+        }
+    }
+
+    /**
+     * Returns the answer of the given coordinator, or throws when it does not answer.
+     */
+    ForwardedResponse forward(InternalNode coordinator, String method, String rawPathAndQuery, ListMultimap<String, String> headers, byte[] body, ForwardedRequest forwardedRequest)
+    {
+        URI coordinatorUri = coordinator.getInternalUri();
         Request.Builder request = Request.builder()
                 .setMethod(method)
-                .setUri(URI.create("%s://%s%s".formatted(ownerUri.getScheme(), ownerUri.getRawAuthority(), rawPathAndQuery)))
+                .setUri(URI.create("%s://%s%s".formatted(coordinatorUri.getScheme(), coordinatorUri.getRawAuthority(), rawPathAndQuery)))
                 .setFollowRedirects(false);
         headers.forEach((name, value) -> {
             String lowerCaseName = name.toLowerCase(Locale.ENGLISH);
@@ -138,18 +158,7 @@ public class QueryForwarder
             request.setBodyGenerator(createStaticBodyGenerator(body));
         }
 
-        try {
-            return httpClient.execute(request.build(), new ForwardedResponseHandler());
-        }
-        catch (RuntimeException e) {
-            if (getCausalChain(e).stream().anyMatch(ConnectException.class::isInstance)) {
-                // no process listens at the address, so the state of the query is lost
-                log.warn("Coordinator %s of query %s refused a connection", ownerUri, queryId);
-                return coordinatorUnavailable(queryId);
-            }
-            log.warn(e, "Failed to forward a request for query %s to coordinator %s", queryId, ownerUri);
-            return coordinatorNotResponding(queryId);
-        }
+        return httpClient.execute(request.build(), new ForwardedResponseHandler());
     }
 
     static ForwardedResponse coordinatorUnavailable(QueryId queryId)

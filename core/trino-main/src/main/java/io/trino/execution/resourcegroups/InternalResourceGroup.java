@@ -19,7 +19,6 @@ import com.google.common.collect.Iterables;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.stats.CounterStat;
-import io.trino.execution.ManagedQueryExecution;
 import io.trino.execution.resourcegroups.WeightedFairQueue.Usage;
 import io.trino.server.QueryStateInfo;
 import io.trino.server.ResourceGroupInfo;
@@ -54,9 +53,7 @@ import static com.google.common.math.LongMath.saturatedMultiply;
 import static com.google.common.math.LongMath.saturatedSubtract;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.airlift.units.Duration.succinctDuration;
-import static io.trino.SystemSessionProperties.getQueryPriority;
 import static io.trino.execution.resourcegroups.ResourceUsage.ZERO;
-import static io.trino.server.QueryStateInfo.createQueryStateInfo;
 import static io.trino.spi.StandardErrorCode.INVALID_RESOURCE_GROUP;
 import static io.trino.spi.resourcegroups.ResourceGroupState.CAN_QUEUE;
 import static io.trino.spi.resourcegroups.ResourceGroupState.CAN_RUN;
@@ -133,8 +130,8 @@ public class InternalResourceGroup
     @GuardedBy("root")
     private final Set<InternalResourceGroup> subGroupsWithQuotaUsage = new HashSet<>();
     @GuardedBy("root")
-    private UpdateablePriorityQueue<ManagedQueryExecution> queuedQueries = new FifoQueue<>();
-    private final Map<ManagedQueryExecution, StagedResourceUsage> runningQueries = new ConcurrentHashMap<>();
+    private UpdateablePriorityQueue<ResourceGroupQuery> queuedQueries = new FifoQueue<>();
+    private final Map<ResourceGroupQuery, StagedResourceUsage> runningQueries = new ConcurrentHashMap<>();
     @GuardedBy("root")
     private int descendantRunningQueries;
     @GuardedBy("root")
@@ -238,8 +235,7 @@ public class InternalResourceGroup
     {
         synchronized (root) {
             List<QueryStateInfo> thisGroupRunningQueries = runningQueries.keySet().stream()
-                    .map(ManagedQueryExecution::getBasicQueryInfo)
-                    .map(queryInfo -> createQueryStateInfo(queryInfo, Optional.of(id)))
+                    .map(query -> query.getQueryStateInfo(id))
                     .collect(toImmutableList());
             List<QueryStateInfo> subGroupsRunningQueries = subGroups.values().stream()
                     .map(InternalResourceGroup::getAggregatedRunningQueriesInfo)
@@ -588,7 +584,7 @@ public class InternalResourceGroup
 
             // Switch to the appropriate queue implementation to implement the desired policy
             Queue<InternalResourceGroup> queue;
-            UpdateablePriorityQueue<ManagedQueryExecution> queryQueue;
+            UpdateablePriorityQueue<ResourceGroupQuery> queryQueue;
             switch (policy) {
                 case FAIR -> {
                     queue = new FifoQueue<>();
@@ -619,8 +615,8 @@ public class InternalResourceGroup
             }
             eligibleSubGroups = queue;
             while (!queuedQueries.isEmpty()) {
-                ManagedQueryExecution query = queuedQueries.poll();
-                queryQueue.addOrUpdate(query, getQueryPriority(query.getSession()));
+                ResourceGroupQuery query = queuedQueries.poll();
+                queryQueue.addOrUpdate(query, query.getQueryPriority());
             }
             queuedQueries = queryQueue;
         }
@@ -675,7 +671,7 @@ public class InternalResourceGroup
         }
     }
 
-    public void run(ManagedQueryExecution query)
+    public void run(ResourceGroupQuery query)
     {
         synchronized (root) {
             if (!isLeafGroup()) {
@@ -703,19 +699,36 @@ public class InternalResourceGroup
             else {
                 enqueueQuery(query);
             }
-            query.addStateChangeListener(state -> {
-                if (state.isDone()) {
-                    queryFinished(query);
-                }
-            });
+            removeWhenDone(query);
         }
     }
 
-    private void enqueueQuery(ManagedQueryExecution query)
+    /**
+     * Adds a query that was started before this group knew it. The query counts against the limits, but
+     * does not wait for them.
+     */
+    public void addRunning(ResourceGroupQuery query)
+    {
+        synchronized (root) {
+            startInBackground(query);
+            removeWhenDone(query);
+        }
+    }
+
+    private void removeWhenDone(ResourceGroupQuery query)
+    {
+        query.addStateChangeListener(state -> {
+            if (state.isDone()) {
+                queryFinished(query);
+            }
+        });
+    }
+
+    private void enqueueQuery(ResourceGroupQuery query)
     {
         checkState(Thread.holdsLock(root), "Must hold lock to enqueue a query");
         synchronized (root) {
-            queuedQueries.addOrUpdate(query, getQueryPriority(query.getSession()));
+            queuedQueries.addOrUpdate(query, query.getQueryPriority());
             InternalResourceGroup group = this;
             while (group.parent.isPresent()) {
                 group.parent.get().descendantQueuedQueries++;
@@ -747,7 +760,7 @@ public class InternalResourceGroup
         }
     }
 
-    private void startInBackground(ManagedQueryExecution query)
+    private void startInBackground(ResourceGroupQuery query)
     {
         checkState(Thread.holdsLock(root), "Must hold lock to start a query");
         synchronized (root) {
@@ -798,14 +811,14 @@ public class InternalResourceGroup
 
     private void stageResourceUsage()
     {
-        for (Entry<ManagedQueryExecution, StagedResourceUsage> entry : runningQueries.entrySet()) {
-            ManagedQueryExecution query = entry.getKey();
+        for (Entry<ResourceGroupQuery, StagedResourceUsage> entry : runningQueries.entrySet()) {
+            ResourceGroupQuery query = entry.getKey();
             StagedResourceUsage resourceUsage = entry.getValue();
 
             ResourceUsage newResourceUsage = new ResourceUsage(
                     query.getTotalCpuTime().toMillis(),
                     query.getTotalMemoryReservation().toBytes(),
-                    query.getBasicQueryInfo().getQueryStats().getPhysicalInputDataSize().toBytes());
+                    query.getPhysicalInputDataSize().toBytes());
             // Update resource usage only if the query is still running.
             // We cannot use entry.setValue(...) because we don’t want to restore the query
             // in case it was removed on completion.
@@ -846,14 +859,14 @@ public class InternalResourceGroup
         updateGroupsAndProcessQueuedQueries();
     }
 
-    private void queryFinished(ManagedQueryExecution query)
+    private void queryFinished(ResourceGroupQuery query)
     {
         // CPU and data scan are measured cumulatively (i.e. total CPU & physical input data used until this moment by the query).
         // Memory is measured instantaneously (how much memory the query is using at this moment). At query completion, memory usage drops to zero.
         ResourceUsage finalUsage = new ResourceUsage(
                 query.getTotalCpuTime().toMillis(),
                 0L,
-                query.getBasicQueryInfo().getQueryStats().getPhysicalInputDataSize().toBytes());
+                query.getPhysicalInputDataSize().toBytes());
 
         synchronized (root) {
             if (!runningQueries.containsKey(query) && !queuedQueries.contains(query)) {
@@ -912,7 +925,7 @@ public class InternalResourceGroup
         synchronized (root) {
             ResourceUsage groupUsageDelta = ZERO;
 
-            for (Entry<ManagedQueryExecution, StagedResourceUsage> entry : runningQueries.entrySet()) {
+            for (Entry<ResourceGroupQuery, StagedResourceUsage> entry : runningQueries.entrySet()) {
                 StagedResourceUsage resourceUsage = entry.getValue();
                 ResourceUsage oldResourceUsage = resourceUsage.current();
                 ResourceUsage newResourceUsage = resourceUsage.staged();
@@ -1002,7 +1015,7 @@ public class InternalResourceGroup
             if (!canRunMore()) {
                 return false;
             }
-            ManagedQueryExecution query = queuedQueries.poll();
+            ResourceGroupQuery query = queuedQueries.poll();
             if (query != null) {
                 startInBackground(query);
                 return true;
@@ -1088,7 +1101,7 @@ public class InternalResourceGroup
             if (queuedQueries.isEmpty()) {
                 return 0;
             }
-            return getQueryPriority(queuedQueries.peek().getSession());
+            return queuedQueries.peek().getQueryPriority();
         }
     }
 

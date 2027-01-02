@@ -81,6 +81,15 @@ Time that a cluster-wide view, such as the query list in the Web UI, waits for
 the other coordinators. A coordinator that does not answer in time is left out
 of the view.
 
+### `coordinator.high-availability.admission-lease-duration`
+
+- **Type:** {ref}`prop-type-duration`
+- **Default value:** `10s`
+- **Minimum value:** `3s`
+
+Time after which the queries of a coordinator that does not respond no longer
+count against the limits of the [resource groups](/admin/resource-groups).
+
 ## How requests find a query
 
 Each query runs on the coordinator that accepted it. The last part of a query ID
@@ -92,6 +101,20 @@ send requests to the right coordinator directly, which only saves the forwarding
 
 The list of queries and the statistics in the Web UI, the `/v1/query` endpoint,
 and the `system.runtime.queries` table cover the queries of all coordinators.
+
+## Resource groups
+
+The limits of [resource groups](/admin/resource-groups) apply to the queries of
+all coordinators together. One coordinator, the active one with the lowest
+`node.id`, decides for all of them which queries run and which wait. Every query
+still runs on the coordinator that accepted it.
+
+When the deciding coordinator fails or shuts down, or a coordinator with a lower
+`node.id` starts, another one takes over within some seconds. Running and
+waiting queries are not affected. More queries than configured can run for a
+short time while the coordinators cannot reach each other. CPU and scan usage
+that counted against a quota starts from zero when another coordinator takes
+over.
 
 ## Failure of a coordinator
 
@@ -117,9 +140,6 @@ coordinator, or after 15 seconds if there is none.
 
 ## Limitations
 
-- Each coordinator enforces resource group limits for its own queries only. With
-  two coordinators, up to twice the configured number of queries can run.
-  Divide the limits by the number of coordinators if needed.
 - A transaction that a client starts with `START TRANSACTION` exists on one
   coordinator only. Clients that use explicit transactions need a load balancer
   with sticky sessions. A coordinator that shuts down does not wait for

@@ -25,6 +25,7 @@ public class CoordinatorHighAvailabilityConfig
 {
     private boolean enabled;
     private Duration peerRequestTimeout = new Duration(2, SECONDS);
+    private Duration admissionLeaseDuration = new Duration(10, SECONDS);
 
     public boolean isEnabled()
     {
@@ -51,6 +52,21 @@ public class CoordinatorHighAvailabilityConfig
     public CoordinatorHighAvailabilityConfig setPeerRequestTimeout(Duration peerRequestTimeout)
     {
         this.peerRequestTimeout = peerRequestTimeout;
+        return this;
+    }
+
+    @NotNull
+    @MinDuration("3s")
+    public Duration getAdmissionLeaseDuration()
+    {
+        return admissionLeaseDuration;
+    }
+
+    @Config("coordinator.high-availability.admission-lease-duration")
+    @ConfigDescription("Time after which the queries of a coordinator that does not respond no longer count against the resource group limits")
+    public CoordinatorHighAvailabilityConfig setAdmissionLeaseDuration(Duration admissionLeaseDuration)
+    {
+        this.admissionLeaseDuration = admissionLeaseDuration;
         return this;
     }
 }

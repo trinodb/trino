@@ -15,6 +15,7 @@ package io.trino.server;
 
 import com.google.inject.Inject;
 import io.trino.execution.resourcegroups.ResourceGroupInfoProvider;
+import io.trino.server.ha.ForwardToAdmissionOwner;
 import io.trino.server.security.ResourceSecurity;
 import io.trino.spi.resourcegroups.ResourceGroupId;
 import jakarta.ws.rs.Encoded;
@@ -30,6 +31,7 @@ import static java.util.Objects.requireNonNull;
 
 @Path("/v1/resourceGroupState")
 @ResourceSecurity(MANAGEMENT_READ)
+@ForwardToAdmissionOwner
 public class ResourceGroupStateInfoResource
 {
     private final ResourceGroupInfoProvider resourceGroupInfoProvider;
