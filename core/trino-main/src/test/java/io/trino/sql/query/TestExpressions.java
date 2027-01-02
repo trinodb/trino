@@ -367,4 +367,76 @@ public class TestExpressions
                 """))
                 .matches("VALUES (true, true, true, true, true, true)");
     }
+
+    @Test
+    public void testFlattenedConcat()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT
+                    a || b || c,
+                    a || (b || c)
+                FROM (VALUES
+                    (X'01', X'0203', X'04'),
+                    (X'01', CAST(NULL AS varbinary), X'04'),
+                    (X'', X'', X'')) t(a, b, c)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (X'01020304', X'01020304'),
+                            (CAST(NULL AS varbinary), CAST(NULL AS varbinary)),
+                            (X'', X'')
+                        """);
+
+        assertThat(assertions.query(
+                """
+                SELECT
+                    a || b || c,
+                    a || (b || c)
+                FROM (VALUES
+                    (ARRAY[1, 2], ARRAY[3], ARRAY[4, NULL]),
+                    (ARRAY[1], CAST(NULL AS ARRAY(integer)), ARRAY[2]),
+                    (CAST(ARRAY[] AS ARRAY(integer)), ARRAY[1], CAST(ARRAY[] AS ARRAY(integer)))) t(a, b, c)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (ARRAY[1, 2, 3, 4, NULL], ARRAY[1, 2, 3, 4, NULL]),
+                            (CAST(NULL AS ARRAY(integer)), CAST(NULL AS ARRAY(integer))),
+                            (ARRAY[1], ARRAY[1])
+                        """);
+
+        // Null short-circuiting prevents evaluation of subsequent failing concat arguments
+        assertThat(assertions.query(
+                """
+                SELECT a || b || ARRAY[1 / x]
+                FROM (VALUES
+                    (ARRAY[1], CAST(NULL AS ARRAY(integer)), 0),
+                    (ARRAY[1], ARRAY[2], 1)) t(a, b, x)
+                """))
+                .matches("VALUES CAST(NULL AS ARRAY(integer)), ARRAY[1, 2, 1]");
+
+        // element || array and array(T) || array(array(T)) keep non-uniform semantics
+        assertThat(assertions.query(
+                """
+                SELECT
+                    (e || a) || b,
+                    (a || na) || nb
+                FROM (VALUES
+                    (1, ARRAY[2], ARRAY[3], ARRAY[ARRAY[4]], ARRAY[ARRAY[5]]),
+                    (6, ARRAY[7], ARRAY[8], ARRAY[ARRAY[9]], ARRAY[ARRAY[10]])) t(e, a, b, na, nb)
+                """))
+                .matches("VALUES (ARRAY[1, 2, 3], ARRAY[ARRAY[2], ARRAY[4], ARRAY[5]]), (ARRAY[6, 7, 8], ARRAY[ARRAY[7], ARRAY[9], ARRAY[10]])");
+
+        // CHAR(0) concat is binary-only and must not be flattened into a 3-argument call
+        assertThat(assertions.query(
+                """
+                SELECT a || b || c
+                FROM (VALUES
+                    (CAST('' AS char(0)), CAST('' AS char(0)), CAST('' AS char(0))),
+                    (CAST('' AS char(0)), CAST(NULL AS char(0)), CAST('' AS char(0)))) t(a, b, c)
+                """))
+                .matches("VALUES CAST('' AS char(0)), CAST(NULL AS char(0))");
+    }
 }
