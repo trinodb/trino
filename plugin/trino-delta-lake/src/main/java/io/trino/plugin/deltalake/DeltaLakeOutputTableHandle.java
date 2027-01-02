@@ -45,7 +45,8 @@ public record DeltaLakeOutputTableHandle(
         boolean replace,
         Optional<List<DeltaLakeColumnHandle>> existingColumns,
         OptionalLong readVersion,
-        ProtocolEntry protocolEntry)
+        ProtocolEntry protocolEntry,
+        boolean retriesEnabled)
         implements ConnectorOutputTableHandle
 {
     public DeltaLakeOutputTableHandle

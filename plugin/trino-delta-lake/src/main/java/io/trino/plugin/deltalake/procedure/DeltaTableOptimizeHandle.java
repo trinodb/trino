@@ -37,6 +37,7 @@ public class DeltaTableOptimizeHandle
     private final List<String> originalPartitionColumns;
     private final DataSize maxScannedFileSize;
     private final Optional<Long> currentVersion;
+    private final boolean retriesEnabled;
     private final VendedCredentialsHandle credentialsHandle;
 
     @JsonCreator
@@ -47,6 +48,7 @@ public class DeltaTableOptimizeHandle
             List<String> originalPartitionColumns,
             DataSize maxScannedFileSize,
             Optional<Long> currentVersion,
+            boolean retriesEnabled,
             VendedCredentialsHandle credentialsHandle)
     {
         this.metadataEntry = requireNonNull(metadataEntry, "metadataEntry is null");
@@ -55,6 +57,7 @@ public class DeltaTableOptimizeHandle
         this.originalPartitionColumns = ImmutableList.copyOf(requireNonNull(originalPartitionColumns, "originalPartitionColumns is null"));
         this.maxScannedFileSize = requireNonNull(maxScannedFileSize, "maxScannedFileSize is null");
         this.currentVersion = requireNonNull(currentVersion, "currentVersion is null");
+        this.retriesEnabled = retriesEnabled;
         this.credentialsHandle = requireNonNull(credentialsHandle, "credentialsHandle is null");
     }
 
@@ -68,6 +71,7 @@ public class DeltaTableOptimizeHandle
                 originalPartitionColumns,
                 maxScannedFileSize,
                 Optional.of(currentVersion),
+                retriesEnabled,
                 credentialsHandle);
     }
 
@@ -108,6 +112,12 @@ public class DeltaTableOptimizeHandle
     public DataSize getMaxScannedFileSize()
     {
         return maxScannedFileSize;
+    }
+
+    @JsonProperty
+    public boolean isRetriesEnabled()
+    {
+        return retriesEnabled;
     }
 
     @JsonProperty
