@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 import itertools
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import sys
@@ -123,6 +125,14 @@ class ScheduleConfigItem:
     notify_channels: list[str] = field(default_factory=list)
     when: ScheduleFilter | None = None
     matrix_properties: dict[str, Any] = field(default_factory=dict)
+    requires_any_secret: list[str] = field(default_factory=list)
+
+    def has_required_secrets(self, environment: Mapping[str, str]) -> bool:
+        if not self.requires_any_secret:
+            return True
+        if environment.get("CI_SKIP_SECRETS_PRESENCE_CHECKS"):
+            return True
+        return any(environment.get(secret) for secret in self.requires_any_secret)
 
     def build_matrix_includes(self) -> list[dict[str, str | list[str]]]:
         """Build a list of matrix cells for all tests in this set."""
@@ -222,6 +232,9 @@ def load_schedule_configs(stream) -> list[ScheduleConfigItem]:
             item.get("matrix-properties", {}), dict, "matrix-properties"
         )
         check_matrix_properties(matrix_properties)
+        requires_any_secret = _expect_str_list(item, "requires-any-secret")
+        if "requires-any-secret" in item and not requires_any_secret:
+            raise ValueError("requires-any-secret should have at least one element")
 
         configs.append(
             ScheduleConfigItem(
@@ -231,6 +244,7 @@ def load_schedule_configs(stream) -> list[ScheduleConfigItem]:
                 notify_channels=notify_channels,
                 when=when,
                 matrix_properties=matrix_properties,
+                requires_any_secret=requires_any_secret,
             )
         )
     return configs
@@ -403,16 +417,30 @@ def build_test_matrix(args: argparse.Namespace, _: list[str]):
     }
     logging.info("Read (filtered) GitHub context: %s", github_context)
 
-    print(json.dumps(build_matrix_json(configs, impacted, github_context), indent=2))
+    print(
+        json.dumps(
+            build_matrix_json(configs, impacted, github_context, os.environ), indent=2
+        )
+    )
 
 
 def build_matrix_json(
     configs: list[ScheduleConfigItem],
     impacted_modules: set[str],
     github_context: dict[str, Any],
+    environment: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
+    env = environment if environment is not None else {}
     includes = []
     for config_item in configs:
+        if not config_item.has_required_secrets(env):
+            logging.info(
+                "Skipping %s (profiles=%s), as none of the required secrets %s are available",
+                config_item.module_sets,
+                config_item.profiles,
+                config_item.requires_any_secret,
+            )
+            continue
         when = config_item.when
         if config_item.matches_event(github_context):
             # Still filter to impacted when impact data exists, so we don't include jobs whose
@@ -464,6 +492,7 @@ class TestBuild(unittest.TestCase):
                                      bar: baz
                                  - modules: [q, r, s]
                                  - modules: t
+                                 - { modules: u, profile: cloud-tests, requires-any-secret: [SECRET_A, SECRET_B] }
                                 """)
         with tempfile.TemporaryFile("w+") as config_file:
             config_file.write(configs)
@@ -491,12 +520,23 @@ class TestBuild(unittest.TestCase):
                 ),
                 ScheduleConfigItem([["q", "r", "s"]]),
                 ScheduleConfigItem([["t"]]),
+                ScheduleConfigItem(
+                    [["u"]],
+                    profiles=["cloud-tests"],
+                    requires_any_secret=["SECRET_A", "SECRET_B"],
+                ),
             ],
         )
 
     def test_load_schedule_configs_rejects_timeout(self):
         with self.assertRaisesRegex(ValueError, "timeout-minutes is not configurable"):
             load_schedule_configs("- { modules: a, timeout-minutes: 45 }")
+
+    def test_load_schedule_configs_rejects_empty_requires_any_secret(self):
+        with self.assertRaisesRegex(
+            ValueError, "requires-any-secret should have at least one element"
+        ):
+            load_schedule_configs("- { modules: a, requires-any-secret: [] }")
 
     def test_matches_scheduled(self):
         nightly_workflow = {
@@ -705,6 +745,162 @@ class TestBuild(unittest.TestCase):
         self.assertEqual(
             matrix_dispatched, {"include": [{"modules": "a", "name": "test (a)"}]}
         )
+
+    def test_build_matrix_requires_any_secret(self):
+        configs = [
+            ScheduleConfigItem([["plain"]]),
+            ScheduleConfigItem([["mixed"]]),
+            ScheduleConfigItem(
+                [["secret-a"]],
+                profiles=["cloud-tests"],
+                requires_any_secret=["SECRET_A"],
+            ),
+            ScheduleConfigItem(
+                [["secret-ab"]],
+                profiles=["cloud-tests"],
+                requires_any_secret=["SECRET_A", "SECRET_B"],
+            ),
+            ScheduleConfigItem(
+                [["secret-b"]],
+                profiles=["cloud-tests"],
+                requires_any_secret=["SECRET_B"],
+            ),
+        ]
+        all_impacted = {"plain", "mixed", "secret-a", "secret-ab", "secret-b"}
+        pr_context = {"event_name": "pull_request"}
+
+        # Secrets absent -> secret-only entries dropped, non-secret & mixed entries kept
+        for env in ({}, {"SECRET_A": "", "SECRET_B": ""}, {"CI_SKIP_SECRETS_PRESENCE_CHECKS": ""}):
+            self.assertEqual(
+                build_matrix_json(configs, all_impacted, pr_context, env),
+                {
+                    "include": [
+                        {"modules": "plain", "name": "test (plain)"},
+                        {"modules": "mixed", "name": "test (mixed)"},
+                    ]
+                },
+            )
+
+        # Specific secret present -> only matching entries kept
+        self.assertEqual(
+            build_matrix_json(
+                configs, all_impacted, pr_context, {"SECRET_A": "present", "SECRET_B": ""}
+            ),
+            {
+                "include": [
+                    {"modules": "plain", "name": "test (plain)"},
+                    {"modules": "mixed", "name": "test (mixed)"},
+                    {
+                        "modules": "secret-a",
+                        "profile": "cloud-tests",
+                        "name": "test (secret-a, cloud-tests)",
+                    },
+                    {
+                        "modules": "secret-ab",
+                        "profile": "cloud-tests",
+                        "name": "test (secret-ab, cloud-tests)",
+                    },
+                ]
+            },
+        )
+        self.assertEqual(
+            build_matrix_json(
+                configs, all_impacted, pr_context, {"SECRET_B": "present"}
+            ),
+            {
+                "include": [
+                    {"modules": "plain", "name": "test (plain)"},
+                    {"modules": "mixed", "name": "test (mixed)"},
+                    {
+                        "modules": "secret-ab",
+                        "profile": "cloud-tests",
+                        "name": "test (secret-ab, cloud-tests)",
+                    },
+                    {
+                        "modules": "secret-b",
+                        "profile": "cloud-tests",
+                        "name": "test (secret-b, cloud-tests)",
+                    },
+                ]
+            },
+        )
+
+        # CI_SKIP_SECRETS_PRESENCE_CHECKS=true -> all entries kept even with no secrets
+        self.assertEqual(
+            build_matrix_json(
+                configs,
+                all_impacted,
+                pr_context,
+                {"CI_SKIP_SECRETS_PRESENCE_CHECKS": "true"},
+            ),
+            {
+                "include": [
+                    {"modules": "plain", "name": "test (plain)"},
+                    {"modules": "mixed", "name": "test (mixed)"},
+                    {
+                        "modules": "secret-a",
+                        "profile": "cloud-tests",
+                        "name": "test (secret-a, cloud-tests)",
+                    },
+                    {
+                        "modules": "secret-ab",
+                        "profile": "cloud-tests",
+                        "name": "test (secret-ab, cloud-tests)",
+                    },
+                    {
+                        "modules": "secret-b",
+                        "profile": "cloud-tests",
+                        "name": "test (secret-b, cloud-tests)",
+                    },
+                ]
+            },
+        )
+
+        # All-filtered matrix returns {}
+        self.assertEqual(
+            build_matrix_json(configs, {"secret-a", "secret-b"}, pr_context, {}),
+            {},
+        )
+        self.assertEqual(
+            build_matrix_json(
+                [
+                    ScheduleConfigItem(
+                        [["secret-a"]],
+                        profiles=["cloud-tests"],
+                        requires_any_secret=["SECRET_A"],
+                    )
+                ],
+                set(),
+                {"event_name": "push"},
+                {},
+            ),
+            {},
+        )
+
+    def test_schedule_config_secrets_exposed_in_ci_workflow(self):
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        with open(repo_root / ".github/schedule-config.yml", "r") as config_file:
+            configs = load_schedule_configs(config_file)
+        referenced_secrets = {
+            secret for item in configs for secret in item.requires_any_secret
+        }
+        self.assertTrue(referenced_secrets)
+
+        with open(repo_root / ".github/workflows/ci.yml", "r") as workflow_file:
+            workflow = yaml.safe_load(workflow_file)
+        set_matrix_steps = [
+            step
+            for step in workflow["jobs"]["build-test-matrix"]["steps"]
+            if step.get("id") == "set-matrix"
+        ]
+        self.assertEqual(len(set_matrix_steps), 1)
+        step_env = set_matrix_steps[0].get("env", {})
+        for secret in sorted(referenced_secrets):
+            self.assertEqual(
+                step_env.get(secret),
+                f"${{{{ secrets.{secret} != '' && 'present' || '' }}}}",
+                f"build-test-matrix set-matrix step must expose presence flag for {secret}",
+            )
 
 
 if __name__ == "__main__":

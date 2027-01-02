@@ -46,6 +46,16 @@ items:
       type: array
       items:
         type: string
+    requires-any-secret:
+      description: >-
+        Repository secret names of which at least one must be available for these tests to run.
+        When none of the listed secrets are present (and CI_SKIP_SECRETS_PRESENCE_CHECKS is not
+        set), the test job is omitted from the matrix. Only set this on jobs whose tests are all
+        gated on secrets.
+      type: array
+      minItems: 1
+      items:
+        type: string
     matrix-properties:
       description: Additional properties to add to each matrix cell. These will be copied verbatim
       type: object
