@@ -89,6 +89,37 @@ The sum of {ref}`prop-resource-query-max-memory-per-node` and
 maximum heap size in the JVM on the node. See {ref}`jvm-config`.
 :::
 
+(prop-resource-memory-dynamic-soft-max-heap-enabled)=
+## `memory.dynamic-soft-max-heap.enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `false`
+
+Adjust the soft limit for the JVM heap size, `SoftMaxHeapSize`, to the memory
+that queries reserve on the node. The Z Garbage Collector (ZGC) tries to keep
+the heap below the soft limit. A low limit lets an idle node return memory to
+the operating system, but when queries hold more memory than the limit, ZGC runs
+one collection after another and frees little.
+
+With this property enabled, Trino keeps the limit at 1.5 times the memory that
+queries reserve, but never below the configured limit or above the maximum heap
+size. Trino raises the limit immediately. It lowers the limit only after
+reservations have stayed lower for 30 seconds, and then to 1.5 times the highest
+reservation in that time.
+
+The property only has an effect on nodes that use ZGC with a soft limit below
+the maximum heap size. Configure both in the {ref}`jvm-config`, for example with
+a maximum heap size of 16GB:
+
+```text
+-XX:+UseZGC
+-XX:SoftMaxHeapSize=8G
+```
+
+Use a soft limit of at least three times the memory that stays in use without
+being reserved by queries, such as caches. On nodes without ZGC or a lower soft
+limit, Trino logs a warning at startup and does not adjust the limit.
+
 (prop-resource-exchange-deduplication-buffer-size)=
 ## `exchange.deduplication-buffer-size`
 

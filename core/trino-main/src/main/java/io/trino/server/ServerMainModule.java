@@ -87,6 +87,7 @@ import io.trino.execution.v2.spill.SpillStorage;
 import io.trino.execution.v2.spill.TieredSpillConfig;
 import io.trino.execution.v2.spill.TieredSpillModule;
 import io.trino.jsonpath.ir.IrJsonPath;
+import io.trino.memory.DynamicSoftMaxHeapController;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.LocalMemoryManagerExporter;
 import io.trino.memory.MemoryInfo;
@@ -313,6 +314,8 @@ public class ServerMainModule
         configBinder(binder).bindConfig(NodeMemoryConfig.class);
         binder.bind(LocalMemoryManager.class).in(Scopes.SINGLETON);
         binder.bind(LocalMemoryManagerExporter.class).in(Scopes.SINGLETON);
+        binder.bind(DynamicSoftMaxHeapController.class).in(Scopes.SINGLETON);
+        newExporter(binder).export(DynamicSoftMaxHeapController.class).withGeneratedName();
         newOptionalBinder(binder, VersionEmbedder.class).setDefault().to(EmbedVersion.class).in(Scopes.SINGLETON);
         newExporter(binder).export(SqlTaskManager.class).withGeneratedName();
 
