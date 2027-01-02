@@ -39,7 +39,7 @@ public class TestGcsFileSystemConfig
         assertRecordedDefaults(recordDefaults(GcsFileSystemConfig.class)
                 .setReadBlockSize(DataSize.of(2, MEGABYTE))
                 .setWriteBlockSize(DataSize.of(16, MEGABYTE))
-                .setPageSize(100)
+                .setPageSize(1000)
                 .setBatchSize(100)
                 .setProjectId(null)
                 .setEndpoint(Optional.empty())

@@ -59,6 +59,7 @@ import java.util.Set;
 import static com.google.cloud.storage.Storage.BlobListOption.currentDirectory;
 import static com.google.cloud.storage.Storage.BlobListOption.matchGlob;
 import static com.google.cloud.storage.Storage.BlobListOption.pageSize;
+import static com.google.cloud.storage.Storage.BlobListOption.pageToken;
 import static com.google.cloud.storage.Storage.BlobListOption.startOffset;
 import static com.google.cloud.storage.Storage.SignUrlOption.withExtHeaders;
 import static com.google.cloud.storage.Storage.SignUrlOption.withHostName;
@@ -69,15 +70,19 @@ import static com.google.common.collect.Iterables.partition;
 import static com.google.common.collect.Iterables.transform;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.trino.filesystem.TrinoFileSystem.checkStartingFrom;
+import static io.trino.filesystem.gcs.GcsFileIterator.isFile;
 import static io.trino.filesystem.gcs.GcsUtils.encodedKey;
 import static io.trino.filesystem.gcs.GcsUtils.handleGcsException;
 import static io.trino.filesystem.gcs.GcsUtils.keySha256Checksum;
+import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 public class GcsFileSystem
         implements TrinoFileSystem
 {
+    private static final int DIRECTORY_EXISTS_PAGE_SIZE = 2;
+
     private final ListeningExecutorService executorService;
     private final Storage storage;
     private final int readBlockSizeBytes;
@@ -294,13 +299,18 @@ public class GcsFileSystem
 
     private Page<Blob> getPage(GcsLocation location, BlobListOption... blobListOptions)
     {
+        return getPage(location, pageSize, blobListOptions);
+    }
+
+    private Page<Blob> getPage(GcsLocation location, int pageSize, BlobListOption... blobListOptions)
+    {
         List<BlobListOption> optionsBuilder = new ArrayList<>();
 
         if (!location.path().isEmpty()) {
             optionsBuilder.add(BlobListOption.prefix(location.path()));
         }
         optionsBuilder.addAll(Arrays.asList(blobListOptions));
-        optionsBuilder.add(pageSize(this.pageSize));
+        optionsBuilder.add(pageSize(pageSize));
         return storage.list(location.bucket(), optionsBuilder.toArray(BlobListOption[]::new));
     }
 
@@ -330,10 +340,30 @@ public class GcsFileSystem
         if (gcsLocation.path().isEmpty()) {
             return Optional.of(bucketExists(gcsLocation.bucket()));
         }
-        if (listFiles(location).hasNext()) {
+        if (hasFiles(new GcsLocation(normalizeToDirectory(location)))) {
             return Optional.of(true);
         }
         return Optional.empty();
+    }
+
+    private boolean hasFiles(GcsLocation gcsLocation)
+            throws IOException
+    {
+        try {
+            Page<Blob> page = getPage(gcsLocation, min(pageSize, DIRECTORY_EXISTS_PAGE_SIZE));
+            for (Blob blob : page.getValues()) {
+                if (isFile(blob)) {
+                    return true;
+                }
+            }
+            if (!page.hasNextPage()) {
+                return false;
+            }
+            return new GcsFileIterator(gcsLocation, getPage(gcsLocation, pageSize, pageToken(page.getNextPageToken()))).hasNext();
+        }
+        catch (RuntimeException e) {
+            throw handleGcsException(e, "listing files", gcsLocation);
+        }
     }
 
     private boolean bucketExists(String bucket)
