@@ -100,12 +100,12 @@ public interface ControlledTaskHost
         void taskFilters(TaskFiltersMessage filters);
 
         /**
-         * Sends the filters and then the status on one stream, so a stream that carries the status
-         * also carries the filters ahead of it.
+         * Sends all the filters and then the status on one stream, so a stream that carries the
+         * status also carries every filter ahead of it.
          */
-        default void taskFiltersAndStatus(TaskFiltersMessage filters, TaskStatusMessage status)
+        default void taskFiltersAndStatus(List<TaskFiltersMessage> filters, TaskStatusMessage status)
         {
-            taskFilters(filters);
+            filters.forEach(this::taskFilters);
             taskStatus(status);
         }
 
