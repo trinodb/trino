@@ -42,6 +42,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.connector.system.jdbc.FilterUtil.isImpossibleObjectName;
 import static io.trino.connector.system.jdbc.FilterUtil.tablePrefix;
 import static io.trino.connector.system.jdbc.FilterUtil.tryGetSingleVarcharValue;
@@ -135,36 +136,50 @@ public class MaterializedViewSystemTable
                     if (isImpossibleObjectName(schemaName)) {
                         continue;
                     }
-                    addMaterializedViewForCatalog(session, displayTable, tablePrefix(catalogName, Optional.of(schemaName), tableFilter), needNameOnly, needFreshness);
+                    addMaterializedViewForCatalog(session, displayTable, tablePrefix(catalogName, Optional.of(schemaName), tableFilter), schemaDomain, tableDomain, needNameOnly, needFreshness);
                 }
             }
             else {
-                addMaterializedViewForCatalog(session, displayTable, tablePrefix(catalogName, Optional.empty(), tableFilter), needNameOnly, needFreshness);
+                addMaterializedViewForCatalog(session, displayTable, tablePrefix(catalogName, Optional.empty(), tableFilter), schemaDomain, tableDomain, needNameOnly, needFreshness);
             }
         });
 
         return displayTable.build().cursor();
     }
 
-    private void addMaterializedViewForCatalog(Session session, InMemoryRecordSet.Builder displayTable, QualifiedTablePrefix tablePrefix, boolean needNameOnly, boolean needFreshness)
+    private void addMaterializedViewForCatalog(
+            Session session,
+            InMemoryRecordSet.Builder displayTable,
+            QualifiedTablePrefix tablePrefix,
+            Domain schemaDomain,
+            Domain tableDomain,
+            boolean needNameOnly,
+            boolean needFreshness)
     {
         if (needNameOnly) {
-            listMaterializedViews(session, metadata, accessControl, tablePrefix).forEach(name ->
-                    displayTable.addRow(createMaterializedViewRow(
-                            tablePrefix.getCatalogName(),
-                            name.getSchemaName(),
-                            name.getTableName(),
-                            null,
-                            null,
-                            null,
-                            null,
-                            null,
-                            null,
-                            null)));
+            listMaterializedViews(session, metadata, accessControl, tablePrefix).forEach(name -> {
+                if (!matches(schemaDomain, name.getSchemaName()) || !matches(tableDomain, name.getTableName())) {
+                    return;
+                }
+                displayTable.addRow(createMaterializedViewRow(
+                        tablePrefix.getCatalogName(),
+                        name.getSchemaName(),
+                        name.getTableName(),
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null));
+            });
             return;
         }
 
         getMaterializedViews(session, metadata, accessControl, tablePrefix).forEach((tableName, definition) -> {
+            if (!matches(schemaDomain, tableName.getSchemaName()) || !matches(tableDomain, tableName.getTableName())) {
+                return;
+            }
             QualifiedObjectName name = new QualifiedObjectName(tablePrefix.getCatalogName(), tableName.getSchemaName(), tableName.getTableName());
             Optional<MaterializedViewFreshness> freshness = Optional.empty();
 
@@ -232,5 +247,10 @@ public class MaterializedViewSystemTable
                 comment,
                 definition,
         };
+    }
+
+    private static boolean matches(Domain domain, String value)
+    {
+        return domain.isAll() || domain.includesNullableValue(utf8Slice(value));
     }
 }

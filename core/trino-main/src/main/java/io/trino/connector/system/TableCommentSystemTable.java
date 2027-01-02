@@ -45,6 +45,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.connector.system.jdbc.FilterUtil.isImpossibleObjectName;
 import static io.trino.connector.system.jdbc.FilterUtil.tablePrefix;
 import static io.trino.connector.system.jdbc.FilterUtil.tryGetSingleVarcharValue;
@@ -117,18 +119,18 @@ public class TableCommentSystemTable
                     if (isImpossibleObjectName(schemaName)) {
                         continue;
                     }
-                    addTableCommentForCatalog(session, table, catalog, tablePrefix(catalog, Optional.of(schemaName), tableFilter));
+                    addTableCommentForCatalog(session, table, catalog, tablePrefix(catalog, Optional.of(schemaName), tableFilter), schemaDomain, tableDomain);
                 }
             }
             else {
-                addTableCommentForCatalog(session, table, catalog, tablePrefix(catalog, Optional.empty(), tableFilter));
+                addTableCommentForCatalog(session, table, catalog, tablePrefix(catalog, Optional.empty(), tableFilter), schemaDomain, tableDomain);
             }
         }
 
         return table.build().cursor();
     }
 
-    private void addTableCommentForCatalog(Session session, Builder table, String catalog, QualifiedTablePrefix prefix)
+    private void addTableCommentForCatalog(Session session, Builder table, String catalog, QualifiedTablePrefix prefix, Domain schemaDomain, Domain tableDomain)
     {
         if (prefix.getTableName().isPresent()) {
             QualifiedObjectName relationName = new QualifiedObjectName(catalog, prefix.getSchemaName().orElseThrow(), prefix.getTableName().get());
@@ -155,7 +157,16 @@ public class TableCommentSystemTable
                     prefix.getCatalogName(),
                     prefix.getSchemaName(),
                     relationNames -> {
-                        Set<SchemaTableName> filtered = accessControl.filterTables(session.toSecurityContext(), catalog, relationNames);
+                        Set<SchemaTableName> candidates = relationNames;
+                        if (!schemaDomain.isAll() || !tableDomain.isAll()) {
+                            candidates = relationNames.stream()
+                                    .filter(name -> matches(schemaDomain, name.getSchemaName()) && matches(tableDomain, name.getTableName()))
+                                    .collect(toImmutableSet());
+                            if (candidates.isEmpty()) {
+                                return ImmutableSet.of();
+                            }
+                        }
+                        Set<SchemaTableName> filtered = accessControl.filterTables(session.toSecurityContext(), catalog, candidates);
                         filteredCount.addAndGet(filtered.size());
                         return filtered;
                     });
@@ -218,6 +229,11 @@ public class TableCommentSystemTable
         }
 
         return new RelationComment(true, metadata.getTableMetadata(session, redirectionAware.tableHandle().get()).metadata().getComment());
+    }
+
+    private static boolean matches(Domain domain, String value)
+    {
+        return domain.isAll() || domain.includesNullableValue(utf8Slice(value));
     }
 
     private record RelationComment(boolean found, Optional<String> comment)
