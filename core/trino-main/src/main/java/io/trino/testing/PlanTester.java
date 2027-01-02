@@ -16,6 +16,8 @@ package io.trino.testing;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.configuration.secrets.SecretsResolver;
 import io.airlift.json.JsonCodec;
 import io.airlift.json.JsonCodecFactory;
@@ -201,6 +203,7 @@ import io.trino.sql.planner.AdaptivePlanner;
 import io.trino.sql.planner.CompilerConfig;
 import io.trino.sql.planner.ConnectorTableCredentialsVisitor;
 import io.trino.sql.planner.InternalConnectorExpressionEvaluator;
+import io.trino.sql.planner.LocalExchangePartitionRewriter;
 import io.trino.sql.planner.LocalExecutionPlanner;
 import io.trino.sql.planner.LocalExecutionPlanner.LocalExecutionPlan;
 import io.trino.sql.planner.LogicalPlanner;
@@ -219,6 +222,8 @@ import io.trino.sql.planner.optimizations.PlanOptimizer;
 import io.trino.sql.planner.plan.OutputNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.plan.SimplePlanRewriter;
+import io.trino.sql.planner.plan.TableFunctionProcessorNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.sanity.PlanSanityChecker;
 import io.trino.sql.rewrite.DescribeInputRewrite;
@@ -287,7 +292,6 @@ import static io.trino.spiller.SingleStreamSpillerFactory.unsupportedSingleStrea
 import static io.trino.sql.planner.LogicalPlanner.Stage.OPTIMIZED_AND_VALIDATED;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.testing.TreeAssertions.assertFormattedSql;
-import static io.trino.testing.TestingTaskContext.createTaskContext;
 import static io.trino.testing.TransactionBuilder.transaction;
 import static io.trino.util.EmbedVersion.testingVersionEmbedder;
 import static java.util.Objects.requireNonNull;
@@ -342,6 +346,9 @@ public class PlanTester
     private final JoinFilterFunctionCompiler joinFilterFunctionCompiler;
     private final JoinCompiler joinCompiler;
     private final FlatHashStrategyCompiler hashStrategyCompiler;
+    private final FusedAggregationCompiler fusedAggregationCompiler;
+    private final OrderingCompiler orderingCompiler;
+    private final FlatSortCodecCompiler flatSortCodecCompiler;
     private final CatalogFactory catalogFactory;
     private final CoordinatorDynamicCatalogManager catalogManager;
     private final PluginManager pluginManager;
@@ -497,6 +504,9 @@ public class PlanTester
         ColumnarFilterCompiler filterCompiler = new ColumnarFilterCompiler(plannerContext, 0);
         this.expressionCompiler = new ExpressionCompiler(pageFunctionCompiler, filterCompiler);
         this.joinFilterFunctionCompiler = new JoinFilterFunctionCompiler(functionManager, metadata, typeManager);
+        this.fusedAggregationCompiler = new FusedAggregationCompiler();
+        this.orderingCompiler = new OrderingCompiler(typeOperators);
+        this.flatSortCodecCompiler = new FlatSortCodecCompiler(typeOperators);
 
         this.statementAnalyzerFactory = new StatementAnalyzerFactory(
                 plannerContext,
@@ -780,11 +790,25 @@ public class PlanTester
                 boolean done = false;
                 while (!done) {
                     boolean processed = false;
+                    List<ListenableFuture<Void>> blockedFutures = new ArrayList<>();
                     for (Driver driver : drivers) {
                         if (!driver.isFinished()) {
-                            driver.processForNumberOfIterations(1);
-                            processed = true;
+                            ListenableFuture<Void> blocked = driver.processForNumberOfIterations(1);
+                            if (blocked.isDone()) {
+                                processed = true;
+                            }
+                            else {
+                                blockedFutures.add(blocked);
+                            }
                         }
+                    }
+                    if (!processed && !blockedFutures.isEmpty()) {
+                        SettableFuture<Void> anyUnblocked = SettableFuture.create();
+                        for (ListenableFuture<Void> blocked : blockedFutures) {
+                            blocked.addListener(() -> anyUnblocked.set(null), directExecutor());
+                        }
+                        getFutureValue(anyUnblocked);
+                        processed = true;
                     }
                     done = !processed;
                 }
@@ -807,12 +831,19 @@ public class PlanTester
             throw new AssertionError("Expected sub-plan to have no children");
         }
 
+        PlanNode planRoot = SimplePlanRewriter.rewriteWith(
+                new LocalExchangePartitionRewriter(handle -> nodePartitioningManager.getBucketCount(session, handle)),
+                subplan.getFragment().getRoot());
+
         ImmutableMap.Builder<PlanNodeId, ConnectorTableCredentials> tableCredentialsBuilder = ImmutableMap.builder();
         ConnectorTableCredentialsVisitor visitor = new ConnectorTableCredentialsVisitor(session, plannerContext.getMetadata(), tableCredentialsBuilder);
-        subplan.getFragment().getRoot().accept(visitor, null);
+        planRoot.accept(visitor, null);
         ImmutableMap<PlanNodeId, ConnectorTableCredentials> tableCredentials = tableCredentialsBuilder.buildOrThrow();
 
-        TaskContext taskContext = createTaskContext(notificationExecutor, scheduledExecutor, session, tableCredentials);
+        TaskContext taskContext = TestingTaskContext.builder(notificationExecutor, scheduledExecutor, session)
+                .setQueryId(session.getQueryId())
+                .setTableCredentials(tableCredentials)
+                .build();
         TableExecuteContextManager tableExecuteContextManager = new TableExecuteContextManager();
         tableExecuteContextManager.registerTableExecuteContextForQuery(taskContext.getQueryContext().getQueryId());
         LocalExecutionPlanner executionPlanner = new LocalExecutionPlanner(
@@ -838,9 +869,9 @@ public class PlanTester
                 new PagesIndex.TestingFactory(false),
                 joinCompiler,
                 hashStrategyCompiler,
-                new FusedAggregationCompiler(),
-                new OrderingCompiler(plannerContext.getTypeOperators()),
-                new FlatSortCodecCompiler(plannerContext.getTypeOperators()),
+                fusedAggregationCompiler,
+                orderingCompiler,
+                flatSortCodecCompiler,
                 new DynamicFilterConfig(),
                 blockTypeOperators,
                 typeOperators,
@@ -853,7 +884,7 @@ public class PlanTester
         // plan query
         LocalExecutionPlan localExecutionPlan = executionPlanner.plan(
                 taskContext,
-                subplan.getFragment().getRoot(),
+                planRoot,
                 subplan.getFragment().getOutputPartitioningScheme().getOutputLayout(),
                 subplan.getFragment().getPartitionedSources(),
                 outputFactory);
@@ -861,35 +892,54 @@ public class PlanTester
         // generate splitAssignments
         List<SplitAssignment> splitAssignments = new ArrayList<>();
         long sequenceId = 0;
-        for (TableScanNode tableScan : findTableScanNodes(subplan.getFragment().getRoot())) {
+        for (TableScanNode tableScan : findTableScanNodes(planRoot)) {
             TableHandle table = tableScan.getTable();
 
-            SplitSource splitSource = splitManager.getSplits(
+            try (SplitSource splitSource = splitManager.getSplits(
                     session,
                     Span.getInvalid(),
                     table,
                     EMPTY,
-                    alwaysTrue());
-
-            ImmutableSet.Builder<ScheduledSplit> scheduledSplits = ImmutableSet.builder();
-            while (!splitSource.isFinished()) {
-                for (Split split : getNextBatch(splitSource)) {
-                    scheduledSplits.add(new ScheduledSplit(sequenceId++, tableScan.getId(), split));
+                    alwaysTrue())) {
+                ImmutableSet.Builder<ScheduledSplit> scheduledSplits = ImmutableSet.builder();
+                while (!splitSource.isFinished()) {
+                    for (Split split : getNextBatch(splitSource)) {
+                        scheduledSplits.add(new ScheduledSplit(sequenceId++, tableScan.getId(), split));
+                    }
                 }
-            }
 
-            splitAssignments.add(new SplitAssignment(tableScan.getId(), scheduledSplits.build(), true));
+                splitSource.getTableExecuteSplitsInfo().ifPresent(info ->
+                        tableExecuteContextManager.getTableExecuteContextForQuery(taskContext.getQueryContext().getQueryId()).setSplitsInfo(info));
+
+                splitAssignments.add(new SplitAssignment(tableScan.getId(), scheduledSplits.build(), true));
+            }
+        }
+
+        for (TableFunctionProcessorNode tableFunction : findLeafTableFunctionNodes(planRoot)) {
+            try (SplitSource splitSource = splitManager.getSplits(
+                    session,
+                    Span.getInvalid(),
+                    tableFunction.getHandle())) {
+                ImmutableSet.Builder<ScheduledSplit> scheduledSplits = ImmutableSet.builder();
+                while (!splitSource.isFinished()) {
+                    for (Split split : getNextBatch(splitSource)) {
+                        scheduledSplits.add(new ScheduledSplit(sequenceId++, tableFunction.getId(), split));
+                    }
+                }
+
+                splitAssignments.add(new SplitAssignment(tableFunction.getId(), scheduledSplits.build(), true));
+            }
         }
 
         // create drivers
         List<Driver> drivers = new ArrayList<>();
         Map<PlanNodeId, DriverFactory> driverFactoriesBySource = new HashMap<>();
         for (DriverFactory driverFactory : localExecutionPlan.getDriverFactories()) {
-            for (int i = 0; i < driverFactory.getDriverInstances().orElse(1); i++) {
-                if (driverFactory.getSourceId().isPresent()) {
-                    checkState(driverFactoriesBySource.put(driverFactory.getSourceId().get(), driverFactory) == null);
-                }
-                else {
+            if (driverFactory.getSourceId().isPresent()) {
+                checkState(driverFactoriesBySource.put(driverFactory.getSourceId().get(), driverFactory) == null);
+            }
+            else {
+                for (int i = 0; i < driverFactory.getDriverInstances().orElse(1); i++) {
                     DriverContext driverContext = taskContext.addPipelineContext(driverFactory.getPipelineId(), driverFactory.isInputDriver(), driverFactory.isOutputDriver(), false).addDriverContext();
                     Driver driver = driverFactory.createDriver(driverContext);
                     drivers.add(driver);
@@ -962,7 +1012,7 @@ public class PlanTester
 
         PlanNodeIdAllocator idAllocator = new PlanNodeIdAllocator();
 
-        AnalyzerFactory analyzerFactory = createAnalyzerFactory(createQueryExplainerFactory(optimizers));
+        AnalyzerFactory analyzerFactory = createAnalyzerFactory(createQueryExplainerFactory(getPlanOptimizers(false)));
         Analyzer analyzer = analyzerFactory.createAnalyzer(
                 session,
                 preparedQuery.getParameters(),
@@ -1068,6 +1118,15 @@ public class PlanTester
                 .where(TableScanNode.class::isInstance)
                 .findAll().stream()
                 .map(TableScanNode.class::cast)
+                .collect(toImmutableList());
+    }
+
+    private static List<TableFunctionProcessorNode> findLeafTableFunctionNodes(PlanNode node)
+    {
+        return searchFrom(node)
+                .where(planNode -> planNode instanceof TableFunctionProcessorNode tableFunction && tableFunction.getSource().isEmpty())
+                .findAll().stream()
+                .map(TableFunctionProcessorNode.class::cast)
                 .collect(toImmutableList());
     }
 
