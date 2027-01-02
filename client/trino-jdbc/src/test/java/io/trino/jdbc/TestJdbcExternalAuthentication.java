@@ -21,9 +21,9 @@ import com.google.inject.Key;
 import io.airlift.configuration.AbstractConfigurationAwareModule;
 import io.airlift.log.Logging;
 import io.trino.client.ClientException;
-import io.trino.client.auth.external.DesktopBrowserRedirectHandler;
 import io.trino.client.auth.external.RedirectException;
 import io.trino.client.auth.external.RedirectHandler;
+import io.trino.client.auth.external.SystemOpenRedirectHandler;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.server.security.AuthenticationException;
 import io.trino.server.security.Authenticator;
@@ -494,7 +494,7 @@ public class TestJdbcExternalAuthentication
         @Override
         public void close()
         {
-            setRedirectHandler(new DesktopBrowserRedirectHandler());
+            setRedirectHandler(new SystemOpenRedirectHandler());
         }
     }
 

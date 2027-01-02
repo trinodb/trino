@@ -43,9 +43,6 @@ public class SystemOpenRedirectHandler
             "epiphany",
             "konqueror");
 
-    private static final String MACOS_OPEN_COMMAND = "open";
-    private static final String WINDOWS_OPEN_COMMAND = "rundll32 url.dll,FileProtocolHandler";
-
     private static final Splitter SPLITTER = Splitter.on(":")
             .omitEmptyStrings()
             .trimResults();
@@ -54,19 +51,24 @@ public class SystemOpenRedirectHandler
     public void redirectTo(URI uri)
             throws RedirectException
     {
+        // The server chooses the URI, and the system command also opens local files and other applications
+        if (!"http".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(uri.getScheme())) {
+            throw new RedirectException(format("Could not open uri %s, because it is not an absolute http or https uri", uri));
+        }
+
         String operatingSystem = System.getProperty("os.name").toLowerCase(ENGLISH);
 
         try {
             if (operatingSystem.contains("mac")) {
-                exec(uri, MACOS_OPEN_COMMAND);
+                exec("open", uri.toString());
             }
             else if (operatingSystem.contains("windows")) {
-                exec(uri, WINDOWS_OPEN_COMMAND);
+                exec("rundll32", "url.dll,FileProtocolHandler", uri.toString());
             }
             else {
                 String executablePath = findLinuxBrowser()
                         .orElseThrow(() -> new FileNotFoundException("Could not find any known linux browser in $PATH"));
-                exec(uri, executablePath);
+                exec(executablePath, uri.toString());
             }
         }
         catch (IOException e) {
@@ -94,9 +96,9 @@ public class SystemOpenRedirectHandler
         return Optional.empty();
     }
 
-    private static void exec(URI uri, String openCommand)
+    private static void exec(String... command)
             throws IOException
     {
-        Runtime.getRuntime().exec(openCommand + " " + uri.toString());
+        new ProcessBuilder(command).start();
     }
 }

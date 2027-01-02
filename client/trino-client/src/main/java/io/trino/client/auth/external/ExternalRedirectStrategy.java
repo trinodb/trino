@@ -19,10 +19,11 @@ import static java.util.Objects.requireNonNull;
 
 public enum ExternalRedirectStrategy
 {
-    DESKTOP_OPEN(new DesktopBrowserRedirectHandler()),
+    // Same as SYSTEM_OPEN, kept so that existing configurations remain valid
+    DESKTOP_OPEN(new SystemOpenRedirectHandler()),
     SYSTEM_OPEN(new SystemOpenRedirectHandler()),
     PRINT(new SystemOutPrintRedirectHandler()),
-    OPEN(new CompositeRedirectHandler(ImmutableList.of(SYSTEM_OPEN, DESKTOP_OPEN))),
+    OPEN(new SystemOpenRedirectHandler()),
     ALL(new CompositeRedirectHandler(ImmutableList.of(OPEN, PRINT)))
     /**/;
 

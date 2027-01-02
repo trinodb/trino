@@ -24,6 +24,8 @@ import java.util.Properties;
 import java.util.Set;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.trino.client.auth.external.ExternalRedirectStrategy.DESKTOP_OPEN;
+import static io.trino.client.auth.external.ExternalRedirectStrategy.PRINT;
 import static io.trino.client.uri.ConnectionProperties.SslVerificationMode.CA;
 import static io.trino.client.uri.ConnectionProperties.SslVerificationMode.FULL;
 import static io.trino.client.uri.ConnectionProperties.SslVerificationMode.NONE;
@@ -272,6 +274,13 @@ public class TestTrinoUri
 
         assertThat(createTrinoUri("trino://localhost:8080?path=catalog.schema,catalog2").getPath()).hasValue(ImmutableList.of("catalog.schema", "catalog2"));
         assertThat(createTrinoUri("trino://localhost:8080?path=schema").getPath()).hasValue(ImmutableList.of("schema"));
+    }
+
+    @Test
+    public void testExternalAuthenticationRedirectHandlers()
+    {
+        assertThat(createTrinoUri("trino://localhost:8080?externalAuthenticationRedirectHandlers=DESKTOP_OPEN,PRINT").getExternalRedirectStrategies())
+                .hasValue(ImmutableList.of(DESKTOP_OPEN, PRINT));
     }
 
     @Test

@@ -16,8 +16,8 @@ package io.trino.jdbc;
 import com.google.common.collect.ImmutableMap;
 import com.google.inject.Key;
 import io.airlift.log.Logging;
-import io.trino.client.auth.external.DesktopBrowserRedirectHandler;
 import io.trino.client.auth.external.RedirectException;
+import io.trino.client.auth.external.SystemOpenRedirectHandler;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.server.security.oauth2.ChallengeFailedException;
 import io.trino.server.security.oauth2.OAuth2Client;
@@ -224,7 +224,7 @@ public class TestJdbcAccessTokenWithOAuth2RefreshToken
         }
         finally {
             oauthClient.setRefreshTokenExpired(false);
-            setRedirectHandler(new DesktopBrowserRedirectHandler());
+            setRedirectHandler(new SystemOpenRedirectHandler());
         }
     }
 
