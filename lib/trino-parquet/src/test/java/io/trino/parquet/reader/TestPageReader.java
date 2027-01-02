@@ -35,6 +35,7 @@ import jakarta.annotation.Nullable;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.EncodingStats;
 import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.filter2.columnindex.RowRanges;
 import org.apache.parquet.format.BlockCipher;
 import org.apache.parquet.format.CompressionCodec;
 import org.apache.parquet.format.DataPageHeader;
@@ -70,10 +71,12 @@ import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.EMPTY_SLICE;
+import static io.trino.parquet.reader.FilteredOffsetIndex.filterOffsetIndex;
 import static io.trino.parquet.reader.TestPageReader.DataPageType.V1;
 import static io.trino.parquet.reader.TestPageReader.DataPageType.V2;
 import static java.util.Objects.requireNonNull;
 import static org.apache.parquet.column.Encoding.PLAIN;
+import static org.apache.parquet.column.Encoding.RLE_DICTIONARY;
 import static org.apache.parquet.format.CompressionCodec.SNAPPY;
 import static org.apache.parquet.format.CompressionCodec.UNCOMPRESSED;
 import static org.apache.parquet.format.PageType.DATA_PAGE_V2;
@@ -526,6 +529,42 @@ public class TestPageReader
         assertThat(pageReader.readPage()).isNull();
     }
 
+    @Test
+    void testRetainedBytesOfDeferredDictionary()
+            throws IOException
+    {
+        byte[] dictionary = new byte[100 * Integer.BYTES];
+        Arrays.fill(dictionary, (byte) 4);
+        byte[] compressedDictionary = compress(SNAPPY, dictionary, 0, dictionary.length);
+        PageHeader dictionaryPageHeader = new PageHeader(DICTIONARY_PAGE, dictionary.length, compressedDictionary.length);
+        dictionaryPageHeader.setDictionary_page_header(new DictionaryPageHeader(100, Encoding.PLAIN));
+
+        // The index leaves out the first of two data pages, so the input has only the second one
+        OffsetIndexBuilder offsetIndex = OffsetIndexBuilder.getBuilder();
+        offsetIndex.add(4, 100, 0);
+        offsetIndex.add(104, 100, 10);
+        RowRanges rowRanges = RowRanges.builder().addSelectedRange(10, 19).build();
+        Slice input = Slices.wrappedBuffer(Bytes.concat(page(dictionaryPageHeader, compressedDictionary), snappyPage(V1)));
+        PageReader pageReader = createPageReader(
+                20,
+                SNAPPY,
+                new EncodingStats.Builder().addDictEncoding(PLAIN).addDataEncoding(RLE_DICTIONARY).addDataEncoding(PLAIN).build(),
+                new ChunkedInputStream(ImmutableList.of(new TestingChunkReader(input))),
+                filterOffsetIndex(offsetIndex.build(), rowRanges, 20),
+                Long.MAX_VALUE);
+
+        assertThat(pageReader.deferDictionaryPage()).isTrue();
+        assertThat(pageReader.getRetainedPageBytes()).isEqualTo(compressedDictionary.length);
+
+        // The dictionary is decoded while the page using it is the current page
+        pageReader.readPage();
+        assertThat(pageReader.getRetainedPageBytes()).isEqualTo(compressedDictionary.length + DATA_PAGE.length);
+        DictionaryPage dictionaryPage = pageReader.readDeferredDictionaryPage();
+        assertThat(dictionaryPage.getSlice()).isEqualTo(Slices.wrappedBuffer(dictionary));
+        assertThat(dictionaryPage.getDictionarySize()).isEqualTo(100);
+        assertThat(pageReader.getRetainedPageBytes()).isEqualTo(DATA_PAGE.length);
+    }
+
     private static void assertSinglePage(CompressionCodec compressionCodec, int valueCount, PageHeader pageHeader, byte[] compressedDataPage, List<Slice> slices)
             throws IOException
     {
@@ -765,12 +804,17 @@ public class TestPageReader
         if (hasDictionary) {
             encodingStats.addDictEncoding(PLAIN);
         }
+        return createPageReader(valueCount, compressionCodec, encodingStats.build(), columnChunk, null, maxPageSize);
+    }
+
+    private static PageReader createPageReader(int valueCount, CompressionCodec compressionCodec, EncodingStats encodingStats, ChunkedInputStream columnChunk, @Nullable OffsetIndex offsetIndex, long maxPageSize)
+    {
         PrimitiveType primitiveType = Types.optional(INT32).named("fake_type");
         ColumnChunkMetadata columnChunkMetaData = ColumnChunkMetadata.get(
                 ColumnPath.get(""),
                 primitiveType,
                 CompressionCodecName.fromParquet(compressionCodec),
-                encodingStats.build(),
+                encodingStats,
                 ImmutableSet.of(),
                 Statistics.createStats(primitiveType),
                 0,
@@ -783,7 +827,7 @@ public class TestPageReader
                 columnChunk,
                 columnChunkMetaData,
                 new ColumnDescriptor(new String[] {}, new PrimitiveType(REQUIRED, INT32, ""), 0, 0),
-                null,
+                offsetIndex,
                 null,
                 0,
                 Optional.empty(),
