@@ -25,6 +25,7 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
 import io.trino.spi.block.ValueBlock;
@@ -67,6 +68,7 @@ import static io.trino.plugin.functions.python.TimeZoneOffset.zoneOffsetMinutes;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
+import static io.trino.spi.block.MapHashTables.HashBuildMode.DUPLICATE_NOT_CHECKED;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.DateTimeEncoding.packTimeWithTimeZone;
 import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
@@ -91,6 +93,7 @@ import static java.lang.Math.toIntExact;
 import static java.math.RoundingMode.HALF_DOWN;
 import static java.math.RoundingMode.HALF_UP;
 import static java.util.Objects.requireNonNullElse;
+import static java.util.Objects.requireNonNullElseGet;
 
 final class TrinoTypes
 {
@@ -415,13 +418,14 @@ final class TrinoTypes
 
         // Discard the whole builder on failure. Padding an open nested entry can mask the conversion error.
         return switch (type) {
-            case ArrayType arrayType -> {
+            case ArrayType arrayType -> readBlock(arrayType.getElementType(), input, input.readInt(), null, null);
+            case MapType mapType -> {
                 int count = input.readInt();
-                BlockBuilder elementBuilder = arrayType.getElementType().createBlockBuilder(null, count);
-                readArrayElements(arrayType, input, elementBuilder, count);
-                yield elementBuilder.build();
+                BlockBuilder keys = mapType.getKeyType().createBlockBuilder(null, count);
+                Block values = readBlock(mapType.getValueType(), input, count, mapType.getKeyType(), keys);
+                yield new SqlMap(mapType, DUPLICATE_NOT_CHECKED, keys.build(), values);
             }
-            case RowType _, MapType _ -> {
+            case RowType _ -> {
                 BlockBuilder builder = type.createBlockBuilder(null, 1);
                 writeNonNullValue(type, input, builder);
                 yield type.getObject(builder.build(), 0);
@@ -430,13 +434,71 @@ final class TrinoTypes
         };
     }
 
-    private static void binaryToBlock(Type type, SliceInput input, BlockBuilder builder)
+    private static Block readBlock(Type type, SliceInput input, int count, Type keyType, BlockBuilder keys)
+    {
+        BlockBuilder builder = readValues(type, input, count, keyType, keys, null);
+        if (builder == null) {
+            return RunLengthEncodedBlock.create(type.createNullBlock(), count);
+        }
+        return builder.build();
+    }
+
+    // Map keys are interleaved with values. Arrays have no key type or key builder.
+    // Top-level collections pass no builder, and get none back when every value is a null row.
+    // Nested collections append to their parent's builder, which may already contain values.
+    private static BlockBuilder readValues(Type type, SliceInput input, int count, Type keyType, BlockBuilder keys, BlockBuilder builder)
+    {
+        boolean batchNulls = type instanceof RowType;
+        if (builder == null && !batchNulls) {
+            builder = type.createBlockBuilder(null, count);
+        }
+        boolean hasNullKey = false;
+        int nullRows = 0;
+        ValueBlock nullRow = null;
+        for (int i = 0; i < count; i++) {
+            if (keys != null) {
+                hasNullKey |= !binaryToBlock(keyType, input, keys);
+            }
+            if (!batchNulls) {
+                binaryToBlock(type, input, builder);
+                continue;
+            }
+            if (!input.readBoolean()) {
+                nullRows++;
+                continue;
+            }
+
+            if (builder == null) {
+                builder = type.createBlockBuilder(null, count);
+            }
+            if (nullRows > 0) {
+                if (nullRow == null) {
+                    nullRow = type.createNullBlock();
+                }
+                builder.appendRepeated(nullRow, 0, nullRows);
+                nullRows = 0;
+            }
+            writeNonNullValue(type, input, builder);
+        }
+        // A conversion error in this map takes precedence over a null key, but a later field does not.
+        if (hasNullKey) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "map key cannot be null");
+        }
+        if (builder != null && nullRows > 0) {
+            builder.appendRepeated(requireNonNullElseGet(nullRow, type::createNullBlock), 0, nullRows);
+        }
+        return builder;
+    }
+
+    // Returns whether the value was present.
+    private static boolean binaryToBlock(Type type, SliceInput input, BlockBuilder builder)
     {
         if (!input.readBoolean()) {
             builder.appendNull();
-            return;
+            return false;
         }
         writeNonNullValue(type, input, builder);
+        return true;
     }
 
     private static void writeNonNullValue(Type type, SliceInput input, BlockBuilder builder)
@@ -447,34 +509,11 @@ final class TrinoTypes
                     binaryToBlock(rowType.getFieldTypes().get(i), input, fieldBuilders.get(i));
                 }
             });
-            case ArrayType arrayType -> ((ArrayBlockBuilder) builder).buildEntry(elementBuilder ->
-                    readArrayElements(arrayType, input, elementBuilder, input.readInt()));
-            case MapType mapType -> ((MapBlockBuilder) builder).buildEntry((keyBuilder, valueBuilder) -> {
-                int count = input.readInt();
-                boolean hasNullKey = false;
-                for (int i = 0; i < count; i++) {
-                    if (input.readBoolean()) {
-                        writeNonNullValue(mapType.getKeyType(), input, keyBuilder);
-                    }
-                    else {
-                        keyBuilder.appendNull();
-                        hasNullKey = true;
-                    }
-                    binaryToBlock(mapType.getValueType(), input, valueBuilder);
-                }
-                // Validate after all entries, before decoding the next sibling.
-                if (hasNullKey) {
-                    throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "map key cannot be null");
-                }
-            });
+            case ArrayType arrayType -> ((ArrayBlockBuilder) builder).buildEntry(elements ->
+                    readValues(arrayType.getElementType(), input, input.readInt(), null, null, elements));
+            case MapType mapType -> ((MapBlockBuilder) builder).buildEntry((keys, values) ->
+                    readValues(mapType.getValueType(), input, input.readInt(), mapType.getKeyType(), keys, values));
             default -> writeNativeValue(type, builder, readScalar(type, input));
-        }
-    }
-
-    private static void readArrayElements(ArrayType arrayType, SliceInput input, BlockBuilder elementBuilder, int count)
-    {
-        for (int i = 0; i < count; i++) {
-            binaryToBlock(arrayType.getElementType(), input, elementBuilder);
         }
     }
 
