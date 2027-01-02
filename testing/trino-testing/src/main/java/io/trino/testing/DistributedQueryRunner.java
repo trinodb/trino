@@ -96,6 +96,7 @@ import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.inject.util.Modules.EMPTY_MODULE;
+import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.log.Level.DEBUG;
 import static io.airlift.log.Level.ERROR;
 import static io.airlift.log.Level.WARN;
@@ -108,7 +109,7 @@ import static java.lang.System.getenv;
 import static java.util.Arrays.asList;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
-import static java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor;
+import static java.util.concurrent.Executors.newCachedThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public final class DistributedQueryRunner
@@ -375,7 +376,8 @@ public final class DistributedQueryRunner
         }
         List<Future<?>> futures;
         // Closing the executor waits for all worker tasks to finish (and register with closer) before inspecting futures
-        try (ExecutorService executor = newVirtualThreadPerTaskExecutor()) {
+        // Not virtual threads: starting a worker loads classes, which can pin every carrier thread and hang
+        try (ExecutorService executor = newCachedThreadPool(daemonThreadsNamed("start-worker-%s"))) {
             futures = IntStream.range(0, count)
                     .<Future<?>>mapToObj(_ -> executor.submit(() -> createNewWorker.accept(Map.of())))
                     .toList();
