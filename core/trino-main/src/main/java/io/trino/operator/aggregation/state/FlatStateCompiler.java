@@ -26,7 +26,6 @@ import io.airlift.classfile.Variable;
 import io.airlift.slice.SizeOf;
 import io.trino.array.LongBigArray;
 import io.trino.operator.FixedSizeRecords;
-import io.trino.operator.aggregation.state.FlatAggregationStateLayout.StatePlacement;
 import io.trino.operator.aggregation.state.FlatStateFactory.PendingAdd;
 import io.trino.operator.aggregation.state.FlatStateFactory.ViewClass;
 import io.trino.spi.block.Block;
@@ -93,21 +92,29 @@ import static java.util.Objects.requireNonNull;
  * row are instance fields, so one class serves every placement of the state in any row layout;
  * field offsets within each part are constants.
  * <p>
- * This class also generates <em>views</em>: a view is the state of one row at one placement, the
- * offsets of the state's wide and narrow parts in the row, with the row's slab and the offset of
- * the row in it as final fields and every field offset a constant. A fused update loop creates a
- * view per row and passes it to the aggregation's input function; once the JIT inlines the
- * function, escape analysis removes the view, leaving loads and stores at constant offsets from
- * the row. To keep the view removable, a view accessor reads and writes the slab itself rather
- * than calling a helper the JIT may not inline. {@link InOut} states, such as those of min and
- * max, have no views: on x86, C2 did not remove their views, and updating them through views was
- * slower in every shape measured. {@link ConditionallyUpdated} states have no views either, since
- * the JIT may judge their accessors too rare to inline.
+ * This class also generates <em>views</em>: a view is the state of one row, with the row's slab and
+ * the offsets of the state's wide and narrow parts in it as final fields, and every field offset
+ * within a part a constant. A fused update loop creates a view per row and passes it to the
+ * aggregation's input function; once the JIT inlines the function and the accessors it calls,
+ * escape analysis removes the view, leaving loads and stores at constant offsets from the row. If
+ * the input function has a copy that reads and writes the row without the accessors, the loop calls
+ * the copy instead (see {@link RowInputFunctionCompiler}).
+ * <p>
+ * A state interface must have one view class that lives as long as the interface. When a class that
+ * an input function called accessors of is unloaded, HotSpot drops the counts it recorded for that
+ * class at those calls. A compiled function no longer records new ones, so C2 can then find the
+ * calls too rare to inline into loops compiled later.
+ * <p>
+ * To keep the view removable, a view accessor reads and writes the slab itself rather than calling
+ * a helper the JIT may not inline. {@link InOut} states, such as those of min and max, have no
+ * views: on x86, C2 did not remove their views, and updating them through views was slower in every
+ * shape measured. {@link ConditionallyUpdated} states have no views either, since the JIT may judge
+ * their accessors too rare to inline.
  */
 final class FlatStateCompiler
 {
     // see FlatStateFactory.ViewClass#constructor
-    private static final MethodType VIEW_CONSTRUCTOR_TYPE = methodType(AccumulatorState.class, byte[].class, int.class, int.class, GroupedAccumulatorState.class);
+    private static final MethodType VIEW_CONSTRUCTOR_TYPE = methodType(AccumulatorState.class, byte[].class, int.class, int.class, int.class, GroupedAccumulatorState.class);
 
     private FlatStateCompiler() {}
 
@@ -128,20 +135,40 @@ final class FlatStateCompiler
     }
 
     /**
-     * Generates a view class of a state interface for the state at {@code placement} in a row.
-     * The getters and setters map one to one onto {@code fields} in the row and the {@code long}
-     * fields named in {@code rarelyNonZeroFields}, which are kept outside the row.
+     * Generates the view class of a state interface. The getters and setters map one to one onto
+     * {@code fields} in the row and the {@code long} fields named in {@code rarelyNonZeroFields},
+     * which are kept outside the row.
      *
      * @return the view's constructor and pending adds, see {@link FlatStateFactory.ViewClass}
      */
     static ViewClass generateFlatStateView(
             Class<? extends AccumulatorState> stateInterface,
             List<FlatStateField> fields,
-            List<String> rarelyNonZeroFields,
-            StatePlacement placement)
+            List<String> rarelyNonZeroFields)
     {
-        FlatViewClass view = new FlatViewClass("Flat" + stateInterface.getSimpleName() + "View", stateInterface, rarelyNonZeroFields, placement);
+        FlatViewClass view = new FlatViewClass("Flat" + stateInterface.getSimpleName() + "View", stateInterface, rarelyNonZeroFields);
         return view.viewClass(view.define(fields));
+    }
+
+    /**
+     * Returns the name of the method of a state interface that adds to a field kept outside the row, if it has one.
+     */
+    static Optional<String> pendingAdder(Class<? extends AccumulatorState> stateInterface, List<String> rarelyNonZeroFields)
+    {
+        List<String> adders = rarelyNonZeroFields.stream()
+                .filter(fieldName -> hasAdder(stateInterface, fieldName))
+                .map(fieldName -> "add" + fieldName)
+                .collect(toImmutableList());
+        // a view has one pending sum
+        checkArgument(adders.size() <= 1, "%s has more than one method that adds to a @RarelyNonZero field: %s", stateInterface.getName(), adders);
+        return adders.stream().findFirst();
+    }
+
+    private static boolean hasAdder(Class<?> stateInterface, String fieldName)
+    {
+        return Arrays.stream(stateInterface.getMethods())
+                .filter(Method::isDefault)
+                .anyMatch(method -> method.getName().equals("add" + fieldName) && method.getReturnType() == void.class && Arrays.equals(method.getParameterTypes(), new Class<?>[] {long.class}));
     }
 
     /**
@@ -605,8 +632,8 @@ final class FlatStateCompiler
     }
 
     /**
-     * Generates a view, whose members are the row's slab and the offset of the row in it; the
-     * offsets of the state's wide and narrow parts in the row are constants. It reads and writes a
+     * Generates a view, whose members are the row's slab and the offsets of the state's wide and
+     * narrow parts in it; the field offsets in each part are constants. It reads and writes a
      * field kept outside the row through the state that keeps it, its owner, moving the owner to
      * the view's group. Its adds to such a field only go to a pending sum of the view, which
      * whoever created the view passes on to the owner.
@@ -614,29 +641,23 @@ final class FlatStateCompiler
     private static final class FlatViewClass
             extends FlatClass
     {
-        private final StatePlacement placement;
-        private final FieldDefinition slabField;
-        private final FieldDefinition baseField;
         // the fields a view adds to without the owner, see generateOwnerAccessors
         private final List<String> pendingAddFields = new ArrayList<>();
 
-        FlatViewClass(String name, Class<?> stateInterface, List<String> rarelyNonZeroFields, StatePlacement placement)
+        FlatViewClass(String name, Class<?> stateInterface, List<String> rarelyNonZeroFields)
         {
             super(name, stateInterface);
-            this.placement = requireNonNull(placement, "placement is null");
 
-            slabField = definition().field("slab", byte[].class).access(PRIVATE, FINAL).build();
-            baseField = definition().field("base", int.class).access(PRIVATE, FINAL).build();
+            definition().superClass(FlatStateView.class);
 
             Parameter slab = arg("slab", byte[].class);
-            Parameter base = arg("base", int.class);
+            Parameter wideOffset = arg("wideOffset", int.class);
+            Parameter narrowOffset = arg("narrowOffset", int.class);
             Parameter groupId = arg("groupId", int.class);
             Parameter owner = arg("owner", GroupedAccumulatorState.class);
-            MethodDefinition constructor = definition().constructor(slab, base, groupId, owner).access(PUBLIC);
+            MethodDefinition constructor = definition().constructor(slab, wideOffset, narrowOffset, groupId, owner).access(PUBLIC);
             CodeBlock.Builder constructorBody = constructor.body()
-                    .invokeSuperConstructor()
-                    .append(constructor.thisVariable().setField(slabField, slab))
-                    .append(constructor.thisVariable().setField(baseField, base));
+                    .invokeSuperConstructor(slab, wideOffset, narrowOffset);
 
             if (!rarelyNonZeroFields.isEmpty()) {
                 FieldDefinition groupIdField = definition().field("groupId", int.class).access(PRIVATE, FINAL).build();
@@ -675,18 +696,13 @@ final class FlatStateCompiler
         private void generateOwnerAccessors(Class<?> stateInterface, String fieldName, FieldDefinition ownerField, FieldDefinition groupIdField)
         {
             String adderName = "add" + fieldName;
-            boolean hasAdder = Arrays.stream(stateInterface.getMethods())
-                    .filter(Method::isDefault)
-                    .anyMatch(method -> method.getName().equals(adderName) && method.getReturnType() == void.class && Arrays.equals(method.getParameterTypes(), new Class<?>[] {long.class}));
-            Optional<FieldDefinition> pendingField = hasAdder
-                    ? Optional.of(definition().field("pending" + fieldName, long.class).access(PRIVATE).build())
-                    : Optional.empty();
+            boolean hasAdder = hasAdder(stateInterface, fieldName);
 
             MethodDefinition getter = definition().method("get" + fieldName, long.class).access(PUBLIC);
             BytecodeExpression getterOwner = getter.thisVariable().getField(ownerField);
             BytecodeExpression ownerValue = getterOwner.cast(stateInterface).invoke("get" + fieldName, long.class);
-            if (pendingField.isPresent()) {
-                ownerValue = ownerValue.add(getter.thisVariable().getField(pendingField.get()));
+            if (hasAdder) {
+                ownerValue = ownerValue.add(getter.thisVariable().getField(FlatStateView.class, "pending"));
             }
             getter.body()
                     .append(getterOwner.invoke("setGroupId", void.class, getter.thisVariable().getField(groupIdField)))
@@ -696,15 +712,15 @@ final class FlatStateCompiler
             MethodDefinition setter = definition().method("set" + fieldName, void.class, value).access(PUBLIC);
             BytecodeExpression setterOwner = setter.thisVariable().getField(ownerField);
             CodeBlock.Builder setterBody = setter.body();
-            if (pendingField.isPresent()) {
-                setterBody.append(setter.thisVariable().setField(pendingField.get(), constantLong(0)));
+            if (hasAdder) {
+                setterBody.append(setter.thisVariable().setField(FlatStateView.class, "pending", constantLong(0)));
             }
             setterBody
                     .append(setterOwner.invoke("setGroupId", void.class, setter.thisVariable().getField(groupIdField)))
                     .append(setterOwner.cast(stateInterface).invoke("set" + fieldName, void.class, value))
                     .ret();
 
-            if (pendingField.isEmpty()) {
+            if (!hasAdder) {
                 return;
             }
             pendingAddFields.add(fieldName);
@@ -721,13 +737,13 @@ final class FlatStateCompiler
 
             Parameter addend = arg("addend", long.class);
             MethodDefinition adder = definition().method(adderName, void.class, addend).access(PUBLIC);
-            BytecodeExpression pending = adder.thisVariable().getField(pendingField.get());
+            BytecodeExpression pending = adder.thisVariable().getField(FlatStateView.class, "pending");
             adder.body()
-                    .append(adder.thisVariable().setField(pendingField.get(), pending.add(addend)))
+                    .append(adder.thisVariable().setField(FlatStateView.class, "pending", pending.add(addend)))
                     .ret();
 
             MethodDefinition pendingGetter = definition().method("pending" + fieldName, long.class).access(PUBLIC);
-            pendingGetter.body().ret(pendingGetter.thisVariable().getField(pendingField.get()));
+            pendingGetter.body().ret(pendingGetter.thisVariable().getField(FlatStateView.class, "pending"));
         }
 
         /**
@@ -750,7 +766,7 @@ final class FlatStateCompiler
          */
         private MethodHandle constructor(Class<?> stateClass)
         {
-            return constructorMethodHandle(stateClass, byte[].class, int.class, int.class, GroupedAccumulatorState.class).asType(VIEW_CONSTRUCTOR_TYPE);
+            return constructorMethodHandle(stateClass, byte[].class, int.class, int.class, int.class, GroupedAccumulatorState.class).asType(VIEW_CONSTRUCTOR_TYPE);
         }
 
         @Override
@@ -816,16 +832,16 @@ final class FlatStateCompiler
 
         private BytecodeExpression slab(BytecodeExpression thisVariable)
         {
-            return thisVariable.getField(slabField);
+            return thisVariable.getField(FlatStateView.class, "slab");
         }
 
         private BytecodeExpression fieldOffset(BytecodeExpression thisVariable, FlatStateField field)
         {
-            int offset = field.offset() + (field.wide() ? placement.wideOffset() : placement.narrowOffset());
-            if (offset == 0) {
-                return thisVariable.getField(baseField);
+            BytecodeExpression partOffset = thisVariable.getField(FlatStateView.class, field.wide() ? "wideOffset" : "narrowOffset");
+            if (field.offset() == 0) {
+                return partOffset;
             }
-            return thisVariable.getField(baseField).add(constantInt(offset));
+            return partOffset.add(constantInt(field.offset()));
         }
     }
 }

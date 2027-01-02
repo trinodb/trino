@@ -24,6 +24,7 @@ import io.trino.array.BooleanBigArray;
 import io.trino.array.DoubleBigArray;
 import io.trino.array.LongBigArray;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.aggregation.state.FlatAggregationStateLayout.StatePlacement;
 import io.trino.operator.aggregation.state.FlatStateFactory.PendingAdd;
 import io.trino.operator.aggregation.state.FlatStateFactory.ViewClass;
 import io.trino.spi.block.Block;
@@ -63,6 +64,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.UnaryOperator;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -90,9 +92,11 @@ import static io.trino.spi.type.UuidType.javaUuidToTrinoUuid;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.type.UnknownType.UNKNOWN;
+import static io.trino.util.Reflection.methodHandle;
 import static io.trino.util.StructuralTestUtil.mapType;
 import static io.trino.util.StructuralTestUtil.sqlMapOf;
 import static io.trino.util.StructuralTestUtil.sqlRowOf;
+import static java.lang.invoke.MethodHandles.identity;
 import static java.lang.reflect.AccessFlag.ABSTRACT;
 import static java.lang.reflect.AccessFlag.FINAL;
 import static java.lang.reflect.AccessFlag.PUBLIC;
@@ -986,10 +990,12 @@ public class TestStateCompiler
                 .map(TestFlatState.class::cast)
                 .collect(toImmutableList());
         assertThat(flatStates.get(1).getClass()).isSameAs(flatStates.get(0).getClass());
-        List<MethodHandle> viewConstructors = layout.placements().stream()
-                .map(placement -> placement.generateView().constructor())
-                .collect(toImmutableList());
+        // a view class that unloads takes the call counts of the input functions with it, and the JIT then stops
+        // inlining its accessors, so there is one for the lifetime of the state interface
+        ViewClass viewClass = flatFactory.viewClass();
+        assertThat(otherFlatFactory.viewClass()).isSameAs(viewClass);
         List<TestFlatState> bigArrayStates = ImmutableList.of(factory.createGroupedState(), factory.createGroupedState());
+        List<StatePlacement> placements = layout.placements();
 
         // cross the first slab's growth steps and two slab boundaries, growing as groups appear
         int groupCount = 2 * (rows.records().mask() + 1) + 7;
@@ -1002,7 +1008,7 @@ public class TestStateCompiler
                     // every other group's flat row is written through a view, created while the
                     // flat state is still on another group
                     if (groupedState == flatStates.get(state) && groupId % 2 == 1) {
-                        written = (TestFlatState) view(viewConstructors.get(state), rows, groupId, grouped);
+                        written = (TestFlatState) view(viewClass, placements.get(state), rows, groupId, grouped);
                     }
                     else {
                         grouped.setGroupId(groupId);
@@ -1036,7 +1042,7 @@ public class TestStateCompiler
                 TestFlatState bigArrayState = bigArrayStates.get(state);
                 ((GroupedAccumulatorState) bigArrayState).setGroupId(groupId);
                 // the view is created and read while the flat state is still on another group
-                TestFlatState view = (TestFlatState) view(viewConstructors.get(state), rows, groupId, (GroupedAccumulatorState) flatState);
+                TestFlatState view = (TestFlatState) view(viewClass, placements.get(state), rows, groupId, (GroupedAccumulatorState) flatState);
                 assertThat(view.getLong()).isEqualTo(bigArrayState.getLong());
                 assertThat(view.getDouble()).isEqualTo(bigArrayState.getDouble());
                 assertThat(view.isFlag()).isEqualTo(bigArrayState.isFlag());
@@ -1092,9 +1098,9 @@ public class TestStateCompiler
         LongDecimalWithOverflowState decimalState = (LongDecimalWithOverflowState) decimalGroupedState;
         decimalGroupedState.ensureCapacity(10);
         decimalGroupedState.setGroupId(2);
-        ViewClass decimalViewClass = getOnlyElement(decimalLayout.placements()).generateView();
+        ViewClass decimalViewClass = decimalFactories.getFirst().viewClass();
         PendingAdd pendingOverflow = getOnlyElement(decimalViewClass.pendingAdds());
-        LongDecimalWithOverflowState decimalView = (LongDecimalWithOverflowState) view(decimalViewClass.constructor(), decimalRows, 7, decimalGroupedState);
+        LongDecimalWithOverflowState decimalView = (LongDecimalWithOverflowState) view(decimalViewClass, getOnlyElement(decimalLayout.placements()), decimalRows, 7, decimalGroupedState);
         decimalView.addOverflow(3);
         decimalView.addOverflow(4);
         assertThat(decimalView.getOverflow()).isEqualTo(7);
@@ -1126,6 +1132,204 @@ public class TestStateCompiler
         assertThat(StateCompiler.generateStateFactory(NullableLongState.class)).isInstanceOf(FlatStateFactory.class);
     }
 
+    // a row input function does to a view what the input function does to a state, for every type of field, and a function
+    // that passes its state on, where the view would escape, has none
+    @Test
+    public void testRowInputFunction()
+            throws Throwable
+    {
+        FlatStateFactory<?> factory = (FlatStateFactory<?>) StateCompiler.generateStateFactory(TestFlatState.class);
+        MethodHandle inputFunction = methodHandle(TestStateCompiler.class, "updateEveryField", TestFlatState.class, long.class);
+        MethodHandle rowInputFunction = factory.withInputFunction(inputFunction, UnaryOperator.identity()).rowInputFunction().orElseThrow();
+        assertThat(rowInputFunction.type()).isEqualTo(inputFunction.type());
+
+        // the second placement is at offsets other than zero
+        FlatAggregationStateLayout layout = FlatAggregationStateLayout.create(nCopies(2, factory)).orElseThrow();
+        FlatStateRows rows = layout.createRows();
+        GroupedAccumulatorState flatState = layout.createStates(rows).getLast();
+        flatState.ensureCapacity(3);
+        TestFlatState view = (TestFlatState) view(factory.viewClass(), layout.placements().getLast(), rows, 1, flatState);
+        TestFlatState expected = (TestFlatState) factory.createSingleState();
+        for (long value : new long[] {5, -300, Long.MAX_VALUE}) {
+            rowInputFunction.invokeExact(view, value);
+            inputFunction.invokeExact(expected, value);
+            assertThat(view.getLong()).isEqualTo(expected.getLong());
+            assertThat(view.getDouble()).isEqualTo(expected.getDouble());
+            assertThat(view.getInt()).isEqualTo(expected.getInt());
+            assertThat(view.getByte()).isEqualTo(expected.getByte());
+            assertThat(view.isFlag()).isEqualTo(expected.isFlag());
+        }
+
+        // every aggregation with the input function shares the copy
+        assertThat(factory.withInputFunction(inputFunction, UnaryOperator.identity()).rowInputFunction()).containsSame(rowInputFunction);
+
+        MethodHandle escaping = methodHandle(TestStateCompiler.class, "passState", TestFlatState.class, long.class);
+        assertThat(factory.withInputFunction(escaping, UnaryOperator.identity()).rowInputFunction()).isEmpty();
+        // a failure to copy is not an error, as the function still works with a view
+        assertThat(factory.withInputFunction(identity(long.class), UnaryOperator.identity()).rowInputFunction()).isEmpty();
+    }
+
+    // a function with anything that a copy could do differently has no row input function
+    @Test
+    public void testUnsupportedRowInputFunctions()
+            throws Throwable
+    {
+        FlatStateFactory<?> factory = (FlatStateFactory<?>) StateCompiler.withFlatStates(TestDefaultMethodState.class, FlattenableStateFactory.class)
+                .apply(StateCompiler.generateStateFactory(TestDefaultMethodState.class));
+
+        // a default method named as a setter is not the setter
+        MethodHandle overload = factory.withInputFunction(methodHandle(RowInputFunctions.class, "overload", TestDefaultMethodState.class, long.class), UnaryOperator.identity()).rowInputFunction().orElseThrow();
+        FlatAggregationStateLayout layout = FlatAggregationStateLayout.create(ImmutableList.of(factory)).orElseThrow();
+        FlatStateRows rows = layout.createRows();
+        GroupedAccumulatorState flatState = getOnlyElement(layout.createStates(rows));
+        flatState.ensureCapacity(1);
+        TestDefaultMethodState view = (TestDefaultMethodState) view(factory.viewClass(), getOnlyElement(layout.placements()), rows, 0, flatState);
+        overload.invokeExact(view, 5L);
+        assertThat(view.getValue()).isEqualTo(6);
+
+        for (String name : ImmutableList.of("otherState", "synchronizedFunction", "synchronizedBlock", "recursion", "nonPublicCheck", "nonPublicLiteral")) {
+            MethodHandle inputFunction = methodHandle(RowInputFunctions.class, name, TestDefaultMethodState.class, long.class);
+            assertThat(factory.withInputFunction(inputFunction, UnaryOperator.identity()).rowInputFunction()).as(name).isEmpty();
+        }
+    }
+
+    public static final class RowInputFunctions
+    {
+        private RowInputFunctions() {}
+
+        public static void overload(TestDefaultMethodState state, long value)
+        {
+            state.setValue((byte) value);
+        }
+
+        public static void otherState(TestDefaultMethodState state, long value)
+        {
+            TestDefaultMethodState temporary = new OtherState();
+            temporary.setValue((int) value);
+            state.setValue(temporary.getValue());
+        }
+
+        public static synchronized void synchronizedFunction(TestDefaultMethodState state, long value)
+        {
+            state.setValue((int) value);
+        }
+
+        public static void synchronizedBlock(TestDefaultMethodState state, long value)
+        {
+            synchronized (RowInputFunctions.class) {
+                state.setValue((int) value);
+            }
+        }
+
+        public static void recursion(TestDefaultMethodState state, long value)
+        {
+            state.countDown(value);
+        }
+
+        public static void nonPublicCheck(TestDefaultMethodState state, long value)
+        {
+            state.setIfNonPublic(value);
+        }
+
+        public static void nonPublicLiteral(TestDefaultMethodState state, long value)
+        {
+            state.setNonPublicHash();
+        }
+    }
+
+    public interface TestDefaultMethodState
+            extends AccumulatorState
+    {
+        int getValue();
+
+        void setValue(int value);
+
+        default void setValue(byte value)
+        {
+            setValue(value + 1);
+        }
+
+        default void countDown(long value)
+        {
+            if (value > 0) {
+                countDown(value - 1);
+            }
+        }
+
+        default void setIfNonPublic(Object value)
+        {
+            if (value instanceof NonPublic) {
+                setValue(1);
+            }
+        }
+
+        default void setNonPublicHash()
+        {
+            setValue(NonPublic.class.hashCode());
+        }
+    }
+
+    static final class NonPublic {}
+
+    private static final class OtherState
+            implements TestDefaultMethodState
+    {
+        private int value;
+
+        @Override
+        public int getValue()
+        {
+            return value;
+        }
+
+        @Override
+        public void setValue(int value)
+        {
+            this.value = value;
+        }
+
+        @Override
+        public long getEstimatedSize()
+        {
+            return 0;
+        }
+    }
+
+    public static void updateEveryField(TestFlatState state, long value)
+    {
+        state.setLong(state.getLong() + value);
+        state.setDouble(state.getDouble() - value);
+        for (int i = 0; i < 3; i++) {
+            state.setInt(state.getInt() * 31 + (int) value);
+        }
+        state.setByte((byte) (state.getByte() + value));
+        state.setFlag(!state.isFlag() || value < 0);
+        switch ((int) value) {
+            case 5 -> state.setInt(state.getInt() + 1);
+            case -300 -> state.setInt(state.getInt() - 1);
+            default -> state.setInt(0);
+        }
+        switch ((int) (value & 3)) {
+            case 0 -> state.setLong(state.getLong() + 10);
+            case 1 -> state.setLong(state.getLong() + 20);
+            case 2 -> state.setLong(state.getLong() + 30);
+            default -> {}
+        }
+        try {
+            state.setLong(Math.addExact(state.getLong(), value));
+        }
+        catch (ArithmeticException _) {
+            state.setLong(-state.getLong());
+        }
+        // the value and the array are on the stack while the default methods run
+        state.setDouble(value + new long[] {1, state.longPlusTwiceInt()}[1] * 0.5);
+    }
+
+    public static void passState(TestFlatState state, long value)
+    {
+        updateEveryField(state, value);
+    }
+
     @Test
     public void testInvalidFlatStateDeclarations()
     {
@@ -1138,6 +1342,8 @@ public class TestStateCompiler
         // a hand-written factory can declare its states flattenable only if every field is fixed-width
         assertThatThrownBy(() -> StateCompiler.withFlatStates(SliceState.class, FlattenableStateFactory.class))
                 .hasMessageContaining("field Slice is not fixed-width");
+        assertThatThrownBy(() -> StateCompiler.withFlatStates(RarelyNonZeroTwoAddersState.class, FlattenableStateFactory.class))
+                .hasMessageContaining("has more than one method that adds to a @RarelyNonZero field: [addFirst, addSecond]");
     }
 
     @Test
@@ -1230,10 +1436,11 @@ public class TestStateCompiler
     }
 
     // a view of the group's row at a state's placement, reading fields kept outside the row from the state
-    private static AccumulatorState view(MethodHandle viewConstructor, FlatStateRows rows, int groupId, GroupedAccumulatorState state)
+    private static AccumulatorState view(ViewClass viewClass, StatePlacement placement, FlatStateRows rows, int groupId, GroupedAccumulatorState state)
     {
+        int base = rows.records().offset(groupId);
         try {
-            return (AccumulatorState) viewConstructor.invokeExact(rows.records().slab(groupId), rows.records().offset(groupId), groupId, state);
+            return (AccumulatorState) viewClass.constructor().invokeExact(rows.records().slab(groupId), base + placement.wideOffset(), base + placement.narrowOffset(), groupId, state);
         }
         catch (Throwable e) {
             throwIfUnchecked(e);
@@ -1343,6 +1550,41 @@ public class TestStateCompiler
         long getRare();
 
         void setRare(long value);
+
+        default long twiceInt()
+        {
+            return getInt() * 2L;
+        }
+
+        default long longPlusTwiceInt()
+        {
+            long value = getLong();
+            return value + twiceInt();
+        }
+    }
+
+    public interface RarelyNonZeroTwoAddersState
+            extends AccumulatorState
+    {
+        @RarelyNonZero
+        long getFirst();
+
+        void setFirst(long value);
+
+        default void addFirst(long value)
+        {
+            setFirst(getFirst() + value);
+        }
+
+        @RarelyNonZero
+        long getSecond();
+
+        void setSecond(long value);
+
+        default void addSecond(long value)
+        {
+            setSecond(getSecond() + value);
+        }
     }
 
     public interface RarelyNonZeroDoubleState

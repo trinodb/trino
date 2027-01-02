@@ -24,7 +24,7 @@ import io.trino.spi.function.AccumulatorStateFactory;
  * which must start from the initial values the interface declares. Unlike a state without a
  * factory, the state stays flat even if a default method takes values, so such a method must compile
  * small enough to inline into the loops that add input even when two classes reach it, such as the
- * flat class and the single state of a global aggregation, or two views.
+ * flat class and the single state of a global aggregation, or the flat class and its view class.
  */
 public interface FlattenableStateFactory<T extends AccumulatorState>
         extends AccumulatorStateFactory<T> {}

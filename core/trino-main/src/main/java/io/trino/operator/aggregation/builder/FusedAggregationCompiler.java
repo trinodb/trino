@@ -74,9 +74,10 @@ import static java.util.concurrent.TimeUnit.HOURS;
  * Several aggregations of a batch update a group's row together, finding it once, instead of each
  * aggregation making its own pass over the page. For each position, a loop finds the group's row
  * once, and for each member creates a view of the row at the member's state placements (see
- * {@code FlatStateCompiler}) and calls the member's own input function with it. With the input
- * function inlined, the JIT removes the views, leaving loads and stores at constant offsets from
- * the row.
+ * {@code FlatStateCompiler}) and calls the member's own input function with it, or a copy of that
+ * function that does not call the view's accessors (see {@code RowInputFunctionCompiler}). With
+ * that function inlined, the JIT removes the views, leaving loads and stores at constant offsets
+ * from the row.
  * <p>
  * The members are split into batches ({@link FusedBatchPlanner}). The loops of a batch come in pairs
  * over the positions in a range: one adds each position to every member, and the other, the loop
@@ -108,7 +109,7 @@ import static java.util.concurrent.TimeUnit.HOURS;
  * from hoisting the checks of the loop over positions in front of it (loop predication). The loops
  * of a batch with no such view always return {@code toPosition}.
  * <p>
- * Loops bake in the views' placements and the row size, so a compiled update serves only the
+ * Loops bake in the states' placements and the row size, so a compiled update serves only the
  * layout it was compiled for.
  */
 public final class FusedAggregationCompiler
@@ -231,6 +232,18 @@ public final class FusedAggregationCompiler
             }
         }
 
+        /**
+         * Returns the function the loop calls with views of the states: one that reads and writes the row without calling
+         * the accessors of its view, if the aggregation has it, otherwise the input function.
+         */
+        MethodHandle updateFunction()
+        {
+            if (states.size() > 1) {
+                return inputFunction;
+            }
+            return states.getFirst().factory().rowInputFunction().orElse(inputFunction);
+        }
+
         int argumentCount()
         {
             return (inputFunction.type().parameterCount() - states.size()) / 2;
@@ -331,22 +344,15 @@ public final class FusedAggregationCompiler
         CompiledUnit generate()
         {
             for (int batch = 0; batch < batches.size(); batch++) {
-                // every view of the batch is generated once, and shared by its loops
-                List<List<ViewClass>> views = batches.get(batch).stream()
-                        .map(members::get)
-                        .map(member -> member.states().stream()
-                                .map(StatePlacement::generateView)
-                                .collect(toImmutableList()))
-                        .collect(toImmutableList());
                 for (boolean encoded : new boolean[] {false, true}) {
-                    generateLoop(allPositionsName(batch, encoded), batches.get(batch), views, false, encoded);
-                    generateLoop(selectedMembersName(batch, encoded), batches.get(batch), views, true, encoded);
+                    generateLoop(allPositionsName(batch, encoded), batches.get(batch), false, encoded);
+                    generateLoop(selectedMembersName(batch, encoded), batches.get(batch), true, encoded);
                 }
             }
             return compileHiddenClassUnit(definition.build());
         }
 
-        private void generateLoop(String name, List<Integer> batch, List<List<ViewClass>> views, boolean selected, boolean encoded)
+        private void generateLoop(String name, List<Integer> batch, boolean selected, boolean encoded)
         {
             Parameter slabs = arg("slabs", byte[][].class);
             Parameter groupIds = arg("groupIds", int[].class);
@@ -406,8 +412,14 @@ public final class FusedAggregationCompiler
                 List<BytecodeExpression> inputArguments = new ArrayList<>();
                 List<Statement> readPendingSums = new ArrayList<>();
                 for (int state = 0; state < member.states().size(); state++) {
-                    ViewClass view = views.get(batchMember).get(state);
-                    BytecodeExpression newView = boundMethodHandle(view.constructor()).invoke(slab, base, groupId, ownerVariables.get(stateIndex));
+                    StatePlacement placement = member.states().get(state);
+                    ViewClass view = placement.factory().viewClass();
+                    BytecodeExpression newView = boundMethodHandle(view.constructor()).invoke(
+                            slab,
+                            base.add(constantInt(placement.wideOffset())),
+                            base.add(constantInt(placement.narrowOffset())),
+                            groupId,
+                            ownerVariables.get(stateIndex));
                     if (view.pendingAdds().isEmpty()) {
                         inputArguments.add(newView);
                     }
@@ -428,7 +440,7 @@ public final class FusedAggregationCompiler
                     inputArguments.add(access.valuePosition().apply(position));
                     argumentIndex++;
                 }
-                BytecodeExpression input = boundMethodHandle(member.inputFunction()).invoke(inputArguments.toArray(BytecodeExpression[]::new));
+                BytecodeExpression input = boundMethodHandle(member.updateFunction()).invoke(inputArguments.toArray(BytecodeExpression[]::new));
                 Statement update = input;
                 if (!readPendingSums.isEmpty()) {
                     memberBody.append(input);

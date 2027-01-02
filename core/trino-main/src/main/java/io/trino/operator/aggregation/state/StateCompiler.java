@@ -43,7 +43,6 @@ import io.trino.array.SliceBigArray;
 import io.trino.array.SqlMapBigArray;
 import io.trino.array.SqlRowBigArray;
 import io.trino.memory.context.LocalMemoryContext;
-import io.trino.operator.aggregation.state.FlatAggregationStateLayout.StatePlacement;
 import io.trino.operator.aggregation.state.FlatStateCompiler.FlatValueOperators;
 import io.trino.operator.aggregation.state.FlatStateFactory.ViewClass;
 import io.trino.operator.aggregation.state.FlatStateField.UnplacedField;
@@ -115,6 +114,8 @@ import static io.trino.operator.aggregation.state.FlatStateCompiler.generateFlat
 import static io.trino.operator.aggregation.state.FlatStateCompiler.generateFlatStateView;
 import static io.trino.operator.aggregation.state.FlatStateCompiler.generateObjectInOutFlatStateClass;
 import static io.trino.operator.aggregation.state.FlatStateCompiler.generatePrimitiveInOutFlatStateClass;
+import static io.trino.operator.aggregation.state.FlatStateCompiler.pendingAdder;
+import static io.trino.operator.aggregation.state.RowInputFunctionCompiler.rowInputFunctionGenerator;
 import static io.trino.spi.StandardErrorCode.FUNCTION_NOT_FOUND;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -461,7 +462,12 @@ public final class StateCompiler
         List<FlatStateField> flatFields = FlatStateField.layOut(ImmutableList.of(
                 new UnplacedField(Optional.empty(), Optional.empty(), javaType, null),
                 new UnplacedField(Optional.empty(), Optional.empty(), boolean.class, true)));
-        return new FlatStateFactory<>(factory, flatFields, Suppliers.memoize(() -> generatePrimitiveInOutFlatStateClass(type, flatFields.get(0), flatFields.get(1))), Optional.empty());
+        return new FlatStateFactory<>(
+                factory,
+                flatFields,
+                Suppliers.memoize(() -> generatePrimitiveInOutFlatStateClass(type, flatFields.get(0), flatFields.get(1))),
+                Optional.empty(),
+                _ -> Optional.empty());
     }
 
     /**
@@ -497,7 +503,8 @@ public final class StateCompiler
                 factory,
                 flatFields,
                 Suppliers.memoize(() -> generateObjectInOutFlatStateClass(type, operators, flatFields.get(0), flatFields.get(valueFieldCount))),
-                Optional.empty());
+                Optional.empty(),
+                _ -> Optional.empty());
     }
 
     private static ClassDefinition generateInOutSingleStateClass(Type type)
@@ -925,14 +932,14 @@ public final class StateCompiler
     private static <T extends AccumulatorState> Function<AccumulatorStateFactory<T>, AccumulatorStateFactory<T>> flatStateFactories(Class<T> clazz)
     {
         FlatStateDefinition definition = FlatStateDefinition.BY_STATE_INTERFACE.get(clazz);
-        Optional<Function<StatePlacement, ViewClass>> viewGenerator;
+        Optional<Supplier<ViewClass>> viewClass;
         if (clazz.isAnnotationPresent(ConditionallyUpdated.class)) {
-            viewGenerator = Optional.empty();
+            viewClass = Optional.empty();
         }
         else {
-            viewGenerator = Optional.of(definition.viewGenerator());
+            viewClass = Optional.of(definition.viewClass());
         }
-        return factory -> new FlatStateFactory<>(factory, definition.fields(), definition.constructor(), viewGenerator);
+        return factory -> new FlatStateFactory<>(factory, definition.fields(), definition.constructor(), viewClass, definition.rowInputFunctionGenerator());
     }
 
     private static FlatStateDefinition flatStateDefinition(Class<? extends AccumulatorState> clazz)
@@ -950,7 +957,8 @@ public final class StateCompiler
         return new FlatStateDefinition(
                 flatFields,
                 Suppliers.memoize(() -> generateFlatStateClass(clazz, flatFields, rarelyNonZeroFields)),
-                placement -> generateFlatStateView(clazz, flatFields, rarelyNonZeroFields, placement));
+                Suppliers.memoize(() -> generateFlatStateView(clazz, flatFields, rarelyNonZeroFields)),
+                rowInputFunctionGenerator(clazz, flatFields, pendingAdder(clazz, rarelyNonZeroFields)));
     }
 
     /**
@@ -958,9 +966,9 @@ public final class StateCompiler
      * Every class of the state shares that method, and once two classes reach it, the JIT compiles it on its own,
      * which can leave it too big to inline into the loop that adds input. Fused, the view of the row then escapes,
      * and every position allocates one. Flat state makes such a refusal more likely, because the flat class compiles
-     * larger and each placement in a fused loop has its own view class, so such a state is kept per field. The update
-     * can still be refused with per-field state, as it could before flat state. A default method that takes only
-     * another state, such as {@code set} or {@code merge}, serves the combine function, not the input.
+     * larger and the state also has a view class, so such a state is kept per field. The update can still be
+     * refused with per-field state, as it could before flat state. A default method that takes only another
+     * state, such as {@code set} or {@code merge}, serves the combine function, not the input.
      */
     private static boolean updatesInDefaultMethod(Class<? extends AccumulatorState> stateInterface)
     {
@@ -970,15 +978,19 @@ public final class StateCompiler
     }
 
     /**
-     * The flat fields of a state interface, the constructor of its flat class, and the generator of
-     * its views, shared by every factory of the interface.
+     * The flat fields of a state interface, the constructor of its flat class, its view class,
+     * and the generator of row input functions, shared by every factory of the interface.
      */
-    private record FlatStateDefinition(List<FlatStateField> fields, Supplier<MethodHandle> constructor, Function<StatePlacement, ViewClass> viewGenerator)
+    private record FlatStateDefinition(
+            List<FlatStateField> fields,
+            Supplier<MethodHandle> constructor,
+            Supplier<ViewClass> viewClass,
+            Function<MethodHandle, Optional<MethodHandle>> rowInputFunctionGenerator)
     {
-        // Every aggregation over a state interface shares one flat class, so aggregations do not
-        // multiply the classes the interface's default methods see. The flat fields depend only on
-        // the interface, and a ClassValue, unlike a static map, does not pin the class loader of a
-        // plugin's interface.
+        // Every aggregation over a state interface shares one flat class and at most one view class,
+        // so aggregations do not multiply the classes the interface's default methods see. The flat
+        // fields depend only on the interface, and a ClassValue, unlike a static map, does not pin
+        // the class loader of a plugin's interface.
         private static final ClassValue<FlatStateDefinition> BY_STATE_INTERFACE = new ClassValue<>()
         {
             @Override
@@ -992,7 +1004,8 @@ public final class StateCompiler
         {
             fields = ImmutableList.copyOf(requireNonNull(fields, "fields is null"));
             requireNonNull(constructor, "constructor is null");
-            requireNonNull(viewGenerator, "viewGenerator is null");
+            requireNonNull(viewClass, "viewClass is null");
+            requireNonNull(rowInputFunctionGenerator, "rowInputFunctionGenerator is null");
         }
     }
 

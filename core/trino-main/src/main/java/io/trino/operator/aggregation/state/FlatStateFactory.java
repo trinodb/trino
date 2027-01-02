@@ -13,8 +13,8 @@
  */
 package io.trino.operator.aggregation.state;
 
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
-import io.trino.operator.aggregation.state.FlatAggregationStateLayout.StatePlacement;
 import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.AccumulatorStateFactory;
 import io.trino.spi.function.GroupedAccumulatorState;
@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -35,8 +36,8 @@ import static java.util.Objects.requireNonNull;
 /**
  * Factory for a state whose fields are all fixed-width, so its grouped form can also live in a
  * shared {@link FlatStateRows} row. Single and per-field grouped states come from the
- * delegate factory; the flat class is generated on first use, and a view of the state at a
- * placement in a row is generated on request, for states that have views.
+ * delegate factory; the flat class, and the view class of a state that has views, are
+ * generated on first use.
  * <p>
  * In a flat row the state has a wide part holding its 8-byte fields and a narrow part holding
  * the rest, each placed independently by {@link FlatAggregationStateLayout}. Both parts are
@@ -51,25 +52,43 @@ public final class FlatStateFactory<T extends AccumulatorState>
     private final int narrowWidth;
     // (FlatStateRows, int, int)GroupedAccumulatorState
     private final Supplier<MethodHandle> flatStateConstructor;
-    // see generateView
-    private final Optional<Function<StatePlacement, ViewClass>> viewGenerator;
+    private final Optional<Supplier<ViewClass>> viewClass;
+    // see rowInputFunction
+    private final Function<MethodHandle, Optional<MethodHandle>> rowInputFunctionGenerator;
+    private final Supplier<Optional<MethodHandle>> rowInputFunction;
 
     /**
      * @param flatStateConstructor the constructor of the flat class generated for
      *         {@code fields}, memoized so every factory of the state shares one class
-     * @param viewGenerator generates a view class for a placement of the state in a row (see
-     *         {@link #generateView}), or empty if the state has no views
+     * @param viewClass the view class generated for {@code fields}, memoized so every factory of
+     *         the state shares one class, or empty if the state has no views
+     * @param rowInputFunctionGenerator generates the row input function of an input function, or
+     *         empty if it has none (see {@link RowInputFunctionCompiler})
      */
     FlatStateFactory(
             AccumulatorStateFactory<T> delegate,
             List<FlatStateField> fields,
             Supplier<MethodHandle> flatStateConstructor,
-            Optional<Function<StatePlacement, ViewClass>> viewGenerator)
+            Optional<Supplier<ViewClass>> viewClass,
+            Function<MethodHandle, Optional<MethodHandle>> rowInputFunctionGenerator)
+    {
+        this(delegate, fields, flatStateConstructor, viewClass, rowInputFunctionGenerator, Optional::empty);
+    }
+
+    private FlatStateFactory(
+            AccumulatorStateFactory<T> delegate,
+            List<FlatStateField> fields,
+            Supplier<MethodHandle> flatStateConstructor,
+            Optional<Supplier<ViewClass>> viewClass,
+            Function<MethodHandle, Optional<MethodHandle>> rowInputFunctionGenerator,
+            Supplier<Optional<MethodHandle>> rowInputFunction)
     {
         this.delegate = requireNonNull(delegate, "delegate is null");
         this.fields = ImmutableList.copyOf(requireNonNull(fields, "fields is null"));
         this.flatStateConstructor = requireNonNull(flatStateConstructor, "flatStateConstructor is null");
-        this.viewGenerator = requireNonNull(viewGenerator, "viewGenerator is null");
+        this.viewClass = requireNonNull(viewClass, "viewClass is null");
+        this.rowInputFunctionGenerator = requireNonNull(rowInputFunctionGenerator, "rowInputFunctionGenerator is null");
+        this.rowInputFunction = requireNonNull(rowInputFunction, "rowInputFunction is null");
 
         int wideWidth = 0;
         int narrowWidth = 0;
@@ -153,32 +172,58 @@ public final class FlatStateFactory<T extends AccumulatorState>
     }
 
     /**
-     * Returns whether {@link #generateView} can generate views of the state. An
-     * {@link InOut} state has none, and neither has a {@link ConditionallyUpdated} state.
+     * Returns whether the state has a {@link #viewClass()}. An {@link InOut} state has none, and
+     * neither has a {@link ConditionallyUpdated} state.
      */
     public boolean hasViews()
     {
-        return viewGenerator.isPresent();
+        return viewClass.isPresent();
     }
 
     /**
-     * Generates a view class of the state at {@code placement}, a placement of this factory's state.
-     * Each call generates a new class.
+     * Returns the view class of the state, which every row layout and factory of the state shares.
      */
-    ViewClass generateView(StatePlacement placement)
+    public ViewClass viewClass()
     {
-        checkArgument(placement.factory() == this, "placement is of another state: %s", placement);
-        checkState(viewGenerator.isPresent(), "state has no views");
-        return viewGenerator.get().apply(placement);
+        checkState(viewClass.isPresent(), "state has no views");
+        return viewClass.get().get();
     }
 
     /**
-     * A view class of the state at a placement in a row.
+     * Returns a factory of the same state for an aggregation whose only state it is.
      *
-     * @param constructor typed {@code (byte[] slab, int base, int groupId, GroupedAccumulatorState owner)AccumulatorState}:
-     *         creates a view of the row {@code base} bytes into {@code slab}, which reads and writes any
-     *         field kept outside the row through {@code owner}, the flat state at the same placement,
-     *         moving it to group {@code groupId}
+     * @param inputFunction a direct handle of the aggregation's input function
+     * @param adapter adapts a function typed as {@code inputFunction} to the type of a raw input function
+     */
+    public FlatStateFactory<T> withInputFunction(MethodHandle inputFunction, UnaryOperator<MethodHandle> adapter)
+    {
+        requireNonNull(inputFunction, "inputFunction is null");
+        requireNonNull(adapter, "adapter is null");
+        return new FlatStateFactory<>(
+                delegate,
+                fields,
+                flatStateConstructor,
+                viewClass,
+                rowInputFunctionGenerator,
+                Suppliers.memoize(() -> rowInputFunctionGenerator.apply(inputFunction).map(adapter)));
+    }
+
+    /**
+     * Returns the function that adds raw input to a view of this state without calling its accessors, typed as the
+     * aggregation's raw input function, or empty if there is none and the raw input function must be called with the view.
+     */
+    public Optional<MethodHandle> rowInputFunction()
+    {
+        return rowInputFunction.get();
+    }
+
+    /**
+     * The view class of a state.
+     *
+     * @param constructor typed {@code (byte[] slab, int wideOffset, int narrowOffset, int groupId, GroupedAccumulatorState owner)AccumulatorState}:
+     *         creates a view of the state whose wide and narrow parts are at the given offsets in
+     *         {@code slab}, which reads and writes any field kept outside the row through
+     *         {@code owner}, the flat state at the same placement, moving it to group {@code groupId}
      * @param pendingAdds the fields kept outside the row that the view adds to without the owner
      */
     public record ViewClass(MethodHandle constructor, List<PendingAdd> pendingAdds)

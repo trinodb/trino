@@ -16,9 +16,6 @@ package io.trino.operator.aggregation.state;
 import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.AccumulatorStateMetadata;
 
-import static io.trino.operator.aggregation.state.LongDecimalStateMath.addHigh;
-import static io.trino.operator.aggregation.state.LongDecimalStateMath.overflow;
-
 // even when two classes of the state share them, the JIT compiles its default methods to at most about 1,840 bytes,
 // under C2's InlineSmallCode limit of 2,500 bytes, so they still inline into the loops that add input, and its factory
 // can declare the state flattenable
@@ -53,10 +50,16 @@ public interface LongDecimalWithOverflowState
     {
         long leftHigh = getDecimalHigh();
         long leftLow = getDecimalLow();
-        long sumHigh = addHigh(leftHigh, leftLow, high, low);
+        long sumLow = leftLow + low;
+        // LongDecimalStateMath.addHigh and overflow, without calls that the JIT may leave out of line in a fused loop
+        long carry = ((leftLow & low) | ((leftLow | low) & ~sumLow)) >>> 63;
+        long sumHigh = leftHigh + high + carry;
         setDecimalHigh(sumHigh);
-        setDecimalLow(leftLow + low);
-        return overflow(leftHigh, high, sumHigh);
+        setDecimalLow(sumLow);
+        if (((leftHigh ^ sumHigh) & (high ^ sumHigh)) < 0) {
+            return leftHigh < 0 ? -1 : 1;
+        }
+        return 0;
     }
 
     @RarelyNonZero

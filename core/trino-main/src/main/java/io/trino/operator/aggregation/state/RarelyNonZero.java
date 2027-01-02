@@ -29,8 +29,8 @@ import java.lang.annotation.Target;
  * name, such as {@code addOverflow}, and leaves the field untouched for zero. The view a fused
  * update makes of a row overrides it to only sum the addends, with no branch or call, and the fused
  * loop passes a sum other than zero on to the flat state after the row, so the rarely taken update
- * can neither make the view escape nor put a call in the loop. A generated state with such a
- * default method is kept per field.
+ * can neither make the view escape nor put a call in the loop. Only one field of a state can have
+ * such a method. A generated state with such a default method is kept per field.
  */
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.METHOD)
