@@ -19,6 +19,7 @@ import io.airlift.testing.TestingTicker;
 import io.trino.cache.CacheStatsMBean;
 import io.trino.plugin.iceberg.IcebergConfig;
 import io.trino.spi.connector.SchemaTableName;
+import io.trino.spi.security.AccessDeniedException;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionSpec;
@@ -34,6 +35,8 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.inmemory.InMemoryFileIO;
 import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.openjdk.jol.info.GraphLayout;
@@ -45,6 +48,7 @@ import java.util.stream.IntStream;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class TestTableMetadataReader
 {
@@ -111,6 +115,38 @@ final class TestTableMetadataReader
         assertThat(GraphLayout.parseInstance(readAndPlan(table)).getClasses())
                 .isNotEmpty()
                 .noneMatch(FileIO.class::isAssignableFrom);
+    }
+
+    // A user whose file system denies the location, such as with S3 security mapping, cannot read metadata that another user loaded
+    @Test
+    void testCachedMetadataChecksAccess()
+    {
+        String metadataLocation = writeMetadata(ImmutableMap.of());
+        TableMetadataReader reader = new TableMetadataReader(MAX_RETAINED_BYTES, new TestingTicker());
+        reader.read(TABLE, fileIo, metadataLocation);
+
+        FileIO deniedFileIo = new FileIO()
+        {
+            @Override
+            public InputFile newInputFile(String path)
+            {
+                throw new AccessDeniedException("No matching S3 security mapping");
+            }
+
+            @Override
+            public OutputFile newOutputFile(String path)
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void deleteFile(String path)
+            {
+                throw new UnsupportedOperationException();
+            }
+        };
+        assertThatThrownBy(() -> reader.read(TABLE, deniedFileIo, metadataLocation))
+                .isInstanceOf(AccessDeniedException.class);
     }
 
     @Test

@@ -101,11 +101,14 @@ public final class TableMetadataReader
 
     public TableMetadata read(SchemaTableName table, FileIO fileIo, String metadataLocation)
     {
+        // Creating the file does not read it, but lets the file system of the user check access to the location,
+        // such as with S3 security mapping, also when the metadata is cached
+        InputFile file = fileIo.newInputFile(metadataLocation);
         if (cache.isEmpty()) {
-            return TableMetadataParser.read(fileIo, metadataLocation);
+            return TableMetadataParser.read(file);
         }
         try {
-            return uncheckedCacheGet(cache.get(), new CacheKey(this, table, metadataLocation), () -> load(fileIo, metadataLocation)).metadata();
+            return uncheckedCacheGet(cache.get(), new CacheKey(this, table, metadataLocation), () -> load(file)).metadata();
         }
         catch (UncheckedExecutionException e) {
             throwIfUnchecked(e.getCause());
@@ -152,10 +155,9 @@ public final class TableMetadataReader
 
     // Parses the file like TableMetadataParser.read, and counts the bytes of its JSON, which the file can compress.
     // The weigher runs under the cache lock, so the weight is computed here.
-    private static CachedMetadata load(FileIO fileIo, String metadataLocation)
+    private static CachedMetadata load(InputFile file)
     {
-        boolean compressed = Codec.fromFileName(metadataLocation) == Codec.GZIP;
-        InputFile file = fileIo.newInputFile(metadataLocation);
+        boolean compressed = Codec.fromFileName(file.location()) == Codec.GZIP;
         try (InputStream stream = file.newStream();
                 CountingInputStream json = new CountingInputStream(compressed ? new GZIPInputStream(stream) : stream)) {
             TableMetadata metadata = TableMetadataParser.fromJson(file, JsonUtil.mapper().readValue(json, JsonNode.class));
