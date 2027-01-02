@@ -46,6 +46,7 @@ import io.trino.sql.analyzer.Analysis.ResolvedWindow;
 import io.trino.sql.analyzer.Analysis.SelectExpression;
 import io.trino.sql.analyzer.FieldId;
 import io.trino.sql.analyzer.RelationType;
+import io.trino.sql.analyzer.Scope;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
@@ -1706,7 +1707,19 @@ class QueryPlanner
                 .stream()
                 .collect(Collectors.groupingBy(analysis::getWindow, LinkedHashMap::new, toUnmodifiableList()));
 
-        for (Entry<ResolvedWindow, List<FunctionCall>> entry : functions.entrySet()) {
+        // Plan windows with the same partitioning and ordering next to each other, so that GatherAndMergeWindows can merge
+        // them. Otherwise, they could see peer rows in different orders.
+        Scope scope = subPlan.getScope();
+        List<Entry<ResolvedWindow, List<FunctionCall>>> windows = functions.entrySet().stream()
+                .collect(Collectors.groupingBy(
+                        entry -> windowSpecificationKey(entry.getKey(), scope),
+                        LinkedHashMap::new,
+                        toUnmodifiableList()))
+                .values().stream()
+                .flatMap(List::stream)
+                .collect(toImmutableList());
+
+        for (Entry<ResolvedWindow, List<FunctionCall>> entry : windows) {
             ResolvedWindow window = entry.getKey();
             List<FunctionCall> functionCalls = entry.getValue();
 
@@ -1809,6 +1822,28 @@ class QueryPlanner
 
         return subPlan;
     }
+
+    private WindowSpecificationKey windowSpecificationKey(ResolvedWindow window, Scope scope)
+    {
+        List<SortItem> sortItems = getSortItemsFromOrderBy(window.getOrderBy());
+        return new WindowSpecificationKey(
+                window.getPartitionBy().stream()
+                        .map(expression -> scopeAwareKey(expression, analysis, scope))
+                        .collect(toImmutableList()),
+                sortItems.stream()
+                        .map(item -> scopeAwareKey(item.getSortKey(), analysis, scope))
+                        .collect(toImmutableList()),
+                sortItems.stream()
+                        .map(OrderingTranslator::sortItemToSortOrder)
+                        .collect(toImmutableList()),
+                window.getFrame().flatMap(WindowFrame::getPattern).isPresent());
+    }
+
+    private record WindowSpecificationKey(
+            List<ScopeAware<io.trino.sql.tree.Expression>> partitionBy,
+            List<ScopeAware<io.trino.sql.tree.Expression>> sortKeys,
+            List<SortOrder> sortOrders,
+            boolean patternRecognition) {}
 
     private FrameBoundPlanAndSymbols planFrameBound(PlanBuilder subPlan, PlanAndMappings coercions, Optional<io.trino.sql.tree.Expression> frameOffset, ResolvedWindow window, Map<Type, Symbol> sortKeyCoercions)
     {

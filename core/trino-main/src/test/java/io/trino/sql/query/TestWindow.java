@@ -494,4 +494,85 @@ public class TestWindow
                 """))
                 .matches("VALUES BIGINT '-9223372036854775808', BIGINT '-9223372036854775807', BIGINT '-9223372036854775805', BIGINT '6'");
     }
+
+    @Test
+    public void testEquivalentWindowsSeeSameOrderOfPeers()
+    {
+        // https://github.com/trinodb/trino/issues/33727
+        // the outer window depends on only one of the two equivalent windows
+        assertThat(assertions.query(
+                """
+                SELECT n = place, row_number() OVER (ORDER BY n DESC)
+                FROM (
+                    SELECT
+                        count(*) OVER (ORDER BY points ROWS UNBOUNDED PRECEDING) AS n,
+                        row_number() OVER (ORDER BY points) AS place
+                    FROM (VALUES ('Ann', 20), ('Bob', 20), ('Cid', 20)) t(name, points))
+                """))
+                .matches("VALUES (true, BIGINT '1'), (true, BIGINT '2'), (true, BIGINT '3')");
+
+        // the outer window depends on an expression over one of the equivalent windows
+        assertThat(assertions.query(
+                """
+                SELECT n = place, row_number() OVER (ORDER BY -n)
+                FROM (
+                    SELECT
+                        count(*) OVER (ORDER BY points ROWS UNBOUNDED PRECEDING) AS n,
+                        row_number() OVER (ORDER BY points) AS place
+                    FROM (VALUES ('Ann', 20), ('Bob', 20), ('Cid', 20)) t(name, points))
+                """))
+                .matches("VALUES (true, BIGINT '1'), (true, BIGINT '2'), (true, BIGINT '3')");
+
+        // another window is listed between the equivalent windows
+        assertThat(assertions.query(
+                """
+                SELECT n = place, other, row_number() OVER (ORDER BY n DESC)
+                FROM (
+                    SELECT
+                        count(*) OVER (ORDER BY points ROWS UNBOUNDED PRECEDING) AS n,
+                        count(*) OVER (ORDER BY name DESC RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS other,
+                        row_number() OVER (ORDER BY points) AS place
+                    FROM (VALUES ('Ann', 20), ('Bob', 20), ('Cid', 20)) t(name, points))
+                """))
+                .matches("VALUES (true, BIGINT '3', BIGINT '1'), (true, BIGINT '3', BIGINT '2'), (true, BIGINT '3', BIGINT '3')");
+
+        // the equivalent windows are written differently
+        assertThat(assertions.query(
+                """
+                SELECT n = place, other, row_number() OVER (ORDER BY n DESC)
+                FROM (
+                    SELECT
+                        count(*) OVER (ORDER BY points ROWS UNBOUNDED PRECEDING) AS n,
+                        count(*) OVER (ORDER BY name DESC RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS other,
+                        row_number() OVER (ORDER BY t.points ASC NULLS LAST) AS place
+                    FROM (VALUES ('Ann', 20), ('Bob', 20), ('Cid', 20)) t(name, points))
+                """))
+                .matches("VALUES (true, BIGINT '3', BIGINT '1'), (true, BIGINT '3', BIGINT '2'), (true, BIGINT '3', BIGINT '3')");
+
+        // a row pattern recognition window is listed between the equivalent windows
+        assertThat(assertions.query(
+                """
+                SELECT n = place, other >= 0, row_number() OVER (ORDER BY n DESC)
+                FROM (
+                    SELECT
+                        count(*) OVER (ORDER BY points ROWS UNBOUNDED PRECEDING) AS n,
+                        count(*) OVER (ORDER BY points ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING PATTERN (A+) DEFINE A AS true) AS other,
+                        row_number() OVER (ORDER BY points) AS place
+                    FROM (VALUES ('Ann', 20), ('Bob', 20), ('Cid', 20)) t(name, points))
+                """))
+                .matches("VALUES (true, true, BIGINT '1'), (true, true, BIGINT '2'), (true, true, BIGINT '3')");
+
+        // a filter on the rank applies to only one of the equivalent windows
+        assertThat(assertions.query(
+                """
+                SELECT n = place, place
+                FROM (
+                    SELECT
+                        count(*) OVER (ORDER BY points ROWS UNBOUNDED PRECEDING) AS n,
+                        row_number() OVER (ORDER BY points) AS place
+                    FROM (VALUES ('Ann', 20), ('Bob', 20), ('Cid', 20)) t(name, points))
+                WHERE place <= 2
+                """))
+                .matches("VALUES (true, BIGINT '1'), (true, BIGINT '2')");
+    }
 }

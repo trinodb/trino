@@ -742,6 +742,19 @@ public class PlanOptimizers
                         .withName("PruneOutputsBeforeIndexJoin"),
                 new IndexJoinOptimizer(plannerContext), // Run this after projections and filters have been fully simplified and pushed down
                 new LimitPushDown(), // Run LimitPushDown before WindowFilterPushDown
+                // Windows with the same partitioning and ordering must see peer rows in the same order, which only merging them guarantees.
+                // Merge them before later rules replace one with a RowNumberNode or a TopNRankingNode, or move another window between them.
+                new IterativeOptimizer(
+                        "MergeWindows",
+                        plannerContext,
+                        ruleStats,
+                        statsCalculator,
+                        costCalculator,
+                        ImmutableSet.<Rule<?>>builder()
+                                .add(new RemoveRedundantIdentityProjections())
+                                .add(new InlineProjections())
+                                .addAll(GatherAndMergeWindows.mergeRules())
+                                .build()),
                 // This must run after PredicatePushDown and LimitPushDown so that it squashes any successive filter nodes and limits
                 new IterativeOptimizer(
                         "PushDownWindowFilters",

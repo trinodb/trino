@@ -66,6 +66,16 @@ public final class GatherAndMergeWindows
                 .collect(toImmutableSet());
     }
 
+    /**
+     * Only merges windows that are already adjacent, without reordering any.
+     */
+    public static Set<Rule<?>> mergeRules()
+    {
+        return IntStream.range(0, 5)
+                .mapToObj(MergeAdjacentWindowsOverProjects::new)
+                .collect(toImmutableSet());
+    }
+
     private abstract static class ManipulateAdjacentWindowsOverProjects
             implements Rule<WindowNode>
     {
