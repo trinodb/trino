@@ -76,8 +76,8 @@ import static org.apache.iceberg.util.SnapshotUtil.schemaFor;
  * identity partition columns, from the file metrics in the table manifests.
  * <p>
  * The answer must equal what reading the data files would produce, so the pushdown is refused whenever any matching
- * file has delete files, a filter is not fully decided by the partition values, or a metric the answer needs is
- * missing or may be inexact.
+ * file has delete files, a filter is not fully decided by the partition values, a metric the answer needs is missing
+ * or may be inexact, or a column aggregate is on a table with a name mapping.
  */
 final class IcebergMetadataAggregation
 {
@@ -196,10 +196,6 @@ final class IcebergMetadataAggregation
         if (table.isRecordScannedFiles() || table.getMaxScannedFileSize().isPresent() || table.getForAnalyze().orElse(false)) {
             return Optional.of("the scan is for a table procedure or ANALYZE");
         }
-        // Files without field ids are matched to columns by name, which the file metrics may not agree with
-        if (table.getNameMappingJson().isPresent()) {
-            return Optional.of("the table has a name mapping");
-        }
         // Predicates on hidden columns are enforced per file by the split source, not by the Iceberg scan
         if (table.getEnforcedPredicate().getDomains().map(domains -> domains.keySet().stream().anyMatch(IcebergColumnHandle::isMetadataColumn)).orElse(false)) {
             return Optional.of("a filter is on a hidden column");
@@ -252,6 +248,11 @@ final class IcebergMetadataAggregation
         Optional<NestedField> field = dataField(schema, column);
         if (field.isEmpty()) {
             return decline(table, functionName + " argument " + column.getName() + " is not a top-level primitive column without an initial default");
+        }
+        // The metrics of files without field ids were matched to columns by name when each file was added, which may differ from
+        // how the reader matches them through the current name mapping, and nothing in the table metadata reliably tells
+        if (table.getNameMappingJson().isPresent()) {
+            return decline(table, functionName + " takes a column of a table with a name mapping");
         }
 
         return switch (functionName) {
