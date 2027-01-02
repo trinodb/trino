@@ -20,7 +20,6 @@ import io.trino.operator.GroupByHash;
 import io.trino.operator.UpdateMemory;
 import io.trino.operator.Work;
 import io.trino.spi.Page;
-import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.type.Type;
@@ -28,12 +27,11 @@ import jakarta.annotation.Nullable;
 
 import java.util.List;
 import java.util.Optional;
-import java.util.stream.IntStream;
 
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.trino.operator.GroupByHash.createGroupByHash;
-import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.operator.project.SelectedPositions.positionsList;
 import static java.lang.Math.addExact;
 
 /**
@@ -50,40 +48,36 @@ final class PartitionedRowNumberOperator
     private final ExecutionContext context;
     private final OperatorMemory memory;
     private final OperatorMemory.Allocation storage;
+    // Only with a limit per partition
+    @Nullable
+    private final ReusableLongColumn rowNumbers;
     private final int[] partitionChannels;
     private final List<Type> partitionTypes;
-    private final List<Type> outputTypes;
     private final int maxRowsPerPartition;
     private final FlatHashStrategyCompiler hashStrategyCompiler;
-    private final int[] inputChannels;
 
     @Nullable
     private GroupByHash groupByHash;
     @Nullable
     private LongBigArray partitionRowCount;
-    @Nullable
-    private PageBuilder selectedRowPageBuilder;
     private long pendingPageBytes;
 
     PartitionedRowNumberOperator(
             ExecutionContext context,
             int[] partitionChannels,
             List<Type> partitionTypes,
-            List<Type> outputTypes,
             int maxRowsPerPartition,
             FlatHashStrategyCompiler hashStrategyCompiler)
     {
         this.context = context;
         this.memory = OperatorMemory.create(context);
         this.storage = memory.allocate("RowNumber");
+        this.rowNumbers = maxRowsPerPartition > 0 ? new ReusableLongColumn(memory, "RowNumber values") : null;
         this.partitionChannels = partitionChannels;
         this.partitionTypes = partitionTypes;
-        this.outputTypes = outputTypes;
         this.maxRowsPerPartition = maxRowsPerPartition;
         this.hashStrategyCompiler = hashStrategyCompiler;
-        this.inputChannels = IntStream.range(0, outputTypes.size() - 1).toArray();
         this.partitionRowCount = new LongBigArray(0);
-        this.selectedRowPageBuilder = maxRowsPerPartition > 0 ? new PageBuilder(outputTypes) : null;
     }
 
     @Override
@@ -116,8 +110,8 @@ final class PartitionedRowNumberOperator
             page = stable;
         }
         else if (maxRowsPerPartition > 0) {
-            // The rows it keeps are copied out within this call, and the hash retains no borrowed input
-            page = new Page(rows, input.blocks(inputChannels));
+            // Only the partition keys are read, in place, and the hash retains no borrowed input
+            page = null;
         }
         else {
             // The emitted page carries these columns, which a consumer may keep, and the hash can
@@ -129,7 +123,7 @@ final class PartitionedRowNumberOperator
         }
 
         try {
-            Work<int[]> work = groupByHash.getGroupIds(page.getColumns(partitionChannels));
+            Work<int[]> work = groupByHash.getGroupIds(page != null ? page.getColumns(partitionChannels) : new Page(rows, input.blocks(partitionChannels)));
             if (maxRowsPerPartition > 0) {
                 // For borrowed input the hash's estimate includes the keys and group ids its work owns
                 storage.set(currentBytes());
@@ -139,12 +133,12 @@ final class PartitionedRowNumberOperator
             }
             int[] partitionIds = work.getResult();
             partitionRowCount.ensureCapacity(groupByHash.getGroupCount());
-            // The hash does not count the group ids that getResult() hands over,
-            // so this charges them until the rows are numbered
+            // The hash does not count the group ids that getResult() hands over, so this charges them
+            // until the rows are numbered, or delivered when the selected positions reuse the array
             storage.set(addExact(addExact(currentBytes(), pendingPageBytes), sizeOfIntArray(rows)));
             context.waitForMemory();
             if (maxRowsPerPartition > 0) {
-                return emitSelectedRows(page, partitionIds, output);
+                return emitSelectedRows(input, stable, partitionIds, output);
             }
             return emitAllRows(page, partitionIds, output);
         }
@@ -173,31 +167,56 @@ final class PartitionedRowNumberOperator
         return context.emitOwned(output, result, ownedBytes);
     }
 
-    private boolean emitSelectedRows(Page page, int[] partitionIds, OperatorOutput output)
+    private boolean emitSelectedRows(Batch input, @Nullable Page stable, int[] partitionIds, OperatorOutput output)
     {
-        int rows = page.getPositionCount();
-        int rowNumberChannel = outputTypes.size() - 1;
-        for (int position = 0; position < rows; position++) {
-            int partitionId = partitionIds[position];
-            long rowCount = partitionRowCount.get(partitionId);
-            if (rowCount == maxRowsPerPartition) {
-                continue;
-            }
-            selectedRowPageBuilder.declarePosition();
-            for (int channel = 0; channel < rowNumberChannel; channel++) {
-                Block block = page.getBlock(channel);
-                selectedRowPageBuilder.getBlockBuilder(channel).append(block.getUnderlyingValueBlock(), block.getUnderlyingValuePosition(position));
-            }
-            BIGINT.writeLong(selectedRowPageBuilder.getBlockBuilder(rowNumberChannel), rowCount + 1);
-            partitionRowCount.set(partitionId, rowCount + 1);
+        int rows = input.positionCount();
+        // Allocate and charge row numbers only if some partition has room
+        int position = 0;
+        while (position < rows && partitionRowCount.get(partitionIds[position]) == maxRowsPerPartition) {
+            position++;
         }
-        if (selectedRowPageBuilder.isEmpty()) {
+        if (position == rows) {
             return true;
         }
-        Page result = selectedRowPageBuilder.build();
-        selectedRowPageBuilder.reset();
-        storage.set(currentBytes());
-        return context.emitOwned(output, result);
+
+        boolean reuse = false;
+        try {
+            long[] values = rowNumbers.acquire(rows, stable != null, input.channelCount());
+            // The selected positions overwrite the group ids already read, and stay charged as group ids
+            int[] positions = partitionIds;
+            int selected = 0;
+            for (; position < rows; position++) {
+                int partitionId = partitionIds[position];
+                long rowCount = partitionRowCount.get(partitionId);
+                if (rowCount == maxRowsPerPartition) {
+                    continue;
+                }
+                partitionRowCount.set(partitionId, rowCount + 1);
+                positions[selected] = position;
+                values[selected] = rowCount + 1;
+                selected++;
+            }
+
+            Block numberBlock = new LongArrayBlock(selected, Optional.empty(), values);
+            Batch batch = input;
+            if (selected < rows) {
+                batch = input.select(positionsList(positions, 0, selected));
+            }
+            else {
+                // The group ids are no longer needed
+                storage.set(currentBytes());
+                if (stable != null) {
+                    // A stable page goes on as one. Its consumer may keep the appended column after return.
+                    return output.emitPage(stable.appendColumn(numberBlock));
+                }
+            }
+            boolean more = output.emitFinal(batch.append(Batch.Column.fixed(numberBlock)));
+            reuse = more && stable == null;
+            return more;
+        }
+        finally {
+            rowNumbers.release(reuse);
+        }
     }
 
     @Override
@@ -220,9 +239,6 @@ final class PartitionedRowNumberOperator
         if (partitionRowCount != null) {
             bytes = addExact(bytes, partitionRowCount.sizeOf());
         }
-        if (selectedRowPageBuilder != null) {
-            bytes = addExact(bytes, selectedRowPageBuilder.getRetainedSizeInBytes());
-        }
         return bytes;
     }
 
@@ -231,9 +247,11 @@ final class PartitionedRowNumberOperator
     {
         groupByHash = null;
         partitionRowCount = null;
-        selectedRowPageBuilder = null;
         pendingPageBytes = 0;
         storage.release();
+        if (rowNumbers != null) {
+            rowNumbers.discard();
+        }
     }
 
     @Override
@@ -241,8 +259,10 @@ final class PartitionedRowNumberOperator
     {
         groupByHash = null;
         partitionRowCount = null;
-        selectedRowPageBuilder = null;
         pendingPageBytes = 0;
+        if (rowNumbers != null) {
+            rowNumbers.close();
+        }
         memory.close();
     }
 }

@@ -27,7 +27,6 @@ import java.util.Optional;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.operator.project.SelectedPositions.positionsRange;
-import static io.trino.spi.type.BigintType.BIGINT;
 import static java.util.Objects.checkIndex;
 import static java.util.Objects.requireNonNull;
 
@@ -63,13 +62,12 @@ public final class RowNumberOperator
         }
         int[] partitions = Ints.toArray(partitionChannels);
         List<Type> partitionTypes = partitionChannels.stream().map(types::get).collect(toImmutableList());
-        List<Type> outputTypes = ImmutableList.<Type>builder().addAll(types).add(BIGINT).build();
         int maxRows = maxRowsPerPartition.orElse(0);
         return new OperatorFactory(
                 operatorId,
                 planNodeId,
                 RowNumberOperator.class.getSimpleName(),
-                context -> new PartitionedRowNumberOperator(context, partitions, partitionTypes, outputTypes, maxRows, hashStrategyCompiler));
+                context -> new PartitionedRowNumberOperator(context, partitions, partitionTypes, maxRows, hashStrategyCompiler));
     }
 
     private final OperatorMemory memory;
