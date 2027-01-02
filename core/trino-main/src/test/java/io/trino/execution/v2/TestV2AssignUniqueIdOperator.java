@@ -49,7 +49,9 @@ import static io.trino.execution.v2.AssignUniqueIdOperator.ROW_IDS_PER_REQUEST;
 import static io.trino.execution.v2.TestingBatches.batchOf;
 import static io.trino.execution.v2.TestingBatches.collectPages;
 import static io.trino.execution.v2.V2DriverHarness.v2TaskContext;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertThatTrinoException;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -83,8 +85,9 @@ final class TestV2AssignUniqueIdOperator
         // Exact stock bit layout: (stageId << 54) | (partitionId << 40) | rowId.
         // Multiple drivers and two AssignUniqueId nodes in one task share a single pool.
         Set<Long> allIds = new HashSet<>();
-        for (int stageId : ImmutableList.of(1, 2)) {
-            for (int partitionId : ImmutableList.of(0, 3)) {
+        // 1023 and 16383 are the largest ids that fit.
+        for (int stageId : ImmutableList.of(1, 1023)) {
+            for (int partitionId : ImmutableList.of(0, 16383)) {
                 TaskContext task = taskContext(stageId, partitionId);
                 AtomicLong sharedPool = new AtomicLong();
                 OperatorFactory firstNode = AssignUniqueIdOperator.createOperatorFactory(1, FIRST, sharedPool);
@@ -150,6 +153,24 @@ final class TestV2AssignUniqueIdOperator
         assertThat(rolloverIds).hasSize(4);
         assertThat(task.getMemoryReservation().toBytes()).isZero();
         assertThat(task.getQueryContext().getMemoryPool().getReservedBytes()).isZero();
+    }
+
+    @Test
+    void testIdsOutsideLayoutFail()
+    {
+        // A stage or partition id too large for its bits would repeat the ids of another task
+        List<Page> input = ImmutableList.of(new Page(createLongsBlock(1)));
+        OperatorFactory factory = AssignUniqueIdOperator.createOperatorFactory(1, FIRST, new AtomicLong());
+        assertThatThrownBy(() -> run(taskContext(1024, 0), input, factory))
+                .cause()
+                .satisfies(cause -> assertThatTrinoException(cause)
+                        .hasErrorCode(NOT_SUPPORTED)
+                        .hasMessage("Stage id 1024 exceeds the largest stage id 1023 supported for unique row ids"));
+        assertThatThrownBy(() -> run(taskContext(0, 16384), input, factory))
+                .cause()
+                .satisfies(cause -> assertThatTrinoException(cause)
+                        .hasErrorCode(NOT_SUPPORTED)
+                        .hasMessage("Task partition id 16384 exceeds the largest task partition id 16383 supported for unique row ids"));
     }
 
     @Test
