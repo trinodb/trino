@@ -102,7 +102,6 @@ import static io.trino.metastore.HiveType.HIVE_INT;
 import static io.trino.metastore.HiveType.HIVE_STRING;
 import static io.trino.plugin.hive.BackgroundHiveSplitLoader.BucketSplitInfo.createBucketSplitInfo;
 import static io.trino.plugin.hive.BackgroundHiveSplitLoader.getBucketNumber;
-import static io.trino.plugin.hive.BackgroundHiveSplitLoader.hasAttemptId;
 import static io.trino.plugin.hive.BackgroundHiveSplitLoader.isOriginalFormatFile;
 import static io.trino.plugin.hive.DynamicFilterState.completedState;
 import static io.trino.plugin.hive.HiveColumnHandle.createBaseColumn;
@@ -459,23 +458,13 @@ public class TestBackgroundHiveSplitLoader
         // Hive ACID
         assertThat(getBucketNumber("bucket_1234")).isEqualTo(Optional.of(1234));
         assertThat(getBucketNumber("bucket_01234")).isEqualTo(Optional.of(1234));
+        assertThat(getBucketNumber("bucket_01234_0")).isEqualTo(Optional.of(1234));
+        assertThat(getBucketNumber("bucket_01234_1000")).isEqualTo(Optional.of(1234));
 
         // not matching
         assertThat(getBucketNumber("0234.txt")).isEqualTo(Optional.empty());
-        assertThat(getBucketNumber("0234.txt")).isEqualTo(Optional.empty());
-    }
-
-    @Test
-    public void testGetAttemptId()
-    {
-        assertThat(hasAttemptId("bucket_00000")).isFalse();
-        assertThat(hasAttemptId("bucket_00000_0")).isTrue();
-        assertThat(hasAttemptId("bucket_00000_10")).isTrue();
-        assertThat(hasAttemptId("bucket_00000_1000")).isTrue();
-        assertThat(hasAttemptId("bucket_00000__1000")).isFalse();
-        assertThat(hasAttemptId("bucket_00000_a")).isFalse();
-        assertThat(hasAttemptId("bucket_00000_ad")).isFalse();
-        assertThat(hasAttemptId("base_00000_00")).isFalse();
+        assertThat(getBucketNumber("bucket_01234__0")).isEqualTo(Optional.empty());
+        assertThat(getBucketNumber("bucket_01234_a")).isEqualTo(Optional.empty());
     }
 
     @Test
@@ -702,7 +691,7 @@ public class TestBackgroundHiveSplitLoader
     public void testFullAcidTableWithOriginalFormatFilesInDeltaDirectories()
             throws Exception
     {
-        List<HiveSplit> splits = originalFormatFileSplits(
+        List<HiveSplit> splits = fullAcidTableSplits(
                 Optional.empty(),
                 Map.of(
                         "delta_0000001_0000001_0000/000000_0", "test",
@@ -724,7 +713,7 @@ public class TestBackgroundHiveSplitLoader
     public void testBucketedFullAcidTableWithOriginalFormatFilesInDeltaDirectories()
             throws Exception
     {
-        List<HiveSplit> splits = originalFormatFileSplits(
+        List<HiveSplit> splits = fullAcidTableSplits(
                 Optional.of(new HiveTablePartitioning(true, BUCKETING_V1, BUCKET_COUNT, BUCKET_COLUMN_HANDLES, false, List.of(), true)),
                 Map.of(
                         "delta_0000001_0000001_0000/000000_0", "test",
@@ -737,7 +726,34 @@ public class TestBackgroundHiveSplitLoader
                         tuple("memory:///my_table/delta_0000001_0000001_0000/000001_0", OptionalInt.of(1), List.of("000001_0")));
     }
 
-    private List<HiveSplit> originalFormatFileSplits(Optional<HiveTablePartitioning> tablePartitioning, Map<String, String> files)
+    @Test
+    public void testFullAcidTableDeleteDeltaFilesMatchedByBucket()
+            throws Exception
+    {
+        List<Optional<HiveTablePartitioning>> partitionings = List.of(
+                Optional.empty(),
+                Optional.of(new HiveTablePartitioning(true, BUCKETING_V1, BUCKET_COUNT, BUCKET_COLUMN_HANDLES, false, List.of(), true)));
+        for (Optional<HiveTablePartitioning> partitioning : partitionings) {
+            // Hive 4 adds the task attempt ID to the names of data files and delete files, and the two attempts can differ
+            List<HiveSplit> splits = fullAcidTableSplits(
+                    partitioning,
+                    Map.of(
+                            "delta_0000001_0000001_0000/_orc_acid_version", "2",
+                            "delta_0000001_0000001_0000/bucket_00000", "test",
+                            "delta_0000001_0000001_0000/bucket_00001_0", "test",
+                            "delete_delta_0000002_0000002_0000/bucket_00000_0", "test",
+                            "delete_delta_0000002_0000002_0000/bucket_00001_1", "test",
+                            "delete_delta_0000003_0000003_0000/bucket_00001", "test"));
+
+            assertThat(splits)
+                    .extracting(HiveSplit::getPath, split -> split.getAcidInfo().map(AcidInfo::deleteDeltaFiles))
+                    .containsExactlyInAnyOrder(
+                            tuple("memory:///my_table/delta_0000001_0000001_0000/bucket_00000", Optional.of(List.of("delete_delta_0000002_0000002_0000/bucket_00000_0"))),
+                            tuple("memory:///my_table/delta_0000001_0000001_0000/bucket_00001_0", Optional.of(List.of("delete_delta_0000002_0000002_0000/bucket_00001_1", "delete_delta_0000003_0000003_0000/bucket_00001"))));
+        }
+    }
+
+    private List<HiveSplit> fullAcidTableSplits(Optional<HiveTablePartitioning> tablePartitioning, Map<String, String> files)
             throws Exception
     {
         TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();

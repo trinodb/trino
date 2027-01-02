@@ -60,9 +60,9 @@ public class TestHiveSplit
         List<HostAddress> addresses = ImmutableList.of(HostAddress.fromParts("127.0.0.1", 44), HostAddress.fromParts("127.0.0.1", 45));
 
         AcidInfo.Builder acidInfoBuilder = AcidInfo.builder(Location.of("file:///data/fullacid"));
-        acidInfoBuilder.addDeleteDelta(Location.of("file:///data/fullacid/delete_delta_0000004_0000004_0000"));
-        acidInfoBuilder.addDeleteDelta(Location.of("file:///data/fullacid/delete_delta_0000007_0000007_0000"));
-        AcidInfo acidInfo = acidInfoBuilder.build().get();
+        acidInfoBuilder.addDeleteDeltaFile(Location.of("file:///data/fullacid/delete_delta_0000004_0000004_0000/bucket_00000"), 0);
+        acidInfoBuilder.addDeleteDeltaFile(Location.of("file:///data/fullacid/delete_delta_0000007_0000007_0000/bucket_00000_0"), 0);
+        AcidInfo acidInfo = acidInfoBuilder.build(0).get();
 
         HiveSplit expected = new HiveSplit(
                 "partitionId",

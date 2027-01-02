@@ -19,7 +19,6 @@ import com.google.common.collect.ListMultimap;
 import io.airlift.slice.SizeOf;
 import io.trino.filesystem.Location;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
@@ -31,10 +30,12 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * Stores information about Acid properties of a partition.
+ *
+ * @param deleteDeltaFiles delete delta files of the bucket being read, relative to the partition location
  */
 public record AcidInfo(
         String partitionLocation,
-        List<String> deleteDeltaDirectories,
+        List<String> deleteDeltaFiles,
         List<OriginalFileInfo> originalFiles,
         int bucketId,
         boolean orcAcidVersionValidated)
@@ -44,7 +45,7 @@ public record AcidInfo(
     public AcidInfo
     {
         requireNonNull(partitionLocation, "partitionLocation is null");
-        deleteDeltaDirectories = ImmutableList.copyOf(deleteDeltaDirectories);
+        deleteDeltaFiles = ImmutableList.copyOf(deleteDeltaFiles);
         originalFiles = ImmutableList.copyOf(originalFiles);
     }
 
@@ -57,7 +58,7 @@ public record AcidInfo(
     {
         return INSTANCE_SIZE
                 + estimatedSizeOf(partitionLocation)
-                + estimatedSizeOf(deleteDeltaDirectories, SizeOf::estimatedSizeOf)
+                + estimatedSizeOf(deleteDeltaFiles, SizeOf::estimatedSizeOf)
                 + estimatedSizeOf(originalFiles, OriginalFileInfo::getRetainedSizeInBytes);
     }
 
@@ -84,7 +85,7 @@ public record AcidInfo(
     public static class Builder
     {
         private final Location partitionLocation;
-        private final List<String> deleteDeltaDirectories = new ArrayList<>();
+        private final ListMultimap<Integer, String> bucketIdToDeleteDeltaFiles = ArrayListMultimap.create();
         private final ListMultimap<Integer, OriginalFileInfo> bucketIdToOriginalFileInfoMap = ArrayListMultimap.create();
         private boolean orcAcidVersionValidated;
 
@@ -93,17 +94,18 @@ public record AcidInfo(
             partitionLocation = requireNonNull(partitionPath, "partitionPath is null");
         }
 
-        public Builder addDeleteDelta(Location deleteDeltaPath)
+        public Builder addDeleteDeltaFile(Location deleteDeltaFile, int bucketId)
         {
-            requireNonNull(deleteDeltaPath, "deleteDeltaPath is null");
-            Location partitionPathFromDeleteDelta = deleteDeltaPath.parentDirectory();
+            requireNonNull(deleteDeltaFile, "deleteDeltaFile is null");
+            Location deleteDeltaDirectory = deleteDeltaFile.parentDirectory();
+            Location partitionPathFromDeleteDelta = deleteDeltaDirectory.parentDirectory();
             checkArgument(
                     partitionLocation.equals(partitionPathFromDeleteDelta),
                     "Partition location in DeleteDelta '%s' does not match stored location '%s'",
                     partitionPathFromDeleteDelta,
                     partitionLocation);
 
-            deleteDeltaDirectories.add(deleteDeltaPath.fileName());
+            bucketIdToDeleteDeltaFiles.put(bucketId, deleteDeltaDirectory.fileName() + "/" + deleteDeltaFile.fileName());
             return this;
         }
 
@@ -133,7 +135,7 @@ public record AcidInfo(
                     bucketId > -1 && bucketIdToOriginalFileInfoMap.containsKey(bucketId),
                     "Bucket Id to OriginalFileInfo map should have entry for requested bucket id: %s",
                     bucketId);
-            return new AcidInfo(partitionLocation.toString(), deleteDeltaDirectories, bucketIdToOriginalFileInfoMap.get(bucketId), bucketId, orcAcidVersionValidated);
+            return new AcidInfo(partitionLocation.toString(), bucketIdToDeleteDeltaFiles.get(bucketId), bucketIdToOriginalFileInfoMap.get(bucketId), bucketId, orcAcidVersionValidated);
         }
 
         /// Build for original format files in a base or delta directory, e.g. added by Hive `LOAD DATA`.
@@ -141,17 +143,18 @@ public record AcidInfo(
         {
             checkArgument(bucketId > -1, "Invalid bucket id: %s", bucketId);
             checkArgument(!originalFiles.isEmpty(), "originalFiles is empty");
-            return new AcidInfo(partitionLocation.toString(), deleteDeltaDirectories, originalFiles, bucketId, orcAcidVersionValidated);
+            return new AcidInfo(partitionLocation.toString(), bucketIdToDeleteDeltaFiles.get(bucketId), originalFiles, bucketId, orcAcidVersionValidated);
         }
 
-        public Optional<AcidInfo> build()
+        public Optional<AcidInfo> build(int bucketId)
         {
-            if (deleteDeltaDirectories.isEmpty() && orcAcidVersionValidated) {
+            List<String> deleteDeltaFiles = bucketIdToDeleteDeltaFiles.get(bucketId);
+            if (deleteDeltaFiles.isEmpty() && orcAcidVersionValidated) {
                 // We do not want to bail out with `Optional.empty()` if ORC ACID version was not validated based on _orc_acid_version file.
                 // If we did so extra validation in OrcPageSourceFactory (based on file metadata) would not be performed.
                 return Optional.empty();
             }
-            return Optional.of(new AcidInfo(partitionLocation.toString(), deleteDeltaDirectories, ImmutableList.of(), -1, orcAcidVersionValidated));
+            return Optional.of(new AcidInfo(partitionLocation.toString(), deleteDeltaFiles, ImmutableList.of(), -1, orcAcidVersionValidated));
         }
     }
 }

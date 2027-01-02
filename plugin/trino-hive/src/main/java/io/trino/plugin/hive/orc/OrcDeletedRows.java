@@ -45,10 +45,8 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOfObjectArray;
-import static io.trino.plugin.hive.BackgroundHiveSplitLoader.hasAttemptId;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_BAD_DATA;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_CURSOR_ERROR;
-import static io.trino.plugin.hive.util.AcidTables.bucketFileName;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static java.util.Objects.requireNonNull;
@@ -62,7 +60,6 @@ public class OrcDeletedRows
 
     private static final long DELETED_ROWS_MEMORY_INCREASE_YIELD_THREHOLD = 32 * 1204 * 1024;
 
-    private final String sourceFileName;
     private final OrcDeleteDeltaPageSourceFactory pageSourceFactory;
     private final TrinoFileSystem fileSystem;
     private final AcidInfo acidInfo;
@@ -84,7 +81,6 @@ public class OrcDeletedRows
     }
 
     public OrcDeletedRows(
-            String sourceFileName,
             OrcDeleteDeltaPageSourceFactory pageSourceFactory,
             ConnectorIdentity identity,
             TrinoFileSystemFactory fileSystemFactory,
@@ -92,7 +88,6 @@ public class OrcDeletedRows
             Optional<SyntheticRowIdPrefix> syntheticRowIdPrefix,
             AggregatedMemoryContext memoryContext)
     {
-        this.sourceFileName = requireNonNull(sourceFileName, "sourceFileName is null");
         this.pageSourceFactory = requireNonNull(pageSourceFactory, "pageSourceFactory is null");
         this.fileSystem = requireNonNull(fileSystemFactory, "fileSystemFactory is null").create(identity);
         this.acidInfo = requireNonNull(acidInfo, "acidInfo is null");
@@ -294,7 +289,7 @@ public class OrcDeletedRows
         private final ImmutableSet.Builder<RowId> deletedRowsBuilder = ImmutableSet.builder();
         private int deletedRowsBuilderSize;
         @Nullable
-        private Iterator<String> deleteDeltaDirectories;
+        private Iterator<String> deleteDeltaFiles;
         @Nullable
         private ConnectorPageSource currentPageSource;
         @Nullable
@@ -307,19 +302,16 @@ public class OrcDeletedRows
         {
             long initialMemorySize = retainedMemorySize(deletedRowsBuilderSize, currentPage);
 
-            if (deleteDeltaDirectories == null) {
-                deleteDeltaDirectories = acidInfo.deleteDeltaDirectories().iterator();
+            if (deleteDeltaFiles == null) {
+                deleteDeltaFiles = acidInfo.deleteDeltaFiles().iterator();
             }
 
-            while (deleteDeltaDirectories.hasNext() || currentPageSource != null) {
+            while (deleteDeltaFiles.hasNext() || currentPageSource != null) {
                 try {
                     if (currentPageSource == null) {
-                        String deleteDeltaDirectory = deleteDeltaDirectories.next();
-                        currentPath = createPath(acidInfo, deleteDeltaDirectory, sourceFileName);
+                        currentPath = Location.of(acidInfo.partitionLocation()).appendPath(deleteDeltaFiles.next());
                         TrinoInputFile inputFile = fileSystem.newInputFile(currentPath);
-                        if (inputFile.exists()) {
-                            currentPageSource = pageSourceFactory.createPageSource(inputFile).orElseGet(EmptyPageSource::new);
-                        }
+                        currentPageSource = pageSourceFactory.createPageSource(inputFile).orElseGet(EmptyPageSource::new);
                     }
 
                     if (currentPageSource != null) {
@@ -389,23 +381,6 @@ public class OrcDeletedRows
     {
         long pageSize = (currentPage != null) ? currentPage.getRetainedSizeInBytes() : 0;
         return sizeOfObjectArray(rowCount) + ((long) rowCount * RowId.INSTANCE_SIZE) + pageSize;
-    }
-
-    private static Location createPath(AcidInfo acidInfo, String deleteDeltaDirectory, String fileName)
-    {
-        Location directory = Location.of(acidInfo.partitionLocation()).appendPath(deleteDeltaDirectory);
-
-        // When direct insert is enabled base and delta directories contain bucket_[id]_[attemptId] files
-        // but delete delta directories contain bucket files without attemptId so we have to remove it from filename.
-        if (hasAttemptId(fileName)) {
-            return directory.appendPath(fileName.substring(0, fileName.lastIndexOf('_')));
-        }
-
-        if (acidInfo.hasOriginalFiles()) {
-            // Original file format is different from delete delta, construct delete delta file path from bucket ID of original file.
-            return bucketFileName(directory, acidInfo.bucketId());
-        }
-        return directory.appendPath(fileName);
     }
 
     private record RowId(long originalTransaction, int bucket, int statementId, long rowId)
