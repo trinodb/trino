@@ -83,6 +83,7 @@ import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.disk.LocalDiskSpaceManager.REFRESH_INTERVAL;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.PagesSerdes.createSpillingPagesSerdeFactory;
 import static io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode.FAIL_AT_BUDGET;
@@ -94,6 +95,7 @@ import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.TimeUnit.DAYS;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -149,6 +151,8 @@ abstract class AbstractTestTieredSpill
             remoteIo.awaitIdle();
             assertThat(listFiles(spillPath)).isEmpty();
             assertThat(spillSpace.getCurrentBytes()).isZero();
+            // The last reading of the disk may count a cached block that was deleted during it, so make the next check read the disk again.
+            ticker.increment(REFRESH_INTERVAL.toMillis(), MILLISECONDS);
             // Nothing is reserved, and no written bytes are left on an account.
             assertThat(disks.headroomBytes()).isEqualTo(disk.totalBytes());
             assertThat(store.objects()).isEmpty();
