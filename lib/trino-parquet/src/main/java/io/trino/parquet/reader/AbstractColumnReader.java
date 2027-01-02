@@ -73,6 +73,11 @@ public abstract class AbstractColumnReader<BufferType>
     public void setPageReader(PageReader pageReader, Optional<FilteredRowRanges> rowRanges)
     {
         this.pageReader = requireNonNull(pageReader, "pageReader");
+        this.rowRanges = createRowRangesIterator(rowRanges);
+        if (pageReader.deferDictionaryPage()) {
+            // The dictionary is decoded when a page uses it
+            return;
+        }
         // The dictionary page must be placed at the first position of the column chunk
         // if it is partly or completely dictionary encoded. At most one dictionary page
         // can be placed in a column chunk.
@@ -89,7 +94,6 @@ public abstract class AbstractColumnReader<BufferType>
                 pageReader.releaseCurrentPage();
             }
         }
-        this.rowRanges = createRowRangesIterator(rowRanges);
     }
 
     @Override
@@ -112,7 +116,11 @@ public abstract class AbstractColumnReader<BufferType>
         ValueDecoder<BufferType> valueDecoder;
         if (encoding == PLAIN_DICTIONARY || encoding == RLE_DICTIONARY) {
             if (dictionaryDecoder == null) {
-                throw new ParquetDecodingException(format("Dictionary is missing for %s", field));
+                DictionaryPage dictionaryPage = pageReader.readDeferredDictionaryPage();
+                if (dictionaryPage == null) {
+                    throw new ParquetDecodingException(format("Dictionary is missing for %s", field));
+                }
+                dictionaryDecoder = dictionaryDecoderProvider.create(dictionaryPage, isNonNull());
             }
             valueDecoder = dictionaryDecoder;
         }

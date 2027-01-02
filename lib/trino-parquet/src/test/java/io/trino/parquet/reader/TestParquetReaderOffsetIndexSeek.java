@@ -28,6 +28,7 @@ import io.trino.spi.Page;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.connector.SourcePage;
@@ -48,6 +49,7 @@ import org.apache.parquet.column.values.plain.PlainValuesWriter;
 import org.apache.parquet.column.values.rle.RunLengthBitPackingHybridValuesWriter;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.format.PageHeader;
 import org.apache.parquet.format.PageLocation;
 import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.ParquetFileWriter;
@@ -66,6 +68,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Random;
@@ -77,10 +80,12 @@ import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetMetadataConverter.fromParquetOffsetIndex;
+import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
 import static io.trino.parquet.ParquetTestUtils.createParquetReader;
 import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -462,8 +467,8 @@ class TestParquetReaderOffsetIndexSeek
         Slice file = writeTrinoFile(expected);
         // Matches every page of the first row group, but not every row, so the column index store is read for it
         TupleDomain<String> predicate = TupleDomain.withColumnDomains(ImmutableMap.of("id", Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, 5L)), false)));
-        int totalPages = read(dataSource(file, options), options, TYPES, COLUMN_NAMES, expected, predicate, (_, _) -> true).dataPageReadCount();
-        ReadResult result = read(dataSource(file, options), options, TYPES, COLUMN_NAMES, expected, predicate, TestParquetReaderOffsetIndexSeek::isEndOfRowGroup);
+        int totalPages = read(dataSource(file, options), options, TYPES, COLUMN_NAMES, expected, predicate, 0, (_, _) -> true).dataPageReadCount();
+        ReadResult result = read(dataSource(file, options), options, TYPES, COLUMN_NAMES, expected, predicate, 0, TestParquetReaderOffsetIndexSeek::isEndOfRowGroup);
         assertThat(result.dataPageReadCount()).isLessThan(totalPages);
     }
 
@@ -522,6 +527,120 @@ class TestParquetReaderOffsetIndexSeek
         // Every part is read whole by a request of its own, so leaving parts out saves both bytes and requests
         assertThat(selected.readBytes()).isLessThan(all.readBytes());
         assertThat(selected.dataRequests()).isLessThan(all.dataRequests());
+    }
+
+    @Test
+    void testDictionaryDecodedOnlyForPagesUsingIt()
+            throws IOException
+    {
+        // The first payloads repeat, so their pages are dictionary encoded. The dictionary falls back to plain values after them.
+        int rowCount = 2_000;
+        Random random = new Random(42);
+        ArrayType arrayType = new ArrayType(VARCHAR);
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR, arrayType);
+        List<String> columnNames = ImmutableList.of("id", "payload", "payloads");
+        BlockBuilder ids = BIGINT.createBlockBuilder(null, rowCount);
+        BlockBuilder flatPayloads = VARCHAR.createBlockBuilder(null, rowCount);
+        ArrayBlockBuilder nestedPayloads = arrayType.createBlockBuilder(null, rowCount);
+        for (int row = 0; row < rowCount; row++) {
+            BIGINT.writeLong(ids, row);
+            if (row % 7 == 0) {
+                flatPayloads.appendNull();
+                nestedPayloads.appendNull();
+                continue;
+            }
+            StringBuilder payload = new StringBuilder("repeated" + row % 10);
+            if (row >= 500) {
+                random.ints(60, 'a', 'z' + 1).forEach(payload::appendCodePoint);
+            }
+            VARCHAR.writeString(flatPayloads, payload.toString());
+            nestedPayloads.buildEntry(elements -> VARCHAR.writeString(elements, payload.toString()));
+        }
+        Page expected = new Page(ids.build(), flatPayloads.build(), nestedPayloads.build());
+        Slice file = writeParquetFile(
+                ParquetWriterOptions.builder()
+                        .setMaxPageValueCount(100)
+                        .setBatchSize(10)
+                        .setMaxDictionaryPageSize(DataSize.of(1, KILOBYTE))
+                        .build(),
+                types,
+                columnNames,
+                ImmutableList.of(expected));
+
+        // Leaves out the first two dictionary encoded pages, but not the others
+        readFrom(file, types, columnNames, expected, 200);
+
+        // A dictionary which cannot be decompressed fails only the reads which need it
+        byte[] corrupted = file.getBytes();
+        List<ColumnChunkMetadata> chunks = MetadataReader.readFooter(new TestingParquetDataSource(file, ParquetReaderOptions.defaultOptions()), Optional.empty())
+                .getBlocks().getFirst().columns();
+        for (ColumnChunkMetadata chunk : chunks.subList(1, chunks.size())) {
+            assertThat(chunk.hasDictionaryPage()).isTrue();
+            int offset = toIntExact(chunk.getDictionaryPageOffset());
+            ByteArrayInputStream input = new ByteArrayInputStream(corrupted, offset, corrupted.length - offset);
+            PageHeader header = Util.readPageHeader(input);
+            int dataOffset = corrupted.length - input.available();
+            Arrays.fill(corrupted, dataOffset, dataOffset + header.getCompressed_page_size(), (byte) 0xFF);
+        }
+        for (int column = 1; column < types.size(); column++) {
+            List<Type> readTypes = ImmutableList.of(BIGINT, types.get(column));
+            List<String> readNames = ImmutableList.of("id", columnNames.get(column));
+            Page readColumns = expected.getColumns(0, column);
+            readFrom(wrappedBuffer(corrupted), readTypes, readNames, readColumns, 1_000);
+            assertThatThrownBy(() -> readFrom(wrappedBuffer(corrupted), readTypes, readNames, readColumns, 200))
+                    .isInstanceOf(RuntimeException.class);
+        }
+    }
+
+    @Test
+    void testDictionaryBlocksWithoutFirstPage()
+            throws IOException
+    {
+        // Every page has 100 rows with the same value, so the column index leaves out the first two pages
+        int rowCount = 2_000;
+        BlockBuilder values = VARCHAR.createBlockBuilder(null, rowCount);
+        for (int row = 0; row < rowCount; row++) {
+            VARCHAR.writeString(values, "value%02d".formatted(row / 100));
+        }
+        List<Type> types = ImmutableList.of(VARCHAR);
+        List<String> columnNames = ImmutableList.of("value");
+        Slice file = writeParquetFile(
+                ParquetWriterOptions.builder()
+                        .setMaxPageValueCount(100)
+                        .setBatchSize(10)
+                        .build(),
+                types,
+                columnNames,
+                ImmutableList.of(new Page(values.build())));
+        ParquetReaderOptions options = ParquetReaderOptions.defaultOptions();
+        ParquetDataSource dataSource = new TestingParquetDataSource(file, options);
+        ParquetMetadata metadata = MetadataReader.readFooter(dataSource, Optional.empty());
+        assertThat(isOnlyDictionaryEncodingPages(getOnlyElement(getOnlyElement(metadata.getBlocks()).columns()))).isTrue();
+
+        TupleDomain<String> predicate = TupleDomain.withColumnDomains(ImmutableMap.of("value", Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(VARCHAR, utf8Slice("value02"))), false)));
+        try (ParquetReader reader = createParquetReader(dataSource, metadata, options, newSimpleAggregatedMemoryContext(), types, columnNames, predicate)) {
+            int row = 200;
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                Block block = page.getBlock(0);
+                // A single value is never a dictionary block
+                if (block.getPositionCount() > 1) {
+                    assertThat(block).isInstanceOf(DictionaryBlock.class);
+                }
+                for (int position = 0; position < block.getPositionCount(); position++) {
+                    assertThat(VARCHAR.getSlice(block, position).toStringUtf8()).isEqualTo("value%02d".formatted((row + position) / 100));
+                }
+                row += block.getPositionCount();
+            }
+            assertThat(row).isEqualTo(rowCount);
+        }
+    }
+
+    private static void readFrom(Slice file, List<Type> types, List<String> columnNames, Page expected, int firstRow)
+            throws IOException
+    {
+        ParquetReaderOptions options = ParquetReaderOptions.defaultOptions();
+        TupleDomain<String> predicate = TupleDomain.withColumnDomains(ImmutableMap.of("id", Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, (long) firstRow)), false)));
+        read(dataSource(file, options), options, types, columnNames, expected, predicate, firstRow, (_, _) -> true);
     }
 
     // Reads the ids of every batch as a filter would, and the payloads of the batches of at least 100 rows, the only ones the filter passes,
@@ -725,10 +844,10 @@ class TestParquetReaderOffsetIndexSeek
     private static ReadResult read(CountingParquetDataSource dataSource, ParquetReaderOptions options, List<Type> types, List<String> columnNames, Page expected, BiPredicate<Integer, Integer> readColumn)
             throws IOException
     {
-        return read(dataSource, options, types, columnNames, expected, TupleDomain.all(), readColumn);
+        return read(dataSource, options, types, columnNames, expected, TupleDomain.all(), 0, readColumn);
     }
 
-    private static ReadResult read(CountingParquetDataSource dataSource, ParquetReaderOptions options, List<Type> types, List<String> columnNames, Page expected, TupleDomain<String> predicate, BiPredicate<Integer, Integer> readColumn)
+    private static ReadResult read(CountingParquetDataSource dataSource, ParquetReaderOptions options, List<Type> types, List<String> columnNames, Page expected, TupleDomain<String> predicate, int firstRow, BiPredicate<Integer, Integer> readColumn)
             throws IOException
     {
         ParquetMetadata metadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty());
@@ -745,7 +864,7 @@ class TestParquetReaderOffsetIndexSeek
                 predicate)) {
             // the id column is read in every batch to verify the position of the rows
             boolean hasIds = columnNames.getFirst().equals("id");
-            int row = 0;
+            int row = firstRow;
             for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
                 if (hasIds) {
                     Block ids = page.getBlock(0);
@@ -765,7 +884,7 @@ class TestParquetReaderOffsetIndexSeek
                 }
                 row += page.getPositionCount();
             }
-            assertThat(row).isEqualTo(ROWS);
+            assertThat(row).isEqualTo(expected.getPositionCount());
             dataPageReadCount = reader.getDataPageReadCount();
         }
         return new ReadResult(readPositions, dataPageReadCount, dataSource.getReadBytes(), dataSource.requests() - footerRequests);
