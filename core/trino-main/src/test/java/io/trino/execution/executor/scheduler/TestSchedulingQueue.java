@@ -15,6 +15,7 @@ package io.trino.execution.executor.scheduler;
 
 import org.junit.jupiter.api.Test;
 
+import static io.trino.execution.executor.scheduler.FairScheduler.QUANTUM_NANOS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestSchedulingQueue
@@ -359,6 +360,88 @@ public class TestSchedulingQueue
 
         assertThat(queue.dequeue(1000)).isEqualTo("T2");
         assertThat(queue.dequeue(1000)).isEqualTo("T1");
+    }
+
+    @Test
+    public void testExpectedWeightDoesNotDelayNewGroup()
+    {
+        SchedulingQueue<String, String> queue = new SchedulingQueue<>();
+        queue.startGroup("G1");
+        queue.startGroup("G2");
+
+        queue.enqueue("G1", "T1.1", 0);
+        queue.enqueue("G1", "T1.2", 0);
+        assertThat(queue.dequeue(1000)).isEqualTo("T1.1");
+        queue.enqueue("G2", "T2.1", 0);
+        queue.finish("G1", "T1.1", 10);
+
+        assertThat(queue.dequeue(1000)).isEqualTo("T2.1");
+    }
+
+    @Test
+    public void testLongTaskProgressesWhileShortTasksKeepArriving()
+    {
+        SchedulingQueue<String, String> queue = new SchedulingQueue<>();
+        queue.startGroup("long");
+        queue.enqueue("long", "long", 0);
+        for (int i = 0; i < 8; i++) {
+            queue.startGroup("short" + i);
+            queue.enqueue("short" + i, "short" + i, 0);
+        }
+
+        // every short task leaves after one run, and another one replaces it
+        int longRuns = 0;
+        for (int i = 8; i < 908; i++) {
+            String task = queue.dequeue(100);
+            if (task.equals("long")) {
+                longRuns++;
+                queue.enqueue("long", "long", 100);
+                continue;
+            }
+            queue.finish(task, task, 100);
+            queue.finishGroup(task);
+            queue.startGroup("short" + i);
+            queue.enqueue("short" + i, "short" + i, 0);
+        }
+        // an even share of the 900 runs among 9 groups is 100
+        assertThat(longRuns).isBetween(90, 110);
+    }
+
+    @Test
+    public void testNewGroupDoesNotWaitForLaggingGroupToCatchUp()
+    {
+        SchedulingQueue<String, String> queue = new SchedulingQueue<>();
+        queue.startGroup("lagging");
+        queue.startGroup("busy");
+        queue.enqueue("lagging", "L", 0);
+        queue.enqueue("busy", "B", 0);
+        assertThat(queue.dequeue(QUANTUM_NANOS)).isEqualTo("L");
+        assertThat(queue.dequeue(QUANTUM_NANOS)).isEqualTo("B");
+        queue.enqueue("busy", "B", 1000 * QUANTUM_NANOS);
+        queue.enqueue("lagging", "L", 0);
+
+        queue.startGroup("new");
+        queue.enqueue("new", "N", 0);
+        assertThat(queue.dequeue(QUANTUM_NANOS)).isEqualTo("L");
+        queue.enqueue("lagging", "L", QUANTUM_NANOS);
+        assertThat(queue.dequeue(QUANTUM_NANOS)).isEqualTo("N");
+    }
+
+    @Test
+    public void testNewGroupCompetesEvenlyAfterAllOthersBlocked()
+    {
+        SchedulingQueue<String, String> queue = new SchedulingQueue<>();
+        queue.startGroup("old");
+        queue.enqueue("old", "O", 0);
+        assertThat(queue.dequeue(100)).isEqualTo("O");
+        queue.block("old", "O", 1000);
+
+        queue.enqueue("old", "O", 0);
+        queue.startGroup("new");
+        queue.enqueue("new", "N", 0);
+        assertThat(queue.dequeue(100)).isEqualTo("O");
+        queue.enqueue("old", "O", 100);
+        assertThat(queue.dequeue(100)).isEqualTo("N");
     }
 
     @Test

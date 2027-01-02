@@ -74,6 +74,7 @@ public class TaskManagerConfig
     private int minDriversPerTask = 3;
     private int maxDriversPerTask = Integer.MAX_VALUE;
     private boolean idleLeafSplitAdmissionEnabled = true;
+    private boolean queryFairLeafSplitsEnabled;
     private Duration splitConcurrencyAdjustmentInterval = new Duration(100, TimeUnit.MILLISECONDS);
 
     private DataSize sinkMaxBufferSize = DataSize.of(32, Unit.MEGABYTE);
@@ -427,6 +428,19 @@ public class TaskManagerConfig
     public TaskManagerConfig setIdleLeafSplitAdmissionEnabled(boolean idleLeafSplitAdmissionEnabled)
     {
         this.idleLeafSplitAdmissionEnabled = idleLeafSplitAdmissionEnabled;
+        return this;
+    }
+
+    public boolean isQueryFairLeafSplitsEnabled()
+    {
+        return queryFairLeafSplitsEnabled;
+    }
+
+    @Config("task.query-fair-leaf-splits.enabled")
+    @ConfigDescription("Give free leaf split drivers to the query with the fewest running leaf splits on the worker")
+    public TaskManagerConfig setQueryFairLeafSplitsEnabled(boolean queryFairLeafSplitsEnabled)
+    {
+        this.queryFairLeafSplitsEnabled = queryFairLeafSplitsEnabled;
         return this;
     }
 

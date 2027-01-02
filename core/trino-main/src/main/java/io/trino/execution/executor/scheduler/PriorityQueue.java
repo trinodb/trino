@@ -95,6 +95,11 @@ final class PriorityQueue<T>
         return entries.isEmpty();
     }
 
+    public int size()
+    {
+        return entries.size();
+    }
+
     public Set<T> values()
     {
         return entries.keySet();
