@@ -132,11 +132,12 @@ public final class TableMetadataReader
 
     /**
      * Drops the metadata cached for the table, as a dropped or unregistered table can later be registered again
-     * with different content at a metadata location it used before.
+     * with different content at a metadata location it used before. Entries of other catalogs of this plugin are
+     * dropped too, as they can read the table from the same metastore.
      */
     public void invalidate(SchemaTableName table)
     {
-        cache.ifPresent(cache -> invalidateAllIf(cache, key -> key.reader() == this && key.table().equals(table)));
+        cache.ifPresent(cache -> invalidateAllIf(cache, key -> key.table().equals(table)));
     }
 
     // Frees the budget that the catalog used, when it shuts down, such as on DROP CATALOG

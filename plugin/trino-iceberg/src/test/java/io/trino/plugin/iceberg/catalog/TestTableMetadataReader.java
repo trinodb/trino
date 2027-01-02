@@ -50,6 +50,7 @@ import java.util.stream.IntStream;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.plugin.iceberg.IcebergUtil.buildSchemaIndexes;
 import static io.trino.plugin.iceberg.IcebergUtil.withPrivateMetadata;
+import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.apache.iceberg.TableProperties.FORMAT_VERSION;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -274,6 +275,25 @@ final class TestTableMetadataReader
         reader.invalidate(TABLE);
         assertThat(reader.read(TABLE, fileIo, metadataLocation).properties()).containsEntry("key", "value");
         assertThat(reader.read(otherTable, fileIo, otherMetadataLocation)).isSameAs(otherCached);
+    }
+
+    // Other catalogs of the plugin can read the table from the same metastore
+    @Test
+    void testInvalidateInAllCatalogs()
+    {
+        String metadataLocation = writeMetadata(ImmutableMap.of());
+        // Other tests use the same cache at the same time, so the table has its own name
+        SchemaTableName table = new SchemaTableName("test_schema", "test_table_" + randomNameSuffix());
+        TableMetadataReader reader = new TableMetadataReader(new IcebergConfig());
+        TableMetadataReader otherReader = new TableMetadataReader(new IcebergConfig());
+
+        reader.read(table, fileIo, metadataLocation);
+        TableMetadata otherCached = otherReader.read(table, fileIo, metadataLocation);
+        rewriteMetadata(metadataLocation, ImmutableMap.of("key", "value"));
+        assertThat(otherReader.read(table, fileIo, metadataLocation)).isSameAs(otherCached);
+
+        reader.invalidate(table);
+        assertThat(otherReader.read(table, fileIo, metadataLocation).properties()).containsEntry("key", "value");
     }
 
     @Test
