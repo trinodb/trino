@@ -14,8 +14,10 @@
 package io.trino.plugin.functions.python;
 
 import io.airlift.slice.DynamicSliceOutput;
+import io.airlift.slice.Slice;
 import io.airlift.slice.SliceInput;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
 import io.trino.spi.type.ArrayType;
@@ -27,15 +29,19 @@ import io.trino.type.IntervalYearMonthType;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Objects;
+import java.util.stream.Stream;
 
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createEmptyLongsBlock;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRowBlock;
 import static io.trino.plugin.functions.python.TrinoTypes.binaryToJava;
 import static io.trino.plugin.functions.python.TrinoTypes.javaToBinary;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.spi.block.MapHashTables.HashBuildMode.DUPLICATE_NOT_CHECKED;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -66,6 +72,74 @@ class TestTrinoTypes
         assertBlockEquals(row, array.getObject(result.getRawFieldBlock(0), result.getRawIndex()), rows);
         assertThat(BIGINT.getLong(result.getRawFieldBlock(1), result.getRawIndex())).isEqualTo(99);
         assertThat(input.available()).isZero();
+    }
+
+    @Test
+    void testNullRowsInCollections()
+    {
+        Object[][] mixed = new Object[70][];
+        mixed[2] = new Object[] {null, "first"};
+        mixed[3] = new Object[] {null, null};
+        mixed[65] = new Object[] {42L, "last"};
+        assertRowsInCollections(mixed);
+
+        assertRowsInCollections(new Object[0][]);
+        assertRowsInCollections(new Object[][] {{1L, "a"}, {2L, "b"}, {3L, "c"}});
+        assertRowsInCollections(new Object[2][]);
+    }
+
+    private static void assertRowsInCollections(Object[][] values)
+    {
+        RowType row = RowType.anonymousRow(BIGINT, VARCHAR);
+        ArrayType array = new ArrayType(row);
+        MapType map = new MapType(BIGINT, row, new TypeOperators());
+        Block rows = createRowBlock(row.getFieldTypes(), values);
+        Block keys = createLongSequenceBlock(10, 10 + values.length);
+        SqlMap expected = new SqlMap(map, DUPLICATE_NOT_CHECKED, keys, rows);
+
+        RowType enclosing = RowType.anonymousRow(map, array, BIGINT);
+        Slice encoded = javaToBinary(enclosing.getFieldTypes(), new Object[] {expected, rows, 99L});
+
+        SliceInput input = encoded.getInput();
+        assertThat(input.readBoolean()).isTrue(); // enclosing row
+        SqlMap actualMap = (SqlMap) binaryToJava(map, input);
+        Block actualArray = (Block) binaryToJava(array, input);
+        assertMap(row, actualMap, keys, rows);
+        assertBlockEquals(row, actualArray, rows);
+        if (values.length > 0 && Stream.of(values).allMatch(Objects::isNull)) {
+            assertThat(actualMap.getRawValueBlock()).isInstanceOf(RunLengthEncodedBlock.class);
+            assertThat(actualArray).isInstanceOf(RunLengthEncodedBlock.class);
+        }
+        assertThat(binaryToJava(BIGINT, input)).isEqualTo(99L);
+        assertThat(input.available()).isZero();
+
+        // Inside the row, the collections are appended to their parent's builders
+        input = encoded.getInput();
+        SqlRow result = (SqlRow) binaryToJava(enclosing, input);
+        int index = result.getRawIndex();
+        assertMap(row, map.getObject(result.getRawFieldBlock(0), index), keys, rows);
+        assertBlockEquals(row, array.getObject(result.getRawFieldBlock(1), index), rows);
+        assertThat(BIGINT.getLong(result.getRawFieldBlock(2), index)).isEqualTo(99);
+        assertThat(input.available()).isZero();
+    }
+
+    private static void assertMap(RowType valueType, SqlMap actual, Block keys, Block values)
+    {
+        int offset = actual.getRawOffset();
+        assertBlockEquals(BIGINT, actual.getRawKeyBlock().getRegion(offset, actual.getSize()), keys);
+        assertBlockEquals(valueType, actual.getRawValueBlock().getRegion(offset, actual.getSize()), values);
+    }
+
+    @Test
+    void testNullKeyInRowMap()
+    {
+        MapType mapType = new MapType(BIGINT, RowType.anonymousRow(BIGINT), new TypeOperators());
+        DynamicSliceOutput output = new DynamicSliceOutput(8);
+        output.appendByte(1).appendInt(1);
+        output.appendByte(0).appendByte(0);
+        assertTrinoExceptionThrownBy(() -> binaryToJava(mapType, output.slice().getInput()))
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("map key cannot be null");
     }
 
     @Test
