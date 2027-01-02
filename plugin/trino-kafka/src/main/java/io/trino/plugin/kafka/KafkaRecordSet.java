@@ -29,8 +29,8 @@ import io.trino.spi.connector.RecordSet;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
-import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.header.Headers;
@@ -114,7 +114,7 @@ public class KafkaRecordSet
             implements RecordCursor
     {
         private final TopicPartition topicPartition;
-        private final KafkaConsumer<byte[], byte[]> kafkaConsumer;
+        private final Consumer<byte[], byte[]> kafkaConsumer;
         private Iterator<ConsumerRecord<byte[], byte[]>> records = emptyIterator();
         private long completedBytes;
 

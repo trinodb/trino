@@ -14,6 +14,7 @@
 package io.trino.plugin.kafka;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
@@ -31,8 +32,9 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.Type;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.Config;
+import org.apache.kafka.clients.admin.ConfigEntry;
 import org.apache.kafka.clients.admin.DescribeConfigsResult;
-import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.OffsetAndTimestamp;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
@@ -58,6 +60,7 @@ import static io.trino.plugin.kafka.KafkaInternalFieldManager.InternalFieldId.PA
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static java.lang.Math.floorDiv;
+import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
@@ -67,15 +70,13 @@ public class KafkaFilterManager
     private static final String TOPIC_CONFIG_TIMESTAMP_KEY = "message.timestamp.type";
     private static final String TOPIC_CONFIG_TIMESTAMP_VALUE_LOG_APPEND_TIME = "LogAppendTime";
 
-    private final KafkaConsumerFactory consumerFactory;
     private final KafkaAdminFactory adminFactory;
     private final KafkaInternalFieldManager kafkaInternalFieldManager;
     private final boolean keyPartitionPushdownEnabled;
 
     @Inject
-    public KafkaFilterManager(KafkaConsumerFactory consumerFactory, KafkaAdminFactory adminFactory, KafkaInternalFieldManager kafkaInternalFieldManager, KafkaConfig kafkaConfig)
+    public KafkaFilterManager(KafkaAdminFactory adminFactory, KafkaInternalFieldManager kafkaInternalFieldManager, KafkaConfig kafkaConfig)
     {
-        this.consumerFactory = requireNonNull(consumerFactory, "consumerFactory is null");
         this.adminFactory = requireNonNull(adminFactory, "adminFactory is null");
         this.kafkaInternalFieldManager = requireNonNull(kafkaInternalFieldManager, "kafkaInternalFieldManager is null");
         this.keyPartitionPushdownEnabled = requireNonNull(kafkaConfig, "kafkaConfig is null").isKeyPartitionPushdownEnabled();
@@ -83,91 +84,119 @@ public class KafkaFilterManager
 
     public KafkaFilteringResult getKafkaFilterResult(
             ConnectorSession session,
+            Consumer<byte[], byte[]> kafkaConsumer,
             KafkaTableHandle kafkaTableHandle,
-            List<PartitionInfo> partitionInfos,
-            Map<TopicPartition, Long> partitionBeginOffsets,
-            Map<TopicPartition, Long> partitionEndOffsets)
+            List<PartitionInfo> partitionInfos)
     {
         requireNonNull(session, "session is null");
+        requireNonNull(kafkaConsumer, "kafkaConsumer is null");
         requireNonNull(kafkaTableHandle, "kafkaTableHandle is null");
         requireNonNull(partitionInfos, "partitionInfos is null");
-        requireNonNull(partitionBeginOffsets, "partitionBeginOffsets is null");
-        requireNonNull(partitionEndOffsets, "partitionEndOffsets is null");
 
         TupleDomain<ColumnHandle> constraint = kafkaTableHandle.constraint();
         verify(!constraint.isNone(), "constraint is none");
 
-        if (!constraint.isAll()) {
-            Set<Long> partitionIds = partitionInfos.stream().map(partitionInfo -> (long) partitionInfo.partition()).collect(toImmutableSet());
-
-            Map<String, Domain> domains = constraint.getDomains().orElseThrow()
-                    .entrySet().stream()
-                    .collect(toImmutableMap(
-                            entry -> ((KafkaColumnHandle) entry.getKey()).getName(),
-                            Map.Entry::getValue));
-
-            Optional<Range> offsetRanged = getDomain(PARTITION_OFFSET_FIELD, domains)
-                    .flatMap(KafkaFilterManager::filterRangeByDomain);
-            Set<Long> partitionIdsFiltered = getDomain(PARTITION_ID_FIELD, domains)
-                    .map(domain -> filterValuesByDomain(domain, partitionIds))
-                    .orElse(partitionIds);
-
-            // push down key
-            if (keyPartitionPushdownEnabled) {
-                Optional<Set<Integer>> keyPartitions = getDomain(KEY_FIELD, domains)
-                        .flatMap(domain -> getKeyPartitions(domain, partitionInfos.size()));
-                if (keyPartitions.isPresent()) {
-                    partitionIdsFiltered = partitionIdsFiltered.stream()
-                            .filter(partitionId -> keyPartitions.get().contains((int) (long) partitionId))
-                            .collect(toImmutableSet());
-                }
+        if (constraint.isAll()) {
+            if (partitionInfos.isEmpty()) {
+                return new KafkaFilteringResult(ImmutableList.of(), ImmutableMap.of(), ImmutableMap.of());
             }
-
-            Optional<Range> offsetTimestampRanged = getDomain(OFFSET_TIMESTAMP_FIELD, domains)
-                    .flatMap(KafkaFilterManager::filterRangeByDomain);
-
-            // push down offset
-            if (offsetRanged.isPresent()) {
-                Range range = offsetRanged.get();
-                partitionBeginOffsets = overridePartitionBeginOffsets(
-                        partitionBeginOffsets,
-                        _ -> (range.begin() != INVALID_KAFKA_RANGE_INDEX) ? Optional.of(range.begin()) : Optional.empty());
-                partitionEndOffsets = overridePartitionEndOffsets(
-                        partitionEndOffsets,
-                        _ -> (range.end() != INVALID_KAFKA_RANGE_INDEX) ? Optional.of(range.end()) : Optional.empty());
-            }
-
-            // push down timestamp if possible
-            if (offsetTimestampRanged.isPresent()) {
-                try (KafkaConsumer<byte[], byte[]> kafkaConsumer = consumerFactory.create(session)) {
-                    // filter negative value to avoid java.lang.IllegalArgumentException when using KafkaConsumer offsetsForTimes
-                    if (offsetTimestampRanged.get().begin() > INVALID_KAFKA_RANGE_INDEX) {
-                        long partitionBeginTimestamp = floorDiv(offsetTimestampRanged.get().begin(), MICROSECONDS_PER_MILLISECOND);
-                        Map<TopicPartition, Long> partitionBeginTimestamps = partitionBeginOffsets.entrySet().stream()
-                                .collect(toImmutableMap(Map.Entry::getKey, _ -> partitionBeginTimestamp));
-                        Map<TopicPartition, Optional<Long>> beginOffsets = findOffsetsForTimestampGreaterOrEqual(kafkaConsumer, partitionBeginTimestamps);
-                        partitionBeginOffsets = overridePartitionBeginOffsets(partitionBeginOffsets, beginOffsets::get);
-                    }
-                    if (isTimestampUpperBoundPushdownEnabled(session, kafkaTableHandle.topicName())) {
-                        if (offsetTimestampRanged.get().end() > INVALID_KAFKA_RANGE_INDEX) {
-                            long partitionEndTimestamp = floorDiv(offsetTimestampRanged.get().end(), MICROSECONDS_PER_MILLISECOND);
-                            Map<TopicPartition, Long> partitionEndTimestamps = partitionEndOffsets.entrySet().stream()
-                                    .collect(toImmutableMap(Map.Entry::getKey, _ -> partitionEndTimestamp));
-                            Map<TopicPartition, Optional<Long>> endOffsets = findOffsetsForTimestampGreaterOrEqual(kafkaConsumer, partitionEndTimestamps);
-                            partitionEndOffsets = overridePartitionEndOffsets(partitionEndOffsets, endOffsets::get);
-                        }
-                    }
-                }
-            }
-
-            // push down partitions
-            final Set<Long> finalPartitionIdsFiltered = partitionIdsFiltered;
-            List<PartitionInfo> partitionFilteredInfos = partitionInfos.stream()
-                    .filter(partitionInfo -> finalPartitionIdsFiltered.contains((long) partitionInfo.partition()))
+            List<TopicPartition> topicPartitions = partitionInfos.stream()
+                    .map(KafkaFilterManager::toTopicPartition)
                     .collect(toImmutableList());
-            return new KafkaFilteringResult(partitionFilteredInfos, partitionBeginOffsets, partitionEndOffsets);
+            Map<TopicPartition, Long> partitionBeginOffsets = kafkaConsumer.beginningOffsets(topicPartitions);
+            Map<TopicPartition, Long> partitionEndOffsets = kafkaConsumer.endOffsets(topicPartitions);
+            return new KafkaFilteringResult(partitionInfos, partitionBeginOffsets, partitionEndOffsets);
         }
-        return new KafkaFilteringResult(partitionInfos, partitionBeginOffsets, partitionEndOffsets);
+
+        Map<String, Domain> domains = constraint.getDomains().orElseThrow()
+                .entrySet().stream()
+                .collect(toImmutableMap(
+                        entry -> ((KafkaColumnHandle) entry.getKey()).getName(),
+                        Map.Entry::getValue));
+
+        Set<Long> partitionIds = partitionInfos.stream()
+                .map(partitionInfo -> (long) partitionInfo.partition())
+                .collect(toImmutableSet());
+        Set<Long> partitionIdsFiltered = getDomain(PARTITION_ID_FIELD, domains)
+                .map(domain -> filterValuesByDomain(domain, partitionIds))
+                .orElse(partitionIds);
+
+        // Push down key using the unfiltered total partition count so murmur2 hashing matches Kafka's partitioner
+        if (keyPartitionPushdownEnabled) {
+            Optional<Set<Integer>> keyPartitions = getDomain(KEY_FIELD, domains)
+                    .flatMap(domain -> getKeyPartitions(domain, partitionInfos.size()));
+            if (keyPartitions.isPresent()) {
+                Set<Integer> allowedKeyPartitions = keyPartitions.get();
+                partitionIdsFiltered = partitionIdsFiltered.stream()
+                        .filter(partitionId -> allowedKeyPartitions.contains(toIntExact(partitionId)))
+                        .collect(toImmutableSet());
+            }
+        }
+
+        Set<Long> finalPartitionIdsFiltered = partitionIdsFiltered;
+        List<PartitionInfo> filteredPartitionInfos = partitionInfos.stream()
+                .filter(partitionInfo -> finalPartitionIdsFiltered.contains((long) partitionInfo.partition()))
+                .collect(toImmutableList());
+
+        if (filteredPartitionInfos.isEmpty()) {
+            return new KafkaFilteringResult(ImmutableList.of(), ImmutableMap.of(), ImmutableMap.of());
+        }
+
+        List<TopicPartition> filteredTopicPartitions = filteredPartitionInfos.stream()
+                .map(KafkaFilterManager::toTopicPartition)
+                .collect(toImmutableList());
+        Map<TopicPartition, Long> partitionBeginOffsets = kafkaConsumer.beginningOffsets(filteredTopicPartitions);
+        Map<TopicPartition, Long> partitionEndOffsets = kafkaConsumer.endOffsets(filteredTopicPartitions);
+
+        Optional<Range> offsetRanged = getDomain(PARTITION_OFFSET_FIELD, domains)
+                .flatMap(KafkaFilterManager::filterRangeByDomain);
+        Optional<Range> offsetTimestampRanged = getDomain(OFFSET_TIMESTAMP_FIELD, domains)
+                .flatMap(KafkaFilterManager::filterRangeByDomain);
+
+        // Push down offset
+        if (offsetRanged.isPresent()) {
+            Range range = offsetRanged.get();
+            partitionBeginOffsets = overridePartitionBeginOffsets(
+                    partitionBeginOffsets,
+                    _ -> (range.begin() != INVALID_KAFKA_RANGE_INDEX) ? Optional.of(range.begin()) : Optional.empty());
+            partitionEndOffsets = overridePartitionEndOffsets(
+                    partitionEndOffsets,
+                    _ -> (range.end() != INVALID_KAFKA_RANGE_INDEX) ? Optional.of(range.end()) : Optional.empty());
+        }
+
+        // Push down timestamp if possible
+        if (offsetTimestampRanged.isPresent()) {
+            Range timestampRange = offsetTimestampRanged.get();
+            // Filter negative value to avoid java.lang.IllegalArgumentException when using Consumer.offsetsForTimes
+            if (timestampRange.begin() > INVALID_KAFKA_RANGE_INDEX) {
+                long partitionBeginTimestamp = floorDiv(timestampRange.begin(), MICROSECONDS_PER_MILLISECOND);
+                Map<TopicPartition, Long> partitionBeginTimestamps = nonEmptyPartitionTimestamps(
+                        partitionBeginOffsets,
+                        partitionEndOffsets,
+                        partitionBeginTimestamp);
+                if (!partitionBeginTimestamps.isEmpty()) {
+                    Map<TopicPartition, Optional<Long>> beginOffsets = findOffsetsForTimestampGreaterOrEqual(kafkaConsumer, partitionBeginTimestamps);
+                    partitionBeginOffsets = overridePartitionBeginOffsets(
+                            partitionBeginOffsets,
+                            partition -> beginOffsets.getOrDefault(partition, Optional.empty()));
+                }
+            }
+            if (timestampRange.end() > INVALID_KAFKA_RANGE_INDEX) {
+                long partitionEndTimestamp = floorDiv(timestampRange.end(), MICROSECONDS_PER_MILLISECOND);
+                Map<TopicPartition, Long> partitionEndTimestamps = nonEmptyPartitionTimestamps(
+                        partitionBeginOffsets,
+                        partitionEndOffsets,
+                        partitionEndTimestamp);
+                if (!partitionEndTimestamps.isEmpty() && isTimestampUpperBoundPushdownEnabled(session, kafkaTableHandle.topicName())) {
+                    Map<TopicPartition, Optional<Long>> endOffsets = findOffsetsForTimestampGreaterOrEqual(kafkaConsumer, partitionEndTimestamps);
+                    partitionEndOffsets = overridePartitionEndOffsets(
+                            partitionEndOffsets,
+                            partition -> endOffsets.getOrDefault(partition, Optional.empty()));
+                }
+            }
+        }
+
+        return new KafkaFilteringResult(filteredPartitionInfos, partitionBeginOffsets, partitionEndOffsets);
     }
 
     @VisibleForTesting
@@ -195,6 +224,9 @@ public class KafkaFilterManager
 
     private boolean isTimestampUpperBoundPushdownEnabled(ConnectorSession session, String topic)
     {
+        if (KafkaSessionProperties.isTimestampUpperBoundPushdownEnabled(session)) {
+            return true;
+        }
         try (Admin adminClient = adminFactory.create(session)) {
             ConfigResource topicResource = new ConfigResource(ConfigResource.Type.TOPIC, topic);
 
@@ -203,19 +235,41 @@ public class KafkaFilterManager
 
             if (configMap != null) {
                 Config config = configMap.get(topicResource);
-                String timestampType = config.get(TOPIC_CONFIG_TIMESTAMP_KEY).value();
-                if (TOPIC_CONFIG_TIMESTAMP_VALUE_LOG_APPEND_TIME.equals(timestampType)) {
-                    return true;
+                if (config != null) {
+                    ConfigEntry entry = config.get(TOPIC_CONFIG_TIMESTAMP_KEY);
+                    if (entry != null && TOPIC_CONFIG_TIMESTAMP_VALUE_LOG_APPEND_TIME.equals(entry.value())) {
+                        return true;
+                    }
                 }
             }
         }
         catch (Exception e) {
             throw new TrinoException(KAFKA_SPLIT_ERROR, format("Failed to get configuration for topic '%s'", topic), e);
         }
-        return KafkaSessionProperties.isTimestampUpperBoundPushdownEnabled(session);
+        return false;
     }
 
-    private static Map<TopicPartition, Optional<Long>> findOffsetsForTimestampGreaterOrEqual(KafkaConsumer<byte[], byte[]> kafkaConsumer, Map<TopicPartition, Long> timestamps)
+    private static TopicPartition toTopicPartition(PartitionInfo partitionInfo)
+    {
+        return new TopicPartition(partitionInfo.topic(), partitionInfo.partition());
+    }
+
+    private static Map<TopicPartition, Long> nonEmptyPartitionTimestamps(
+            Map<TopicPartition, Long> partitionBeginOffsets,
+            Map<TopicPartition, Long> partitionEndOffsets,
+            long timestamp)
+    {
+        ImmutableMap.Builder<TopicPartition, Long> timestamps = ImmutableMap.builder();
+        partitionBeginOffsets.forEach((partition, beginOffset) -> {
+            Long endOffset = partitionEndOffsets.get(partition);
+            if (endOffset == null || beginOffset < endOffset) {
+                timestamps.put(partition, timestamp);
+            }
+        });
+        return timestamps.buildOrThrow();
+    }
+
+    private static Map<TopicPartition, Optional<Long>> findOffsetsForTimestampGreaterOrEqual(Consumer<byte[], byte[]> kafkaConsumer, Map<TopicPartition, Long> timestamps)
     {
         Map<TopicPartition, OffsetAndTimestamp> topicPartitionOffsetAndTimestamps = kafkaConsumer.offsetsForTimes(timestamps);
         return topicPartitionOffsetAndTimestamps.entrySet().stream()

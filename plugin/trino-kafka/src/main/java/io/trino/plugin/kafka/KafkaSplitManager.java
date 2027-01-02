@@ -23,16 +23,13 @@ import io.trino.spi.connector.ConnectorSplitSource;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.Constraint;
-import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.common.PartitionInfo;
-import org.apache.kafka.common.TopicPartition;
 
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.plugin.kafka.KafkaErrorCode.KAFKA_SPLIT_ERROR;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
@@ -63,33 +60,23 @@ public class KafkaSplitManager
             Constraint constraint)
     {
         KafkaTableHandle kafkaTableHandle = (KafkaTableHandle) table;
-        try (KafkaConsumer<byte[], byte[]> kafkaConsumer = consumerFactory.create(session)) {
+        try (Consumer<byte[], byte[]> kafkaConsumer = consumerFactory.create(session)) {
             List<PartitionInfo> partitionInfos = kafkaConsumer.partitionsFor(kafkaTableHandle.topicName());
 
-            List<TopicPartition> topicPartitions = partitionInfos.stream()
-                    .map(KafkaSplitManager::toTopicPartition)
-                    .collect(toImmutableList());
-
-            Map<TopicPartition, Long> partitionBeginOffsets = kafkaConsumer.beginningOffsets(topicPartitions);
-            Map<TopicPartition, Long> partitionEndOffsets = kafkaConsumer.endOffsets(topicPartitions);
             KafkaFilteringResult kafkaFilteringResult = kafkaFilterManager.getKafkaFilterResult(
                     session,
+                    kafkaConsumer,
                     kafkaTableHandle,
-                    partitionInfos,
-                    partitionBeginOffsets,
-                    partitionEndOffsets);
-            partitionInfos = kafkaFilteringResult.partitionInfos();
-            partitionBeginOffsets = kafkaFilteringResult.partitionBeginOffsets();
-            partitionEndOffsets = kafkaFilteringResult.partitionEndOffsets();
+                    partitionInfos);
 
             Optional<String> keyDataSchemaContents = contentSchemaProvider.getKey(kafkaTableHandle);
             Optional<String> messageDataSchemaContents = contentSchemaProvider.getMessage(kafkaTableHandle);
 
             return new KafkaSplitSource(
                     kafkaTableHandle,
-                    partitionInfos,
-                    partitionBeginOffsets,
-                    partitionEndOffsets,
+                    kafkaFilteringResult.partitionInfos(),
+                    kafkaFilteringResult.partitionBeginOffsets(),
+                    kafkaFilteringResult.partitionEndOffsets(),
                     keyDataSchemaContents,
                     messageDataSchemaContents,
                     messagesPerSplit);
@@ -100,10 +87,5 @@ public class KafkaSplitManager
             }
             throw new TrinoException(KAFKA_SPLIT_ERROR, format("Cannot get partitions for table '%s' reading topic '%s'", kafkaTableHandle.tableName(), kafkaTableHandle.topicName()), e);
         }
-    }
-
-    private static TopicPartition toTopicPartition(PartitionInfo partitionInfo)
-    {
-        return new TopicPartition(partitionInfo.topic(), partitionInfo.partition());
     }
 }
