@@ -166,6 +166,27 @@ final class TestIcebergPageSink
     }
 
     @Test
+    void testFilesShareWriteSchema()
+    {
+        FakeWriterFactory factory = new FakeWriterFactory(_ -> new FakeWriter(500, 250, 50, 12, () -> {}));
+        // Each page exceeds the target file size, so the second page starts new files
+        IcebergPageSink sink = createPageSink(PARTITIONED_SPEC, factory, DataSize.of(1, BYTE), ImmutableList.of(), directExecutor());
+        assertThat(sink.appendPage(page(new long[] {1, 2}))).isCompleted();
+        assertThat(sink.appendPage(page(new long[] {1, 2}))).isCompleted();
+        assertThat(sink.finish()).isCompleted();
+
+        assertThat(factory.writeSchemas).hasSize(4);
+        IcebergWriteSchema writeSchema = factory.writeSchemas.getFirst();
+        assertThat(factory.writeSchemas).allSatisfy(schema -> assertThat(schema).isSameAs(writeSchema));
+
+        // Opening another file must reuse the format-specific schema as well.
+        assertThat(writeSchema.parquetSchema()).isSameAs(writeSchema.parquetSchema());
+        assertThat(writeSchema.parquetPrimitiveTypes()).isSameAs(writeSchema.parquetPrimitiveTypes());
+        assertThat(writeSchema.orcTypes()).isSameAs(writeSchema.orcTypes());
+        assertThat(writeSchema.fileSchema()).isSameAs(writeSchema.fileSchema());
+    }
+
+    @Test
     void testSynchronousFinishMode()
             throws Exception
     {
@@ -922,6 +943,7 @@ final class TestIcebergPageSink
         private final IntFunction<FakeWriter> writerSupplier;
         private final AtomicInteger nextIndex = new AtomicInteger();
         final List<FakeWriter> writers = new CopyOnWriteArrayList<>();
+        final List<IcebergWriteSchema> writeSchemas = new CopyOnWriteArrayList<>();
 
         private FakeWriterFactory(IntFunction<FakeWriter> writerSupplier)
         {
@@ -933,7 +955,7 @@ final class TestIcebergPageSink
         public IcebergFileWriter createDataFileWriter(
                 TrinoFileSystem fileSystem,
                 Location path,
-                Schema schema,
+                IcebergWriteSchema schema,
                 ConnectorSession session,
                 IcebergFileFormat format,
                 MetricsConfig metrics,
@@ -941,6 +963,7 @@ final class TestIcebergPageSink
         {
             FakeWriter writer = writerSupplier.apply(nextIndex.getAndIncrement());
             writers.add(writer);
+            writeSchemas.add(schema);
             return writer;
         }
     }

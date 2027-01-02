@@ -24,12 +24,14 @@ import io.trino.filesystem.TrinoOutputStream;
 import io.trino.filesystem.local.LocalFileSystem;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
+import io.trino.plugin.hive.RollbackAction;
 import io.trino.plugin.hive.orc.OrcReaderConfig;
 import io.trino.plugin.hive.orc.OrcWriterConfig;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
 import io.trino.plugin.hive.parquet.ParquetWriterConfig;
 import io.trino.plugin.iceberg.encryption.IcebergEncryptionConfig;
 import io.trino.spi.NodeVersion;
+import io.trino.spi.Page;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.testing.TestingConnectorSession;
 import org.apache.iceberg.MetricsConfig;
@@ -44,6 +46,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
 
+import static io.trino.block.BlockAssertions.createIntsBlock;
 import static io.trino.plugin.iceberg.IcebergFileFormat.ORC;
 import static io.trino.plugin.iceberg.IcebergTestUtils.SESSION;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
@@ -64,6 +67,28 @@ final class TestIcebergFileWriterFactory
             new OrcWriterConfig(),
             new ParquetWriterConfig());
 
+    private final IcebergWriteSchema writeSchema = fileWriterFactory.prepareDataFileSchema(SCHEMA);
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testIndependentDataFiles(IcebergFileFormat fileFormat, @TempDir Path root)
+            throws IOException
+    {
+        TrinoFileSystem fileSystem = new LocalFileSystem(root);
+        Location secondLocation = Location.of("local:///data/second");
+        IcebergFileWriter first = fileWriterFactory.createDataFileWriter(fileSystem, OUTPUT_LOCATION, writeSchema, SESSION, fileFormat, MetricsConfig.getDefault(), ImmutableMap.of());
+        IcebergFileWriter second = fileWriterFactory.createDataFileWriter(fileSystem, secondLocation, writeSchema, SESSION, fileFormat, MetricsConfig.getDefault(), ImmutableMap.of());
+        first.appendRows(new Page(createIntsBlock(1)));
+        second.appendRows(new Page(createIntsBlock(2, 3)));
+        RollbackAction rollbackFirst = first.commit();
+        second.commit();
+
+        assertThat(first.getFileMetrics().metrics().recordCount()).isEqualTo(1);
+        assertThat(second.getFileMetrics().metrics().recordCount()).isEqualTo(2);
+        rollbackFirst.run();
+        assertThat(listFiles(fileSystem)).containsExactly(secondLocation);
+    }
+
     @ParameterizedTest
     @EnumSource(IcebergFileFormat.class)
     void testFileDeletedWhenCreateFailsAfterCreatingFile(IcebergFileFormat fileFormat, @TempDir Path root)
@@ -71,7 +96,7 @@ final class TestIcebergFileWriterFactory
     {
         TrinoFileSystem fileSystem = new FailingCreateFileSystem(new LocalFileSystem(root));
 
-        assertThatThrownBy(() -> fileWriterFactory.createDataFileWriter(fileSystem, OUTPUT_LOCATION, SCHEMA, SESSION, fileFormat, MetricsConfig.getDefault(), ImmutableMap.of()))
+        assertThatThrownBy(() -> fileWriterFactory.createDataFileWriter(fileSystem, OUTPUT_LOCATION, writeSchema, SESSION, fileFormat, MetricsConfig.getDefault(), ImmutableMap.of()))
                 .hasRootCauseMessage("create failed after creating file");
 
         assertThat(listFiles(fileSystem)).isEmpty();
@@ -95,7 +120,7 @@ final class TestIcebergFileWriterFactory
                         "orc_writer_max_stripe_size", "1MB"))
                 .build();
 
-        assertThatThrownBy(() -> fileWriterFactory.createDataFileWriter(fileSystem, OUTPUT_LOCATION, SCHEMA, session, ORC, MetricsConfig.getDefault(), ImmutableMap.of()))
+        assertThatThrownBy(() -> fileWriterFactory.createDataFileWriter(fileSystem, OUTPUT_LOCATION, writeSchema, session, ORC, MetricsConfig.getDefault(), ImmutableMap.of()))
                 .hasMessage("stripeMaxSize must be greater than or equal to stripeMinSize");
 
         assertThat(listFiles(fileSystem)).isEmpty();
