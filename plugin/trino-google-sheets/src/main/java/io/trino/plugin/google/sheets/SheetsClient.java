@@ -25,7 +25,7 @@ import com.google.api.services.sheets.v4.Sheets;
 import com.google.api.services.sheets.v4.SheetsScopes;
 import com.google.api.services.sheets.v4.model.ValueRange;
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.cache.CacheBuilder;
+import com.google.common.base.Ticker;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
 import com.google.common.collect.ImmutableList;
@@ -35,7 +35,6 @@ import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.trino.cache.EvictableCacheBuilder;
-import io.trino.cache.NonEvictableLoadingCache;
 import io.trino.spi.TrinoException;
 import io.trino.spi.type.VarcharType;
 
@@ -47,15 +46,14 @@ import java.security.GeneralSecurityException;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.google.api.client.googleapis.javanet.GoogleNetHttpTransport.newTrustedTransport;
 import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.plugin.google.sheets.SheetsErrorCode.SHEETS_BAD_CREDENTIALS_ERROR;
 import static io.trino.plugin.google.sheets.SheetsErrorCode.SHEETS_INSERT_ERROR;
 import static io.trino.plugin.google.sheets.SheetsErrorCode.SHEETS_INVALID_TABLE_FORMAT;
@@ -63,7 +61,6 @@ import static io.trino.plugin.google.sheets.SheetsErrorCode.SHEETS_METASTORE_ERR
 import static io.trino.plugin.google.sheets.SheetsErrorCode.SHEETS_TABLE_LOAD_ERROR;
 import static io.trino.plugin.google.sheets.SheetsErrorCode.SHEETS_UNKNOWN_TABLE_ERROR;
 import static java.lang.Math.toIntExact;
-import static java.time.Duration.ofMillis;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -84,8 +81,8 @@ public class SheetsClient
     private static final String INSERT_VALUE_OPTION = "RAW";
     private static final String INSERT_DATA_OPTION = "INSERT_ROWS";
 
-    private final NonEvictableLoadingCache<String, Optional<String>> tableSheetMappingCache;
     private final LoadingCache<String, List<List<Object>>> sheetDataCache;
+    private final AtomicReference<MetadataMapping> metadataMappingCache = new AtomicReference<>();
 
     private final Optional<String> metadataSheetId;
 
@@ -94,38 +91,41 @@ public class SheetsClient
     @Inject
     public SheetsClient(SheetsConfig config)
     {
-        this.metadataSheetId = config.getMetadataSheetId();
+        this(config, createSheetsService(config), Ticker.systemTicker());
+    }
 
+    @VisibleForTesting
+    SheetsClient(SheetsConfig config, Sheets sheetsService)
+    {
+        this(config, sheetsService, Ticker.systemTicker());
+    }
+
+    @VisibleForTesting
+    SheetsClient(SheetsConfig config, Sheets sheetsService, Ticker ticker)
+    {
+        this.metadataSheetId = config.getMetadataSheetId();
+        this.sheetsService = requireNonNull(sheetsService, "sheetsService is null");
+
+        long expiresAfterWriteMillis = config.getSheetsDataExpireAfterWrite().toMillis();
+        long maxCacheSize = config.getSheetsDataMaxCacheSize();
+
+        this.sheetDataCache = EvictableCacheBuilder.newBuilder()
+                .ticker(requireNonNull(ticker, "ticker is null"))
+                .expireAfterWrite(expiresAfterWriteMillis, MILLISECONDS)
+                .maximumSize(maxCacheSize)
+                .build(CacheLoader.from(this::readAllValuesFromSheetExpression));
+    }
+
+    private static Sheets createSheetsService(SheetsConfig config)
+    {
         try {
-            this.sheetsService = new Sheets.Builder(newTrustedTransport(), JSON_FACTORY, setTimeout(getCredentials(config), config)).setApplicationName(APPLICATION_NAME).build();
+            return new Sheets.Builder(newTrustedTransport(), JSON_FACTORY, setTimeout(getCredentials(config), config))
+                    .setApplicationName(APPLICATION_NAME)
+                    .build();
         }
         catch (GeneralSecurityException | IOException e) {
             throw new TrinoException(SHEETS_BAD_CREDENTIALS_ERROR, e);
         }
-        long expiresAfterWriteMillis = config.getSheetsDataExpireAfterWrite().toMillis();
-        long maxCacheSize = config.getSheetsDataMaxCacheSize();
-
-        this.tableSheetMappingCache = buildNonEvictableCache(
-                CacheBuilder.newBuilder().expireAfterWrite(ofMillis(expiresAfterWriteMillis)).maximumSize(maxCacheSize),
-                new CacheLoader<>()
-                {
-                    @Override
-                    public Optional<String> load(String tableName)
-                    {
-                        return getSheetExpressionForTable(tableName);
-                    }
-
-                    @Override
-                    public Map<String, Optional<String>> loadAll(Iterable<? extends String> tableList)
-                    {
-                        return getAllTableSheetExpressionMapping();
-                    }
-                });
-
-        this.sheetDataCache = EvictableCacheBuilder.newBuilder()
-                .expireAfterWrite(expiresAfterWriteMillis, MILLISECONDS)
-                .maximumSize(maxCacheSize)
-                .build(CacheLoader.from(this::readAllValuesFromSheetExpression));
     }
 
     public Optional<SheetsTable> getTable(SheetsConnectorTableHandle tableHandle)
@@ -192,14 +192,8 @@ public class SheetsClient
 
     public List<List<Object>> readAllValues(String tableName)
     {
-        try {
-            String sheetExpression = getCachedSheetExpressionForTable(tableName);
-            return readAllValuesFromSheet(sheetExpression);
-        }
-        catch (UncheckedExecutionException e) {
-            throwIfInstanceOf(e.getCause(), TrinoException.class);
-            throw new TrinoException(SHEETS_TABLE_LOAD_ERROR, "Error loading data for table: " + tableName, e);
-        }
+        String sheetExpression = getCachedSheetExpressionForTable(tableName);
+        return readAllValuesFromSheet(sheetExpression);
     }
 
     public List<List<Object>> readAllValuesFromSheet(String sheetExpression)
@@ -241,37 +235,38 @@ public class SheetsClient
                 .collect(toImmutableList());
     }
 
-    private Optional<String> getSheetExpressionForTable(String tableName)
-    {
-        Map<String, Optional<String>> tableSheetMap = getAllTableSheetExpressionMapping();
-        if (!tableSheetMap.containsKey(tableName)) {
-            return Optional.empty();
-        }
-        return tableSheetMap.get(tableName);
-    }
-
     public String getCachedSheetExpressionForTable(String tableName)
     {
-        return tableSheetMappingCache.getUnchecked(tableName)
-                .orElseThrow(() -> new TrinoException(SHEETS_UNKNOWN_TABLE_ERROR, "Sheet expression not found for table " + tableName));
+        String sheetExpression = getAllTableSheetExpressionMapping().get(tableName);
+        if (sheetExpression == null) {
+            throw new TrinoException(SHEETS_UNKNOWN_TABLE_ERROR, "Sheet expression not found for table " + tableName);
+        }
+        return sheetExpression;
     }
 
-    private Map<String, Optional<String>> getAllTableSheetExpressionMapping()
+    private Map<String, String> getAllTableSheetExpressionMapping()
     {
         if (metadataSheetId.isEmpty()) {
             return ImmutableMap.of();
         }
-        ImmutableMap.Builder<String, Optional<String>> tableSheetMap = ImmutableMap.builder();
-        List<List<Object>> data = readAllValuesFromSheetExpression(metadataSheetId.get());
+        List<List<Object>> data = readAllValuesFromSheet(metadataSheetId.get());
+        MetadataMapping cached = metadataMappingCache.get();
+        if (cached != null && cached.rawValues() == data) {
+            return cached.tableToSheetExpression();
+        }
+
+        ImmutableMap.Builder<String, String> tableSheetMap = ImmutableMap.builder();
         // first line is assumed to be sheet header
         for (int i = 1; i < data.size(); i++) {
             if (data.get(i).size() >= 2) {
                 String tableId = String.valueOf(data.get(i).get(0));
                 String sheetId = String.valueOf(data.get(i).get(1));
-                tableSheetMap.put(tableId.toLowerCase(Locale.ENGLISH), Optional.of(sheetId));
+                tableSheetMap.put(tableId.toLowerCase(ENGLISH), sheetId);
             }
         }
-        return tableSheetMap.buildOrThrow();
+        Map<String, String> mapping = tableSheetMap.buildOrThrow();
+        metadataMappingCache.set(new MetadataMapping(data, mapping));
+        return mapping;
     }
 
     private static Credential getCredentials(SheetsConfig sheetsConfig)
@@ -329,7 +324,7 @@ public class SheetsClient
         }
     }
 
-    private HttpRequestInitializer setTimeout(HttpRequestInitializer requestInitializer, SheetsConfig config)
+    private static HttpRequestInitializer setTimeout(HttpRequestInitializer requestInitializer, SheetsConfig config)
     {
         requireNonNull(config.getConnectionTimeout(), "connectionTimeout is null");
         requireNonNull(config.getReadTimeout(), "readTimeout is null");
@@ -362,5 +357,14 @@ public class SheetsClient
                 .setMaxElapsedTimeMillis(60_000)
                 .setMultiplier(1.5)
                 .build();
+    }
+
+    private record MetadataMapping(List<List<Object>> rawValues, Map<String, String> tableToSheetExpression)
+    {
+        private MetadataMapping
+        {
+            requireNonNull(rawValues, "rawValues is null");
+            tableToSheetExpression = ImmutableMap.copyOf(requireNonNull(tableToSheetExpression, "tableToSheetExpression is null"));
+        }
     }
 }

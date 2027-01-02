@@ -14,7 +14,7 @@
 package io.trino.plugin.google.sheets;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.airlift.slice.Slice;
 import io.trino.plugin.google.sheets.ptf.Sheet.SheetFunctionHandle;
@@ -28,19 +28,22 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.ConnectorTableVersion;
+import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.RetryMode;
 import io.trino.spi.connector.SchemaTableName;
-import io.trino.spi.connector.SchemaTablePrefix;
 import io.trino.spi.connector.TableFunctionApplicationResult;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.function.table.ConnectorTableFunctionHandle;
 import io.trino.spi.statistics.ComputedStatistics;
 
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
@@ -116,18 +119,17 @@ public class SheetsMetadata
     }
 
     @Override
-    public Map<SchemaTableName, List<ColumnMetadata>> listTableColumns(ConnectorSession session, SchemaTablePrefix prefix)
+    public Iterator<RelationColumnsMetadata> streamRelationColumns(
+            ConnectorSession session,
+            Optional<String> schemaName,
+            UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
-        requireNonNull(prefix, "prefix is null");
-        ImmutableMap.Builder<SchemaTableName, List<ColumnMetadata>> columns = ImmutableMap.builder();
-        for (SchemaTableName tableName : listTables(session, prefix.getSchema())) {
-            Optional<ConnectorTableMetadata> tableMetadata = getTableMetadata(tableName);
-            // table can disappear during listing operation
-            if (tableMetadata.isPresent()) {
-                columns.put(tableName, tableMetadata.get().getColumns());
-            }
-        }
-        return columns.buildOrThrow();
+        Set<SchemaTableName> filteredTables = relationFilter.apply(ImmutableSet.copyOf(listTables(session, schemaName)));
+        return filteredTables.stream()
+                .map(tableName -> getTableMetadata(tableName)
+                        .map(tableMetadata -> RelationColumnsMetadata.forTable(tableName, tableMetadata.getColumns())))
+                .flatMap(Optional::stream)
+                .iterator();
     }
 
     private Optional<ConnectorTableMetadata> getTableMetadata(SchemaTableName tableName)
