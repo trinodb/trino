@@ -464,6 +464,21 @@ class TestVariantOperators
         assertCastFromVariant(Variant.ofString("short"), "VARCHAR", "short");
 
         assertCastFromVariant(Variant.NULL_VALUE, "VARCHAR", null);
+
+        // bounded varchar limits a field or map key to its length in code points
+        assertThat(assertions.expression("CAST(a AS ROW(a VARCHAR(2), b VARCHAR(2)))")
+                .binding("a", toVariantLiteral(Variant.ofObject(Map.of(utf8Slice("a"), Variant.ofString("äö"), utf8Slice("b"), Variant.ofInt(12))))))
+                .asInstanceOf(list(Object.class))
+                .containsExactly("äö", "12");
+        assertCastFromVariantThrows(Variant.ofObject(Map.of(utf8Slice("a"), Variant.ofString("abc"))), "ROW(a VARCHAR(2))")
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Cannot cast 'abc' to varchar(2)");
+        assertCastFromVariantThrows(Variant.ofObject(Map.of(utf8Slice("a"), Variant.ofInt(123))), "ROW(a VARCHAR(2))")
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Cannot cast '123' to varchar(2)");
+        assertCastFromVariantThrows(Variant.ofObject(Map.of(utf8Slice("abc"), Variant.ofInt(1))), "MAP(VARCHAR(2), INTEGER)")
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Cannot cast 'abc' to varchar(2)");
     }
 
     @Test

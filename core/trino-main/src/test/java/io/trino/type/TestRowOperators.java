@@ -526,6 +526,12 @@ public class TestRowOperators
                 .evaluate())
                 .hasMessage("Cannot cast to array(row(\"a\" bigint, \"b\" bigint)). Duplicate field: a\n[{\"a\":1,\"b\":2,\"a\":3}]")
                 .hasErrorCode(INVALID_CAST_ARGUMENT);
+
+        assertTrinoExceptionThrownBy(() -> assertions.expression("CAST(a as ROW(a VARCHAR(2)))")
+                .binding("a", "JSON '{\"a\": \"abc\"}'")
+                .evaluate())
+                .hasMessage("Cannot cast to row(\"a\" varchar(2)). Cannot cast 'abc' to varchar(2)\n{\"a\":\"abc\"}")
+                .hasErrorCode(INVALID_CAST_ARGUMENT);
     }
 
     @Test

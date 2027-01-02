@@ -66,6 +66,7 @@ public class VariantToArrayCast
     {
         super(FunctionMetadata.operatorBuilder(CAST)
                 .signature(Signature.builder()
+                        // TODO: add a scalar cast from VARIANT to varchar(n), so casts to nested varchar(n) types work
                         .castableFromTypeParameter("T", VARIANT.getTypeDescriptor())
                         .returnType(arrayType(typeVariable("T")))
                         .argumentType(VARIANT)

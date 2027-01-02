@@ -88,6 +88,7 @@ import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.TreeMap;
 
+import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
@@ -709,8 +710,11 @@ public final class JsonUtil
             if (type instanceof NumberType) {
                 return new NumberBlockBuilderAppender();
             }
-            if (type instanceof VarcharType) {
-                return new VarcharBlockBuilderAppender(type);
+            if (type instanceof VarcharType varcharType) {
+                if (varcharType.isUnbounded()) {
+                    return new VarcharBlockBuilderAppender(type);
+                }
+                return new BoundedVarcharBlockBuilderAppender(varcharType);
             }
             if (type instanceof JsonType) {
                 return (value, blockBuilder) -> JSON.writeObject(blockBuilder, value);
@@ -761,8 +765,11 @@ public final class JsonUtil
             if (type instanceof IntegerType) {
                 return new IntegerStreamingAppender();
             }
-            if (type instanceof VarcharType) {
-                return new VarcharStreamingAppender(type);
+            if (type instanceof VarcharType varcharType) {
+                if (varcharType.isUnbounded()) {
+                    return new VarcharStreamingAppender(type);
+                }
+                return new BoundedVarcharStreamingAppender(varcharType);
             }
             if (type instanceof ArrayType arrayType) {
                 StreamingBlockBuilderAppender elementAppender = create(arrayType.getElementType());
@@ -913,6 +920,39 @@ public final class JsonUtil
         }
     }
 
+    /// [VarcharStreamingAppender] for a bounded varchar, rejecting a value longer than the bound.
+    private static class BoundedVarcharStreamingAppender
+            implements StreamingBlockBuilderAppender
+    {
+        private final VarcharType type;
+        private final BlockBuilderAppender valueAppender;
+
+        BoundedVarcharStreamingAppender(VarcharType type)
+        {
+            this.type = type;
+            this.valueAppender = new BoundedVarcharBlockBuilderAppender(type);
+        }
+
+        @Override
+        public void append(JsonParser parser, BlockBuilder blockBuilder)
+                throws IOException
+        {
+            JsonToken token = parser.currentToken();
+            if (token == JsonToken.VALUE_STRING) {
+                type.writeSlice(blockBuilder, checkVarcharLength(utf8Slice(JsonItems.parseString(parser)), type));
+                return;
+            }
+            if (token == JsonToken.VALUE_NUMBER_INT) {
+                JsonParser.NumberType numberType = parser.getNumberType();
+                if (numberType == JsonParser.NumberType.INT || numberType == JsonParser.NumberType.LONG) {
+                    type.writeSlice(blockBuilder, checkVarcharLength(utf8Slice(Long.toString(parser.getLongValue())), type));
+                    return;
+                }
+            }
+            valueAppender.append(JsonItems.parseItem(parser), blockBuilder);
+        }
+    }
+
     private static class ArrayStreamingAppender
             implements StreamingBlockBuilderAppender
     {
@@ -947,14 +987,14 @@ public final class JsonUtil
             implements StreamingBlockBuilderAppender
     {
         private final Type keyType;
-        private final boolean varcharKey;
+        private final boolean verbatimKey;
         private final BlockBuilderAppender keyAppender;
         private final StreamingBlockBuilderAppender valueAppender;
 
         MapStreamingAppender(Type keyType, BlockBuilderAppender keyAppender, StreamingBlockBuilderAppender valueAppender)
         {
             this.keyType = keyType;
-            this.varcharKey = keyType instanceof VarcharType;
+            this.verbatimKey = keyType instanceof VarcharType varcharType && varcharType.isUnbounded();
             this.keyAppender = keyAppender;
             this.valueAppender = valueAppender;
         }
@@ -977,11 +1017,11 @@ public final class JsonUtil
                 mapBlockBuilder.buildEntry((keyBuilder, valueBuilder) -> {
                     for (JsonToken field = parser.nextToken(); field != JsonToken.END_OBJECT; field = parser.nextToken()) {
                         // An object key is a JSON string, and that is the item the key type
-                        // converts from — the same rule any other scalar goes through. A varchar
-                        // key is that string verbatim, so it writes straight through; any other key
-                        // type is cast from the string, carried as a scalar item with no byte encoding.
+                        // converts from — the same rule any other scalar goes through. An unbounded
+                        // varchar key is that string verbatim, so it writes straight through; any other
+                        // key type is cast from the string, carried as a scalar item with no byte encoding.
                         Slice keyName = utf8Slice(JsonItems.parseString(parser));
-                        if (varcharKey) {
+                        if (verbatimKey) {
                             keyType.writeSlice(keyBuilder, keyName);
                         }
                         else {
@@ -1207,6 +1247,42 @@ public final class JsonUtil
                 type.writeSlice(blockBuilder, result);
             }
         }
+    }
+
+    /// [VarcharBlockBuilderAppender] for a bounded varchar, rejecting a value longer than the bound.
+    private static class BoundedVarcharBlockBuilderAppender
+            implements BlockBuilderAppender
+    {
+        final VarcharType type;
+
+        BoundedVarcharBlockBuilderAppender(VarcharType type)
+        {
+            this.type = type;
+        }
+
+        @Override
+        public void append(Json value, BlockBuilder blockBuilder)
+                throws JsonCastException
+        {
+            Slice result = itemAsVarchar(value);
+            if (result == null) {
+                blockBuilder.appendNull();
+            }
+            else {
+                type.writeSlice(blockBuilder, checkVarcharLength(result, type));
+            }
+        }
+    }
+
+    private static Slice checkVarcharLength(Slice value, VarcharType type)
+            throws JsonCastException
+    {
+        int boundedLength = type.getBoundedLength();
+        // a UTF-8 string has at least one byte per code point
+        if (value.length() > boundedLength && countCodePoints(value) > boundedLength) {
+            throw new JsonCastException(format("Cannot cast '%s' to %s", truncateIfNecessaryForErrorMessage(value), type));
+        }
+        return value;
     }
 
     private static class ArrayBlockBuilderAppender
