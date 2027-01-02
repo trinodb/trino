@@ -243,10 +243,12 @@ The `dynamic-filtering.wait-policy` configuration property, or the
 `dynamic_filtering_wait_policy` session property, selects how long a scan
 waits:
 
-- `FIXED`, the default, waits for the time the connector requests.
-- `ADAPTIVE` also uses the query plan between the scan and the join producing
-  the dynamic filter. It does not apply when `retry-policy` is `TASK`, where
-  scans wait as under `FIXED`.
+- `FIXED` waits for the time the connector requests. It is the default, unless
+  the experimental V2 execution engine is enabled.
+- `ADAPTIVE`, the default when the experimental V2 execution engine is enabled,
+  also uses the query plan between the scan and the join producing the dynamic
+  filter. It does not apply when `retry-policy` is `TASK`, where scans wait as
+  under `FIXED`.
 
 Under `ADAPTIVE`, a scan stops waiting as soon as its dynamic filters resolve,
 and otherwise waits up to the longer of the time the connector requests and the
@@ -291,9 +293,11 @@ that run with [](/admin/fault-tolerant-execution). They are not applied to rows
 that several parts of a query share, because the other parts need every row. See
 `optimizer.share-common-fragments` in [](/admin/properties-optimizer).
 
-Bloom filters are disabled by default. They can be enabled by setting either
-the `dynamic-filtering.bloom-filter.enabled` configuration property, or the
-session property `enable_bloom_dynamic_filtering` to `true`. The size of the
+Bloom filters are disabled by default, and V2 execution, which
+`experimental.v2-execution-enabled` turns on, does not use them. They can be
+enabled by setting either the `dynamic-filtering.bloom-filter.enabled`
+configuration property, or the session property
+`enable_bloom_dynamic_filtering` to `true`. The size of the
 filters of one join is limited by `dynamic-filtering.bloom-filter.max-size`,
 16 MB by default. The probe side waits up to
 `dynamic-filtering.bloom-filter.wait-timeout`, or the

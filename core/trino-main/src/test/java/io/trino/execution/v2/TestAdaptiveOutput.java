@@ -60,7 +60,6 @@ import io.trino.execution.v2.spill.TieredSpillConfig;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.MemoryPool;
 import io.trino.memory.NodeMemoryConfig;
-import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
 import io.trino.memory.QueryContext;
 import io.trino.memory.context.SimpleLocalMemoryContext;
 import io.trino.operator.DriverYieldScanner;
@@ -764,7 +763,7 @@ final class TestAdaptiveOutput
                     noopTracer(),
                     taskManagerConfig,
                     true,
-                    V2BudgetMode.FIXED,
+                    new NodeMemoryConfig(),
                     () -> {});
 
             LocalMemoryManager memoryManager = new LocalMemoryManager(

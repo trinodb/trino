@@ -43,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
@@ -92,7 +93,7 @@ public class QueryContext
     @Nullable
     private volatile DynamicQueryBudget dynamicQueryBudget;
     @GuardedBy("this")
-    private boolean elasticV2Budget;
+    private OptionalLong elasticLimit = OptionalLong.empty();
 
     @GuardedBy("this")
     private long spillUsed;
@@ -210,7 +211,10 @@ public class QueryContext
         long effectiveLimit;
         boolean skipBudgetInit;
         synchronized (this) {
-            if (resourceOverCommit || elasticV2Budget) {
+            if (elasticLimit.isPresent()) {
+                effectiveLimit = elasticLimit.orElseThrow();
+            }
+            else if (resourceOverCommit) {
                 // Allow the query to use the entire pool. This way the worker will kill the query, if it uses the entire local memory pool.
                 // The coordinator will kill the query if the cluster runs out of memory.
                 effectiveLimit = memoryPool.getMaxBytes();
@@ -219,7 +223,7 @@ public class QueryContext
                 effectiveLimit = maxUserMemory;
             }
             this.maxUserMemory = effectiveLimit;
-            skipBudgetInit = memoryLimitsInitialized || elasticV2Budget;
+            skipBudgetInit = memoryLimitsInitialized || elasticLimit.isPresent();
             memoryLimitsInitialized = true;
             budget = this.dynamicQueryBudget;
         }
@@ -342,7 +346,7 @@ public class QueryContext
                 perOperatorCpuTimerEnabled,
                 cpuTimerEnabled,
                 budgetMode,
-                false);
+                OptionalLong.empty());
     }
 
     public TaskContext addV2TaskContext(
@@ -353,10 +357,10 @@ public class QueryContext
             boolean perOperatorCpuTimerEnabled,
             boolean cpuTimerEnabled,
             BudgetMode budgetMode,
-            boolean elasticBudget)
+            OptionalLong elasticLimit)
     {
         TaskId taskId = taskStateMachine.getTaskId();
-        DynamicQueryBudget budget = getOrCreateDynamicQueryBudget(budgetMode, elasticBudget);
+        DynamicQueryBudget budget = getOrCreateDynamicQueryBudget(budgetMode, elasticLimit);
         V2TaskMemory v2TaskMemory = new V2TaskMemory(taskId, budget);
         UncheckedCloseable failureHook = budget.registerTaskFailureHook(taskStateMachine::failed);
         taskStateMachine.addStateChangeListener(state -> {
@@ -405,18 +409,17 @@ public class QueryContext
         return taskContext;
     }
 
-    private synchronized DynamicQueryBudget getOrCreateDynamicQueryBudget(BudgetMode mode, boolean elasticBudget)
+    private synchronized DynamicQueryBudget getOrCreateDynamicQueryBudget(BudgetMode mode, OptionalLong elasticLimit)
     {
         requireNonNull(mode, "mode is null");
         DynamicQueryBudget budget = dynamicQueryBudget;
         if (budget == null) {
-            // elasticBudget raises limits to the pool only for spillable budgets; FAIL_AT_BUDGET cannot shrink.
-            boolean effectiveElastic = elasticBudget && mode == BudgetMode.SPILL_AT_BUDGET;
             long initialLimit;
-            if (effectiveElastic) {
-                initialLimit = memoryPool.getMaxBytes();
+            // Only a budget that can spill is elastic; FAIL_AT_BUDGET cannot shrink.
+            if (elasticLimit.isPresent() && mode == BudgetMode.SPILL_AT_BUDGET) {
+                initialLimit = elasticLimit.orElseThrow();
                 maxUserMemory = initialLimit;
-                elasticV2Budget = true;
+                this.elasticLimit = elasticLimit;
             }
             else {
                 initialLimit = maxUserMemory;

@@ -87,7 +87,9 @@ Any other spill still fails the query when it exceeds the limit.
 - **Type:** {ref}`prop-type-data-size`
 - **Default value:** `4MB`
 
-Limit for memory used for unspilling a single aggregation operator instance.
+Limit for memory used for unspilling a single aggregation operator instance. V2
+execution, which `experimental.v2-execution-enabled` turns on, ignores this
+property.
 
 (prop-spill-compression-codec)=
 ## `spill-compression-codec`

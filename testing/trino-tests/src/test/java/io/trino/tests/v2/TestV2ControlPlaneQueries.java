@@ -85,6 +85,8 @@ public class TestV2ControlPlaneQueries
         DistributedQueryRunner queryRunner = DistributedQueryRunner.builder(session)
                 .setWorkerCount(2)
                 .addExtraProperty("experimental.v2-execution-enabled", "true")
+                // The control plane does not admit fragments with several consumers
+                .addExtraProperty("optimizer.share-common-fragments", "false")
                 .build();
         try {
             queryRunner.installPlugin(new TpchPlugin());

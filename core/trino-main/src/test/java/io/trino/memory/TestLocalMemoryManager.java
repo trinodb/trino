@@ -25,6 +25,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.memory.NodeMemoryConfig.V2BudgetMode.ELASTIC;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -135,28 +136,34 @@ public class TestLocalMemoryManager
     }
 
     @Test
-    public void testDefaultCarveClampedToPoolMinusMaxQueryMemory()
+    public void testHeadroomDoesNotDependOnLimitPerQuery()
     {
         long available = DataSize.of(1, GIGABYTE).toBytes();
-        long heapHeadroom = DataSize.of(300, MEGABYTE).toBytes();
-        long totalPool = available - heapHeadroom;
+        long totalPool = available - DataSize.of(300, MEGABYTE).toBytes();
 
-        // pool == maxQueryMemoryPerNode -> clamped to 0, pool unchanged even with V2 + spill paths
-        NodeMemoryConfig tightConfig = new NodeMemoryConfig()
-                .setHeapHeadroom("300MB")
-                .setMaxQueryMemoryPerNode(DataSize.ofBytes(totalPool).toString());
-        LocalMemoryManager eagerTight = new LocalMemoryManager(tightConfig, new TaskManagerConfig().setV2ExecutionEnabled(true), spillPathsConfig(), new TieredSpillConfig(), available);
-        assertThat(eagerTight.getMaintenanceHeadroom().maxBytes()).isEqualTo(0);
-        assertThat(eagerTight.getMemoryPool().getMaxBytes()).isEqualTo(totalPool);
+        // A query that can use the whole pool still has to be able to spill
+        for (long limit : ImmutableList.of(totalPool, totalPool - 1, totalPool / 2)) {
+            NodeMemoryConfig config = new NodeMemoryConfig()
+                    .setHeapHeadroom("300MB")
+                    .setMaxQueryMemoryPerNode(limit + "B");
+            LocalMemoryManager manager = new LocalMemoryManager(config, new TaskManagerConfig().setV2ExecutionEnabled(true), spillPathsConfig(), new TieredSpillConfig(), available);
+            assertThat(manager.getMaintenanceHeadroom().maxBytes()).isEqualTo(totalPool / 10);
+            assertThat(manager.getMemoryPool().getMaxBytes()).isEqualTo(totalPool - totalPool / 10);
+        }
+    }
 
-        // pool - maxQueryMemoryPerNode (20 MiB) < 10% of pool -> clamped to 20 MiB
-        long slack = DataSize.of(20, MEGABYTE).toBytes();
-        NodeMemoryConfig narrowConfig = new NodeMemoryConfig()
-                .setHeapHeadroom("300MB")
-                .setMaxQueryMemoryPerNode(DataSize.ofBytes(totalPool - slack).toString());
-        LocalMemoryManager narrow = new LocalMemoryManager(narrowConfig, new TaskManagerConfig().setV2ExecutionEnabled(true), spillPathsConfig(), new TieredSpillConfig(), available);
-        assertThat(narrow.getMaintenanceHeadroom().maxBytes()).isEqualTo(slack);
-        assertThat(narrow.getMemoryPool().getMaxBytes()).isEqualTo(totalPool - slack);
+    @Test
+    public void testDefaultLimitDoesNotRestrictElasticPool()
+    {
+        // The default limit is 30% of the heap of this JVM, which is more than this node has
+        NodeMemoryConfig config = new NodeMemoryConfig().setHeapHeadroom("1MB");
+        TaskManagerConfig taskManagerConfig = new TaskManagerConfig().setV2ExecutionEnabled(true);
+        assertThatThrownBy(() -> new LocalMemoryManager(config, taskManagerConfig, DataSize.of(4, MEGABYTE).toBytes()))
+                .hasMessageStartingWith("Invalid memory configuration");
+
+        config.setV2BudgetMode(ELASTIC);
+        assertThat(new LocalMemoryManager(config, taskManagerConfig, DataSize.of(4, MEGABYTE).toBytes()).getMemoryPool().getMaxBytes())
+                .isEqualTo(DataSize.of(3, MEGABYTE).toBytes());
     }
 
     private static FeaturesConfig spillPathsConfig()

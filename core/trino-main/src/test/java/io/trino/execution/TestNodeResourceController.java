@@ -49,7 +49,7 @@ import io.trino.execution.v2.memory.V2OperatorMemory.Slot;
 import io.trino.execution.v2.memory.V2TaskMemory;
 import io.trino.execution.v2.scheduler.DriverScheduler;
 import io.trino.memory.MemoryPool;
-import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
+import io.trino.memory.NodeMemoryConfig;
 import io.trino.memory.NodeMemoryConfig.V2PressureAction;
 import io.trino.memory.QueryContext;
 import io.trino.memory.context.LocalMemoryContext;
@@ -71,6 +71,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -88,6 +89,7 @@ import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.execution.NodeResourceController.MAX_RECLAIM_NANOS;
 import static io.trino.execution.SplitRunner.BlockedReason.SOURCE;
 import static io.trino.execution.SqlTask.createSqlTask;
 import static io.trino.execution.TaskTestUtils.createTestingPlanner;
@@ -467,6 +469,44 @@ final class TestNodeResourceController
     }
 
     @Test
+    void testReclaimingMemory()
+    {
+        try (Fixture fixture = new Fixture("reclaiming", kib(1000), kib(128))) {
+            DynamicQueryBudget budget = new DynamicQueryBudget(new QueryId("q"), fixture.pool, kib(1000), kib(1000), BudgetMode.SPILL_AT_BUDGET);
+            fixture.queries.add(new ManagedQuery(new QueryId("q"), budget, Instant.ofEpochSecond(1), _ -> {}));
+            NodeResourceController controller = fixture.controller(V2PressureAction.EVACUATE, 0.85, 0.65);
+            TaskId task = taskId("q", 0);
+            assertThat(budget.tryReserve(task, "agg", kib(900))).isTrue();
+            var owner = new SimpleOwner(kib(900));
+            try (OwnerHandle _ = budget.registerOwner(owner, (_, _) -> {})) {
+                // An exhausted pool with something to spill counts only for a limited time
+                fixture.pool.reserve(task, "other", kib(100));
+                assertThat(controller.isReclaimingMemory(1)).isTrue();
+                assertThat(fixture.controller(V2PressureAction.KILL, 0.85, 0.65).isReclaimingMemory(1)).isFalse();
+                assertThat(controller.isReclaimingMemory(1 + MAX_RECLAIM_NANOS)).isTrue();
+                assertThat(controller.isReclaimingMemory(2 + MAX_RECLAIM_NANOS)).isFalse();
+
+                // Memory that was freed just now counts too
+                fixture.pool.free(task, "other", kib(100));
+                assertThat(controller.isReclaimingMemory(3 + MAX_RECLAIM_NANOS)).isTrue();
+
+                // Free memory in between starts the time again
+                fixture.pool.reserve(task, "other", kib(100));
+                assertThat(controller.isReclaimingMemory(4 + MAX_RECLAIM_NANOS)).isTrue();
+
+                owner.reclaimable = 0;
+                assertThat(controller.isReclaimingMemory(5 + MAX_RECLAIM_NANOS)).isFalse();
+                owner.reclaimable = kib(900);
+
+                fixture.pool.free(task, "other", kib(100));
+                controller.reconcileNow();
+                fixture.pool.reserve(task, "other", kib(100));
+                assertThat(controller.isReclaimingMemory(5 + 2 * MAX_RECLAIM_NANOS)).isTrue();
+            }
+        }
+    }
+
+    @Test
     void testElasticBudgetAppliesOnlyToSpillAtBudgetAndRaisesStockLimit()
     {
         long poolBytes = kib(1000);
@@ -477,8 +517,8 @@ final class TestNodeResourceController
             QueryContext q2 = fixture.queryContext("q2", fixedLimitBytes);
             TaskId t1 = taskId("q1", 0);
             TaskId t2 = taskId("q2", 0);
-            q1.addV2TaskContext(new TaskStateMachine(t1, directExecutor()), ImmutableMap.of(), TEST_SESSION, () -> {}, true, true, BudgetMode.SPILL_AT_BUDGET, true);
-            q2.addV2TaskContext(new TaskStateMachine(t2, directExecutor()), ImmutableMap.of(), TEST_SESSION, () -> {}, true, true, BudgetMode.SPILL_AT_BUDGET, true);
+            q1.addV2TaskContext(new TaskStateMachine(t1, directExecutor()), ImmutableMap.of(), TEST_SESSION, () -> {}, true, true, BudgetMode.SPILL_AT_BUDGET, OptionalLong.of(poolBytes));
+            q2.addV2TaskContext(new TaskStateMachine(t2, directExecutor()), ImmutableMap.of(), TEST_SESSION, () -> {}, true, true, BudgetMode.SPILL_AT_BUDGET, OptionalLong.of(poolBytes));
 
             DynamicQueryBudget budget1 = q1.getDynamicQueryBudget().orElseThrow();
             DynamicQueryBudget budget2 = q2.getDynamicQueryBudget().orElseThrow();
@@ -501,7 +541,7 @@ final class TestNodeResourceController
 
             // FAIL_AT_BUDGET + ELASTIC keeps query.max-memory-per-node.
             QueryContext noSpill = fixture.queryContext("nospill", fixedLimitBytes);
-            noSpill.addV2TaskContext(new TaskStateMachine(taskId("nospill", 0), directExecutor()), ImmutableMap.of(), TEST_SESSION, () -> {}, true, true, BudgetMode.FAIL_AT_BUDGET, true);
+            noSpill.addV2TaskContext(new TaskStateMachine(taskId("nospill", 0), directExecutor()), ImmutableMap.of(), TEST_SESSION, () -> {}, true, true, BudgetMode.FAIL_AT_BUDGET, OptionalLong.of(poolBytes));
             assertThat(noSpill.getDynamicQueryBudget().orElseThrow().budgetBytes()).isEqualTo(fixedLimitBytes);
             assertThat(noSpill.getMaxUserMemory()).isEqualTo(fixedLimitBytes);
 
@@ -807,6 +847,7 @@ final class TestNodeResourceController
                         fixture.pool,
                         racingSupplier,
                         fixture.boundHook::set,
+                        _ -> {},
                         fixture.executor,
                         V2PressureAction.EVACUATE,
                         200,
@@ -877,7 +918,7 @@ final class TestNodeResourceController
         TimeSharingTaskExecutor taskExecutor = new TimeSharingTaskExecutor(1, 1, 1, 1, Ticker.systemTicker());
         taskExecutor.start();
         try (Fixture fixture = new Fixture("tasks", DataSize.of(100, MEGABYTE).toBytes(), DataSize.of(1, MEGABYTE).toBytes())) {
-            SqlTaskExecutionFactory factory = new SqlTaskExecutionFactory(fixture.executor, taskExecutor, createTestingPlanner(), Optional.of(createTestingV2Planner()), noopTracer(), new TaskManagerConfig(), false, V2BudgetMode.FIXED, () -> {});
+            SqlTaskExecutionFactory factory = new SqlTaskExecutionFactory(fixture.executor, taskExecutor, createTestingPlanner(), Optional.of(createTestingV2Planner()), noopTracer(), new TaskManagerConfig(), false, new NodeMemoryConfig(), () -> {});
             ExchangeManagerRegistry exchangeManagerRegistry = new ExchangeManagerRegistry(OpenTelemetry.noop(), noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig());
 
             QueryContext mixedQuery = fixture.queryContext("mixed", DataSize.of(10, MEGABYTE).toBytes());
@@ -1099,7 +1140,7 @@ final class TestNodeResourceController
 
         private NodeResourceController controller(V2PressureAction pressureAction, long reconcileIntervalMillis, double highWatermark, double lowWatermark)
         {
-            return new NodeResourceController(pool, () -> queries, boundHook::set, executor, pressureAction, reconcileIntervalMillis, highWatermark, lowWatermark);
+            return new NodeResourceController(pool, () -> queries, boundHook::set, _ -> {}, executor, pressureAction, reconcileIntervalMillis, highWatermark, lowWatermark);
         }
 
         @Override

@@ -25,16 +25,19 @@ public class MemoryInfo
     private final int availableProcessors;
     private final double systemCpuLoad;
     private final MemoryPoolInfo pool;
+    private final boolean reclaimingMemory;
 
     @JsonCreator
     public MemoryInfo(
             @JsonProperty("availableProcessors") int availableProcessors,
             @JsonProperty("systemCpuLoad") double systemCpuLoad,
-            @JsonProperty("pool") MemoryPoolInfo pool)
+            @JsonProperty("pool") MemoryPoolInfo pool,
+            @JsonProperty("reclaimingMemory") boolean reclaimingMemory)
     {
         this.availableProcessors = availableProcessors;
         this.systemCpuLoad = systemCpuLoad;
         this.pool = requireNonNull(pool, "pool is null");
+        this.reclaimingMemory = reclaimingMemory;
     }
 
     @JsonProperty
@@ -55,6 +58,23 @@ public class MemoryInfo
         return pool;
     }
 
+    /**
+     * Whether the pool is exhausted, but V2 queries on the node free memory by spilling.
+     */
+    @JsonProperty
+    public boolean isReclaimingMemory()
+    {
+        return reclaimingMemory;
+    }
+
+    /**
+     * Returns whether the node is out of memory, and no query can free any without failing.
+     */
+    public boolean outOfMemory()
+    {
+        return pool.getFreeBytes() + pool.getReservedRevocableBytes() <= 0 && !reclaimingMemory;
+    }
+
     @Override
     public String toString()
     {
@@ -62,6 +82,7 @@ public class MemoryInfo
                 .add("availableProcessors", availableProcessors)
                 .add("systemCpuLoad", systemCpuLoad)
                 .add("pool", pool)
+                .add("reclaimingMemory", reclaimingMemory)
                 .toString();
     }
 }

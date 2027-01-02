@@ -42,10 +42,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -54,6 +56,7 @@ import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.spi.StandardErrorCode.CLUSTER_OUT_OF_MEMORY;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 /**
  * Worker-level memory policy controller for V2 queries. Drives each query's
@@ -72,10 +75,13 @@ public class NodeResourceController
     static final double DEFAULT_LOW_WATERMARK = 0.65;
     private static final long RECONCILE_INTERVAL_MILLIS = 200;
     private static final long MIN_LISTENER_INTERVAL_NANOS = MILLISECONDS.toNanos(25);
+    // Spilling frees memory within seconds. After this time without free memory, it does not help, and a query has to fail.
+    static final long MAX_RECLAIM_NANOS = SECONDS.toNanos(30);
 
     private final MemoryPool memoryPool;
     private final Supplier<? extends Collection<ManagedQuery>> queriesSupplier;
     private final Consumer<Runnable> v2TaskBoundRegistrar;
+    private final Consumer<BooleanSupplier> reclaimingMemoryRegistrar;
     private final ScheduledExecutorService executor;
     private final V2PressureAction pressureAction;
     private final long reconcileIntervalMillis;
@@ -97,6 +103,8 @@ public class NodeResourceController
     @GuardedBy("this")
     @Nullable
     private QueryId lastKillTarget;
+    @GuardedBy("this")
+    private OptionalLong exhaustedSinceNanos = OptionalLong.empty();
 
     @Inject
     public NodeResourceController(
@@ -108,6 +116,7 @@ public class NodeResourceController
         this(localMemoryManager.getMemoryPool(),
                 () -> activeV2Queries(sqlTaskManager.getAllTasks(), sqlTaskManager.getAllV2Tasks()),
                 sqlTaskManager::setV2TaskBoundListener,
+                localMemoryManager::setReclaimingMemorySupplier,
                 taskManagementExecutor.getExecutor(),
                 nodeMemoryConfig.getV2PressureAction(),
                 RECONCILE_INTERVAL_MILLIS,
@@ -120,6 +129,7 @@ public class NodeResourceController
             MemoryPool memoryPool,
             Supplier<? extends Collection<ManagedQuery>> queriesSupplier,
             Consumer<Runnable> v2TaskBoundRegistrar,
+            Consumer<BooleanSupplier> reclaimingMemoryRegistrar,
             ScheduledExecutorService executor,
             V2PressureAction pressureAction,
             long reconcileIntervalMillis,
@@ -129,6 +139,7 @@ public class NodeResourceController
         this.memoryPool = requireNonNull(memoryPool, "memoryPool is null");
         this.queriesSupplier = requireNonNull(queriesSupplier, "queriesSupplier is null");
         this.v2TaskBoundRegistrar = requireNonNull(v2TaskBoundRegistrar, "v2TaskBoundRegistrar is null");
+        this.reclaimingMemoryRegistrar = requireNonNull(reclaimingMemoryRegistrar, "reclaimingMemoryRegistrar is null");
         this.executor = requireNonNull(executor, "executor is null");
         this.pressureAction = requireNonNull(pressureAction, "pressureAction is null");
         checkArgument(reconcileIntervalMillis > 0, "reconcileIntervalMillis must be positive: %s", reconcileIntervalMillis);
@@ -143,6 +154,7 @@ public class NodeResourceController
     public synchronized void start()
     {
         v2TaskBoundRegistrar.accept(this::onV2TaskBound);
+        reclaimingMemoryRegistrar.accept(() -> isReclaimingMemory(System.nanoTime()));
         memoryPool.addListener(memoryPoolListener);
         scheduledFuture = executor.scheduleWithFixedDelay(this::runTimerReconcile, reconcileIntervalMillis, reconcileIntervalMillis, MILLISECONDS);
     }
@@ -151,6 +163,7 @@ public class NodeResourceController
     public void stop()
     {
         v2TaskBoundRegistrar.accept(() -> {});
+        reclaimingMemoryRegistrar.accept(() -> false);
         ScheduledFuture<?> future;
         synchronized (this) {
             stopped = true;
@@ -163,6 +176,26 @@ public class NodeResourceController
             future.cancel(true);
         }
         memoryPool.removeListener(memoryPoolListener);
+    }
+
+    /// Whether queries that wait for memory of an exhausted pool will get some, because memory was freed just now or
+    /// queries can still spill. The coordinator must not kill a query for this node then.
+    @VisibleForTesting
+    synchronized boolean isReclaimingMemory(long nowNanos)
+    {
+        if (memoryPool.getFreeBytes() > 0) {
+            exhaustedSinceNanos = OptionalLong.empty();
+            return true;
+        }
+        if (exhaustedSinceNanos.isEmpty()) {
+            exhaustedSinceNanos = OptionalLong.of(nowNanos);
+        }
+        if (pressureAction != V2PressureAction.EVACUATE || nowNanos - exhaustedSinceNanos.orElseThrow() > MAX_RECLAIM_NANOS) {
+            return false;
+        }
+        return queriesSupplier.get().stream()
+                .map(ManagedQuery::budget)
+                .anyMatch(budget -> budget.reclaimableBytes() > 0 || budget.hasOutstandingReclaim());
     }
 
     private void onV2TaskBound()
@@ -243,6 +276,9 @@ public class NodeResourceController
     {
         if (stopped) {
             return;
+        }
+        if (memoryPool.getFreeBytes() > 0) {
+            exhaustedSinceNanos = OptionalLong.empty();
         }
         long observedGeneration = bindGeneration.get();
         try {

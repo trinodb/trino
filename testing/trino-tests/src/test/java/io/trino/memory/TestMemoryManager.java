@@ -44,6 +44,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 
 import static com.google.common.base.Preconditions.checkState;
+import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY;
 import static io.trino.SystemSessionProperties.RESOURCE_OVERCOMMIT;
 import static io.trino.execution.QueryState.FAILED;
 import static io.trino.execution.QueryState.FINISHED;
@@ -319,7 +320,9 @@ public class TestMemoryManager
                     .put("query.max-total-memory", "1GB")
                     .buildOrThrow();
             try (QueryRunner queryRunner = createQueryRunner(SESSION, properties)) {
-                queryRunner.execute(SESSION, "SELECT COUNT(*), repeat(orderstatus, 1000) FROM orders GROUP BY 2");
+                // The session can lower the limit, but not raise it
+                Session session = Session.builder(SESSION).setSystemProperty(QUERY_MAX_MEMORY, "1GB").build();
+                queryRunner.execute(session, "SELECT COUNT(*), repeat(orderstatus, 1000) FROM orders GROUP BY 2");
             }
         })
                 .isInstanceOf(RuntimeException.class)

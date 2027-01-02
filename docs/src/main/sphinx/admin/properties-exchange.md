@@ -119,7 +119,8 @@ responses for more tasks, rather than hold more data from fewer tasks.
 ## `exchange.packed-block-encodings.enabled`
 
 - **Type:** {ref}`prop-type-boolean`
-- **Default value:** `false`
+- **Default value:** `false`, or `true` when the experimental V2 execution engine
+  is enabled
 - **Session property:** `exchange_packed_block_encodings_enabled`
 
 Serialize exchange data with packed block encodings, which bit-pack integers,
@@ -133,7 +134,8 @@ with different `exchange.packed-block-encodings.enabled` settings can exchange
 data as long as they use the same compression codec, because every node reads
 both the packed and the default encodings. When upgrading from a release without
 packed block encodings, enable the property only after every node runs a release
-that reads them.
+that reads them. If the experimental V2 execution engine is enabled during the
+upgrade, set the property to `false` until then.
 
 ## `exchange.protocol`
 

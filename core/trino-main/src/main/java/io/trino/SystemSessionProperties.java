@@ -424,12 +424,12 @@ public final class SystemSessionProperties
                 dataSizeProperty(
                         QUERY_MAX_MEMORY,
                         "Maximum amount of distributed memory a query can use",
-                        memoryManagerConfig.getMaxQueryMemory(),
+                        memoryManagerConfig.getMaxQueryMemory().orElse(null),
                         true),
                 dataSizeProperty(
                         QUERY_MAX_TOTAL_MEMORY,
                         "Maximum amount of distributed total memory a query can use",
-                        memoryManagerConfig.getMaxQueryTotalMemory(),
+                        memoryManagerConfig.getMaxQueryTotalMemory().orElse(null),
                         true),
                 dataSizeProperty(
                         QUERY_MAX_SCAN_PHYSICAL_BYTES,
@@ -1407,14 +1407,14 @@ public final class SystemSessionProperties
         return session.getSystemProperty(OPTIMIZE_METADATA_QUERIES, Boolean.class);
     }
 
-    public static DataSize getQueryMaxMemory(Session session)
+    public static Optional<DataSize> getQueryMaxMemory(Session session)
     {
-        return session.getSystemProperty(QUERY_MAX_MEMORY, DataSize.class);
+        return Optional.ofNullable(session.getSystemProperty(QUERY_MAX_MEMORY, DataSize.class));
     }
 
-    public static DataSize getQueryMaxTotalMemory(Session session)
+    public static Optional<DataSize> getQueryMaxTotalMemory(Session session)
     {
-        return session.getSystemProperty(QUERY_MAX_TOTAL_MEMORY, DataSize.class);
+        return Optional.ofNullable(session.getSystemProperty(QUERY_MAX_TOTAL_MEMORY, DataSize.class));
     }
 
     public static Duration getQueryMaxRunTime(Session session)

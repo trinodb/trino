@@ -236,6 +236,8 @@ public class ServerMainModule
     @Override
     protected void setup(Binder binder)
     {
+        install(new V2DefaultsModule());
+
         ServerConfig serverConfig = buildConfigObject(ServerConfig.class);
 
         if (serverConfig.isCoordinator()) {
@@ -352,6 +354,10 @@ public class ServerMainModule
         newOptionalBinder(binder, V2LocalExecutionPlanner.class);
         newOptionalBinder(binder, V2ControlPlane.class);
         if (taskManagerConfig.isV2ExecutionEnabled()) {
+            if (taskManagerConfig.isThreadPerDriverSchedulerEnabled()) {
+                // With any other scheduler, every task runs on the stock engine
+                binder.bind(IgnoredV1Properties.class).asEagerSingleton();
+            }
             binder.bind(NodeResourceController.class).in(Scopes.SINGLETON);
             binder.bind(V2LocalExecutionPlanner.class).in(Scopes.SINGLETON);
             if (!buildConfigObject(TieredSpillConfig.class).isEnabled()) {

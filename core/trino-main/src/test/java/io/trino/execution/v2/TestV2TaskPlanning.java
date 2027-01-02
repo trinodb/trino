@@ -46,7 +46,6 @@ import io.trino.execution.v2.spill.TieredSpillConfig;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.MemoryPool;
 import io.trino.memory.NodeMemoryConfig;
-import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
 import io.trino.memory.QueryContext;
 import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.PageOrdering;
@@ -177,7 +176,7 @@ final class TestV2TaskPlanning
             var pool = new MemoryPool(limit);
             var query = new QueryContext(session.getQueryId(), limit, pool, new TestingGcMonitor(), executor, DriverYieldScanner.NOOP, executor, limit, new SpillSpaceTracker(limit));
             var v2TaskBound = new AtomicInteger();
-            var factory = new SqlTaskExecutionFactory(executor, taskExecutor, createTestingPlanner(), Optional.of(planner), noopTracer(), new TaskManagerConfig(), false, V2BudgetMode.FIXED, v2TaskBound::incrementAndGet);
+            var factory = new SqlTaskExecutionFactory(executor, taskExecutor, createTestingPlanner(), Optional.of(planner), noopTracer(), new TaskManagerConfig(), false, new NodeMemoryConfig(), v2TaskBound::incrementAndGet);
             var span = tracing.get("test").spanBuilder("task").startSpan();
             try {
                 if (bindingFailure) {
@@ -307,7 +306,7 @@ final class TestV2TaskPlanning
                     memoryManager.getMaintenanceHeadroom());
             var v2TaskBound = new AtomicInteger();
             var budgetPublishedAtBind = new AtomicBoolean();
-            var factory = new SqlTaskExecutionFactory(executor, taskExecutor, createTestingPlanner(), Optional.of(v2Planner), noopTracer(), new TaskManagerConfig(), spillPathsConfigured, V2BudgetMode.FIXED, () -> {
+            var factory = new SqlTaskExecutionFactory(executor, taskExecutor, createTestingPlanner(), Optional.of(v2Planner), noopTracer(), new TaskManagerConfig(), spillPathsConfigured, nodeMemoryConfig, () -> {
                 budgetPublishedAtBind.set(query.getDynamicQueryBudget().isPresent());
                 v2TaskBound.incrementAndGet();
             });
@@ -440,7 +439,7 @@ final class TestV2TaskPlanning
                     new SpillSpaceTracker(limit),
                     memoryManager.getMaintenanceHeadroom());
             var planner = createTestingV2Planner(_ -> new TestingPageSourceProvider(), new OrderingCompiler(PLANNER_CONTEXT.getTypeOperators()), new TaskManagerConfig(), Optional.of(spillStorage));
-            var factory = new SqlTaskExecutionFactory(executor, taskExecutor, createTestingPlanner(), Optional.of(planner), noopTracer(), new TaskManagerConfig(), true, V2BudgetMode.FIXED, () -> {});
+            var factory = new SqlTaskExecutionFactory(executor, taskExecutor, createTestingPlanner(), Optional.of(planner), noopTracer(), new TaskManagerConfig(), true, new NodeMemoryConfig(), () -> {});
             var state = new TaskStateMachine(new TaskId(new StageId(session.getQueryId(), 0), 0, 0), executor);
             var outputBuffer = new TestOutputBuffer()
             {

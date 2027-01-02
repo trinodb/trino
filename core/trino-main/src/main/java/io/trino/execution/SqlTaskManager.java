@@ -288,10 +288,11 @@ public class SqlTaskManager
                 tracer,
                 config,
                 spillStorageConfigured,
-                nodeMemoryConfig.getV2BudgetMode(),
+                nodeMemoryConfig,
                 () -> v2TaskBoundListener.run());
 
-        DataSize maxQueryMemoryPerNode = nodeMemoryConfig.getMaxQueryMemoryPerNode();
+        // The headroom for spilling is not part of the pool, so a limit for the whole heap available to queries can be larger than the pool
+        DataSize maxQueryMemoryPerNode = DataSize.ofBytes(min(nodeMemoryConfig.getMaxQueryMemoryPerNode().toBytes(), localMemoryManager.getMemoryPool().getMaxBytes()));
         DataSize maxQuerySpillPerNode = nodeSpillConfig.getQueryMaxSpillPerNode();
 
         queryMaxMemoryPerNode = maxQueryMemoryPerNode.toBytes();

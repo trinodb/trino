@@ -14,6 +14,7 @@
 package io.trino.execution;
 
 import io.airlift.concurrent.SetThreadName;
+import io.airlift.units.DataSize;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.Tracer;
 import io.trino.Session;
@@ -26,6 +27,7 @@ import io.trino.execution.v2.V2LocalExecutionPlanner.Declined;
 import io.trino.execution.v2.V2LocalExecutionPlanner.Preparation;
 import io.trino.execution.v2.V2LocalExecutionPlanner.Prepared;
 import io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode;
+import io.trino.memory.NodeMemoryConfig;
 import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
 import io.trino.memory.QueryContext;
 import io.trino.operator.TaskContext;
@@ -40,11 +42,13 @@ import io.trino.tracing.TrinoAttributes;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.Executor;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static io.trino.SystemSessionProperties.isSpillEnabled;
 import static io.trino.execution.v2.V2SessionProperties.isV2ExecutionEnabled;
+import static io.trino.memory.ElasticMemoryLimit.elasticMemoryLimit;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.tracing.ScopedSpan.scopedSpan;
 import static java.util.Objects.requireNonNull;
@@ -61,7 +65,8 @@ public class SqlTaskExecutionFactory
     private final boolean perOperatorCpuTimerEnabled;
     private final boolean cpuTimerEnabled;
     private final boolean spillStorageConfigured;
-    private final V2BudgetMode v2BudgetMode;
+    private final boolean elasticV2Budget;
+    private final Optional<DataSize> configuredMaxQueryMemoryPerNode;
     private final Runnable onV2TaskBound;
 
     public SqlTaskExecutionFactory(
@@ -72,7 +77,7 @@ public class SqlTaskExecutionFactory
             Tracer tracer,
             TaskManagerConfig config,
             boolean spillStorageConfigured,
-            V2BudgetMode v2BudgetMode,
+            NodeMemoryConfig nodeMemoryConfig,
             Runnable onV2TaskBound)
     {
         this.taskNotificationExecutor = requireNonNull(taskNotificationExecutor, "taskNotificationExecutor is null");
@@ -83,7 +88,8 @@ public class SqlTaskExecutionFactory
         this.perOperatorCpuTimerEnabled = config.isPerOperatorCpuTimerEnabled();
         this.cpuTimerEnabled = config.isTaskCpuTimerEnabled();
         this.spillStorageConfigured = spillStorageConfigured;
-        this.v2BudgetMode = requireNonNull(v2BudgetMode, "v2BudgetMode is null");
+        this.elasticV2Budget = nodeMemoryConfig.getV2BudgetMode() == V2BudgetMode.ELASTIC;
+        this.configuredMaxQueryMemoryPerNode = nodeMemoryConfig.configuredMaxQueryMemoryPerNode();
         this.onV2TaskBound = requireNonNull(onV2TaskBound, "onV2TaskBound is null");
     }
 
@@ -226,6 +232,9 @@ public class SqlTaskExecutionFactory
                 && queryContext.getMaintenanceHeadroom().maxTicketBytes() > 0
                 ? BudgetMode.SPILL_AT_BUDGET
                 : BudgetMode.FAIL_AT_BUDGET;
+        OptionalLong elasticLimit = elasticV2Budget
+                ? elasticMemoryLimit(session, configuredMaxQueryMemoryPerNode, queryContext.getMemoryPool().getMaxBytes())
+                : OptionalLong.empty();
         TaskContext taskContext = queryContext.addV2TaskContext(
                 taskStateMachine,
                 tableCredentials,
@@ -234,7 +243,7 @@ public class SqlTaskExecutionFactory
                 perOperatorCpuTimerEnabled,
                 cpuTimerEnabled,
                 budgetMode,
-                v2BudgetMode == V2BudgetMode.ELASTIC);
+                elasticLimit);
         // Signal after the query's DynamicQueryBudget is published so a concurrent controller pass sees it.
         onV2TaskBound.run();
         if (budgetMode == BudgetMode.SPILL_AT_BUDGET) {
