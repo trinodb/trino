@@ -298,13 +298,16 @@ public class ScanQueryPageSource
                 return endOfData();
             }
 
-            if (scrollId == null) {
+            if (searchHits == null) {
                 long start = System.nanoTime();
                 SearchResponse response = first.get();
                 readTimeNanos += System.nanoTime() - start;
                 reset(response);
             }
             else if (currentPosition == searchHits.getHits().length) {
+                if (scrollId == null) {
+                    return endOfData();
+                }
                 long start = System.nanoTime();
                 SearchResponse response = client.nextPage(scrollId);
                 readTimeNanos += System.nanoTime() - start;
