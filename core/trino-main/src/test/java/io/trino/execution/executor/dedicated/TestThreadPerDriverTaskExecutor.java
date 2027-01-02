@@ -55,6 +55,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
@@ -72,6 +73,7 @@ import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -623,7 +625,8 @@ public class TestThreadPerDriverTaskExecutor
                 3,
                 4,
                 8,
-                true);
+                true,
+                false);
         executor.start();
 
         try {
@@ -670,7 +673,8 @@ public class TestThreadPerDriverTaskExecutor
                 3,
                 4,
                 8,
-                true);
+                true,
+                false);
         TaskExecutorResource resource = new TaskExecutorResource(executor);
 
         CountDownLatch started = new CountDownLatch(2);
@@ -1119,6 +1123,105 @@ public class TestThreadPerDriverTaskExecutor
 
     @Test
     @Timeout(30)
+    public void testQueryWithShortSplitsKeepsItsLeafDrivers()
+    {
+        ThreadPerDriverTaskExecutor executor = newQueryFairExecutor(0, 4);
+        // splits are scheduled only by enqueueSplits and by leaf completions
+        try {
+            // the query with long splits has two scans, which do not entitle it to more drivers
+            TaskEntry firstLongTask = (TaskEntry) addLeafAdmissionTask(executor, "long", NO_TASK_MEMORY);
+            TaskEntry secondLongTask = (TaskEntry) addLeafAdmissionTask(executor, "long", 1, NO_TASK_MEMORY);
+            TaskEntry shortTask = (TaskEntry) addLeafAdmissionTask(executor, "short", NO_TASK_MEMORY);
+            List<SettableFuture<Void>> longSplits = enqueueHeldLeafSplits(executor, firstLongTask, 8);
+            enqueueHeldLeafSplits(executor, secondLongTask, 8);
+            List<SettableFuture<Void>> shortSplits = enqueueHeldLeafSplits(executor, shortTask, 8);
+            assertThat(firstLongTask.runningLeafSplits()).isEqualTo(4);
+
+            for (int i = 0; i < 2; i++) {
+                longSplits.get(i).set(null);
+                int expected = i + 1;
+                assertEventually(new Duration(10, SECONDS), () -> assertThat(shortTask.runningLeafSplits()).isEqualTo(expected));
+            }
+
+            // the next split of the same query takes the place of every short split that finishes
+            for (int i = 0; i < 6; i++) {
+                shortSplits.get(i).set(null);
+                int expectedPending = 5 - i;
+                assertEventually(new Duration(10, SECONDS), () -> assertThat(shortTask.pendingLeafSplitCount()).isEqualTo(expectedPending));
+                assertThat(shortTask.runningLeafSplits()).isEqualTo(2);
+                assertThat(firstLongTask.runningLeafSplits() + secondLongTask.runningLeafSplits()).isEqualTo(2);
+            }
+        }
+        finally {
+            executor.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testLeafAdmissionPrefersQueryWithFewestDrivers()
+    {
+        ThreadPerDriverTaskExecutor executor = newQueryFairExecutor(1, 1);
+        // splits are scheduled only by enqueueSplits and by explicit passes
+        try {
+            TaskMemory taskMemory = new TestingTaskMemory(DataSize.of(1, MEGABYTE), DataSize.of(1, GIGABYTE), DataSize.of(1, GIGABYTE));
+            TaskHandle firstWideTask = addLeafAdmissionTask(executor, "wide", 0, taskMemory);
+            TaskHandle secondWideTask = addLeafAdmissionTask(executor, "wide", 1, taskMemory);
+            TaskEntry narrowTask = (TaskEntry) addLeafAdmissionTask(executor, "narrow", taskMemory);
+            List<AdmissionSplit> busySplits = ImmutableList.of(
+                    new AdmissionSplit(BlockedReason.OUTPUT, true),
+                    new AdmissionSplit(BlockedReason.OUTPUT, true),
+                    new AdmissionSplit(BlockedReason.OUTPUT, true));
+            executor.enqueueSplits(firstWideTask, true, busySplits);
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(busySplits).allMatch(AdmissionSplit::isStarted));
+
+            // every task runs its guaranteed split, and both tasks of the wide query are ahead in rotation
+            enqueueHeldLeafSplits(executor, firstWideTask, 2);
+            enqueueHeldLeafSplits(executor, secondWideTask, 2);
+            enqueueHeldLeafSplits(executor, narrowTask, 2);
+            assertThat(executor.getTotalRunningLeafSplits()).isEqualTo(3);
+
+            // one scheduler slot is left without work
+            busySplits.forEach(AdmissionSplit::release);
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(executor.getBlockedSplits()).isEqualTo(3));
+            executor.scheduleMoreLeafSplits();
+            assertThat(executor.getLeafSplitsAdmittedAboveMinDrivers()).isEqualTo(1);
+            assertThat(narrowTask.runningLeafSplits()).isEqualTo(2);
+        }
+        finally {
+            executor.stop();
+        }
+    }
+
+    private static ThreadPerDriverTaskExecutor newQueryFairExecutor(int minDriversPerTask, int targetGlobalLeafDrivers)
+    {
+        return new ThreadPerDriverTaskExecutor(
+                noopTracer(),
+                testingVersionEmbedder(),
+                FairScheduler.newInstance(4),
+                Ticker.systemTicker(),
+                new Duration(10, MINUTES),
+                minDriversPerTask,
+                4,
+                targetGlobalLeafDrivers,
+                true,
+                true);
+    }
+
+    private static List<SettableFuture<Void>> enqueueHeldLeafSplits(ThreadPerDriverTaskExecutor executor, TaskHandle task, int count)
+    {
+        List<SettableFuture<Void>> held = Stream.generate(SettableFuture::<Void>create).limit(count).collect(toImmutableList());
+        executor.enqueueSplits(task, false, held.stream()
+                .map(future -> new TestingSplitRunner(ImmutableList.of(_ -> {
+                    getFutureValue(future);
+                    return immediateVoidFuture();
+                })))
+                .collect(toImmutableList()));
+        return held;
+    }
+
+    @Test
+    @Timeout(30)
     public void testTargetConcurrencyRiseStartsQueuedSplit()
     {
         FairScheduler scheduler = FairScheduler.newInstance(4);
@@ -1222,7 +1325,12 @@ public class TestThreadPerDriverTaskExecutor
 
     private static TaskHandle addLeafAdmissionTask(ThreadPerDriverTaskExecutor executor, String queryId, TaskMemory taskMemory)
     {
-        return executor.addTask(new TaskId(new StageId(queryId, 0), 0, 0), () -> 0, 4, new Duration(1, MILLISECONDS), OptionalInt.empty(), taskMemory);
+        return addLeafAdmissionTask(executor, queryId, 0, taskMemory);
+    }
+
+    private static TaskHandle addLeafAdmissionTask(ThreadPerDriverTaskExecutor executor, String queryId, int stageId, TaskMemory taskMemory)
+    {
+        return executor.addTask(new TaskId(new StageId(queryId, stageId), 0, 0), () -> 0, 4, new Duration(1, MILLISECONDS), OptionalInt.empty(), taskMemory);
     }
 
     private static class TestFuture

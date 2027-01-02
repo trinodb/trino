@@ -115,6 +115,18 @@ leaf splits running while worker threads are busy, but uses additional memory.
 The minimum number of drivers guaranteed to run concurrently for a single task given
 the task has remaining splits to process.
 
+## `task.query-fair-leaf-splits.enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `false`
+
+Give a free leaf split driver to the query with the fewest running leaf splits on
+the worker, instead of to each task in turn. Queries with short splits can then
+hold as many drivers as queries with long ones. This can make short queries faster
+while long queries run, but slows down queries that scan several tables at once. Every
+task keeps the number of drivers set by `task.min-drivers-per-task`. This property
+has no effect when `experimental.thread-per-driver-scheduler-enabled` is `false`.
+
 ## `task.scale-writers.enabled`
 
 - **Description:** see details at {ref}`prop-task-scale-writers`

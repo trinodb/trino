@@ -15,7 +15,9 @@ package io.trino.execution.executor.dedicated;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ticker;
+import com.google.common.collect.HashMultiset;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Multiset;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
@@ -35,6 +37,7 @@ import io.trino.execution.executor.TaskHandle;
 import io.trino.execution.executor.TaskMemory;
 import io.trino.execution.executor.dedicated.TaskEntry.QueuedSplit;
 import io.trino.execution.executor.scheduler.FairScheduler;
+import io.trino.spi.QueryId;
 import io.trino.spi.VersionEmbedder;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -84,18 +87,20 @@ public class ThreadPerDriverTaskExecutor
     private final int minDriversPerTask;
     private final int maxDriversPerTask;
     private final boolean idleLeafSplitAdmissionEnabled;
+    private final boolean queryFairLeafSplitsEnabled;
     private final ScheduledThreadPoolExecutor backgroundTasks = new ScheduledThreadPoolExecutor(2, daemonThreadsNamed("task-executor-scheduler-%s"));
 
     private final Map<TaskId, TaskEntry> tasks = new ConcurrentHashMap<>();
     private final Set<RunningSplitInfo> runningSplitInfos = ConcurrentHashMap.newKeySet();
-    // Tasks with pending leaf splits, in the order they receive leaf splits above their guaranteed minimum. Scans drop tasks found drained.
+    // Tasks with pending leaf splits, in the order they take turns for leaf splits above their guaranteed minimum. Scans drop tasks found drained.
     @GuardedBy("this")
     private final SequencedSet<TaskEntry> leafSplitRotation = new LinkedHashSet<>();
 
     private volatile boolean closed;
 
+    // One occurrence of the query for each of its leaf drivers
     @GuardedBy("this")
-    private int runningLeafDrivers;
+    private final Multiset<QueryId> runningLeafDrivers = HashMultiset.create();
 
     private final AtomicBoolean schedulingLeafSplits = new AtomicBoolean();
     private final AtomicBoolean rescheduleLeafSplits = new AtomicBoolean();
@@ -127,7 +132,8 @@ public class ThreadPerDriverTaskExecutor
                 config.getMinDriversPerTask(),
                 config.getMaxDriversPerTask(),
                 config.getMinDrivers(),
-                config.isIdleLeafSplitAdmissionEnabled());
+                config.isIdleLeafSplitAdmissionEnabled(),
+                config.isQueryFairLeafSplitsEnabled());
     }
 
     @VisibleForTesting
@@ -139,7 +145,7 @@ public class ThreadPerDriverTaskExecutor
     @VisibleForTesting
     public ThreadPerDriverTaskExecutor(Tracer tracer, VersionEmbedder versionEmbedder, FairScheduler scheduler, int minDriversPerTask, int maxDriversPerTask, int targetGlobalLeafDrivers, boolean idleLeafSplitAdmissionEnabled)
     {
-        this(tracer, versionEmbedder, scheduler, Ticker.systemTicker(), new Duration(10, TimeUnit.MINUTES), minDriversPerTask, maxDriversPerTask, targetGlobalLeafDrivers, idleLeafSplitAdmissionEnabled);
+        this(tracer, versionEmbedder, scheduler, Ticker.systemTicker(), new Duration(10, TimeUnit.MINUTES), minDriversPerTask, maxDriversPerTask, targetGlobalLeafDrivers, idleLeafSplitAdmissionEnabled, false);
     }
 
     @VisibleForTesting
@@ -152,7 +158,8 @@ public class ThreadPerDriverTaskExecutor
             int minDriversPerTask,
             int maxDriversPerTask,
             int targetGlobalLeafDrivers,
-            boolean idleLeafSplitAdmissionEnabled)
+            boolean idleLeafSplitAdmissionEnabled,
+            boolean queryFairLeafSplitsEnabled)
     {
         this.scheduler = requireNonNull(scheduler, "scheduler is null");
         this.tracer = requireNonNull(tracer, "tracer is null");
@@ -163,6 +170,7 @@ public class ThreadPerDriverTaskExecutor
         this.maxDriversPerTask = maxDriversPerTask;
         this.targetGlobalLeafDrivers = targetGlobalLeafDrivers;
         this.idleLeafSplitAdmissionEnabled = idleLeafSplitAdmissionEnabled;
+        this.queryFairLeafSplitsEnabled = queryFairLeafSplitsEnabled;
     }
 
     @PostConstruct
@@ -282,7 +290,7 @@ public class ThreadPerDriverTaskExecutor
         runningSplits.decrementAndGet();
         List<ClaimedLeafSplit> claimed;
         synchronized (this) {
-            runningLeafDrivers--;
+            runningLeafDrivers.remove(task.taskId().queryId());
             claimed = claimReplacementLeafSplits(task);
         }
 
@@ -298,7 +306,7 @@ public class ThreadPerDriverTaskExecutor
         }
     }
 
-    // The finished task refills up to its guaranteed minimum. Slots above it rotate across tasks.
+    // The finished task refills up to its guaranteed minimum. Slots above it go to the next task, see claimNextLeafSplit.
     // Idle scheduler slots then take splits above the target global leaf drivers.
     @GuardedBy("this")
     private List<ClaimedLeafSplit> claimReplacementLeafSplits(TaskEntry finishedTask)
@@ -311,48 +319,69 @@ public class ThreadPerDriverTaskExecutor
         if (finishedTask.runningLeafSplits() < minDriversPerTask) {
             claimLeafSplit(finishedTask, claimed);
         }
-        while (runningLeafDrivers < targetGlobalLeafDrivers) {
+        while (runningLeafDrivers.size() < targetGlobalLeafDrivers) {
             if (!claimNextLeafSplit(claimed)) {
                 break;
             }
         }
-        if (runningLeafDrivers >= targetGlobalLeafDrivers) {
+        if (runningLeafDrivers.size() >= targetGlobalLeafDrivers) {
             claimAboveMinDrivers(claimed);
         }
         return claimed;
     }
 
-    // Claims a split from the first task in rotation below its target concurrency and moves that task to the back.
+    // Claims a split from the next task below its target concurrency and moves that task to the back of the rotation.
+    // The next task is the one with the fewest competing leaf drivers, and the first in rotation among equals.
     // Parked tasks take a slot only when no other task can, since their new drivers would wait too.
     @GuardedBy("this")
     private boolean claimNextLeafSplit(List<ClaimedLeafSplit> claimed)
     {
-        TaskEntry parkedTask = null;
-        for (Iterator<TaskEntry> iterator = leafSplitRotation.iterator(); iterator.hasNext(); ) {
-            TaskEntry task = iterator.next();
-            if (!isBelowTarget(task)) {
-                continue;
-            }
-            if (task.isParked()) {
+        while (true) {
+            TaskEntry next = null;
+            for (Iterator<TaskEntry> iterator = leafSplitRotation.iterator(); iterator.hasNext(); ) {
+                TaskEntry task = iterator.next();
+                // compared first, because the other checks lock the task
+                if ((next != null && !isBefore(task, next)) || !isBelowTarget(task)) {
+                    continue;
+                }
                 if (!task.hasPendingLeafSplits()) {
                     iterator.remove();
+                    continue;
                 }
-                else if (parkedTask == null) {
-                    parkedTask = task;
+                next = task;
+                if (!next.isParked() && competingLeafDrivers(next) == 0) {
+                    break;
                 }
-                continue;
             }
-            if (claimLeafSplit(task, claimed)) {
-                leafSplitRotation.addLast(task);
+            if (next == null) {
+                return false;
+            }
+            if (claimLeafSplit(next, claimed)) {
+                leafSplitRotation.addLast(next);
                 return true;
             }
-            iterator.remove();
+            // the task was destroyed after the checks above, so look for another one
+            leafSplitRotation.remove(next);
         }
-        if (parkedTask != null && claimLeafSplit(parkedTask, claimed)) {
-            leafSplitRotation.addLast(parkedTask);
-            return true;
+    }
+
+    @GuardedBy("this")
+    private boolean isBefore(TaskEntry task, TaskEntry other)
+    {
+        boolean otherParked = other.isParked();
+        if (task.isParked() != otherParked) {
+            return otherParked;
         }
-        return false;
+        return competingLeafDrivers(task) < competingLeafDrivers(other);
+    }
+
+    // The leaf drivers that count against a task when it competes for a free one. Taking turns alone starts splits at the
+    // same rate for all tasks, which leaves queries with short splits fewer drivers than those with long ones.
+    // Always zero when queries do not share drivers evenly, so the first task in rotation goes next.
+    @GuardedBy("this")
+    private int competingLeafDrivers(TaskEntry task)
+    {
+        return queryFairLeafSplitsEnabled ? runningLeafDrivers.count(task.taskId().queryId()) : 0;
     }
 
     private Runnable splitBlocked(TaskEntry task, boolean leaf, BlockedReason reason)
@@ -432,7 +461,7 @@ public class ThreadPerDriverTaskExecutor
                 return false;
             }
             if (finishedOnStart) {
-                leafSplitFinishedOnStart();
+                leafSplitFinishedOnStart(split.task());
             }
         }
         return true;
@@ -440,11 +469,11 @@ public class ThreadPerDriverTaskExecutor
 
     // A scheduling pass refills the slot. Within a pass this only requests another iteration, so a
     // chain of splits that finish on start loops in the pass instead of nesting completions.
-    private void leafSplitFinishedOnStart()
+    private void leafSplitFinishedOnStart(TaskEntry task)
     {
         runningSplits.decrementAndGet();
         synchronized (this) {
-            runningLeafDrivers--;
+            runningLeafDrivers.remove(task.taskId().queryId());
         }
         scheduleMoreLeafSplitsQuietly.run();
     }
@@ -453,7 +482,9 @@ public class ThreadPerDriverTaskExecutor
     {
         runningSplits.addAndGet(-claimed.size());
         synchronized (this) {
-            runningLeafDrivers -= claimed.size();
+            for (ClaimedLeafSplit split : claimed) {
+                runningLeafDrivers.remove(split.task().taskId().queryId());
+            }
         }
 
         // Each task requeues at the head, so release in reverse to preserve claim order.
@@ -483,15 +514,15 @@ public class ThreadPerDriverTaskExecutor
             }
         }
 
-        // claim additional drivers up to the target global leaf drivers, rotating across tasks
-        while (runningLeafDrivers < targetGlobalLeafDrivers) {
+        // claim additional drivers up to the target global leaf drivers
+        while (runningLeafDrivers.size() < targetGlobalLeafDrivers) {
             if (!claimNextLeafSplit(claimed)) {
                 break;
             }
         }
 
         // the loop above stops below the target only when no task can take another split
-        if (runningLeafDrivers >= targetGlobalLeafDrivers) {
+        if (runningLeafDrivers.size() >= targetGlobalLeafDrivers) {
             claimAboveMinDrivers(claimed);
         }
 
@@ -516,31 +547,45 @@ public class ThreadPerDriverTaskExecutor
         }
     }
 
-    // Claims a split from the first task in rotation that is below its target concurrency and fits the budget, and moves that task to the back.
+    // Claims a split from the next unparked task that is below its target concurrency and fits the budget, and moves that task to the back of the rotation.
+    // The next task is chosen as in claimNextLeafSplit.
     @GuardedBy("this")
     private boolean claimNextAboveMinDrivers(LeafSplitAdmissionBudget budget, List<ClaimedLeafSplit> claimed)
     {
-        for (Iterator<TaskEntry> iterator = leafSplitRotation.iterator(); iterator.hasNext(); ) {
-            TaskEntry task = iterator.next();
-            if (!isBelowTarget(task) || task.isParked()) {
-                continue;
+        while (true) {
+            TaskEntry next = null;
+            long nextEstimate = 0;
+            for (Iterator<TaskEntry> iterator = leafSplitRotation.iterator(); iterator.hasNext(); ) {
+                TaskEntry task = iterator.next();
+                // compared first, because the other checks lock the task
+                if ((next != null && !isBefore(task, next)) || !isBelowTarget(task) || task.isParked()) {
+                    continue;
+                }
+                if (!task.hasPendingLeafSplits()) {
+                    iterator.remove();
+                    continue;
+                }
+                long estimate = budget.admissibleEstimate(task.taskId(), task.getLeafMemoryEstimate(), task.runningLeafSplits(), System.nanoTime());
+                if (estimate == 0) {
+                    continue;
+                }
+                next = task;
+                nextEstimate = estimate;
+                if (competingLeafDrivers(next) == 0) {
+                    break;
+                }
             }
-            if (!task.hasPendingLeafSplits()) {
-                iterator.remove();
-                continue;
+            if (next == null) {
+                return false;
             }
-            long estimate = budget.admissibleEstimate(task.taskId(), task.getLeafMemoryEstimate(), task.runningLeafSplits(), System.nanoTime());
-            if (estimate == 0) {
-                continue;
-            }
-            if (claimLeafSplit(task, claimed)) {
-                budget.reserve(task.taskId(), estimate);
-                leafSplitRotation.addLast(task);
+            if (claimLeafSplit(next, claimed)) {
+                budget.reserve(next.taskId(), nextEstimate);
+                leafSplitRotation.addLast(next);
                 return true;
             }
-            iterator.remove();
+            // the task was destroyed after the checks above, so look for another one
+            leafSplitRotation.remove(next);
         }
-        return false;
     }
 
     private boolean isBelowTarget(TaskEntry task)
@@ -571,7 +616,7 @@ public class ThreadPerDriverTaskExecutor
             return false;
         }
 
-        runningLeafDrivers++;
+        runningLeafDrivers.add(task.taskId().queryId());
         runningSplits.incrementAndGet();
         claimed.add(new ClaimedLeafSplit(task, split));
 

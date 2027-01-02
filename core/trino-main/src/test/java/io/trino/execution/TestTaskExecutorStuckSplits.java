@@ -383,7 +383,8 @@ public class TestTaskExecutorStuckSplits
                     3,
                     4,
                     8,
-                    true);
+                    true,
+                    false);
         };
     }
 
