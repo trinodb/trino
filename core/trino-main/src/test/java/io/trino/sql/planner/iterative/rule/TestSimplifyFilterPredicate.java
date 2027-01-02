@@ -63,12 +63,13 @@ public class TestSimplifyFilterPredicate
 {
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final ResolvedFunction ADD_INTEGER = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(INTEGER, INTEGER));
+    private static final ResolvedFunction DIVIDE_INTEGER = FUNCTIONS.resolveOperator(OperatorType.DIVIDE, ImmutableList.of(INTEGER, INTEGER));
 
     @Test
     public void testSimplifyIfExpression()
     {
         // true result iff the condition is true
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         ifExpression(new Reference(BOOLEAN, "a"), TRUE, FALSE),
                         p.values(p.symbol("a"))))
@@ -78,7 +79,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // true result iff the condition is true
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         ifExpression(new Reference(BOOLEAN, "a"), TRUE, new Constant(BOOLEAN, null)),
                         p.values(p.symbol("a"))))
@@ -88,7 +89,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // true result iff the condition is null or false
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         ifExpression(new Reference(BOOLEAN, "a"), FALSE, TRUE),
                         p.values(p.symbol("a"))))
@@ -98,7 +99,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // true result iff the condition is null or false
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         ifExpression(new Reference(BOOLEAN, "a"), new Constant(BOOLEAN, null), TRUE),
                         p.values(p.symbol("a"))))
@@ -108,7 +109,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // always true
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         ifExpression(new Reference(BOOLEAN, "a"), TRUE, TRUE),
                         p.values(p.symbol("a"))))
@@ -118,7 +119,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // always false
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         ifExpression(new Reference(BOOLEAN, "a"), FALSE, FALSE),
                         p.values(p.symbol("a"))))
@@ -128,7 +129,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // both results equal
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         ifExpression(new Reference(BOOLEAN, "a"), comparison(GREATER_THAN, new Reference(INTEGER, "b"), new Constant(INTEGER, 0L)), comparison(GREATER_THAN, new Reference(INTEGER, "b"), new Constant(INTEGER, 0L))),
                         p.values(p.symbol("a"), p.symbol("b"))))
@@ -141,7 +142,7 @@ public class TestSimplifyFilterPredicate
         Call randomFunction = new Call(
                 tester().getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(TEST_SESSION), "random", ImmutableList.of()),
                 ImmutableList.of());
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         ifExpression(
                                 new Reference(BOOLEAN, "a"),
@@ -151,7 +152,7 @@ public class TestSimplifyFilterPredicate
                 .doesNotFire();
 
         // always null (including the default) -> simplified to FALSE
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         ifExpression(new Reference(BOOLEAN, "a"), new Constant(BOOLEAN, null)),
                         p.values(p.symbol("a"))))
@@ -161,7 +162,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // condition is true -> first branch
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         ifExpression(TRUE, new Reference(BOOLEAN, "a"), not(new Reference(BOOLEAN, "a"))),
                         p.values(p.symbol("a"))))
@@ -171,7 +172,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // condition is true -> second branch
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         ifExpression(FALSE, new Reference(BOOLEAN, "a"), not(new Reference(BOOLEAN, "a"))),
                         p.values(p.symbol("a"))))
@@ -181,7 +182,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // condition is true, no second branch -> the result is null, simplified to FALSE
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         ifExpression(FALSE, new Reference(BOOLEAN, "a")),
                         p.values(p.symbol("a"))))
@@ -191,7 +192,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // not known result (`b`) - cannot optimize
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         ifExpression(new Reference(BOOLEAN, "a"), TRUE, new Reference(BOOLEAN, "b")),
                         p.values(p.symbol("a"), p.symbol("b"))))
@@ -202,7 +203,7 @@ public class TestSimplifyFilterPredicate
     public void testSimplifyNullIfExpression()
     {
         // NULLIF(x, y) returns true if and only if: x != y AND x = true
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         nullIf(emptySymbolAllocator(), new Reference(BOOLEAN, "a"), new Reference(BOOLEAN, "b")),
                         p.values(p.symbol("a"), p.symbol("b"))))
@@ -217,7 +218,7 @@ public class TestSimplifyFilterPredicate
     @Test
     public void testSimplifySearchedCaseExpression()
     {
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Case(ImmutableList.of(
                                 new WhenClause(comparison(LESS_THAN, new Reference(INTEGER, "a"), new Constant(INTEGER, 0L)), TRUE),
@@ -228,7 +229,7 @@ public class TestSimplifyFilterPredicate
                 .doesNotFire();
 
         // all results true
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Case(ImmutableList.of(
                                 new WhenClause(comparison(LESS_THAN, new Reference(INTEGER, "a"), new Constant(INTEGER, 0L)), TRUE),
@@ -242,7 +243,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // all results not true
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Case(ImmutableList.of(
                                 new WhenClause(comparison(LESS_THAN, new Reference(INTEGER, "a"), new Constant(INTEGER, 0L)), FALSE),
@@ -256,7 +257,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // all results not true (including default null result)
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Case(ImmutableList.of(
                                 new WhenClause(comparison(LESS_THAN, new Reference(INTEGER, "a"), new Constant(INTEGER, 0L)), FALSE),
@@ -270,7 +271,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // one result true, and remaining results not true
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Case(ImmutableList.of(
                                 new WhenClause(comparison(LESS_THAN, new Reference(INTEGER, "a"), new Constant(INTEGER, 0L)), FALSE),
@@ -284,7 +285,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // first result true, and remaining results not true
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Case(ImmutableList.of(
                                 new WhenClause(comparison(LESS_THAN, new Reference(INTEGER, "a"), new Constant(INTEGER, 0L)), TRUE),
@@ -298,7 +299,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // all results not true, and default true
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Case(ImmutableList.of(
                                 new WhenClause(comparison(LESS_THAN, new Reference(INTEGER, "a"), new Constant(INTEGER, 0L)), FALSE),
@@ -315,7 +316,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // all conditions not true - return the default
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Case(ImmutableList.of(
                                 new WhenClause(FALSE, new Reference(BOOLEAN, "a")),
@@ -329,7 +330,7 @@ public class TestSimplifyFilterPredicate
                                 values("a", "b")));
 
         // all conditions not true, no default specified - return false
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Case(ImmutableList.of(
                                 new WhenClause(FALSE, new Reference(BOOLEAN, "a")),
@@ -343,7 +344,7 @@ public class TestSimplifyFilterPredicate
                                 values("a")));
 
         // not true conditions preceding true condition - return the result associated with the true condition
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Case(ImmutableList.of(
                                 new WhenClause(FALSE, new Reference(BOOLEAN, "a")),
@@ -357,7 +358,7 @@ public class TestSimplifyFilterPredicate
                                 values("a", "b")));
 
         // remove not true condition and move the result associated with the first true condition to default
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Case(ImmutableList.of(
                                 new WhenClause(FALSE, new Reference(BOOLEAN, "a")),
@@ -371,7 +372,7 @@ public class TestSimplifyFilterPredicate
                                 values("a", "b")));
 
         // move the result associated with the first true condition to default
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Case(ImmutableList.of(
                                 new WhenClause(comparison(LESS_THAN, new Reference(INTEGER, "b"), new Constant(INTEGER, 0L)), new Reference(BOOLEAN, "a")),
@@ -389,13 +390,68 @@ public class TestSimplifyFilterPredicate
                                 values("a", "b")));
 
         // cannot remove any clause
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Case(ImmutableList.of(
                                 new WhenClause(comparison(LESS_THAN, new Reference(INTEGER, "b"), new Constant(INTEGER, 0L)), new Reference(BOOLEAN, "a")),
                                 new WhenClause(comparison(GREATER_THAN, new Reference(INTEGER, "b"), new Constant(INTEGER, 0L)), not(new Reference(BOOLEAN, "a")))),
                                 new Reference(BOOLEAN, "b")),
                         p.values(p.symbol("a"), p.symbol("b"))))
+                .doesNotFire();
+
+        // guarded clause may fail -> do not convert CASE to unordered AND
+        Expression failingCondition = comparison(
+                GREATER_THAN,
+                new Call(DIVIDE_INTEGER, ImmutableList.of(new Constant(INTEGER, 10L), new Reference(INTEGER, "b"))),
+                new Constant(INTEGER, 1L));
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
+                .on(p -> p.filter(
+                        new Case(ImmutableList.of(
+                                new WhenClause(comparison(LESS_THAN, new Reference(INTEGER, "a"), new Constant(INTEGER, 0L)), FALSE),
+                                new WhenClause(failingCondition, TRUE)),
+                                FALSE),
+                        p.values(p.symbol("a", INTEGER), p.symbol("b", INTEGER))))
+                .doesNotFire();
+
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
+                .on(p -> p.filter(
+                        new Case(ImmutableList.of(
+                                new WhenClause(comparison(LESS_THAN, new Reference(INTEGER, "a"), new Constant(INTEGER, 0L)), FALSE),
+                                new WhenClause(failingCondition, FALSE),
+                                new WhenClause(comparison(EQUAL, new Reference(INTEGER, "b"), new Constant(INTEGER, 1L)), TRUE)),
+                                FALSE),
+                        p.values(p.symbol("a", INTEGER), p.symbol("b", INTEGER))))
+                .doesNotFire();
+
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
+                .on(p -> p.filter(
+                        new Case(ImmutableList.of(
+                                new WhenClause(comparison(LESS_THAN, new Reference(INTEGER, "a"), new Constant(INTEGER, 0L)), FALSE),
+                                new WhenClause(failingCondition, FALSE)),
+                                TRUE),
+                        p.values(p.symbol("a", INTEGER), p.symbol("b", INTEGER))))
+                .doesNotFire();
+
+        // failing first clause is already evaluated unconditionally, so converting to AND cannot introduce a failure
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
+                .on(p -> p.filter(
+                        new Case(ImmutableList.of(
+                                new WhenClause(failingCondition, FALSE),
+                                new WhenClause(comparison(EQUAL, new Reference(INTEGER, "a"), new Constant(INTEGER, 1L)), TRUE)),
+                                FALSE),
+                        p.values(p.symbol("a", INTEGER), p.symbol("b", INTEGER))))
+                .matches(
+                        filter(
+                                new Logical(AND, ImmutableList.of(
+                                        not(comparison(IDENTICAL, failingCondition, TRUE)),
+                                        comparison(EQUAL, new Reference(INTEGER, "a"), new Constant(INTEGER, 1L)))),
+                                values("a", "b")));
+
+        // NULLIF with fallible second operand must not be split into unordered AND
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
+                .on(p -> p.filter(
+                        nullIf(emptySymbolAllocator(), new Reference(BOOLEAN, "a"), failingCondition),
+                        p.values(p.symbol("a", BOOLEAN), p.symbol("b", INTEGER))))
                 .doesNotFire();
     }
 
@@ -406,13 +462,13 @@ public class TestSimplifyFilterPredicate
         // an extended CASE predicate, unlike a bare-equality one, can be true for a NULL operand
         Lambda matchesNull = new Lambda(ImmutableList.of(operand), comparison(IDENTICAL, operand.toSymbolReference(), new Reference(INTEGER, "a")));
 
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Match(new Constant(INTEGER, null), ImmutableList.of(new MatchClause(matchesNull, TRUE)), FALSE),
                         p.values(p.symbol("a", INTEGER))))
                 .doesNotFire();
 
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Match(new Constant(INTEGER, null), ImmutableList.of(new MatchClause(matchesNull, FALSE)), TRUE),
                         p.values(p.symbol("a", INTEGER))))
@@ -422,7 +478,7 @@ public class TestSimplifyFilterPredicate
     @Test
     public void testSimplifySimpleCaseExpression()
     {
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Match(
                                 new Reference(BOOLEAN, "a"),
@@ -434,7 +490,7 @@ public class TestSimplifyFilterPredicate
                 .doesNotFire();
 
         // The rule does not evaluate clause predicates even when the operand is NULL
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Match(
                                 new Constant(BOOLEAN, null),
@@ -446,7 +502,7 @@ public class TestSimplifyFilterPredicate
                 .doesNotFire();
 
         // Evaluating NULL-rejecting predicates belongs to expression rules
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Match(
                                 new Constant(BOOLEAN, null),
@@ -458,7 +514,7 @@ public class TestSimplifyFilterPredicate
                 .doesNotFire();
 
         // all results true
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Match(
                                 new Reference(INTEGER, "a"),
@@ -473,7 +529,7 @@ public class TestSimplifyFilterPredicate
                                 values("a", "b")));
 
         // all results not true
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Match(
                                 new Reference(INTEGER, "a"),
@@ -488,7 +544,7 @@ public class TestSimplifyFilterPredicate
                                 values("a", "b")));
 
         // all results not true (including default null result)
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(
                         new Match(
                                 new Reference(INTEGER, "a"),
@@ -509,7 +565,7 @@ public class TestSimplifyFilterPredicate
         Call random = new Call(FUNCTIONS.resolveFunction("random", ImmutableList.of()), ImmutableList.of());
         Expression condition = ifExpression(comparison(LESS_THAN, random, new Constant(DOUBLE, 0.5)), NULL_BOOLEAN, FALSE);
 
-        tester().assertThat(new SimplifyFilterPredicate(FUNCTIONS.getMetadata()))
+        tester().assertThat(new SimplifyFilterPredicate(PLANNER_CONTEXT))
                 .on(p -> p.filter(ifExpression(condition, FALSE, TRUE), p.values(1)))
                 .matches(filter(not(comparison(IDENTICAL, condition, TRUE)), values(1)));
     }

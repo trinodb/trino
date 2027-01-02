@@ -367,4 +367,87 @@ public class TestExpressions
                 """))
                 .matches("VALUES (true, true, true, true, true, true)");
     }
+
+    @Test
+    public void testFlattenCasePreservesFailureOrder()
+    {
+        // Flattening a nested CASE in the last clause of a filter must not let
+        // SimplifyFilterPredicate convert a guarded failing WHEN clause into an
+        // unordered AND pushed down onto a join input.
+        assertThat(assertions.query(
+                """
+                SELECT count(*)
+                FROM UNNEST(ARRAY[0, 1]) n(nationkey)
+                CROSS JOIN (VALUES (0, 'ASIA'), (1, 'EUROPE')) r(regionkey, name)
+                WHERE CASE
+                    WHEN n.nationkey >= 0 THEN false
+                    WHEN 10 / (r.regionkey * 0) > 1 THEN CASE WHEN r.name = 'ASIA' THEN true END
+                END
+                """))
+                .matches("VALUES BIGINT '0'");
+    }
+
+    @Test
+    public void testMergeCaseClausesPreservesFailureOrder()
+    {
+        // Merging a fallible WHEN operand with adjacent same-result clauses into OR would allow
+        // NormalizeOrExpressionRewriter to move the fallible predicate ahead of x IN (0, 1).
+        assertThat(assertions.query(
+                """
+                SELECT CASE
+                    WHEN x = 0 THEN 'ok'
+                    WHEN 10 / x > 1 THEN 'ok'
+                    WHEN x = 1 THEN 'ok'
+                    ELSE 'bad'
+                END
+                FROM (VALUES 0, 1, 2, 20, CAST(NULL AS integer)) t(x)
+                """))
+                .matches("VALUES 'ok', 'ok', 'ok', 'bad', 'bad'");
+
+        // Merging a leading fallible WHEN clause into OR in a filter would allow
+        // ExtractCommonPredicates to distribute the fallible conjunct ahead of b.
+        assertThat(assertions.query(
+                """
+                SELECT a, b
+                FROM (VALUES (false, true, 0), (false, false, 0)) t(a, b, y)
+                WHERE CASE
+                    WHEN a AND 10 / y > 1 THEN true
+                    WHEN b THEN true
+                    ELSE false
+                END
+                """))
+                .matches("VALUES (false, true)");
+
+        // Merging clauses in a filter must not let SimplifyFilterPredicate convert a guarded
+        // failing WHEN clause into an unordered AND pushed down onto a join input.
+        assertThat(assertions.query(
+                """
+                SELECT count(*)
+                FROM UNNEST(ARRAY[0, 1]) n(nationkey)
+                CROSS JOIN (VALUES (0, 'ASIA'), (1, 'EUROPE')) r(regionkey, name)
+                WHERE CASE
+                    WHEN n.nationkey >= 0 THEN false
+                    WHEN 10 / (r.regionkey * 0) > 1 THEN false
+                    WHEN r.name = 'ASIA' THEN true
+                    WHEN r.name = 'EUROPE' THEN true
+                END
+                """))
+                .matches("VALUES BIGINT '0'");
+    }
+
+    @Test
+    public void testMergeMatchClausesPreservesFailureOrder()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT CASE x
+                    WHEN 0 THEN 'ok'
+                    WHEN 10 / x THEN 'ok'
+                    WHEN 1 THEN 'ok'
+                    ELSE 'bad'
+                END
+                FROM (VALUES 0, 1, 2, 10, CAST(NULL AS integer)) t(x)
+                """))
+                .matches("VALUES 'ok', 'ok', 'bad', 'bad', 'bad'");
+    }
 }

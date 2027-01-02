@@ -18,6 +18,7 @@ import io.trino.Session;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
 import io.trino.metadata.Metadata;
+import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -28,6 +29,7 @@ import io.trino.sql.ir.MatchClause;
 import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.plan.FilterNode;
+import io.trino.type.CharVarcharCoercion;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -39,11 +41,13 @@ import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
 import static io.trino.sql.ir.IrExpressions.comparison;
+import static io.trino.sql.ir.IrExpressions.mayFail;
 import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.sql.planner.plan.Patterns.filter;
+import static java.util.Objects.requireNonNull;
 
 /**
  * Simplify conditional expressions in filter predicate.
@@ -57,6 +61,7 @@ public class SimplifyFilterPredicate
         implements Rule<FilterNode>
 {
     private static final Pattern<FilterNode> PATTERN = filter();
+    private final PlannerContext plannerContext;
     private final Metadata metadata;
 
     @Override
@@ -65,9 +70,10 @@ public class SimplifyFilterPredicate
         return PATTERN;
     }
 
-    public SimplifyFilterPredicate(Metadata metadata)
+    public SimplifyFilterPredicate(PlannerContext plannerContext)
     {
-        this.metadata = metadata;
+        this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
+        this.metadata = plannerContext.getMetadata();
     }
 
     @Override
@@ -79,7 +85,7 @@ public class SimplifyFilterPredicate
         boolean simplified = false;
         for (Expression conjunct : conjuncts) {
             IrExpressions.NullIf nullIf = IrExpressions.matchNullIf(conjunct);
-            Optional<Expression> simplifiedConjunct = nullIf != null ?
+            Optional<Expression> simplifiedConjunct = nullIf != null && !mayFail(plannerContext, getCharVarcharCoercion(context.getSession()), nullIf.second()) ?
                     Optional.of((Expression) Logical.and(nullIf.first(), isFalseOrNullPredicate(context.getSession(), nullIf.second()))) :
                     switch (conjunct) {
                         case Case expression -> simplify(context.getSession(), expression);
@@ -165,25 +171,39 @@ public class SimplifyFilterPredicate
             return Optional.of(FALSE);
         }
         // one result true, and remaining results not true
+        // Converting a multi-clause CASE into an unordered AND loses short-circuiting, so
+        // operands guarded by earlier clauses (index > 0) must not fail.
         if (trueResultsCount == 1 && notTrueResultsCount == results.size() - 1 && isNotTrue(caseExpression.defaultValue())) {
+            CharVarcharCoercion charVarcharCoercion = getCharVarcharCoercion(session);
             ImmutableList.Builder<Expression> builder = ImmutableList.builder();
-            for (WhenClause whenClause : caseExpression.whenClauses()) {
+            boolean canConvertToAnd = true;
+            for (int i = 0; i < caseExpression.whenClauses().size(); i++) {
+                WhenClause whenClause = caseExpression.whenClauses().get(i);
                 Expression operand = whenClause.operand();
-                Expression result = whenClause.result();
-                if (isNotTrue(result)) {
+                if (i > 0 && mayFail(plannerContext, charVarcharCoercion, operand)) {
+                    canConvertToAnd = false;
+                    break;
+                }
+                if (isNotTrue(whenClause.result())) {
                     builder.add(isFalseOrNullPredicate(session, operand));
                 }
                 else {
                     builder.add(operand);
-                    return Optional.of(combineConjuncts(builder.build()));
+                    break;
                 }
+            }
+            if (canConvertToAnd) {
+                return Optional.of(combineConjuncts(builder.build()));
             }
         }
         // all results not true, and default true
         if (notTrueResultsCount == results.size() && caseExpression.defaultValue().equals(TRUE)) {
-            ImmutableList.Builder<Expression> builder = ImmutableList.builder();
-            operands.forEach(operand -> builder.add(isFalseOrNullPredicate(session, operand)));
-            return Optional.of(combineConjuncts(builder.build()));
+            CharVarcharCoercion charVarcharCoercion = getCharVarcharCoercion(session);
+            if (operands.subList(1, operands.size()).stream().noneMatch(operand -> mayFail(plannerContext, charVarcharCoercion, operand))) {
+                ImmutableList.Builder<Expression> builder = ImmutableList.builder();
+                operands.forEach(operand -> builder.add(isFalseOrNullPredicate(session, operand)));
+                return Optional.of(combineConjuncts(builder.build()));
+            }
         }
         // skip clauses with not true conditions
         List<WhenClause> whenClauses = new ArrayList<>();
