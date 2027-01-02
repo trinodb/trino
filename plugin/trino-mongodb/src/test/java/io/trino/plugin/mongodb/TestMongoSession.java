@@ -47,6 +47,7 @@ import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.util.Arrays.asList;
+import static java.util.function.UnaryOperator.identity;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestMongoSession
@@ -78,6 +79,12 @@ public class TestMongoSession
                     .hasErrorCode(MONGODB_CLUSTER_ERROR)
                     .hasCauseInstanceOf(MongoTimeoutException.class);
             assertTrinoExceptionThrownBy(() -> session.getAllTables("test"))
+                    .hasErrorCode(MONGODB_CLUSTER_ERROR)
+                    .hasCauseInstanceOf(MongoTimeoutException.class);
+            assertTrinoExceptionThrownBy(() -> session.listRelationColumns(Optional.of("test"), identity()))
+                    .hasErrorCode(MONGODB_CLUSTER_ERROR)
+                    .hasCauseInstanceOf(MongoTimeoutException.class);
+            assertTrinoExceptionThrownBy(() -> session.listRelationComments(Optional.of("test"), identity()))
                     .hasErrorCode(MONGODB_CLUSTER_ERROR)
                     .hasCauseInstanceOf(MongoTimeoutException.class);
             assertTrinoExceptionThrownBy(() -> session.getCollection(remoteTableName).find().first())
