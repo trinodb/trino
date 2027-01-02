@@ -21,7 +21,9 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
 
 /**
- * A reusable plan binding. The factory creates fresh state for each driver.
+ * A reusable plan binding. The factory creates an operator for each driver.
+ * The operators of one factory can share state, so all of them must run the
+ * same plan node of one task.
  */
 public record OperatorFactory(int operatorId, PlanNodeId planNodeId, String name, Function<ExecutionContext, Operator> factory)
 {

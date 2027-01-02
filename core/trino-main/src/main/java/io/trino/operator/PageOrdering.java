@@ -20,6 +20,7 @@ import java.util.Arrays;
 import java.util.List;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -37,18 +38,24 @@ public class PageOrdering
     private final PageWithPositionComparator comparator;
     private final List<PageSortKeyPrefixFiller> prefixFillers;
     private final boolean sortKeyPrefixDecidesTies;
+    private final boolean singleSortKeyPrefixExact;
 
-    public PageOrdering(PageWithPositionComparator comparator, List<PageSortKeyPrefixFiller> prefixFillers, boolean sortKeyPrefixDecidesTies)
+    /**
+     * @param singleSortKeyPrefixExact whether there is one sort key, and values with equal prefixes are equal.
+     *         Nulls can have the prefix of the smallest or largest value.
+     */
+    public PageOrdering(PageWithPositionComparator comparator, List<PageSortKeyPrefixFiller> prefixFillers, boolean sortKeyPrefixDecidesTies, boolean singleSortKeyPrefixExact)
     {
         this.comparator = requireNonNull(comparator, "comparator is null");
         this.prefixFillers = ImmutableList.copyOf(requireNonNull(prefixFillers, "prefixFillers is null"));
         checkArgument(!sortKeyPrefixDecidesTies || !this.prefixFillers.isEmpty(), "sortKeyPrefixDecidesTies requires prefix fillers");
         this.sortKeyPrefixDecidesTies = sortKeyPrefixDecidesTies;
+        this.singleSortKeyPrefixExact = singleSortKeyPrefixExact;
     }
 
     public static PageOrdering comparatorOnly(PageWithPositionComparator comparator)
     {
-        return new PageOrdering(comparator, ImmutableList.of(), false);
+        return new PageOrdering(comparator, ImmutableList.of(), false, false);
     }
 
     public PageWithPositionComparator getComparator()
@@ -72,5 +79,26 @@ public class PageOrdering
         for (PageSortKeyPrefixFiller prefixFiller : prefixFillers) {
             prefixFiller.fill(page, prefixes);
         }
+    }
+
+    /**
+     * Fill prefixes of the first sort key alone, reading no other channel of the page. They compare
+     * unsigned like the prefixes of all sort keys, but not with those. Equal prefixes decide nothing,
+     * except for those that {@link #firstSortKeyPrefixDecidesTies} accepts.
+     */
+    public void fillFirstSortKeyPrefixes(Page page, long[] prefixes)
+    {
+        checkState(hasSortKeyPrefixes(), "Ordering has no sort key prefixes");
+        Arrays.fill(prefixes, 0, page.getPositionCount(), 0L);
+        prefixFillers.getFirst().fill(page, prefixes);
+    }
+
+    /**
+     * Whether all rows with this prefix of the first sort key are equal under the comparator.
+     */
+    public boolean firstSortKeyPrefixDecidesTies(long prefix)
+    {
+        // A null has prefix 0 or -1, which the smallest or largest value can have too
+        return singleSortKeyPrefixExact && prefix != 0 && prefix != -1;
     }
 }

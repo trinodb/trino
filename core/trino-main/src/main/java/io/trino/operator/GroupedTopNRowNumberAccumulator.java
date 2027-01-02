@@ -191,6 +191,17 @@ public class GroupedTopNRowNumberAccumulator
         return heapSize;
     }
 
+    /**
+     * @return row ID of the last row of the group, or -1 if the group has fewer than topN rows
+     */
+    public long findLastRowIdIfFull(int groupId)
+    {
+        if (groupId >= groupIdToHeapBuffer.getTotalGroups() || calculateRootRowNumber(groupId) < topN) {
+            return -1;
+        }
+        return peekRootRowId(groupId);
+    }
+
     private long calculateRootRowNumber(int groupId)
     {
         return groupIdToHeapBuffer.getHeapSize(groupId);
