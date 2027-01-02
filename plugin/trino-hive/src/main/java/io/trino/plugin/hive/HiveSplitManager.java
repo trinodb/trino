@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.hive;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.AbstractIterator;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -46,6 +47,7 @@ import io.trino.spi.connector.ConnectorSplitSource;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.Constraint;
+import io.trino.spi.connector.DynamicFilterSnapshot;
 import io.trino.spi.connector.FixedSplitSource;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
@@ -55,6 +57,7 @@ import jakarta.annotation.Nullable;
 import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
@@ -309,7 +312,8 @@ public class HiveSplitManager
         return highMemorySplitSourceCounter;
     }
 
-    private Iterator<HivePartitionMetadata> getPartitionMetadata(
+    @VisibleForTesting
+    Iterator<HivePartitionMetadata> getPartitionMetadata(
             ConnectorSession session,
             SemiTransactionalHiveMetastore metastore,
             Table table,
@@ -334,17 +338,14 @@ public class HiveSplitManager
         boolean propagateTableScanSortingProperties = isPropagateTableScanSortingProperties(session);
         boolean usePartitionColumnNames = isPartitionUsesColumnNames(session, getHiveStorageFormat(table.getStorage().getStorageFormat()));
 
-        Iterator<List<HivePartition>> partitionNameBatches = partitionExponentially(hivePartitions, minPartitionBatchSize, maxPartitionBatchSize);
+        Iterator<List<HivePartition>> partitionNameBatches = partitionExponentially(
+                hivePartitions,
+                minPartitionBatchSize,
+                maxPartitionBatchSize,
+                dynamicFilterState,
+                tableHandle.getPartitionColumns(),
+                tableHandle.getCompactEffectivePredicate());
         Iterator<List<HivePartitionMetadata>> partitionBatches = transform(partitionNameBatches, partitionBatch -> {
-            // Use dynamic filters to reduce the partitions listed by getPartitionsByNames
-            TupleDomain<ColumnHandle> currentDynamicFilter = dynamicFilterState.get(20, SECONDS).currentPredicate();
-            if (!currentDynamicFilter.isAll()) {
-                TupleDomain<ColumnHandle> partitionsFilter = currentDynamicFilter.intersect(tableHandle.getCompactEffectivePredicate());
-                partitionBatch = partitionBatch.stream()
-                        .filter(hivePartition -> partitionMatches(tableHandle.getPartitionColumns(), partitionsFilter, hivePartition))
-                        .collect(toImmutableList());
-            }
-
             SchemaTableName tableName = table.getSchemaTableName();
             Map<String, Optional<Partition>> partitions = metastore.getPartitionsByNames(
                     tableName.getSchemaName(),
@@ -586,30 +587,94 @@ public class HiveSplitManager
     }
 
     /**
-     * Partition the given list in exponentially (power of 2) increasing batch sizes starting at 1 up to maxBatchSize
+     * Filter partitions using the evolving dynamic filter and group matching partitions into
+     * exponentially (power of 2) increasing non-empty batch sizes starting at {@code minBatchSize}
+     * up to {@code maxBatchSize}.
      */
-    private static <T> Iterator<List<T>> partitionExponentially(Iterator<T> values, int minBatchSize, int maxBatchSize)
+    @VisibleForTesting
+    static Iterator<List<HivePartition>> partitionExponentially(
+            Iterator<HivePartition> hivePartitions,
+            int minBatchSize,
+            int maxBatchSize,
+            DynamicFilterState dynamicFilterState,
+            List<HiveColumnHandle> partitionColumns,
+            TupleDomain<HiveColumnHandle> compactEffectivePredicate)
     {
         return new AbstractIterator<>()
         {
             private int currentSize = minBatchSize;
+            @Nullable
+            private DynamicFilterSnapshot lastSnapshot;
+            @Nullable
+            private TupleDomain<ColumnHandle> partitionsFilter;
 
             @Override
-            protected List<T> computeNext()
+            protected List<HivePartition> computeNext()
             {
-                if (!values.hasNext()) {
+                if (dynamicFilterState.isCancelled()) {
                     return endOfData();
                 }
 
-                int count = 0;
-                ImmutableList.Builder<T> builder = ImmutableList.builderWithExpectedSize(currentSize);
-                while (values.hasNext() && count < currentSize) {
-                    builder.add(values.next());
-                    ++count;
+                DynamicFilterSnapshot snapshot;
+                if (lastSnapshot == null) {
+                    snapshot = dynamicFilterState.get(20, SECONDS);
+                }
+                else {
+                    snapshot = dynamicFilterState.get();
+                }
+                if (dynamicFilterState.isCancelled()) {
+                    return endOfData();
+                }
+
+                updatePartitionsFilter(snapshot);
+                if (partitionsFilter != null && partitionsFilter.isNone()) {
+                    return endOfData();
+                }
+
+                List<HivePartition> batch = new ArrayList<>(currentSize);
+                while (batch.size() < currentSize && hivePartitions.hasNext()) {
+                    if (dynamicFilterState.isCancelled()) {
+                        return endOfData();
+                    }
+
+                    DynamicFilterSnapshot latest = dynamicFilterState.get();
+                    if (latest != lastSnapshot) {
+                        updatePartitionsFilter(latest);
+                        if (partitionsFilter != null && partitionsFilter.isNone()) {
+                            return endOfData();
+                        }
+                        if (partitionsFilter != null && !batch.isEmpty()) {
+                            batch.removeIf(hivePartition -> !partitionMatches(partitionColumns, partitionsFilter, hivePartition));
+                        }
+                    }
+
+                    HivePartition hivePartition = hivePartitions.next();
+                    if (partitionsFilter == null || partitionMatches(partitionColumns, partitionsFilter, hivePartition)) {
+                        batch.add(hivePartition);
+                    }
+                }
+
+                if (batch.isEmpty() || dynamicFilterState.isCancelled()) {
+                    return endOfData();
                 }
 
                 currentSize = min(maxBatchSize, currentSize * 2);
-                return builder.build();
+                return ImmutableList.copyOf(batch);
+            }
+
+            private void updatePartitionsFilter(DynamicFilterSnapshot snapshot)
+            {
+                if (snapshot == lastSnapshot) {
+                    return;
+                }
+                lastSnapshot = snapshot;
+                TupleDomain<ColumnHandle> currentDynamicFilter = snapshot.currentPredicate();
+                if (currentDynamicFilter.isAll()) {
+                    partitionsFilter = null;
+                }
+                else {
+                    partitionsFilter = currentDynamicFilter.intersect(compactEffectivePredicate);
+                }
             }
         };
     }

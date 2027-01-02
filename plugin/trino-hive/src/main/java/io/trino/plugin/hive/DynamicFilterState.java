@@ -36,6 +36,7 @@ public class DynamicFilterState
 {
     private final CompletableFuture<Void> firstArrival = new CompletableFuture<>();
     private volatile DynamicFilterSnapshot latest = new DynamicFilterSnapshot(TupleDomain.all(), false);
+    private volatile boolean cancelled;
 
     void update(DynamicFilterSnapshot filter)
     {
@@ -75,7 +76,13 @@ public class DynamicFilterState
 
     void cancel()
     {
+        cancelled = true;
         firstArrival.complete(null);
+    }
+
+    boolean isCancelled()
+    {
+        return cancelled;
     }
 
     static DynamicFilterState completedState()
