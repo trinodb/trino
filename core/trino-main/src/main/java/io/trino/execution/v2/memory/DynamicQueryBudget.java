@@ -52,6 +52,7 @@ import static com.google.common.math.LongMath.saturatedAdd;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.ExceededMemoryLimitException.exceededLocalUserMemoryLimit;
+import static io.trino.execution.NodeResourceController.DEFAULT_HIGH_WATERMARK;
 import static io.trino.memory.QueryContext.getAdditionalFailureInfo;
 import static io.trino.operator.Operator.NOT_BLOCKED;
 import static java.lang.Math.min;
@@ -1004,6 +1005,28 @@ public final class DynamicQueryBudget
         }
         return pendingTrimActive
                 || (mode == BudgetMode.SPILL_AT_BUDGET && (hasReclaimableMemory() || hasOutstandingReclaim()));
+    }
+
+    /// The most memory the query can use now: the smaller of its budget and hard
+    /// cap, or less if other queries have taken a part of the worker memory pool.
+    /// What the query itself reserves does not change it while the pool is below the
+    /// high watermark, above which the
+    /// [NodeResourceController][io.trino.execution.NodeResourceController] takes memory
+    /// back. It is never less than what the query uses, unless its budget is. Does not
+    /// take the budget lock.
+    public long availableLimitBytes()
+    {
+        long used = poolUsedBytes();
+        long maxPoolBytes = memoryPool.getMaxBytes();
+        long freeBytes = memoryPool.getFreeBytes() - (maxPoolBytes - (long) (maxPoolBytes * DEFAULT_HIGH_WATERMARK));
+        return Math.min(Math.min(budgetBytes, hardCapBytes), saturatedAdd(used, Math.max(0, freeBytes)));
+    }
+
+    /// Whether the query uses less than half of its [available limit][#availableLimitBytes()],
+    /// so an operator can buffer more rows before it spills. Does not take the budget lock.
+    public boolean hasSpareMemory()
+    {
+        return usedBytes() < availableLimitBytes() / 2;
     }
 
     /// Completes when the query may grow again. Never fails.

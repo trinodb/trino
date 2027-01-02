@@ -209,6 +209,7 @@ import static com.google.common.collect.Sets.difference;
 import static com.google.common.collect.Sets.union;
 import static com.google.common.util.concurrent.Futures.allAsList;
 import static com.google.common.util.concurrent.Futures.nonCancellationPropagating;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SystemSessionProperties.getAdaptivePartialAggregationUniqueRowsRatioThreshold;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.getDynamicRowFilterSelectivityThreshold;
@@ -225,6 +226,8 @@ import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.execution.buffer.PagesSerdes.createExchangePagesSerdeFactory;
 import static io.trino.execution.v2.UnnestOperator.unnestOutputTypes;
+import static io.trino.execution.v2.V2SessionProperties.isV2RadixAggregationEnabled;
+import static io.trino.execution.v2.spill.SortedRunMerger.minPassBytes;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.MergeProcessorOperator.createRowChangeProcessor;
 import static io.trino.operator.RetryPolicy.NONE;
@@ -303,6 +306,9 @@ import static java.util.function.Function.identity;
  */
 public final class V2LocalExecutionPlanner
 {
+    // For each consumer, the rows on their way from a radix aggregation to the ordinary one
+    private static final long RADIX_EXCHANGE_BUFFER_BYTES = DataSize.of(2, MEGABYTE).toBytes();
+
     private final PlannerContext plannerContext;
     private final PageSourceManager pageSourceManager;
     private final PageSinkManager pageSinkManager;
@@ -856,6 +862,9 @@ public final class V2LocalExecutionPlanner
                     }
                     yield append(aggregation.getSource(), StreamRequirement.SINGLE, (binding, input) -> binding.aggregate(aggregation, input));
                 }
+                case AggregationNode aggregation when required == StreamRequirement.ANY && isV2RadixAggregationEnabled(session) &&
+                        (supports(aggregation) || supportsGeneralAggregation(aggregation)) &&
+                        RadixAggregationPlan.find(aggregation).orElse(null) instanceof RadixAggregationPlan plan -> radixAggregation(plan);
                 case AggregationNode aggregation when supports(aggregation) -> {
                     StreamRequirement streams = required;
                     // Each stream of a local exchange on the keys already holds complete groups.
@@ -1098,6 +1107,16 @@ public final class V2LocalExecutionPlanner
         private DynamicFilters.ExtractResult conjuncts(FilterNode filter)
         {
             return predicates.computeIfAbsent(filter, node -> DynamicFilters.extractDynamicFilters(node.getPredicate()));
+        }
+
+        private Preparation radixAggregation(RadixAggregationPlan plan)
+        {
+            Preparation source = withJoinSpill(true, true, () -> prepare(getOnlyElement(plan.exchange().getSources()), StreamRequirement.ANY));
+            if (!(source instanceof Prepared prepared)) {
+                return source;
+            }
+            boolean general = !supports(plan.aggregation());
+            return new Prepared(session, fragment, binding -> binding.radixAggregate(plan, prepared, general));
         }
 
         private Preparation exchange(ExchangeNode exchange, StreamRequirement required)
@@ -2018,7 +2037,9 @@ public final class V2LocalExecutionPlanner
         // keep each stream's rows and the hashed symbols: projections that are identity on them,
         // filters, mark distinct, final and single aggregations grouped on them, final rankings,
         // the probe of an inner or left join, grouping sets that all hold them, unnests that
-        // replicate them, and unique ids.
+        // replicate them, and unique ids. A radix aggregation takes the place of an exchange on all the
+        // keys of its final aggregation and gives each of its groups on any stream, as one row, so
+        // these groups are complete too.
         private static Optional<LocalStream> localStream(PlanNode source, List<Symbol> keys)
         {
             if (keys.isEmpty()) {
@@ -2056,8 +2077,9 @@ public final class V2LocalExecutionPlanner
 
         // Whether a node between a LOCAL hash exchange and its reader keeps each row on its stream
         // and the hashed symbols unchanged, so every stream above it still holds complete groups of
-        // them. localStream and hasWindowPartitionStream pass different nodes, but judge each one
-        // here, following StreamPropertyDerivations.
+        // them. A radix aggregation keeps only the groups complete, as localStream explains. localStream
+        // and hasWindowPartitionStream pass different nodes, but judge each one here, following
+        // StreamPropertyDerivations.
         private static boolean preservesHashedColumns(PlanNode link, Set<Symbol> hashed)
         {
             return switch (link) {
@@ -4138,6 +4160,51 @@ public final class V2LocalExecutionPlanner
                     decomposable ? spillStorage.orElse(null) : null,
                     partialAggregationController,
                     general);
+        }
+
+        // Rows go through the exchange only if the radix aggregation falls back to the ordinary one
+        private Pipeline radixAggregate(RadixAggregationPlan plan, Prepared source, boolean general)
+        {
+            AggregationNode node = plan.aggregation();
+            int readers = getTaskConcurrency(session);
+            // The buffered rows of a radix aggregation can take several times the memory of the ordinary
+            // aggregation. Without a way for both to spill, a query could fail that the ordinary plan completes.
+            boolean canSpill = spillStorage.isPresent() && SpillRuntime.forTask(task).canSpill(max(
+                    minPassBytes(spillStorage.orElseThrow()),
+                    RadixAggregation.minSpillWriteBytes(spillStorage.orElseThrow(), plan.layout())));
+            if (!canSpill) {
+                Pipeline exchange = exchange(plan.exchange(), readers, ImmutableList.of(source));
+                bindAggregate(node, exchange, general);
+                return exchange;
+            }
+            Pipeline input = source.bind(this);
+            PlanNodeId exchangeId = plan.exchange().getId();
+            ChannelLayout layout = new ChannelLayout(plan.exchange().getOutputSymbols());
+            // The query is short of memory when rows go through the exchange, and its buffers cannot spill
+            DataSize bufferSize = DataSize.ofBytes(min(exchangeBufferSize(readers).toBytes(), readers * RADIX_EXCHANGE_BUFFER_BYTES));
+            LocalExchange exchange = localExchange(plan.exchange(), layout, readers, bufferSize);
+            Pipeline result = new Pipeline(
+                    onFailure.register(LocalExchangeEndpoints.source(0, exchangeId, exchange)),
+                    layout,
+                    false,
+                    Optional.empty(),
+                    OptionalInt.of(readers));
+
+            RadixAggregation radix = new RadixAggregation(
+                    plan.layout(),
+                    plan.stateChannels(),
+                    spillStorage.orElseThrow(),
+                    readers,
+                    task.aggregateUserMemoryContext().newLocalMemoryContext(RadixAggregation.class.getSimpleName()));
+            result.builder.registerFactory(onFailure.register(radix::noMoreOperators));
+            // The radix sink passes on the columns of the exchange, and records the rows
+            EndpointFactory<Sink> exchangeSink = LocalExchangeEndpoints.sink(input.nextOperatorId, exchangeId, exchange, Function.identity(), false);
+            finish(input, false, radix.sinkFactory(input.nextOperatorId, exchangeId, Ints.toArray(input.layout.channels(plan.columns())), exchangeSink));
+
+            int operatorId = result.nextOperatorId++;
+            result.builder.add(radix.operatorFactory(operatorId, node.getId(), aggregation(operatorId, node, layout, general)));
+            result.layout = new ChannelLayout(node.getOutputSymbols());
+            return result;
         }
 
         private void filter(FilterNode node, Pipeline input)

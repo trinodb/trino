@@ -35,6 +35,7 @@ public final class V2SessionProperties
     public static final String V2_CONTROL_PLANE_STRICT = "v2_control_plane_strict";
     public static final String V2_ADAPTIVE_JOIN_ENABLED = "v2_adaptive_join_enabled";
     public static final String V2_ADAPTIVE_JOIN_BROADCAST_PROMOTION_MAX_SIZE = "v2_adaptive_join_broadcast_promotion_max_size";
+    public static final String V2_RADIX_AGGREGATION_ENABLED = "v2_radix_aggregation_enabled";
 
     private final List<PropertyMetadata<?>> sessionProperties;
 
@@ -66,7 +67,12 @@ public final class V2SessionProperties
                         V2_ADAPTIVE_JOIN_BROADCAST_PROMOTION_MAX_SIZE,
                         "Maximum build size at which an adaptive join planned as partitioned broadcasts instead, never above join_max_broadcast_table_size",
                         taskManagerConfig.getV2AdaptiveJoinBroadcastPromotionMaxSize(),
-                        false));
+                        false),
+                booleanProperty(
+                        V2_RADIX_AGGREGATION_ENABLED,
+                        "Partition the input of a final hash aggregation finely enough that the table of each partition fits in the CPU cache, when the query can spill",
+                        false,
+                        true));
     }
 
     public static boolean isV2ExecutionEnabled(Session session)
@@ -92,6 +98,11 @@ public final class V2SessionProperties
     public static DataSize getV2AdaptiveJoinBroadcastPromotionMaxSize(Session session)
     {
         return session.getSystemProperty(V2_ADAPTIVE_JOIN_BROADCAST_PROMOTION_MAX_SIZE, DataSize.class);
+    }
+
+    public static boolean isV2RadixAggregationEnabled(Session session)
+    {
+        return session.getSystemProperty(V2_RADIX_AGGREGATION_ENABLED, Boolean.class);
     }
 
     @Override

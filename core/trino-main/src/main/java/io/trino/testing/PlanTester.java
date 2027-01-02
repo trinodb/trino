@@ -88,6 +88,7 @@ import io.trino.execution.scheduler.NodeSchedulerConfig;
 import io.trino.execution.scheduler.StableHostAddressProvider;
 import io.trino.execution.scheduler.StableHostAddressProviderConfig;
 import io.trino.execution.scheduler.UniformNodeSelectorFactory;
+import io.trino.execution.v2.V2SessionProperties;
 import io.trino.execution.v2.spill.SpillObjectStoreRegistry;
 import io.trino.execution.v2.spill.TieredSpillConfig;
 import io.trino.execution.warnings.WarningCollector;
@@ -611,7 +612,7 @@ public class PlanTester
                 new NodeMemoryConfig(),
                 new DynamicFilterConfig(),
                 new NodeSchedulerConfig());
-        return CatalogServiceProviderModule.createSessionPropertyManager(ImmutableSet.of(sessionProperties), connectorServicesProvider);
+        return CatalogServiceProviderModule.createSessionPropertyManager(ImmutableSet.of(sessionProperties, new V2SessionProperties(taskManagerConfig)), connectorServicesProvider);
     }
 
     private static StatsCalculator createNewStatsCalculator(PlannerContext plannerContext)

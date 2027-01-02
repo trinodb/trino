@@ -197,7 +197,6 @@ import static io.airlift.tracing.Tracing.noopTracer;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
-import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.COLUMNAR_FILTER_EVALUATION_ENABLED;
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_ROW_FILTERING;
 import static io.trino.SystemSessionProperties.JOIN_SHORT_CIRCUIT_ENABLED;
@@ -225,6 +224,7 @@ import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSer
 import static io.trino.execution.v2.TestV2LocalExecutionPlanner.BUFFER_ID;
 import static io.trino.execution.v2.TestV2LocalExecutionPlanner.FIRST;
 import static io.trino.execution.v2.TestV2LocalExecutionPlanner.SECOND;
+import static io.trino.execution.v2.TestV2LocalExecutionPlanner.TEST_SESSION;
 import static io.trino.execution.v2.TestV2LocalExecutionPlanner.aggregate;
 import static io.trino.execution.v2.TestV2LocalExecutionPlanner.fragment;
 import static io.trino.execution.v2.TestV2LocalExecutionPlanner.masked;

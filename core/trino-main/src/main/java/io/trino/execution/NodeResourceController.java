@@ -68,7 +68,7 @@ public class NodeResourceController
 {
     private static final Logger log = Logger.get(NodeResourceController.class);
 
-    static final double DEFAULT_HIGH_WATERMARK = 0.85;
+    public static final double DEFAULT_HIGH_WATERMARK = 0.85;
     static final double DEFAULT_LOW_WATERMARK = 0.65;
     private static final long RECONCILE_INTERVAL_MILLIS = 200;
     private static final long MIN_LISTENER_INTERVAL_NANOS = MILLISECONDS.toNanos(25);

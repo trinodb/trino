@@ -70,9 +70,15 @@ public final class LocalExchangeEndpoints
 
     public static EndpointFactory<Sink> sink(int operatorId, PlanNodeId id, LocalExchange exchange, Function<Page, Page> pagePreprocessor)
     {
+        return sink(operatorId, id, exchange, pagePreprocessor, true);
+    }
+
+    /// @param recordsOutput false if the caller records the rows, because it does not pass on all of them as they are
+    static EndpointFactory<Sink> sink(int operatorId, PlanNodeId id, LocalExchange exchange, Function<Page, Page> pagePreprocessor, boolean recordsOutput)
+    {
         requireNonNull(pagePreprocessor, "pagePreprocessor is null");
         LocalExchangeSinkFactory factory = exchange.createSinkFactory();
-        return new EndpointFactory<>(operatorId, id, "LocalExchangeSink", context -> new Writer(context, factory.createSink(), pagePreprocessor), () -> {
+        return new EndpointFactory<>(operatorId, id, "LocalExchangeSink", context -> new Writer(context, factory.createSink(), pagePreprocessor, recordsOutput), () -> {
             // Planning creates all producer factories before any pipeline starts.
             // Other open factories can still bind drivers after this pipeline ends.
             factory.close();
@@ -133,7 +139,7 @@ public final class LocalExchangeEndpoints
         }
     }
 
-    private record Writer(ExecutionContext context, LocalExchangeSink sink, Function<Page, Page> pagePreprocessor)
+    private record Writer(ExecutionContext context, LocalExchangeSink sink, Function<Page, Page> pagePreprocessor, boolean recordsOutput)
             implements Sink
     {
         @Override
@@ -192,7 +198,9 @@ public final class LocalExchangeEndpoints
                 output = page.getColumns(channels);
             }
             sink.addPage(output);
-            context.recordOutput(output.getSizeInBytes(), output.getPositionCount());
+            if (recordsOutput) {
+                context.recordOutput(output.getSizeInBytes(), output.getPositionCount());
+            }
             return !sink.isFinished().isDone();
         }
 

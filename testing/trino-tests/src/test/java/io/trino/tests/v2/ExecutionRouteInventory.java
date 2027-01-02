@@ -307,6 +307,8 @@ public final class ExecutionRouteInventory
             .put("UnnestOperator", UnnestOperator.class)
             .put("GlobalAggregationOperator", AggregationOperator.class)
             .put("HashAggregationOperator", HashAggregationOperator.class)
+            .put("RadixAggregationSink", HashAggregationOperator.class)
+            .put("RadixAggregationOperator", HashAggregationOperator.class)
             .put("StreamingAggregationOperator", StreamingAggregationOperator.class)
             .put("StreamingDistinctOperator", StreamingAggregationOperator.class)
             .put("MarkDistinctOperator", MarkDistinctOperator.class)
