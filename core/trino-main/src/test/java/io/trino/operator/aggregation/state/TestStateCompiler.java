@@ -978,7 +978,7 @@ public class TestStateCompiler
 
         // two placements of the same state in one row must not overlap, and factories built
         // separately for one state interface share one flat class
-        FlatStateFactory<?> otherFlatFactory = (FlatStateFactory<?>) StateCompiler.generateStateFactory(TestFlatState.class);
+        FlatStateFactory<?> otherFlatFactory = (FlatStateFactory<?>) StateCompiler.generateStateFactory(TestFlatState.class, ImmutableMap.of());
         FlatAggregationStateLayout layout = FlatAggregationStateLayout.create(ImmutableList.of(flatFactory, otherFlatFactory)).orElseThrow();
         assertThat(layout.rowSize()).isEqualTo(44);
         FlatStateRows rows = layout.createRows();

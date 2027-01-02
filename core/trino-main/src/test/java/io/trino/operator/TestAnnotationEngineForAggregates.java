@@ -29,6 +29,7 @@ import io.trino.operator.aggregation.ParametricAggregationImplementation;
 import io.trino.operator.aggregation.state.LongState;
 import io.trino.operator.aggregation.state.NullableDoubleState;
 import io.trino.operator.aggregation.state.NullableLongState;
+import io.trino.operator.aggregation.state.NullableLongStateSerializer;
 import io.trino.operator.aggregation.state.TriStateBooleanState;
 import io.trino.operator.aggregation.state.VarianceState;
 import io.trino.operator.annotations.LiteralImplementationDependency;
@@ -38,6 +39,8 @@ import io.trino.security.AllowAllAccessControl;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ValueBlock;
+import io.trino.spi.function.AccumulatorState;
+import io.trino.spi.function.AccumulatorStateMetadata;
 import io.trino.spi.function.AggregationFunction;
 import io.trino.spi.function.AggregationFunctionMetadata;
 import io.trino.spi.function.AggregationState;
@@ -97,6 +100,7 @@ import static io.trino.operator.aggregation.AggregationFunctionAdapter.Aggregati
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.OperatorType.LESS_THAN;
+import static io.trino.spi.type.StandardTypes.BIGINT;
 import static io.trino.spi.type.StandardTypes.DOUBLE;
 import static io.trino.spi.type.TypeTemplates.numericVariable;
 import static io.trino.spi.type.TypeTemplates.type;
@@ -194,6 +198,41 @@ public class TestAnnotationEngineForAggregates
     {
         assertThatThrownBy(() -> parseFunctionDefinitions(NameWithoutSqlType.class))
                 .hasMessageMatching("Method .* has @Name on a parameter without @SqlType");
+    }
+
+    @AccumulatorStateMetadata(serializedType = BIGINT)
+    public interface UnsupportedMethodState
+            extends AccumulatorState
+    {
+        long getValue();
+
+        void setValue(long value);
+
+        void add(long value);
+    }
+
+    @AccumulatorStateMetadata(serializedType = BIGINT)
+    public interface UnsupportedFieldState
+            extends AccumulatorState
+    {
+        Object getValue();
+
+        void setValue(Object value);
+    }
+
+    @AccumulatorStateMetadata(stateSerializerClass = NullableLongStateSerializer.class, serializedType = BIGINT)
+    public interface UnsupportedMethodStateWithSerializer
+            extends UnsupportedMethodState {}
+
+    @Test
+    public void testUnsupportedStateFailsParse()
+    {
+        assertThatThrownBy(() -> toAccumulatorStateDetails(UnsupportedMethodState.class, ImmutableList.of()))
+                .hasMessage("Cannot generate implementation for method: add");
+        assertThatThrownBy(() -> toAccumulatorStateDetails(UnsupportedFieldState.class, ImmutableList.of()))
+                .hasMessage("Unsupported type: class java.lang.Object");
+        assertThatThrownBy(() -> toAccumulatorStateDetails(UnsupportedMethodStateWithSerializer.class, ImmutableList.of()))
+                .hasMessage("Cannot generate implementation for method: add");
     }
 
     @AggregationFunction("input_parameters_wrong_order")
