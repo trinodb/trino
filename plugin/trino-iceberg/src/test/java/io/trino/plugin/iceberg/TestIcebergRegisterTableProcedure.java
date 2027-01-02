@@ -605,6 +605,30 @@ public class TestIcebergRegisterTableProcedure
     }
 
     @Test
+    void testExternalDropThenRegisterRewrittenMetadataFile()
+            throws IOException
+    {
+        String tableName = "test_external_drop_then_register_rewritten_metadata_file_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " AS SELECT 1 a", 1);
+        String tableLocation = getTableLocation(tableName);
+        byte[] previousMetadata;
+        try (TrinoInputStream input = fileSystem.newInputFile(Location.of(getLatestMetadataLocation(fileSystem, tableLocation))).newStream()) {
+            previousMetadata = input.readAllBytes();
+        }
+        assertUpdate("INSERT INTO " + tableName + " VALUES 2", 1);
+        Location latestMetadataLocation = Location.of(getLatestMetadataLocation(fileSystem, tableLocation));
+        assertQuery("SELECT count(*) FROM \"" + tableName + "$snapshots\"", "VALUES 2");
+
+        // A table dropped through another engine or catalog leaves its metadata in the cache
+        dropTableFromMetastore(tableName);
+        fileSystem.newOutputFile(latestMetadataLocation).createOrOverwrite(previousMetadata);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '" + tableName + "', '" + tableLocation + "', '" + latestMetadataLocation.fileName() + "')");
+
+        assertQuery("SELECT count(*) FROM \"" + tableName + "$snapshots\"", "VALUES 1");
+        assertUpdate("CALL system.unregister_table(CURRENT_SCHEMA, '" + tableName + "')");
+    }
+
+    @Test
     void testRegisterTableAccessControl()
     {
         String tableName = "test_register_table_access_control_" + randomNameSuffix();

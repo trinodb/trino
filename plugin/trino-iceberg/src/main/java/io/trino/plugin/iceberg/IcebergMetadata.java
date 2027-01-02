@@ -3025,13 +3025,19 @@ public class IcebergMetadata
     @Override
     public void dropTable(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
-        if (tableHandle instanceof CorruptedIcebergTableHandle corruptedTableHandle) {
-            catalog.dropCorruptedTable(session, corruptedTableHandle.schemaTableName());
-            tableMetadataReader.invalidate(corruptedTableHandle.schemaTableName());
+        SchemaTableName schemaTableName = tableHandle instanceof CorruptedIcebergTableHandle corruptedTableHandle
+                ? corruptedTableHandle.schemaTableName()
+                : ((IcebergTableHandle) tableHandle).getSchemaTableName();
+        try {
+            if (tableHandle instanceof CorruptedIcebergTableHandle) {
+                catalog.dropCorruptedTable(session, schemaTableName);
+            }
+            else {
+                catalog.dropTable(session, schemaTableName);
+            }
         }
-        else {
-            SchemaTableName schemaTableName = ((IcebergTableHandle) tableHandle).getSchemaTableName();
-            catalog.dropTable(session, schemaTableName);
+        finally {
+            // Also when deleting the files fails after the catalog dropped the table
             tableMetadataReader.invalidate(schemaTableName);
         }
     }

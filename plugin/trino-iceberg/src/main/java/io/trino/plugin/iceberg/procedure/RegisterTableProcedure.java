@@ -21,6 +21,7 @@ import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.plugin.iceberg.IcebergConfig;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.catalog.TrinoCatalogFactory;
 import io.trino.plugin.iceberg.fileio.ForwardingFileIoFactory;
@@ -82,18 +83,21 @@ public class RegisterTableProcedure
     private final TrinoFileSystemFactory fileSystemFactory;
     private final ForwardingFileIoFactory fileIoFactory;
     private final boolean registerTableProcedureEnabled;
+    private final TableMetadataReader tableMetadataReader;
 
     @Inject
     public RegisterTableProcedure(
             TrinoCatalogFactory catalogFactory,
             TrinoFileSystemFactory fileSystemFactory,
             ForwardingFileIoFactory fileIoFactory,
-            IcebergConfig icebergConfig)
+            IcebergConfig icebergConfig,
+            TableMetadataReader tableMetadataReader)
     {
         this.catalogFactory = requireNonNull(catalogFactory, "catalogFactory is null");
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
         this.fileIoFactory = requireNonNull(fileIoFactory, "fileIoFactory is null");
         this.registerTableProcedureEnabled = requireNonNull(icebergConfig, "icebergConfig is null").isRegisterTableProcedureEnabled();
+        this.tableMetadataReader = requireNonNull(tableMetadataReader, "tableMetadataReader is null");
     }
 
     @Override
@@ -177,6 +181,9 @@ public class RegisterTableProcedure
         }
 
         catalog.registerTable(clientSession, schemaTableName, tableMetadata);
+        // A table that was renamed, dropped by another engine, or dropped without its files being deleted leaves its
+        // metadata cached, and its files can be rewritten before the table is registered again
+        tableMetadataReader.invalidate(schemaTableName);
     }
 
     private static void validateMetadataFileName(String fileName)
