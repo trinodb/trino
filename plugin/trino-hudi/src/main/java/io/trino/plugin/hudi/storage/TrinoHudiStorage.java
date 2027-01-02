@@ -33,7 +33,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
-import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -195,29 +195,7 @@ public class TrinoHudiStorage
     public List<StoragePathInfo> listDirectEntries(StoragePath path)
             throws IOException
     {
-        Location location = convertToLocation(path);
-        Optional<Boolean> dirExists = fileSystem.directoryExists(location);
-
-        // For hierarchical filesystems (HDFS): directoryExists returns true/false
-        // For non-hierarchical filesystems (S3): returns empty if directory doesn't exist
-        if (dirExists.isPresent() && !dirExists.get()) {
-            // Path exists but is not a directory
-            throw new FileNotFoundException("Path " + path + " does not exist");
-        }
-
-        FileIterator fileIterator = fileSystem.listFiles(location);
-        Set<StoragePathInfo> entryList = new HashSet<>();
-        while (fileIterator.hasNext()) {
-            entryList.add(getDirectEntryPathInfo(path, fileIterator.next()));
-        }
-
-        // For S3 (non-hierarchical): empty list means directory doesn't exist
-        // For HDFS (hierarchical): empty list is valid (empty directory)
-        if (entryList.isEmpty() && dirExists.isEmpty()) {
-            throw new FileNotFoundException("Path " + path + " does not exist");
-        }
-
-        return ImmutableList.copyOf(entryList);
+        return listDirectEntries(path, _ -> true);
     }
 
     @Override
@@ -237,33 +215,24 @@ public class TrinoHudiStorage
             throws IOException
     {
         Location location = convertToLocation(path);
-        Optional<Boolean> dirExists = fileSystem.directoryExists(location);
-
-        // For hierarchical filesystems (HDFS): directoryExists returns true/false
-        // For non-hierarchical filesystems (S3): returns empty if directory doesn't exist
-        if (dirExists.isPresent() && !dirExists.get()) {
-            // Path exists but is not a directory
-            throw new FileNotFoundException("Path " + path + " does not exist");
-        }
-
         FileIterator fileIterator = fileSystem.listFiles(location);
-        ImmutableList.Builder<StoragePathInfo> listBuilder = ImmutableList.builder();
-        int count = 0;
+        Set<StoragePathInfo> entries = new LinkedHashSet<>();
+        boolean hasEntries = false;
         while (fileIterator.hasNext()) {
+            hasEntries = true;
             StoragePathInfo pathInfo = getDirectEntryPathInfo(path, fileIterator.next());
-            count++;
             if (filter.accept(pathInfo.getPath())) {
-                listBuilder.add(pathInfo);
+                entries.add(pathInfo);
             }
         }
 
-        // For S3 (non-hierarchical): empty list means directory doesn't exist
-        // For HDFS (hierarchical): empty list is valid (empty directory)
-        if (count == 0 && dirExists.isEmpty()) {
-            throw new FileNotFoundException("Path " + path + " does not exist");
+        // Only probe directoryExists when no entries were listed, avoiding an extra
+        // storage RPC for non-empty directories (including when filter rejects all entries)
+        if (!hasEntries && !fileSystem.directoryExists(location).orElse(false)) {
+            throw new FileNotFoundException("Directory does not exist: " + location);
         }
 
-        return listBuilder.build();
+        return ImmutableList.copyOf(entries);
     }
 
     @Override
