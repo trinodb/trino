@@ -4195,6 +4195,7 @@ public final class V2LocalExecutionPlanner
                     plan.stateChannels(),
                     spillStorage.orElseThrow(),
                     readers,
+                    RadixAggregation.COMPACTION_SIZE,
                     task.aggregateUserMemoryContext().newLocalMemoryContext(RadixAggregation.class.getSimpleName()));
             result.builder.registerFactory(onFailure.register(radix::noMoreOperators));
             // The radix sink passes on the columns of the exchange, and records the rows

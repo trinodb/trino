@@ -42,6 +42,7 @@ import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.Int128;
@@ -80,14 +81,19 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongConsumer;
 import java.util.function.UnaryOperator;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMultiset.toImmutableMultiset;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
+import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.execution.buffer.CompressionCodec.LZ4;
+import static io.trino.execution.v2.RadixAggregation.COMPACTION_SIZE;
+import static io.trino.execution.v2.RadixAggregation.PARTITION_BITS;
 import static io.trino.execution.v2.TestingHashAggregation.hashAggregation;
 import static io.trino.execution.v2.V2DriverHarness.closeLeaseAfterRelease;
 import static io.trino.execution.v2.V2DriverHarness.executionContext;
@@ -108,6 +114,7 @@ import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.AggregationNode.singleAggregation;
 import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
 import static io.trino.testing.assertions.Assert.assertEventually;
+import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.util.Collections.nCopies;
 import static java.util.Collections.synchronizedList;
@@ -133,6 +140,9 @@ final class TestRadixAggregationOperator
     private static final int PRODUCERS = 4;
     private static final int CONSUMERS = 4;
     private static final int PAGE_ROWS = 2_000;
+    // Replaces few buffered rows with their groups already
+    private static final DataSize SMALL_COMPACTION = DataSize.of(1, MEGABYTE);
+    private static final DataSize NO_COMPACTION = DataSize.of(1, GIGABYTE);
     // More than a driver keeps to read its file
     private static final long MAX_READER_BYTES = DataSize.of(1, MEGABYTE).toBytes();
 
@@ -236,9 +246,64 @@ final class TestRadixAggregationOperator
         assertOverflow(call("sum", decimal), Decimals.MAX_UNSCALED_DECIMAL, "Decimal overflow");
     }
 
-    // The rows do not fit in memory, so the ordinary aggregation takes them
+    // The rows of a group are too far apart for the local tables, so only the groups of the buffered rows are few
     @Test
-    void testMemoryPressure()
+    void testCompaction()
+            throws Exception
+    {
+        int groups = 50_000;
+        Type decimal = createDecimalType(18, 0);
+        Type large = createDecimalType(38, 0);
+        Int128 value = Int128.valueOf(BigInteger.TEN.pow(30));
+        List<Call> calls = ImmutableList.of(call("sum", large, decimal), call("sum", BIGINT), call("avg", DOUBLE), call("count", BIGINT), call("max", BIGINT));
+        List<List<Page>> states = partialStates(groups, calls, (producer, group) -> {
+            Long key = group == 0 ? null : (long) group;
+            Long counted = group % 3 == 0 ? null : 1L;
+            return Arrays.asList(key, value, (long) group, (double) group, counted, (long) group * producer);
+        }).stream()
+                .map(pages -> flatten(nCopies(25, pages)))
+                .collect(toImmutableList());
+        Multiset<List<Object>> expected = finalRows(calls, flatten(states));
+
+        RadixRun compacting = radixAggregation(harness.task(), calls, states, SMALL_COMPACTION);
+        assertThat(rows(calls, compacting.pages())).isEqualTo(expected);
+
+        // The rows take more than half of the memory the query can have, which would hand them over, and the default
+        // size for all consumers is even larger
+        DataSize limit = DataSize.of(400, MEGABYTE);
+        assertThat(limit.toBytes() / 2).isLessThan(CONSUMERS * COMPACTION_SIZE.toBytes());
+        RadixRun buffering = radixAggregation(harness.task(), calls, states, NO_COMPACTION);
+        assertThat(rows(calls, buffering.pages())).isEqualTo(expected);
+        assertThat(buffering.peakBytes()).isGreaterThan(limit.toBytes() / 2);
+        TaskContext limited = budgetedTask(limit, DataSize.of(4, GIGABYTE));
+        RadixRun run = radixAggregation(limited, calls, states, COMPACTION_SIZE);
+        assertThat(rows(calls, run.pages())).isEqualTo(expected);
+        assertThat(run.fallbackRows()).isZero();
+    }
+
+    @Test
+    void testCompactionNearFinish()
+    {
+        // A driver has a checkpoint after every partition except the last
+        int allPartitions = (1 << PARTITION_BITS) - 1;
+        // With drivers to come, a driver groups all partitions
+        assertThat(compactionCheckpoints(2_000_000, Integer.MAX_VALUE)).isEqualTo(allPartitions);
+        // The last driver leaves them to the consumers, which have more cores
+        assertThat(compactionCheckpoints(2_000_000, 0)).isZero();
+        assertThat(compactionCheckpoints(2_000_000, 10)).isEqualTo(10);
+        assertThat(compactionCheckpoints(2_000_000, 4_000)).isEqualTo(4_000);
+        // Unless it has so many rows that they would take too much memory
+        assertThat(compactionCheckpoints(6_000_000, 0)).isGreaterThanOrEqualTo(allPartitions);
+    }
+
+    // The rows do not fit in memory, so the ordinary aggregation takes them. Some have been put aside for a
+    // compaction before, which finds that every row is a group or groups the repeats.
+    @ParameterizedTest
+    @CsvSource({
+            "0,  64MB",
+            "80, 144MB",
+    })
+    void testMemoryPressure(int repeats, DataSize budget)
             throws Exception
     {
         List<Call> calls = ImmutableList.of(call("sum", createDecimalType(38, 0)), call("max", BIGINT), call("avg", DOUBLE));
@@ -247,14 +312,20 @@ final class TestRadixAggregationOperator
             long key = ((long) group * PRODUCERS + producer) * 0x9E37_79B9_7F4A_7C15L;
             return Arrays.asList(key, Int128.valueOf(BigInteger.valueOf(key).multiply(BigInteger.TEN.pow(12))), key, (double) group);
         };
-        List<List<Page>> states = partialStates(300_000, calls, input).stream()
-                .map(TestRadixAggregationOperator::encode)
+        List<List<Page>> repeated = partialStates(10_000, calls, input);
+        List<List<Page>> distinct = partialStates(300_000, calls, input);
+        List<List<Page>> states = IntStream.range(0, PRODUCERS)
+                .mapToObj(producer -> encode(flatten(ImmutableList.of(flatten(nCopies(repeats, repeated.get(producer))), distinct.get(producer)))))
                 .collect(toImmutableList());
 
         SpillSpaceTracker spillSpace = new SpillSpaceTracker(DataSize.of(1, GIGABYTE));
-        TaskContext task = budgetedTask(DataSize.of(64, MEGABYTE), DataSize.of(256, MEGABYTE), spillSpace);
-        RadixRun run = radixAggregation(task, calls, states);
+        TaskContext task = budgetedTask(budget, DataSize.of(256, MEGABYTE), spillSpace);
+        RadixRun run = radixAggregation(task, calls, states, SMALL_COMPACTION);
         assertThat(run.fallbackRows()).isPositive();
+        if (repeats > 0) {
+            // A compaction has grouped some of the rows before. How many depends on the speed of each producer.
+            assertThat(run.fallbackRows()).isLessThan(rowCount(flatten(states)) * 9 / 10);
+        }
         assertThat(rows(calls, run.pages())).isEqualTo(finalRows(calls, flatten(states)));
         assertThat(task.getMemoryReservation().toBytes()).isZero();
         assertThat(spillSpace.getCurrentBytes()).isZero();
@@ -285,7 +356,7 @@ final class TestRadixAggregationOperator
         TaskContext task = budgetedTask(DataSize.of(64, MEGABYTE), DataSize.of(256, MEGABYTE), spillSpace);
         LocalMemoryContext otherMemory = task.aggregateUserMemoryContext().newLocalMemoryContext("other");
         LocalMemoryContext memory = task.aggregateUserMemoryContext().newLocalMemoryContext("radix");
-        RadixAggregation radix = createRadixAggregation(calls, createSpillStorage(), memory);
+        RadixAggregation radix = createRadixAggregation(calls, createSpillStorage(), COMPACTION_SIZE, memory);
         List<Page> sent = new ArrayList<>();
         EndpointFactory<Sink> sinks = radix.sinkFactory(1, ID, inputChannels(calls), sink(1, _ -> batch -> sent.add(TestingBatches.copy(batch))));
         radix.noMoreOperators();
@@ -367,7 +438,7 @@ final class TestRadixAggregationOperator
         MemoryPool pool = task.getQueryContext().getMemoryPool();
         TaskId otherTask = new TaskId(new StageId("other", 0), 0, 0);
         AtomicLong otherBytes = new AtomicLong();
-        RadixRun run = radixAggregation(task, calls, states, bytes -> {
+        RadixRun run = radixAggregation(task, calls, states, NO_COMPACTION, bytes -> {
             if (bytes > DataSize.of(60, MEGABYTE).toBytes() && otherBytes.get() == 0) {
                 otherBytes.set(pool.getFreeBytes() + DataSize.of(30, MEGABYTE).toBytes());
                 pool.reserve(otherTask, otherBytes.get());
@@ -391,7 +462,7 @@ final class TestRadixAggregationOperator
         DataSize limit = DataSize.of(256, MEGABYTE);
         TaskContext task = budgetedTask(limit, limit);
         LocalMemoryContext memory = task.aggregateUserMemoryContext().newLocalMemoryContext("radix");
-        RadixAggregation radix = createRadixAggregation(calls, createSpillStorage(), memory);
+        RadixAggregation radix = createRadixAggregation(calls, createSpillStorage(), COMPACTION_SIZE, memory);
         List<Page> sent = new ArrayList<>();
         EndpointFactory<Sink> sinks = radix.sinkFactory(1, ID, inputChannels(calls), sink(1, _ -> batch -> sent.add(TestingBatches.copy(batch))));
         radix.noMoreOperators();
@@ -432,7 +503,7 @@ final class TestRadixAggregationOperator
         DataSize limit = DataSize.of(256, MEGABYTE);
         TaskContext task = budgetedTask(limit, limit);
         LocalMemoryContext memory = task.aggregateUserMemoryContext().newLocalMemoryContext("radix");
-        RadixAggregation radix = createRadixAggregation(calls, createSpillStorage(), memory);
+        RadixAggregation radix = createRadixAggregation(calls, createSpillStorage(), COMPACTION_SIZE, memory);
         EndpointFactory<Sink> sinks = radix.sinkFactory(1, ID, inputChannels(calls), sink(1, _ -> _ -> true));
         OperatorFactory operators = radix.operatorFactory(1, ID, operator(1, _ -> {
             throw new AssertionError("Unexpected fallback");
@@ -482,7 +553,7 @@ final class TestRadixAggregationOperator
         DynamicQueryBudget budget = task.getQueryContext().getDynamicQueryBudget().orElseThrow();
         LocalMemoryContext memory = task.aggregateUserMemoryContext().newLocalMemoryContext("radix");
         FailingSpillStorage spillStorage = new FailingSpillStorage(createSpillStorage(), ending == Ending.FAILED_WRITE ? SpillFailure.APPEND : SpillFailure.READ);
-        RadixAggregation radix = createRadixAggregation(calls, spillStorage, memory);
+        RadixAggregation radix = createRadixAggregation(calls, spillStorage, COMPACTION_SIZE, memory);
         List<Page> sent = new ArrayList<>();
         EndpointFactory<Sink> sinks = radix.sinkFactory(1, ID, inputChannels(calls), sink(1, _ -> batch -> sent.add(TestingBatches.copy(batch))));
         radix.noMoreOperators();
@@ -544,14 +615,14 @@ final class TestRadixAggregationOperator
         List<Call> calls = ImmutableList.of(call);
         List<List<Page>> states = partialStates(10, calls, (_, group) -> Arrays.asList((long) group, value));
         assertThatThrownBy(() -> finalRows(calls, flatten(states))).hasMessageContaining(message);
-        assertThatThrownBy(() -> radixAggregation(harness.task(), calls, states)).hasMessageContaining(message);
+        assertThatThrownBy(() -> radixAggregation(harness.task(), calls, states, COMPACTION_SIZE)).hasMessageContaining(message);
     }
 
     private void assertSameRows(int groups, List<Call> calls, Input input)
             throws Exception
     {
         List<List<Page>> states = partialStates(groups, calls, input);
-        assertThat(rows(calls, radixAggregation(harness.task(), calls, states).pages()))
+        assertThat(rows(calls, radixAggregation(harness.task(), calls, states, COMPACTION_SIZE).pages()))
                 .hasSize(groups)
                 .isEqualTo(finalRows(calls, flatten(states)));
     }
@@ -701,8 +772,9 @@ final class TestRadixAggregationOperator
                 spillStorage.orElse(null));
     }
 
+    /// @param peakBytes the most memory that the buffered rows and their tables took
     /// @param fallbackRows the rows that the ordinary aggregation took
-    private record RadixRun(List<Page> pages, long fallbackRows) {}
+    private record RadixRun(List<Page> pages, long peakBytes, long fallbackRows) {}
 
     private static RadixAggregationLayout createLayout(List<Call> calls)
     {
@@ -715,21 +787,21 @@ final class TestRadixAggregationOperator
                 calls.stream().map(call -> call.function().getIntermediateType()).collect(toImmutableList())).orElseThrow();
     }
 
-    private static RadixAggregation createRadixAggregation(List<Call> calls, SpillStorage spillStorage, LocalMemoryContext memory)
+    private static RadixAggregation createRadixAggregation(List<Call> calls, SpillStorage spillStorage, DataSize compactionSize, LocalMemoryContext memory)
     {
         List<Integer> stateChannels = IntStream.rangeClosed(0, calls.size())
                 .mapToObj(channel -> channel == calls.size() ? 0 : channel + 1)
                 .collect(toImmutableList());
-        return new RadixAggregation(createLayout(calls), stateChannels, spillStorage, CONSUMERS, memory);
+        return new RadixAggregation(createLayout(calls), stateChannels, spillStorage, CONSUMERS, compactionSize, memory);
     }
 
-    private RadixRun radixAggregation(TaskContext task, List<Call> calls, List<List<Page>> states)
+    private RadixRun radixAggregation(TaskContext task, List<Call> calls, List<List<Page>> states, DataSize compactionSize)
             throws Exception
     {
-        return radixAggregation(task, calls, states, _ -> {});
+        return radixAggregation(task, calls, states, compactionSize, _ -> {});
     }
 
-    private RadixRun radixAggregation(TaskContext task, List<Call> calls, List<List<Page>> states, LongConsumer onReserve)
+    private RadixRun radixAggregation(TaskContext task, List<Call> calls, List<List<Page>> states, DataSize compactionSize, LongConsumer onReserve)
             throws Exception
     {
         LocalExchange exchange = new LocalExchange(
@@ -749,7 +821,7 @@ final class TestRadixAggregationOperator
                 () -> task.getMemoryReservation().toBytes());
         ObservedMemoryContext memory = new ObservedMemoryContext(task.aggregateUserMemoryContext().newLocalMemoryContext("radix"), onReserve);
         SpillStorage spillStorage = createSpillStorage();
-        RadixAggregation radix = createRadixAggregation(calls, spillStorage, memory);
+        RadixAggregation radix = createRadixAggregation(calls, spillStorage, compactionSize, memory);
         OperatorFactory operator = radix.operatorFactory(1, ID, checkMemory(exchangeAggregation(calls, Optional.of(spillStorage)), memory));
         EndpointFactory<Sink> exchangeSink = LocalExchangeEndpoints.sink(1, ID, exchange, page -> page, false);
         List<EndpointFactory<Sink>> sinks = EndpointFactory.views(radix.sinkFactory(1, ID, inputChannels(calls), exchangeSink), states.size());
@@ -795,7 +867,7 @@ final class TestRadixAggregationOperator
                 .skip(states.size())
                 .mapToLong(driver -> driver.driver().getOperatorStats().getFirst().getOutputPositions())
                 .sum();
-        return new RadixRun(ImmutableList.copyOf(output), fallbackRows);
+        return new RadixRun(ImmutableList.copyOf(output), memory.peakBytes, fallbackRows);
     }
 
     // The final aggregation of a fallback has all rows once it finishes
@@ -832,6 +904,7 @@ final class TestRadixAggregationOperator
     {
         private final LocalMemoryContext delegate;
         private final LongConsumer onReserve;
+        private volatile long peakBytes;
 
         private ObservedMemoryContext(LocalMemoryContext delegate, LongConsumer onReserve)
         {
@@ -848,6 +921,7 @@ final class TestRadixAggregationOperator
         @Override
         public ListenableFuture<Void> setBytes(long bytes)
         {
+            peakBytes = max(peakBytes, bytes);
             return delegate.setBytes(bytes);
         }
 
@@ -862,6 +936,7 @@ final class TestRadixAggregationOperator
         {
             boolean reserved = delegate.trySetBytes(bytes);
             if (reserved) {
+                peakBytes = max(peakBytes, bytes);
                 onReserve.accept(bytes);
             }
             return reserved;
@@ -872,6 +947,77 @@ final class TestRadixAggregationOperator
         {
             delegate.close();
         }
+    }
+
+    // Returns the checkpoints of one driver in compactions, when no more drivers come after some of them
+    private int compactionCheckpoints(int rows, int checkpointsBeforeLastDriver)
+    {
+        int groups = 200_000;
+        List<Call> calls = ImmutableList.of(call("count", BIGINT));
+        DataSize limit = DataSize.of(1, GIGABYTE);
+        TaskContext task = budgetedTask(limit, limit);
+        PipelineContext pipeline = task.addPipelineContext(0, true, true, false);
+        LocalMemoryContext otherMemory = task.aggregateUserMemoryContext().newLocalMemoryContext("other");
+        LocalMemoryContext memory = task.aggregateUserMemoryContext().newLocalMemoryContext("radix");
+        RadixAggregation radix = createRadixAggregation(calls, createSpillStorage(), DataSize.of(4, MEGABYTE), memory);
+        EndpointFactory<Sink> sinks = radix.sinkFactory(1, ID, inputChannels(calls), sink(1, _ -> _ -> true));
+        OperatorFactory operators = radix.operatorFactory(1, ID, operator(1, _ -> {
+            throw new AssertionError("Unexpected fallback");
+        }));
+        radix.noMoreOperators();
+
+        AtomicInteger checkpoints = new AtomicInteger();
+        ExecutionContext producer = executionContext(pipeline.addDriverContext(), new DriverControl()
+        {
+            @Override
+            public void checkpoint()
+            {
+                if (checkpoints.incrementAndGet() == checkpointsBeforeLastDriver) {
+                    sinks.close();
+                }
+            }
+
+            @Override
+            public void await(ListenableFuture<?> future, BlockedReason reason)
+            {
+                getDone(future);
+            }
+
+            @Override
+            public void observe(ListenableFuture<?> future) {}
+        });
+        ExecutionContext consumer = executionContext(pipeline.addDriverContext());
+        Multiset<List<Object>> results;
+        try (Sink sink = sinks.create(producer); Operator operator = operators.createOperator(consumer)) {
+            if (checkpointsBeforeLastDriver == 0) {
+                sinks.close();
+            }
+            sink.start(OptionalInt.empty());
+            for (int row = 0; row < rows; row += PAGE_ROWS) {
+                long[] keys = new long[PAGE_ROWS];
+                long[] counts = new long[PAGE_ROWS];
+                for (int i = 0; i < PAGE_ROWS; i++) {
+                    keys[i] = (row + i) % groups;
+                    counts[i] = 1;
+                }
+                Page page = new Page(new LongArrayBlock(PAGE_ROWS, Optional.empty(), keys), new LongArrayBlock(PAGE_ROWS, Optional.empty(), counts));
+                sink.emit(Batch.stable(sinkInput(page)));
+            }
+            sink.finish();
+            sinks.close();
+            // The last producer has reserved all that the consumer needs
+            otherMemory.setBytes(limit.toBytes() - task.getMemoryReservation().toBytes());
+            List<Page> output = new ArrayList<>();
+            operator.finish(batch -> output.add(TestingBatches.copy(batch)));
+            results = rows(calls, output);
+        }
+        otherMemory.close();
+        closeLeaseAfterRelease(producer);
+        closeLeaseAfterRelease(consumer);
+        assertThat(results).isEqualTo(LongStream.range(0, groups)
+                .mapToObj(group -> Arrays.<Object>asList(group, (long) rows / groups))
+                .collect(toImmutableMultiset()));
+        return checkpoints.get();
     }
 
     private static long rowCount(List<Page> pages)
