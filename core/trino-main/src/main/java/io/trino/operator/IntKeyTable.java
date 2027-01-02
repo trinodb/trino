@@ -17,8 +17,6 @@ import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.IntArrayBlockBuilder;
-import io.trino.spi.block.ShortArrayBlock;
-import io.trino.spi.block.ShortArrayBlockBuilder;
 import io.trino.spi.block.ValueBlock;
 
 import java.util.Arrays;
@@ -30,7 +28,7 @@ import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
 
 /**
- * Keys of 32 or 16 bits. Keys of 8 bits always fit in a {@link DenseKeyTable}. A slot is one long, with the key in the high half
+ * Keys of 32 bits. Keys of 16 or 8 bits always fit in a {@link DenseKeyTable}. A slot is one long, with the key in the high half
  * and {@code groupId + 1} in the low half. The low half of a used slot is never zero, so an empty slot is zero.
  */
 final class IntKeyTable
@@ -41,9 +39,6 @@ final class IntKeyTable
     // a zeroed array is an empty table; null once the output is being released
     private long[] slots;
     private int[] keysByGroupId;
-
-    // reusable array for the values of a smallint batch
-    private int[] convertedValues;
 
     public IntKeyTable(int expectedSize)
     {
@@ -68,7 +63,7 @@ final class IntKeyTable
     @Override
     public long getRetainedSizeInBytes()
     {
-        return INSTANCE_SIZE + sizeOf(slots) + sizeOf(keysByGroupId) + sizeOf(convertedValues);
+        return INSTANCE_SIZE + sizeOf(slots) + sizeOf(keysByGroupId);
     }
 
     /**
@@ -100,20 +95,11 @@ final class IntKeyTable
     @Override
     protected void appendNonNullKeysTo(int startGroupId, int count, BlockBuilder blockBuilder)
     {
+        IntArrayBlockBuilder ints = (IntArrayBlockBuilder) blockBuilder;
         int[] keysByGroupId = this.keysByGroupId;
         int endGroupId = startGroupId + count;
-        switch (blockBuilder) {
-            case IntArrayBlockBuilder ints -> {
-                for (int groupId = startGroupId; groupId < endGroupId; groupId++) {
-                    ints.writeInt(keysByGroupId[groupId]);
-                }
-            }
-            case ShortArrayBlockBuilder shorts -> {
-                for (int groupId = startGroupId; groupId < endGroupId; groupId++) {
-                    shorts.writeShort((short) keysByGroupId[groupId]);
-                }
-            }
-            default -> throw new IllegalArgumentException("Unexpected block builder: " + blockBuilder.getClass().getName());
+        for (int groupId = startGroupId; groupId < endGroupId; groupId++) {
+            ints.writeInt(keysByGroupId[groupId]);
         }
     }
 
@@ -121,7 +107,6 @@ final class IntKeyTable
     public void releaseSlots()
     {
         slots = null;
-        convertedValues = null;
     }
 
     @Override
@@ -146,9 +131,10 @@ final class IntKeyTable
     @Override
     public void putIfAbsent(ValueBlock block, int offset, int length, int[] groupIds)
     {
-        int[] values = readValues(block, offset, length);
-        int valuesOffset = getValuesOffset(block, offset);
-        Optional<Bitmap> validity = block.getValidityBitmap();
+        IntArrayBlock ints = (IntArrayBlock) block;
+        int[] values = ints.getRawValues();
+        int valuesOffset = ints.getRawValuesOffset();
+        Optional<Bitmap> validity = ints.getValidityBitmap();
 
         if (validity.isEmpty()) {
             putNonNullIfAbsent(values, valuesOffset, offset, length, groupIds);
@@ -191,9 +177,10 @@ final class IntKeyTable
     @Override
     public void putIfAbsent(ValueBlock block, int offset, int length)
     {
-        int[] values = readValues(block, offset, length);
-        int valuesOffset = getValuesOffset(block, offset);
-        Optional<Bitmap> validity = block.getValidityBitmap();
+        IntArrayBlock ints = (IntArrayBlock) block;
+        int[] values = ints.getRawValues();
+        int valuesOffset = ints.getRawValuesOffset();
+        Optional<Bitmap> validity = ints.getValidityBitmap();
 
         if (validity.isEmpty()) {
             putNonNullIfAbsent(values, valuesOffset, offset, length);
@@ -283,41 +270,5 @@ final class IntKeyTable
         }
         slots = newSlots;
         keysByGroupId = Arrays.copyOf(keysByGroupId, newMaxFill);
-    }
-
-    /**
-     * Returns an array with the values of the batch, for positions relative to {@link #getValuesOffset}. This is the array of
-     * the block when it has ints, and otherwise a copy, so that the probe loop is the same for both types. The value of a null
-     * position is unspecified.
-     */
-    private int[] readValues(ValueBlock block, int offset, int length)
-    {
-        if (block instanceof IntArrayBlock ints) {
-            return ints.getRawValues();
-        }
-
-        if (convertedValues == null || convertedValues.length < length) {
-            convertedValues = new int[length];
-        }
-        int[] values = convertedValues;
-        ShortArrayBlock shorts = (ShortArrayBlock) block;
-        short[] rawValues = shorts.getRawValues();
-        int rawOffset = shorts.getRawValuesOffset() + offset;
-        for (int i = 0; i < length; i++) {
-            values[i] = rawValues[rawOffset + i];
-        }
-        return values;
-    }
-
-    /**
-     * Returns the index of position zero of the block in the array from {@link #readValues}. For a copy, which starts at the
-     * first position of the batch, this is {@code -offset}.
-     */
-    private static int getValuesOffset(ValueBlock block, int offset)
-    {
-        if (block instanceof IntArrayBlock ints) {
-            return ints.getRawValuesOffset();
-        }
-        return -offset;
     }
 }

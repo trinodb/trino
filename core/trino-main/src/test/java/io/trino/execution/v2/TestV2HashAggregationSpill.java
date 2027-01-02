@@ -3263,7 +3263,7 @@ final class TestV2HashAggregationSpill
         SpillSpaceTracker spillSpace = new SpillSpaceTracker(DataSize.of(1, GIGABYTE));
         LocalSpillStorage storage = createStorage(LZ4, false);
         MaintenanceHeadroom headroom = new MaintenanceHeadroom(DataSize.of(16, MEGABYTE).toBytes());
-        TaskContext task = createV2Task("general_array_agg_spill", DataSize.of(320, KILOBYTE), headroom, spillSpace);
+        TaskContext task = createV2Task("general_array_agg_spill", DataSize.of(384, KILOBYTE), headroom, spillSpace);
         OperatorFactory factory = HashAggregationOperator.createOperatorFactory(
                 0,
                 PLAN_NODE_ID,

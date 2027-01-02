@@ -82,6 +82,9 @@ public class TestStreamingAggregationOperator
     private static final TestingAggregationFunction LONG_SUM = FUNCTION_RESOLUTION.getAggregateFunction("sum", fromTypes(BIGINT));
     private static final TestingAggregationFunction COUNT = FUNCTION_RESOLUTION.getAggregateFunction("count", ImmutableList.of());
 
+    // far enough apart that the hash table for the distinct values of a group needs more memory than the output of the group before it
+    private static final int VALUE_DISTANCE = 100;
+
     private ExecutorService executor;
     private ScheduledExecutorService scheduledExecutor;
     private DriverContext driverContext;
@@ -368,7 +371,7 @@ public class TestStreamingAggregationOperator
         for (Page page : output) {
             for (int position = 0; position < page.getPositionCount(); position++) {
                 long group = BIGINT.getLong(page.getBlock(0), position);
-                long[] expected = LongStream.range(group * groupSize, (group + 1) * groupSize).toArray();
+                long[] expected = LongStream.range(group * groupSize, (group + 1) * groupSize).map(value -> value * VALUE_DISTANCE).toArray();
                 assertThat(toLongArray(arrayAgg, page.getBlock(1), position)).isEqualTo(expected);
                 assertThat(toLongArray(arrayAgg, page.getBlock(2), position)).isEqualTo(reverse(expected));
                 groups.add(group);
@@ -452,7 +455,7 @@ public class TestStreamingAggregationOperator
         assertThat(operator.getOperatorContext().isWaitingForMemory().isDone()).isTrue();
     }
 
-    // consecutive groups of distinct values in descending order; group g holds g * groupSize to (g + 1) * groupSize - 1
+    // consecutive groups of distinct values in descending order; group g holds g * groupSize to (g + 1) * groupSize - 1, times VALUE_DISTANCE
     private static Page createGroupsPage(int firstGroup, int groupCount, int groupSize)
     {
         int positionCount = groupCount * groupSize;
@@ -461,7 +464,7 @@ public class TestStreamingAggregationOperator
         for (int position = 0; position < positionCount; position++) {
             long group = firstGroup + (position / groupSize);
             groups[position] = group;
-            values[position] = ((group + 1) * groupSize) - 1 - (position % groupSize);
+            values[position] = (((group + 1) * groupSize) - 1 - (position % groupSize)) * VALUE_DISTANCE;
         }
         return new Page(
                 new LongArrayBlock(positionCount, Optional.empty(), groups),
