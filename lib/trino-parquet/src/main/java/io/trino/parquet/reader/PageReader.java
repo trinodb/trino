@@ -72,6 +72,9 @@ public final class PageReader
     private final Optional<BlockCipher.Decryptor> blockDecryptor;
 
     private boolean dictionaryAlreadyRead;
+    // A copy of the compressed dictionary page, set while no page has needed the dictionary
+    @Nullable
+    private DictionaryPage deferredDictionaryPage;
     private int dataPageReadCount;
     private long bufferedPageBytes;
     private long bufferedPageRetainedBytes;
@@ -432,6 +435,53 @@ public final class PageReader
         }
     }
 
+    /**
+     * Moves past the dictionary page without decompressing it, if the pages to read may not need it. A writer that gives up on a dictionary
+     * starts the column chunk with dictionary encoded pages and ends it with plain ones, so the dictionary is often not used
+     * when the first pages are left out. The dictionary of an uncompressed or encrypted column chunk is always read right away.
+     *
+     * @return true if the dictionary page was kept compressed, and has to be read with {@link #readDeferredDictionaryPage()} when a page needs it
+     */
+    boolean deferDictionaryPage()
+    {
+        checkDictionaryCanBeRead();
+        if (hasOnlyDictionaryEncodedPages ||
+                !arePagesCompressed() ||
+                blockDecryptor.isPresent() ||
+                columnChunkIterator == null ||
+                !columnChunkIterator.isFirstDataPageLeftOut() ||
+                !(peekCompressedPage() instanceof DictionaryPage)) {
+            return false;
+        }
+        dictionaryAlreadyRead = true;
+        // The page refers to the input, which moves on to the data pages
+        deferredDictionaryPage = (DictionaryPage) copyPage(nextCompressedPage()).page();
+        releaseCurrentPage();
+        return true;
+    }
+
+    /**
+     * Returns the dictionary page passed by {@link #deferDictionaryPage()}, or null if there is none. The current data page stays valid.
+     */
+    @Nullable
+    DictionaryPage readDeferredDictionaryPage()
+    {
+        if (deferredDictionaryPage == null) {
+            return null;
+        }
+        DictionaryPage compressedPage = deferredDictionaryPage;
+        deferredDictionaryPage = null;
+        try {
+            return new DictionaryPage(
+                    decompress(dataSourceId, codec, compressedPage.getSlice(), compressedPage.getUncompressedSize()),
+                    compressedPage.getDictionarySize(),
+                    compressedPage.getEncoding());
+        }
+        catch (IOException e) {
+            throw new UncheckedIOException("Error reading dictionary page", e);
+        }
+    }
+
     public boolean hasNext()
     {
         return !bufferedPages.isEmpty() || compressedPages.hasNext();
@@ -513,7 +563,8 @@ public final class PageReader
 
     public long getRetainedPageBytes()
     {
-        return bufferedPageRetainedBytes + currentPageRetainedBytes;
+        long deferredDictionaryBytes = deferredDictionaryPage == null ? 0 : deferredDictionaryPage.getSlice().length();
+        return bufferedPageRetainedBytes + currentPageRetainedBytes + deferredDictionaryBytes;
     }
 
     @VisibleForTesting
@@ -569,6 +620,7 @@ public final class PageReader
     public void close()
     {
         releaseCurrentPage();
+        deferredDictionaryPage = null;
         bufferedPages.clear();
         bufferedPageBytes = 0;
         bufferedPageRetainedBytes = 0;

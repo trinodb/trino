@@ -34,7 +34,9 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.testing.services.junit.SequentialMethods;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
@@ -367,29 +369,16 @@ public final class TestParquetEncryption
         assertThat(new HashSet<>(values)).containsExactlyInAnyOrder(1, 2, 3);
 
         // ── extra assertion: verify a dictionary really exists ──
-        try (ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.builder().build())) {
-            FileDecryptionProperties properties = FileDecryptionProperties.builder()
-                    .withKeyRetriever(new TestingKeyRetriever(Optional.of(KEY_FOOT), Optional.of(KEY_AGE), Optional.empty()))
-                    .build();
+        ColumnChunkMetadata chunk = readAgeColumnChunkMetadata(file);
 
-            ParquetMetadata metadata = MetadataReader.readFooter(source, ParquetReaderOptions.defaultOptions(), Optional.empty(), Optional.of(properties));
+        // 1) dictionary page must be present
+        assertThat(chunk.getDictionaryPageOffset()).isGreaterThan(0);
 
-            // first (and only) row‑group → column‑chunk for "age"
-            ColumnChunkMetadata chunk =
-                    metadata.getBlocks().getFirst().columns().stream()
-                            .filter(column -> column.getPath().equals(AGE_PATH))
-                            .findFirst()
-                            .orElseThrow();
+        // 2) PLAIN_DICTIONARY (or RLE_DICTIONARY in v2) must be in the encoding list
+        assertThat(chunk.getEncodings()).anyMatch(Encoding::usesDictionary);
 
-            // 1) dictionary page must be present
-            assertThat(chunk.getDictionaryPageOffset()).isGreaterThan(0);
-
-            // 2) PLAIN_DICTIONARY (or RLE_DICTIONARY in v2) must be in the encoding list
-            assertThat(chunk.getEncodings()).anyMatch(Encoding::usesDictionary);
-
-            // 3) (optional) Trino helper: all data pages are dictionary‑encoded
-            assertThat(isOnlyDictionaryEncodingPages(chunk)).isTrue();
-        }
+        // 3) (optional) Trino helper: all data pages are dictionary‑encoded
+        assertThat(isOnlyDictionaryEncodingPages(chunk)).isTrue();
     }
 
     @Test
@@ -778,6 +767,34 @@ public final class TestParquetEncryption
                 .doesNotContain(0, 550, 999);
     }
 
+    @Test
+    void encryptedDictionaryReadWithoutFirstPage()
+            throws IOException
+    {
+        File file = createTempFile("pme-dict-column-index", ".parquet").toFile();
+        file.deleteOnExit();
+
+        // Every page has 100 rows. The values of the first three pages repeat, so these pages are dictionary encoded, and the others are plain.
+        List<Integer> written = ImmutableList.<Integer>builder()
+                .addAll(range(0, 300).stream().map(row -> row / 10).iterator())
+                .addAll(range(300, 1000))
+                .build();
+        writeSingleColumnFile(file, /*compressed*/ true, /*encryptFooter*/ true, /*columnEncryptedWithFooterKey*/ false, Optional.empty(), () -> written, OptionalInt.empty(), OptionalInt.empty());
+        ColumnChunkMetadata chunk = readAgeColumnChunkMetadata(file);
+        assertThat(chunk.getEncodingStats().hasDictionaryEncodedPages()).isTrue();
+        assertThat(chunk.getEncodingStats().hasNonDictionaryEncodedPages()).isTrue();
+
+        List<Integer> values = readSingleColumnFile(
+                file,
+                new TestingKeyRetriever(Optional.of(KEY_FOOT), Optional.of(KEY_AGE), Optional.empty()),
+                /*checkFooterIntegrity*/ true,
+                Optional.empty(),
+                Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(INTEGER, 10L)), false));
+
+        // only the first page is skipped
+        assertThat(values).isEqualTo(written.subList(100, written.size()));
+    }
+
     @ParameterizedTest(name = "encryptFooter={0}")
     @CsvSource({"false", "true"})
     void encryptedPageIndexesServedFromTailRead(boolean encryptFooter)
@@ -940,6 +957,8 @@ public final class TestParquetEncryption
         rowGroupSizeBytes.ifPresent(builder::withRowGroupSize);
         // tiny page => even 100 ints give us ≥ 2 data pages
         builder.withPageSize(pageSizeBytes.orElse(64));
+        // tiny dictionary => a column with more than 32 distinct values falls back to plain pages
+        builder.withDictionaryPageSize(128);
 
         try (ParquetWriter<Group> writer = builder.build()) {
             SimpleGroupFactory factory = new SimpleGroupFactory(AGE_SCHEMA);
@@ -1121,6 +1140,24 @@ public final class TestParquetEncryption
             // Bloom filter offsets must be present for both columns
             assertThat(age.getBloomFilterOffset()).isGreaterThan(0L);
             assertThat(id.getBloomFilterOffset()).isGreaterThan(0L);
+        }
+    }
+
+    private static ColumnChunkMetadata readAgeColumnChunkMetadata(File file)
+            throws IOException
+    {
+        try (ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.builder().build())) {
+            FileDecryptionProperties properties = FileDecryptionProperties.builder()
+                    .withKeyRetriever(new TestingKeyRetriever(Optional.of(KEY_FOOT), Optional.of(KEY_AGE), Optional.empty()))
+                    .build();
+
+            ParquetMetadata metadata = MetadataReader.readFooter(source, ParquetReaderOptions.defaultOptions(), Optional.empty(), Optional.of(properties));
+
+            // first (and only) row‑group → column‑chunk for "age"
+            return metadata.getBlocks().getFirst().columns().stream()
+                    .filter(column -> column.getPath().equals(AGE_PATH))
+                    .findFirst()
+                    .orElseThrow();
         }
     }
 

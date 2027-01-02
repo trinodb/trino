@@ -34,6 +34,7 @@ import java.util.OptionalLong;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
+import java.util.function.LongSupplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -219,14 +220,14 @@ final class NestedLevelReader
 
     ColumnLevels readLevels()
     {
-        seek(() -> readNextPage(0), this::skipDefinitionLevels, 0);
+        seek(this::readNextPage, this::skipDefinitionLevels, 0);
 
         IntegersBuffer outputRepetitionLevels = new IntegersBuffer();
         IntegersBuffer outputDefinitionLevels = new IntegersBuffer();
         int remainingInBatch = nextBatchSize;
         while (remainingInBatch > 0) {
             if (remainingPageValueCount == 0) {
-                if (!readNextPage(0)) {
+                if (!readNextPage()) {
                     if (pageLastRowUnfinished && remainingInBatch == 1) {
                         break;
                     }
@@ -448,12 +449,12 @@ final class NestedLevelReader
         output.add(Arrays.copyOfRange(repetitionBuffer, pageValuesIndex, pageValuesIndex + valueCount));
     }
 
-    private boolean readNextPage(long extraRetainedBytes)
+    private boolean readNextPage()
     {
-        return readNextPage(extraRetainedBytes, (_, _) -> {});
+        return readNextPage(() -> 0, (_, _) -> {});
     }
 
-    boolean readNextPage(long extraRetainedBytes, BiConsumer<ParquetEncoding, Slice> valueDecoderInitializer)
+    boolean readNextPage(LongSupplier extraRetainedBytes, BiConsumer<ParquetEncoding, Slice> valueDecoderInitializer)
     {
         DataPage page = pageReader.readPage();
         if (page == null) {
@@ -483,7 +484,8 @@ final class NestedLevelReader
         remainingPageValueCount = pageValueCount;
         rowRanges.resetForNewPage(page.getFirstRowIndex());
 
-        updateMemoryUsage(extraRetainedBytes);
+        // Initializing the value decoder can decode a deferred dictionary
+        updateMemoryUsage(extraRetainedBytes.getAsLong());
         return true;
     }
 

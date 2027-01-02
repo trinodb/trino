@@ -334,7 +334,7 @@ public class NestedColumnReader<BufferType>
     private boolean readNextPage()
     {
         return levelReader.readNextPage(
-                dictionarySizeInBytes(),
+                this::dictionarySizeInBytes,
                 (encoding, valueBuffer) -> valueDecoder = createValueDecoder(decodersProvider, encoding, valueBuffer));
     }
 

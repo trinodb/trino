@@ -173,6 +173,14 @@ public final class ParquetColumnChunkIterator
         }
     }
 
+    /**
+     * Returns whether the offset index leaves out the first data pages of the column chunk.
+     */
+    boolean isFirstDataPageLeftOut()
+    {
+        return offsetIndex != null && offsetIndex.getPageCount() > 0 && offsetIndex.getPageOrdinal(0) > 0;
+    }
+
     public int getNextDataPageIndex()
     {
         return dataPageCount;
