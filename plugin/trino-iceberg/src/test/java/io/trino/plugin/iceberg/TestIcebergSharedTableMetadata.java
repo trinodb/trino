@@ -75,8 +75,32 @@ final class TestIcebergSharedTableMetadata
         assertUpdate("REFRESH MATERIALIZED VIEW " + viewName, 2);
         assertThat(countManifests(shared)).isEqualTo(manifests);
 
+        // Time travel reads an older snapshot, also for its statistics and for aggregations answered from metadata
+        assertQuery("SELECT a FROM " + tableName + " FOR VERSION AS OF " + startSnapshotId, "VALUES 1");
+        assertThat(countManifests(shared)).isEqualTo(manifests);
+        assertQuery("SELECT count(*) FROM " + tableName + " FOR VERSION AS OF " + startSnapshotId, "VALUES 1");
+        assertThat(countManifests(shared)).isEqualTo(manifests);
+
         assertThat(readSharedMetadata(tableName)).isSameAs(shared);
         assertUpdate("DROP MATERIALIZED VIEW " + viewName);
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    // Removing the partition specs that no kept snapshot uses loads the manifest lists of the kept snapshots
+    @Test
+    void testExpireSnapshotsDropsSharedMetadata()
+    {
+        String tableName = "test_expire_snapshots_drops_shared_metadata_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " (a bigint, b bigint) WITH (partitioning = ARRAY['a'])");
+        assertUpdate("INSERT INTO " + tableName + " VALUES (1, 1)", 1);
+        assertUpdate("ALTER TABLE " + tableName + " SET PROPERTIES partitioning = ARRAY['b']");
+        assertUpdate("INSERT INTO " + tableName + " VALUES (2, 2)", 1);
+        assertQuery("SELECT a FROM " + tableName, "VALUES 1, 2");
+        String metadataLocation = getLatestMetadataLocation(tableName);
+        TableMetadata shared = readSharedMetadata(tableName, metadataLocation);
+
+        assertQuerySucceeds("ALTER TABLE " + tableName + " EXECUTE expire_snapshots(retention_threshold => '7d', clean_expired_metadata => true)");
+        assertThat(readSharedMetadata(tableName, metadataLocation)).isNotSameAs(shared);
         assertUpdate("DROP TABLE " + tableName);
     }
 
@@ -85,9 +109,18 @@ final class TestIcebergSharedTableMetadata
         return (long) computeScalar("SELECT snapshot_id FROM \"" + tableName + "$snapshots\" ORDER BY committed_at DESC LIMIT 1");
     }
 
+    private String getLatestMetadataLocation(String tableName)
+    {
+        return (String) computeScalar("SELECT file FROM \"" + tableName + "$metadata_log_entries\" ORDER BY latest_sequence_number DESC LIMIT 1");
+    }
+
     private TableMetadata readSharedMetadata(String tableName)
     {
-        String metadataLocation = (String) computeScalar("SELECT file FROM \"" + tableName + "$metadata_log_entries\" ORDER BY latest_sequence_number DESC LIMIT 1");
+        return readSharedMetadata(tableName, getLatestMetadataLocation(tableName));
+    }
+
+    private TableMetadata readSharedMetadata(String tableName, String metadataLocation)
+    {
         ForwardingFileIo fileIo = new ForwardingFileIo(getFileSystemFactory(getQueryRunner()).create(SESSION), false);
         return getConnectorService(getQueryRunner(), TableMetadataReader.class)
                 .read(new SchemaTableName(getSession().getSchema().orElseThrow(), tableName), fileIo, metadataLocation);

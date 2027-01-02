@@ -109,7 +109,7 @@ public class IcebergSplitManager
         IcebergMetadata icebergMetadata = transactionManager.get(transaction, session.getIdentity());
         Table icebergTable = icebergMetadata.getIcebergTable(session, table.getSchemaTableName());
         InMemoryMetricsReporter metricsReporter = new InMemoryMetricsReporter();
-        Scan scan = getScan(icebergMetadata, icebergTable, table, metricsReporter, icebergPlanningExecutor);
+        Scan scan = getScan(session, icebergMetadata, icebergTable, table, metricsReporter, icebergPlanningExecutor);
 
         IcebergSplitSource splitSource = new IcebergSplitSource(
                 fileSystemFactory,
@@ -131,7 +131,7 @@ public class IcebergSplitManager
         return new ClassLoaderSafeConnectorSplitSource(splitSource, IcebergSplitManager.class.getClassLoader());
     }
 
-    private Scan<?, FileScanTask, CombinedScanTask> getScan(IcebergMetadata icebergMetadata, Table icebergTable, IcebergTableHandle table, MetricsReporter metricsReporter, ExecutorService executor)
+    private Scan<?, FileScanTask, CombinedScanTask> getScan(ConnectorSession session, IcebergMetadata icebergMetadata, Table icebergTable, IcebergTableHandle table, MetricsReporter metricsReporter, ExecutorService executor)
     {
         long toSnapshotId = table.getSnapshotId().orElseThrow();
         if (icebergMetadata.getIncrementalRefreshFromSnapshot().isPresent()) {
@@ -163,7 +163,9 @@ public class IcebergSplitManager
                 .filter(id -> schema.findField(id) != null) // Newly added column may not be found in current snapshot schema until new files are added
                 .collect(toImmutableSet());
 
-        return icebergTable.newScan()
+        // Reading a snapshot other than the current one scans a private copy of the metadata, while the split source
+        // keeps the loaded table for its encryption manager
+        return icebergMetadata.getIcebergTable(session, table).newScan()
                 .useSnapshot(toSnapshotId)
                 .project(TypeUtil.select(schema, projectedIds)) // Using Scan.project method because Scan.select throws an exception for nested variant
                 .planWith(executor)
