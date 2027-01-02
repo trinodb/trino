@@ -69,6 +69,7 @@ final class LocalBlob
     private final ReentrantLock sourceLock = new ReentrantLock();
     private final String location;
     private final BlobMetadata metadata;
+    private final long invalidationCountAtOpen;
     private final int pageSize;
     private final LocalBlobCacheStats statistics;
 
@@ -91,6 +92,7 @@ final class LocalBlob
             PageId firstPage,
             BlobSource source,
             BlobMetadata metadata,
+            long invalidationCountAtOpen,
             LocalBlobCacheStats statistics)
     {
         this.tracer = requireNonNull(tracer, "tracer is null");
@@ -100,6 +102,7 @@ final class LocalBlob
         this.source = requireNonNull(source, "source is null");
         this.location = source.toString();
         this.metadata = requireNonNull(metadata, "metadata is null");
+        this.invalidationCountAtOpen = invalidationCountAtOpen;
         this.pageSize = cache.pageSize();
         this.statistics = requireNonNull(statistics, "statistics is null");
     }
@@ -125,6 +128,8 @@ final class LocalBlob
             throw new EOFException("Read past end of file %s: position %s, length %s, file length %s".formatted(location, position, readLength, length()));
         }
 
+        long lastIndex = (position + readLength - 1) / pageSize;
+        boolean rememberLength = metadata.canRememberLength() && readLength > 0 && position >= pageSize && lastIndex == (length() - 1) / pageSize;
         while (readLength > 0) {
             int read = readCached(position, buffer, offset, readLength);
             if (read < readLength) {
@@ -133,6 +138,9 @@ final class LocalBlob
             position += read;
             offset += read;
             readLength -= read;
+        }
+        if (rememberLength) {
+            cache.rememberLength(firstPage, metadata, invalidationCountAtOpen);
         }
     }
 

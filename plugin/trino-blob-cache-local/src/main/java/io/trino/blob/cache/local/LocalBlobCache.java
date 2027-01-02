@@ -37,6 +37,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static com.google.common.base.Throwables.throwIfUnchecked;
@@ -55,6 +57,10 @@ public final class LocalBlobCache
 {
     private static final Logger log = Logger.get(LocalBlobCache.class);
 
+    // Must be a power of two, as slots are selected with a mask
+    @VisibleForTesting
+    static final int LENGTH_SLOTS = 16_384;
+
     private final Tracer tracer;
     private final int pageSize;
     private final boolean cachingEnabled;
@@ -63,6 +69,16 @@ public final class LocalBlobCache
     private final List<CacheDirectory> directories;
     private final long maxBytes;
     private final Set<Path> undeletedSaltFiles = ConcurrentHashMap.newKeySet();
+
+    // Reads that skip page zero and end in the last page may leave no page zero to carry the length, so
+    // it is kept in this direct-mapped table. A lookup compares the full page id, while a
+    // publication replaces whatever holds the slot.
+    private final AtomicReferenceArray<RememberedLength> lengths = new AtomicReferenceArray<>(LENGTH_SLOTS);
+
+    // Invalidations of each slot, including those that found it empty or holding another blob. An
+    // open captures the count before looking up the length, and may only publish the length while
+    // the count is unchanged. Written while synchronized on lengths.
+    private final AtomicLongArray invalidationCounts = new AtomicLongArray(LENGTH_SLOTS);
 
     @Inject
     public LocalBlobCache(Tracer tracer, LocalBlobCacheConfig config)
@@ -129,8 +145,10 @@ public final class LocalBlobCache
         }
         try {
             PageId firstPage = PageId.firstPage(key, catalogSalt.value(), pageSize);
+            // Captured first, so an invalidation during the length lookup prevents publishing the length
+            long invalidationCountAtOpen = invalidationCounts.get(lengthSlot(firstPage));
             BlobMetadata metadata = blobMetadata(firstPage, source);
-            return Optional.of(new LocalBlob(tracer, this, key, firstPage, source, metadata, statistics));
+            return Optional.of(new LocalBlob(tracer, this, key, firstPage, source, metadata, invalidationCountAtOpen, statistics));
         }
         catch (Throwable e) {
             // The cache owns the source until a blob is returned, so it must not stay open
@@ -147,7 +165,12 @@ public final class LocalBlobCache
     {
         boolean canRememberLength = source.canRememberLength();
         if (canRememberLength) {
-            Optional<BlobMetadata> remembered = directory(firstPage).rememberedLength(firstPage);
+            CacheDirectory directory = directory(firstPage);
+            RememberedLength entry = lengths.get(lengthSlot(firstPage));
+            if (entry != null && entry.firstPage().equals(firstPage) && directory.canReuseLength(entry.metadata())) {
+                return entry.metadata();
+            }
+            Optional<BlobMetadata> remembered = directory.rememberedLength(firstPage);
             if (remembered.isPresent()) {
                 return remembered.orElseThrow();
             }
@@ -157,10 +180,47 @@ public final class LocalBlobCache
         return new BlobMetadata(source.length(), MILLISECONDS.toSeconds(System.currentTimeMillis()), canRememberLength);
     }
 
+    void rememberLength(PageId firstPage, BlobMetadata metadata, long invalidationCountAtOpen)
+    {
+        int slot = lengthSlot(firstPage);
+        RememberedLength entry = lengths.get(slot);
+        // Identity means the length was published by this blob, or the blob was opened from this entry.
+        // A colliding blob can have equal metadata.
+        if (entry != null && entry.metadata() == metadata) {
+            return;
+        }
+        synchronized (lengths) {
+            if (invalidationCountAtOpen == invalidationCounts.get(slot) && directory(firstPage).canReuseLength(metadata)) {
+                // Keeps an entry that another blob published after the read above, which is not synchronized
+                lengths.compareAndSet(slot, entry, new RememberedLength(firstPage, metadata));
+            }
+        }
+    }
+
+    private void invalidateLength(PageId firstPage)
+    {
+        int slot = lengthSlot(firstPage);
+        synchronized (lengths) {
+            // The slot must be cleared before the count changes. Otherwise, a concurrent open could see the
+            // new count with the old entry, and publish the invalidated length again.
+            RememberedLength entry = lengths.get(slot);
+            if (entry != null && entry.firstPage().equals(firstPage)) {
+                lengths.set(slot, null);
+            }
+            invalidationCounts.incrementAndGet(slot);
+        }
+    }
+
+    @VisibleForTesting
+    static int lengthSlot(PageId firstPage)
+    {
+        return (int) firstPage.hash() & (LENGTH_SLOTS - 1);
+    }
+
     /**
-     * Invalidates a single blob when given its full key and its first page is cached, and a whole
-     * catalog when given only the catalog name. Page names are one-way hashes of the full key, so
-     * pages can not be found by any other prefix. These age out through eviction.
+     * Invalidates a blob's remembered length for a full key, and its pages if page zero is cached.
+     * A catalog name alone invalidates the whole catalog. Page names are one-way hashes of the full
+     * key, so pages can not be found by any other prefix. The pages age out through eviction.
      */
     public void tryInvalidate(CacheKey prefix, CatalogSalt catalogSalt)
     {
@@ -177,6 +237,7 @@ public final class LocalBlobCache
                 directory(page).delete(page);
             }
         });
+        invalidateLength(firstPage);
     }
 
     CatalogSalt catalogSalt(CatalogName catalog)
@@ -258,4 +319,6 @@ public final class LocalBlobCache
             }
         }
     }
+
+    private record RememberedLength(PageId firstPage, BlobMetadata metadata) {}
 }

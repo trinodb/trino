@@ -340,7 +340,7 @@ final class CacheDirectory
     {
         try {
             BlobMetadata metadata = PageFile.readBlobMetadata(protection, path(firstPage), firstPage);
-            if (metadata.canRememberLength() && !isExpired(SECONDS.toMillis(metadata.timestampSeconds()))) {
+            if (canReuseLength(metadata)) {
                 return Optional.of(metadata);
             }
         }
@@ -351,6 +351,14 @@ final class CacheDirectory
             recordFailedRead(firstPage, e);
         }
         return Optional.empty();
+    }
+
+    /**
+     * Whether the length may be reused: its reader allowed remembering it and the original lookup is within the TTL.
+     */
+    boolean canReuseLength(BlobMetadata metadata)
+    {
+        return metadata.canRememberLength() && !isExpired(SECONDS.toMillis(metadata.timestampSeconds()));
     }
 
     /**
@@ -389,7 +397,7 @@ final class CacheDirectory
         try {
             shards.get(shard).ensureCreated();
             // Keep the original lookup time without making a page reloaded after expiry immediately expire.
-            boolean rememberLength = page.index() == 0 && metadata.canRememberLength() && !isExpired(SECONDS.toMillis(metadata.timestampSeconds()));
+            boolean rememberLength = page.index() == 0 && canReuseLength(metadata);
             long timestampSeconds = rememberLength ? metadata.timestampSeconds() : MILLISECONDS.toSeconds(System.currentTimeMillis());
             PageFile.write(protection, temporary, page, pageSize, metadata.length(), rememberLength, timestampSeconds, data, offset, length);
             // Unlike a move, creating a link fails when another read published the page first
