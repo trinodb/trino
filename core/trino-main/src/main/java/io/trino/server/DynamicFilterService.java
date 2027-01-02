@@ -33,6 +33,7 @@ import io.trino.Session;
 import io.trino.cost.StatsAndCosts;
 import io.trino.cost.TaskCountEstimator;
 import io.trino.execution.DynamicFilterConfig;
+import io.trino.execution.DynamicFilterLimits;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.metadata.FunctionManager;
@@ -77,6 +78,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -84,6 +86,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 import static com.google.common.base.Functions.identity;
@@ -105,8 +108,10 @@ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.addSuccessCallback;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.MoreFutures.toCompletableFuture;
+import static io.airlift.concurrent.MoreFutures.tryGetFutureValue;
 import static io.airlift.concurrent.MoreFutures.unmodifiableFuture;
 import static io.airlift.concurrent.MoreFutures.whenAnyComplete;
+import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.SystemSessionProperties.getDynamicFilteringBlockingMaxWait;
 import static io.trino.SystemSessionProperties.getDynamicFilteringGatedMinProbeWork;
 import static io.trino.SystemSessionProperties.getDynamicFilteringMaxWait;
@@ -114,6 +119,8 @@ import static io.trino.SystemSessionProperties.getDynamicFilteringWaitPolicy;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
 import static io.trino.SystemSessionProperties.getTaskConcurrency;
 import static io.trino.execution.DynamicFilterConfig.DynamicFilterWaitPolicy.ADAPTIVE;
+import static io.trino.execution.TaskManagerConfig.DEFAULT_TASK_CONCURRENCY;
+import static io.trino.execution.TaskManagerConfig.MAX_DEFAULT_TASK_CONCURRENCY;
 import static io.trino.spi.connector.DynamicFilter.EMPTY;
 import static io.trino.spi.predicate.Domain.union;
 import static io.trino.sql.DynamicFilters.collapseConsecutiveValues;
@@ -134,8 +141,8 @@ public class DynamicFilterService
     private final FunctionManager functionManager;
     private final TypeManager typeManager;
     private final DataSize maxSizePerFilter;
-    private final int maxDistinctValuesPerDriver;
-    private final int partitionedMaxDistinctValuesPerDriver;
+    private final DynamicFilterLimits limits;
+    private final DynamicFilterLimits partitionedLimits;
     private final TaskCountEstimator taskCountEstimator;
     private final Map<QueryId, DynamicFilterContext> dynamicFilterContexts = new ConcurrentHashMap<>();
 
@@ -157,8 +164,8 @@ public class DynamicFilterService
         this.functionManager = requireNonNull(functionManager, "functionManager is null");
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.maxSizePerFilter = dynamicFilterConfig.getMaxSizePerFilter();
-        this.maxDistinctValuesPerDriver = dynamicFilterConfig.getMaxDistinctValuesPerDriver();
-        this.partitionedMaxDistinctValuesPerDriver = dynamicFilterConfig.getPartitionedMaxDistinctValuesPerDriver();
+        this.limits = DynamicFilterLimits.create(dynamicFilterConfig, false);
+        this.partitionedLimits = DynamicFilterLimits.create(dynamicFilterConfig, true);
         this.taskCountEstimator = requireNonNull(taskCountEstimator, "taskCountEstimator is null");
     }
 
@@ -263,10 +270,33 @@ public class DynamicFilterService
         return BenefitParameters.withDefaultThresholds(
                 getDynamicFilteringGatedMinProbeWork(session).toBytes(),
                 taskCountEstimator.estimateHashedTaskCount(session),
-                getTaskConcurrency(session),
-                maxDistinctValuesPerDriver,
-                partitionedMaxDistinctValuesPerDriver,
-                maxSizePerFilter.toBytes());
+                estimateBuildDrivers(session),
+                limits,
+                partitionedLimits,
+                maxSizePerFilter);
+    }
+
+    /**
+     * The number of drivers of a join build in each task. A task concurrency set for the session applies on every worker,
+     * and one configured on the coordinator is assumed to be configured on the workers too. Otherwise each node uses its
+     * own default, which follows from its cores, and a coordinator often has fewer cores than its workers, so this assumes
+     * the default of a large worker. It also does so for a concurrency configured to the coordinator's own default, which
+     * cannot be told from the default.
+     * <p>
+     * With fewer drivers than assumed, the scan can wait for a filter that the build cannot collect. A driver drops the
+     * distinct values of a filter that exceed its limits. It collects no range once it reads more rows than the range row
+     * limit, nor for a type without one: a type that is not orderable, REAL, DOUBLE or NUMBER. The wait ends early when a
+     * driver collects neither for any filter of the join. Otherwise the scan can wait until the build ends, for a filter
+     * that is at most a range.
+     */
+    @VisibleForTesting
+    static int estimateBuildDrivers(Session session)
+    {
+        int taskConcurrency = getTaskConcurrency(session);
+        if (session.getSystemProperties().containsKey(TASK_CONCURRENCY) || taskConcurrency != DEFAULT_TASK_CONCURRENCY) {
+            return taskConcurrency;
+        }
+        return MAX_DEFAULT_TASK_CONCURRENCY;
     }
 
     private static boolean isAdaptiveWait(Session session)
@@ -523,9 +553,10 @@ public class DynamicFilterService
                 .map(filterId -> {
                     DynamicFilterWaitTier tier = classification.tier(tableScanNodeId, filterId);
                     ListenableFuture<Resolution> resolved = nonCancellationPropagating(context.getResolvedFuture(filterId));
+                    BooleanSupplier buildCutDown = () -> classification.isBuildCutDown(filterId, context::getCollectedDistinctValues, path -> tryGetFutureValue(context.getDecidedTier(path)));
                     return classification.conditionalPath(tableScanNodeId, filterId)
-                            .map(path -> new LazyDynamicFilter(filterId, tier, resolved, nonCancellationPropagating(context.getDecidedTier(path))))
-                            .orElseGet(() -> new LazyDynamicFilter(filterId, tier, resolved));
+                            .map(path -> new LazyDynamicFilter(filterId, tier, resolved, nonCancellationPropagating(context.getDecidedTier(path)), buildCutDown))
+                            .orElseGet(() -> new LazyDynamicFilter(filterId, tier, resolved, buildCutDown));
                 })
                 .collect(toImmutableList());
         if (lazyDynamicFilters.isEmpty()) {
@@ -1178,20 +1209,20 @@ public class DynamicFilterService
         }
 
         /**
-         * The distinct values the gate collected, once it resolved, or NaN when unknown, as for a gate that was unblocked
-         * or abandoned, which says nothing about how much of the build it keeps.
+         * The distinct values the filter collected, once it resolved, or NaN when unknown, as for a filter that was
+         * unblocked or abandoned, which says nothing about how many rows it keeps.
          */
-        private static ListenableFuture<Double> collectedDistinctValues(@Nullable DynamicFilterCollectionContext gate)
+        private static ListenableFuture<Double> collectedDistinctValues(@Nullable DynamicFilterCollectionContext filter)
         {
-            if (gate == null) {
+            if (filter == null) {
                 // The classification covers the plan before fragments were shared. The filters of removed copies, and
-                // filters that lost their last reader, are not collected. A gate that is missing reduces nothing.
+                // filters that lost their last reader, are not collected. A filter that is missing reduces nothing.
                 return immediateFuture(Double.NaN);
             }
-            // the gate resolves only after its collected domain reached its consumers
+            // the filter resolves only after its collected domain reached its consumers
             return transform(
-                    nonCancellationPropagating(gate.getResolvedFuture()),
-                    resolution -> resolution == Resolution.COLLECTED ? distinctValues(getFutureValue(gate.getCollectedDomainFuture())) : Double.NaN,
+                    nonCancellationPropagating(filter.getResolvedFuture()),
+                    resolution -> resolution == Resolution.COLLECTED ? distinctValues(getFutureValue(filter.getCollectedDomainFuture())) : Double.NaN,
                     directExecutor());
         }
 
@@ -1313,6 +1344,18 @@ public class DynamicFilterService
             DynamicFilterCollectionContext collectionContext = dynamicFilterCollectionContexts.get(dynamicFilterId);
             verify(collectionContext != null, "collectionContext is missing for %s", dynamicFilterId);
             return collectionContext.getResolvedFuture();
+        }
+
+        /**
+         * The distinct values the dynamic filter collected, NaN when unknown, and empty while the filter is pending.
+         */
+        private OptionalDouble getCollectedDistinctValues(DynamicFilterId dynamicFilterId)
+        {
+            DynamicFilterCollectionContext collectionContext = dynamicFilterCollectionContexts.get(dynamicFilterId);
+            if (collectionContext != null && !collectionContext.getResolvedFuture().isDone()) {
+                return OptionalDouble.empty();
+            }
+            return OptionalDouble.of(getFutureValue(collectedDistinctValues(collectionContext)));
         }
 
         private ListenableFuture<DynamicFilterWaitTier> getDecidedTier(ScanProducer path)

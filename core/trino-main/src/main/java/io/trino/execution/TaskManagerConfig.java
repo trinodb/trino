@@ -55,6 +55,13 @@ import static java.math.BigDecimal.TWO;
 public class TaskManagerConfig
 {
     public static final int MAX_WRITER_COUNT = 64;
+    public static final int MAX_DEFAULT_TASK_CONCURRENCY = 32;
+    // Default value of task concurrency should be above 1, otherwise it can create a plan with a single gather
+    // exchange node on the coordinator due to a single available processor. Whereas, on the worker nodes due to
+    // more available processors, the default value could be above 1. Therefore, it can cause error due to config
+    // mismatch during execution. Additionally, cap it to 32 in order to avoid small pages produced by local
+    // partitioning exchanges.
+    public static final int DEFAULT_TASK_CONCURRENCY = clamp(nextPowerOfTwo(getAvailablePhysicalProcessorCount()), 2, MAX_DEFAULT_TASK_CONCURRENCY);
 
     private boolean threadPerDriverSchedulerEnabled = true;
     private boolean v2ExecutionEnabled;
@@ -102,16 +109,11 @@ public class TaskManagerConfig
     // be above 1. Therefore, it can cause error due to config mismatch during execution. Additionally, cap
     // it to 64 in order to avoid small pages produced by local partitioning exchanges.
     private int maxWriterCount = clamp(nextPowerOfTwo(getAvailablePhysicalProcessorCount() * 2), 2, MAX_WRITER_COUNT);
-    // Default value of task concurrency should be above 1, otherwise it can create a plan with a single gather
-    // exchange node on the coordinator due to a single available processor. Whereas, on the worker nodes due to
-    // more available processors, the default value could be above 1. Therefore, it can cause error due to config
-    // mismatch during execution. Additionally, cap it to 32 in order to avoid small pages produced by local
-    // partitioning exchanges.
 
     /**
      * default value is overwritten for fault tolerant execution in {@link #applyFaultTolerantExecutionDefaults()}}
      */
-    private int taskConcurrency = clamp(nextPowerOfTwo(getAvailablePhysicalProcessorCount()), 2, 32);
+    private int taskConcurrency = DEFAULT_TASK_CONCURRENCY;
     private int httpResponseThreads = 100;
     private int httpTimeoutThreads = 3;
 

@@ -29,19 +29,21 @@ public enum DynamicFilterWaitTier
     /**
      * An operator on the path could run beside the build, but the plan statistics predict
      * that the filter removes enough of the probe to be worth the delay. The scan waits until the
-     * filter resolves, up to the blocking maximum wait from split source creation.
+     * filter resolves, up to the blocking maximum wait from split source creation, or up to the
+     * maximum wait while other filters cut down the build.
      */
     BENEFICIAL,
     /**
      * The plan statistics do not predict that the filter is worth a longer wait, but the scan feeds the build of another
      * join whose filters are {@link #CONDITIONAL}, through streaming operators whose output shrinks with the rows of the
-     * scan. The scan waits like a {@link #BENEFICIAL} filter, so that this filter reduces the build it feeds.
+     * scan. The scan waits until the filter resolves, up to the blocking maximum wait from split source creation, so that
+     * this filter reduces the build it feeds.
      */
     GATING,
     /**
      * An operator on the path could run beside the build, and the statistics predict too little benefit, but a dynamic
      * filter from outside the build, which the statistics do not model, can reduce the build. The scan waits like a
-     * {@link #BENEFICIAL} filter until every such filter resolves. The coordinator then judges the benefit again
+     * {@link #GATING} filter until every such filter resolves. The coordinator then judges the benefit again
      * with the build scaled by the values the filters collected, and the scan waits in the tier that decision gives,
      * {@link #BENEFICIAL} or {@link #CONNECTOR_BUDGET}.
      */
