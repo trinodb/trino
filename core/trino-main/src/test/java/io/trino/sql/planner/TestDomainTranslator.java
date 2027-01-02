@@ -40,6 +40,7 @@ import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -844,6 +845,23 @@ public class TestDomainTranslator
         assertUnsupportedPredicate(new Case(
                 ImmutableList.of(new WhenClause(condition, result), new WhenClause(C_BOOLEAN_1.toSymbolReference(), TRUE)),
                 FALSE));
+    }
+
+    @Test
+    public void testBooleanCoalesce()
+    {
+        Expression predicate = lessThan(C_BIGINT, bigintLiteral(2L));
+        ValueSet matching = ValueSet.ofRanges(Range.lessThan(BIGINT, 2L));
+        assertPredicateDerives(new Coalesce(predicate, FALSE), tupleDomain(C_BIGINT, Domain.create(matching, false)));
+        assertPredicateDerives(new Coalesce(predicate, TRUE), tupleDomain(C_BIGINT, Domain.create(matching, true)));
+        assertPredicateDerives(not(new Coalesce(predicate, FALSE)), tupleDomain(C_BIGINT, Domain.create(matching.complement(), true)));
+        assertPredicateDerives(not(new Coalesce(predicate, TRUE)), tupleDomain(C_BIGINT, Domain.create(matching.complement(), false)));
+
+        Expression partial = and(predicate, unprocessableExpression1(C_BIGINT_1));
+        assertPredicateDerives(new Coalesce(partial, FALSE), tupleDomain(C_BIGINT, Domain.create(matching, false)));
+        assertUnsupportedPredicate(not(new Coalesce(partial, FALSE)));
+        assertUnsupportedPredicate(new Coalesce(predicate, C_BOOLEAN.toSymbolReference()));
+        assertUnsupportedPredicate(new Coalesce(predicate, C_BOOLEAN.toSymbolReference(), FALSE));
     }
 
     @Test

@@ -43,6 +43,7 @@ import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -300,6 +301,21 @@ public final class DomainTranslator
 
             // Keep the CASE intact so the result is never evaluated outside its guard.
             return new ExtractionResult(condition.intersect(result), complementIfNecessary(node, complement));
+        }
+
+        @Override
+        protected ExtractionResult visitCoalesce(Coalesce node, Boolean complement)
+        {
+            if (node.operands().size() != 2 || !(node.operands().getLast() instanceof Constant(_, Boolean fallback))) {
+                return visitExpression(node, complement);
+            }
+
+            // COALESCE(p, false) selects p IS NOT DISTINCT FROM true.
+            // COALESCE(p, true) selects p IS DISTINCT FROM false, including nulls.
+            boolean negated = !fallback.equals(complement);
+            return processBooleanIdentical(node.operands().getFirst(), !fallback, negated)
+                    .map(result -> new ExtractionResult(result.tupleDomain(), complementIfNecessary(node, complement)))
+                    .orElseGet(() -> visitExpression(node, complement));
         }
 
         @Override

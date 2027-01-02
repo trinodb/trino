@@ -15,6 +15,7 @@ package io.trino.sql.planner;
 
 import com.google.common.collect.ImmutableMap;
 import io.trino.spi.predicate.Domain;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
@@ -37,19 +38,33 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.strictConstrained
 final class TestBooleanPredicatePushdown
         extends BasePlanTest
 {
+    private static final Expression STATUS_FILTER = comparison(EQUAL, new Reference(createVarcharType(1), "orderstatus"), new Constant(createVarcharType(1), utf8Slice("F")));
+
     @Test
     void testConditionalPredicate()
     {
         Expression condition = comparison(GREATER_THAN, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 5L));
-        Expression result = comparison(EQUAL, new Reference(createVarcharType(1), "orderstatus"), new Constant(createVarcharType(1), utf8Slice("F")));
         // TPC-H enforces the orderstatus constraint and returns the orderkey constraint to Trino.
         assertPlan(
                 "SELECT orderkey, orderstatus FROM orders WHERE IF(orderkey > 5, orderstatus = 'F', false)",
                 any(filter(
-                        and(condition, ifExpression(condition, result, FALSE)),
+                        and(condition, ifExpression(condition, STATUS_FILTER, FALSE)),
                         strictConstrainedTableScan(
                                 "orders",
                                 ImmutableMap.of("orderkey", "orderkey", "orderstatus", "orderstatus"),
+                                ImmutableMap.of("orderstatus", Domain.singleValue(createVarcharType(1), utf8Slice("F")))))));
+    }
+
+    @Test
+    void testCoalesce()
+    {
+        assertPlan(
+                "SELECT orderstatus FROM orders WHERE COALESCE(orderstatus = 'F', false)",
+                any(filter(
+                        new Coalesce(STATUS_FILTER, FALSE),
+                        strictConstrainedTableScan(
+                                "orders",
+                                ImmutableMap.of("orderstatus", "orderstatus"),
                                 ImmutableMap.of("orderstatus", Domain.singleValue(createVarcharType(1), utf8Slice("F")))))));
     }
 }

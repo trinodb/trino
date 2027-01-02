@@ -89,6 +89,17 @@ public class TestPredicatePushdown
     }
 
     @Test
+    public void testBooleanCoalescePreservesCaseEvaluationOrder()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT x FROM (VALUES 0, 1, 1) t(x) GROUP BY x
+                HAVING COALESCE(CASE WHEN count(*) = 1 THEN NULL WHEN 1 / x > 0 THEN true ELSE false END, false)
+                """))
+                .matches("VALUES 1");
+    }
+
+    @Test
     public void testConditionalExpressionWithFailingExpression()
     {
         assertThat(assertions.query("" +
