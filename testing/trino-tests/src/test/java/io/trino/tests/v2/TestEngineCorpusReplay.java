@@ -398,16 +398,13 @@ public class TestEngineCorpusReplay
         Outcome stock = run(name, "stock", completes, STOCK);
         Outcome v2 = run(name, "V2", completes, V2);
         Supplier<Outcome> stockRepeat = once(name + " stock repeat", () -> run(name, "stock repeat", completes, STOCK));
+        Supplier<Outcome> v2Repeat = once(name + " V2 repeat", () -> run(name, "V2 repeat", completes, V2));
         Supplier<List<MaterializedRow>> unlimited = once(name + " without LIMIT", () -> withoutLimit(name, sql));
 
         List<Throwable> failures = new ArrayList<>();
         try {
             boolean early = mayStopEarly(sql, stock, v2, stockRepeat);
             assertMatchesStock(name, early ? stopsEarly : completes, stock, v2, stockRepeat, unlimited);
-            // With no task canceled, every join read its whole build, even under a LIMIT
-            if (stock.errorCode().isEmpty() && !canceledTasks(stock) && !canceledTasks(v2)) {
-                assertSameCollectedFilters(name, stock, v2);
-            }
             if (v2.errorCode().isEmpty()) {
                 int scans = assertDynamicFilterScans(name, v2, early && !DYNAMIC_FILTER_SCANS.contains(name));
                 if (DYNAMIC_FILTER_SCANS.contains(name)) {
@@ -441,6 +438,11 @@ public class TestEngineCorpusReplay
             failures.stream().skip(1).forEach(first::addSuppressed);
             throwIfUnchecked(first);
             throw new AssertionError(first);
+        }
+        // With no task canceled, every join read its whole build, even under a LIMIT. This check comes last, so that a
+        // run is repeated only when a missed filter is all that differs.
+        if (stock.errorCode().isEmpty() && !canceledTasks(stock) && !canceledTasks(v2)) {
+            assertSameCollectedFilters(name, stock, v2, stockRepeat, v2Repeat);
         }
         return v2;
     }
@@ -637,9 +639,9 @@ public class TestEngineCorpusReplay
      * balance with the average balance: the customer scan probes the join in a source-distributed
      * fragment and consumes the join's filter, waiting for the build. TPC-DS q54 bounds month
      * sequences by two scalar subqueries in a hash-distributed fragment with no scan, so only other
-     * stages consume those filters. V2 gives stock's exact answer, and the coordinator collects the
-     * domains stock collects, except that it may miss a filter V2 applied in the join's own stage,
-     * see {@link #appliedInJoinStage}. Every task of the join stage finishes on V2, with every
+     * stages consume those filters. V2 gives stock's exact answer, and the coordinator collects every
+     * filter of the joins on both engines, with equal domains, see
+     * {@link #collectedDomainsWithRepeat}. Every task of the join stage finishes on V2, with every
      * driver completed.
      * <p>
      * A run that completes runs every planned task on V2 by the exact route. On this data q54 cancels
@@ -682,17 +684,17 @@ public class TestEngineCorpusReplay
             assertThat(operators).filteredOn("NestedLoopJoinOperator"::equals).hasSize(joins);
         });
 
-        Set<DynamicFilterId> appliedInJoinStage = appliedInJoinStage(comparison.v2());
-        for (JoinNode join : v2.joins()) {
-            assertThat(join.getDynamicFilters()).describedAs(where).isNotEmpty();
-            Map<DynamicFilterId, String> domains = filterDomains(comparison.stock(), join);
-            assertThat(domains.keySet()).describedAs("%s: filters stock collected for join %s", where, join.getId()).isEqualTo(join.getDynamicFilters().keySet());
-            Map<DynamicFilterId, String> v2Domains = filterDomains(comparison.v2(), join);
-            assertThat(domains).describedAs("%s: domains V2 collected for join %s", where, join.getId()).containsAllEntriesOf(v2Domains);
-            assertThat(Sets.difference(domains.keySet(), v2Domains.keySet()))
-                    .describedAs("%s: filters of join %s the coordinator missed on V2, which must have been applied in the join's own stage", where, join.getId())
-                    .isSubsetOf(appliedInJoinStage);
-        }
+        assertThat(v2.joins()).describedAs(where).allSatisfy(join -> assertThat(join.getDynamicFilters()).isNotEmpty());
+        Set<DynamicFilterId> filters = assertSameJoinFilters(where, stock.joins(), v2.joins());
+        Map<DynamicFilterId, String> stockCollected = filterDomains(comparison.stock(), filters);
+        Map<DynamicFilterId, String> v2Collected = filterDomains(comparison.v2(), filters);
+        assertThat(Maps.difference(stockCollected, v2Collected).entriesDiffering()).describedAs("%s: domains that differ from those of %s", where, comparison.stock().queryId()).isEmpty();
+        // A filter neither engine collected is a failure, not a late response, so nothing is repeated
+        assertThat(Sets.union(stockCollected.keySet(), v2Collected.keySet())).describedAs("%s: dynamic filters collected by this run or stock %s, expected every filter of the joins", where, comparison.stock().queryId()).isEqualTo(filters);
+
+        Map<DynamicFilterId, String> stockDomains = collectedDomainsWithRepeat(name, "stock", comparison.stock(), filters, () -> run(name, "stock repeat", run.testCase(), STOCK));
+        Map<DynamicFilterId, String> v2Domains = collectedDomainsWithRepeat(name, "V2", comparison.v2(), filters, () -> run(name, "V2 repeat", run.testCase(), V2));
+        assertThat(v2Domains).describedAs("%s: domains of the dynamic filters, expected those of stock", where).isEqualTo(stockDomains);
     }
 
     public static List<Arguments> crossJoinDynamicFilters()
@@ -930,87 +932,65 @@ public class TestEngineCorpusReplay
     }
 
     /**
-     * Each join collects the dynamic filters it collected on stock. Only the filters compare, not
+     * The joins of both runs produce the same dynamic filters, and each engine collects every filter
+     * the other collected, see {@link #collectedDomainsWithRepeat}. Only the filters compare, not
      * their domains, which depend on each engine's collection limits and on which task builds which
-     * keys. A filter the coordinator missed counts as collected when V2 applied it in the join's own
-     * stage, see {@link #appliedInJoinStage}.
+     * keys.
      */
-    private void assertSameCollectedFilters(String name, Outcome stock, Outcome v2)
+    private void assertSameCollectedFilters(String name, Outcome stock, Outcome v2, Supplier<Outcome> stockRepeat, Supplier<Outcome> v2Repeat)
     {
-        Map<PlanNodeId, Set<DynamicFilterId>> expected = collectedFilters(stock);
-        Set<DynamicFilterId> appliedInJoinStage = appliedInJoinStage(v2);
-        Map<PlanNodeId, Set<DynamicFilterId>> actual = collectedFilters(v2).entrySet().stream()
-                .collect(toImmutableMap(Map.Entry::getKey, join -> {
-                    Set<DynamicFilterId> missed = Sets.difference(Sets.intersection(expected.getOrDefault(join.getKey(), ImmutableSet.of()), appliedInJoinStage), join.getValue());
-                    if (!missed.isEmpty()) {
-                        log.info("Replay %s: join %s of %s applied filters %s in its own stage, inferred from filtered splits, which the coordinator had not collected when the query ended", name, join.getKey(), v2.queryId(), missed);
-                    }
-                    return Sets.union(join.getValue(), missed).immutableCopy();
-                }));
-        assertThat(actual)
-                .describedAs("%s: dynamic filters collected by each join of %s, with filters it applied in the join's own stage %s, expected those of %s", name, v2.queryId(), appliedInJoinStage, stock.queryId())
-                .isEqualTo(expected);
+        String where = "%s: %s and stock %s".formatted(name, v2.queryId(), stock.queryId());
+        Set<DynamicFilterId> filters = assertSameJoinFilters(where, joinsWithDynamicFilters(stock), joinsWithDynamicFilters(v2));
+        Set<DynamicFilterId> collected = Sets.union(filterDomains(stock, filters).keySet(), filterDomains(v2, filters).keySet());
+        collectedDomainsWithRepeat(name, "stock", stock, collected, stockRepeat);
+        collectedDomainsWithRepeat(name, "V2", v2, collected, v2Repeat);
     }
 
-    // The dynamic filters the coordinator collected, by the join that produces them
-    private Map<PlanNodeId, Set<DynamicFilterId>> collectedFilters(Outcome outcome)
+    // The joins that produce a dynamic filter
+    private List<JoinNode> joinsWithDynamicFilters(Outcome outcome)
     {
-        Set<DynamicFilterId> collected = dynamicFilters(outcome).getDynamicFilterDomainStats().stream()
-                .map(DynamicFilterDomainStats::getDynamicFilterId)
-                .collect(toImmutableSet());
-        return stages(outcome).stream()
-                .flatMap(stage -> searchFrom(stage.plan().getRoot()).whereIsInstanceOfAny(JoinNode.class).findAll().stream())
-                .map(JoinNode.class::cast)
-                .filter(join -> !join.getDynamicFilters().isEmpty())
-                .collect(toImmutableMap(JoinNode::getId, join -> Sets.intersection(join.getDynamicFilters().keySet(), collected).immutableCopy()));
+        return joinStages(outcome, join -> !join.getDynamicFilters().isEmpty()).stream()
+                .map(JoinStage::join)
+                .collect(toImmutableList());
+    }
+
+    // The dynamic filters the joins produce, which must be the same for each join on both engines
+    private static Set<DynamicFilterId> assertSameJoinFilters(String where, List<JoinNode> stock, List<JoinNode> v2)
+    {
+        Map<PlanNodeId, Set<DynamicFilterId>> expected = stock.stream().collect(toImmutableMap(JoinNode::getId, join -> join.getDynamicFilters().keySet()));
+        assertThat(v2.stream().collect(toImmutableMap(JoinNode::getId, join -> join.getDynamicFilters().keySet())))
+                .describedAs("%s: dynamic filters each join produces, expected those of stock", where)
+                .isEqualTo(expected);
+        return expected.values().stream().flatMap(Set::stream).collect(toImmutableSet());
     }
 
     /**
-     * The dynamic filters whose every consuming scan runs in the stage of the join that builds them
-     * and opened splits under a dynamic filter that was not ALL. Such a scan waits for its own task's
-     * build before it reads, so the filter was applied even when the query ended before the
-     * coordinator fetched it. A filter another stage consumes reaches it only through the
-     * coordinator, so it is never here. Split counts are per scan, so for a scan with several
-     * filters this shows only that one arrived.
+     * The domains of the expected dynamic filters, as the run collected them. The final stats keep
+     * only what the coordinator held when the query ended, so either engine can miss a filter whose
+     * last response was still on its way. Filters the run missed are taken from one repeat on the
+     * same engine, which must have collected them all.
      */
-    private Set<DynamicFilterId> appliedInJoinStage(Outcome outcome)
+    private Map<DynamicFilterId, String> collectedDomainsWithRepeat(String name, String arm, Outcome outcome, Set<DynamicFilterId> expected, Supplier<Outcome> repeat)
     {
-        Map<DynamicFilterId, Integer> buildStages = new HashMap<>();
-        Map<DynamicFilterId, List<ConsumingScan>> consumers = new HashMap<>();
-        for (StageInfo stage : stages(outcome)) {
-            int stageId = stage.stageId().id();
-            for (PlanNode node : searchFrom(stage.plan().getRoot()).whereIsInstanceOfAny(JoinNode.class, SemiJoinNode.class, FilterNode.class).findAll()) {
-                switch (node) {
-                    case JoinNode join -> join.getDynamicFilters().keySet().forEach(filter -> buildStages.put(filter, stageId));
-                    case SemiJoinNode semiJoin -> semiJoin.getDynamicFilterId().ifPresent(filter -> buildStages.put(filter, stageId));
-                    case FilterNode filter when filter.getSource() instanceof TableScanNode scan -> {
-                        ConsumingScan consumer = new ConsumingScan(stageId, dynamicFilterSplits(stage, scan.getId()) > 0);
-                        DynamicFilters.extractDynamicFilters(filter.getPredicate()).dynamicConjuncts().forEach(descriptor ->
-                                consumers.computeIfAbsent(descriptor.getId(), _ -> new ArrayList<>()).add(consumer));
-                    }
-                    default -> {}
-                }
-            }
+        Map<DynamicFilterId, String> domains = filterDomains(outcome, expected);
+        Set<DynamicFilterId> missed = Sets.difference(expected, domains.keySet()).immutableCopy();
+        if (missed.isEmpty()) {
+            return domains;
         }
-        return consumers.entrySet().stream()
-                .filter(filter -> buildStages.containsKey(filter.getKey()))
-                .filter(filter -> filter.getValue().stream().allMatch(scan -> scan.stage() == buildStages.get(filter.getKey()) && scan.openedFilteredSplits()))
-                .map(Map.Entry::getKey)
-                .collect(toImmutableSet());
-    }
-
-    // A scan that consumes a dynamic filter, the stage it runs in, and whether its tasks opened splits under a dynamic filter that was not ALL
-    private record ConsumingScan(int stage, boolean openedFilteredSplits) {}
-
-    // The splits the stage's tasks opened for the scan under a dynamic filter that was not ALL
-    private static long dynamicFilterSplits(StageInfo stage, PlanNodeId scan)
-    {
-        return stage.tasks().stream()
-                .flatMap(task -> task.stats().pipelines().stream())
-                .flatMap(pipeline -> pipeline.getOperatorSummaries().stream())
-                .filter(operator -> operator.getPlanNodeId().equals(scan))
-                .mapToLong(OperatorStats::getDynamicFilterSplitsProcessed)
-                .sum();
+        log.info("Replay %s %s: dynamic filters %s were not collected when %s ended, so a repeat must collect them", name, arm, missed, outcome.queryId());
+        Outcome again = repeat.get();
+        assertThat(again.errorCode())
+                .describedAs("%s: error of %s, the %s repeat of %s\n%s", name, again.queryId(), arm, outcome.queryId(), again.failure().orElse(""))
+                .isEmpty();
+        Map<DynamicFilterId, String> repeated = filterDomains(again, missed);
+        log.info("Replay %s %s: repeat %s of %s collected %s of the missed dynamic filters %s", name, arm, again.queryId(), outcome.queryId(), repeated.keySet(), missed);
+        assertThat(repeated.keySet())
+                .describedAs("%s: dynamic filters that %s %s missed, collected by its repeat %s%s", name, arm, outcome.queryId(), again.queryId(), canceledTasks(again) ? ", which canceled tasks" : "")
+                .isEqualTo(missed);
+        return ImmutableMap.<DynamicFilterId, String>builder()
+                .putAll(domains)
+                .putAll(repeated)
+                .buildOrThrow();
     }
 
     /**
@@ -1019,16 +999,16 @@ public class TestEngineCorpusReplay
      */
     private void assertCollectedFilters(String name, String where, Outcome outcome, JoinNode join)
     {
-        Map<DynamicFilterId, String> domains = filterDomains(outcome, join);
+        Map<DynamicFilterId, String> domains = filterDomains(outcome, join.getDynamicFilters().keySet());
         log.info("Replay %s: join %s of %s collected filter domains %s", name, join.getId(), outcome.queryId(), domains);
         assertThat(domains.keySet()).describedAs(where).isEqualTo(join.getDynamicFilters().keySet());
     }
 
-    // The domain of each of the join's filters that the coordinator collected, as the final query stats summarize it
-    private Map<DynamicFilterId, String> filterDomains(Outcome outcome, JoinNode join)
+    // The domain of each of the filters that the coordinator collected, as the final query stats summarize it
+    private Map<DynamicFilterId, String> filterDomains(Outcome outcome, Set<DynamicFilterId> filters)
     {
         return dynamicFilters(outcome).getDynamicFilterDomainStats().stream()
-                .filter(domain -> join.getDynamicFilters().containsKey(domain.getDynamicFilterId()))
+                .filter(domain -> filters.contains(domain.getDynamicFilterId()))
                 .collect(toImmutableMap(DynamicFilterDomainStats::getDynamicFilterId, DynamicFilterDomainStats::getSimplifiedDomain));
     }
 
