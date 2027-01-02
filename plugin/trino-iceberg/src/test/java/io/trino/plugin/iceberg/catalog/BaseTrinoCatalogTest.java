@@ -263,6 +263,8 @@ public abstract class BaseTrinoCatalogTest
             TableMetadata first = createTrinoCatalog(false).loadTable(SESSION, schemaTableName).operations().current();
             TableMetadata second = createTrinoCatalog(false).loadTable(SESSION, schemaTableName).operations().current();
             assertThat(second.schema()).isSameAs(first.schema());
+            // Scans of other snapshots copy the shared metadata rather than load their manifest lists into it
+            assertThat(((AbstractIcebergTableOperations) createTrinoCatalog(false).loadTable(SESSION, schemaTableName).operations()).isMetadataShared()).isTrue();
 
             // A commit writes a new metadata file, which later transactions load instead of the shared copy
             createTrinoCatalog(false).loadTable(SESSION, schemaTableName).newFastAppend().commit();

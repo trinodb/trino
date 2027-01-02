@@ -163,8 +163,8 @@ public class IcebergSplitManager
                 .filter(id -> schema.findField(id) != null) // Newly added column may not be found in current snapshot schema until new files are added
                 .collect(toImmutableSet());
 
-        // Reading a snapshot other than the current one scans a private copy of the metadata, while the split source
-        // keeps the loaded table for its encryption manager
+        // Reading a snapshot other than the current one scans a private copy of shared metadata, while the split
+        // source keeps the loaded table for its encryption manager
         return icebergMetadata.getIcebergTable(session, table).newScan()
                 .useSnapshot(toSnapshotId)
                 .project(TypeUtil.select(schema, projectedIds)) // Using Scan.project method because Scan.select throws an exception for nested variant

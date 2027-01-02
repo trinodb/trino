@@ -368,6 +368,16 @@ public abstract class AbstractIcebergTableOperations
         return tableMetadataReader.read(getSchemaTableName(), io(), metadataLocation);
     }
 
+    /**
+     * Returns whether queries share the current metadata, which a transaction then must not change, such as by
+     * loading the manifest lists of snapshots other than the current one.
+     */
+    public boolean isMetadataShared()
+    {
+        String metadataLocation = current().metadataFileLocation();
+        return metadataLocation != null && tableMetadataReader.isShared(getSchemaTableName(), metadataLocation);
+    }
+
     protected void refreshFromMetadataLocation(String newLocation, Function<String, TableMetadata> metadataLoader)
     {
         // use null-safe equality check because new tables have a null metadata location

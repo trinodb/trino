@@ -130,6 +130,14 @@ public final class TableMetadataReader
         return metadata != null ? metadata : TableMetadataParser.read(file);
     }
 
+    // Whether queries share the metadata that the reader keeps for the table at the location
+    boolean isShared(SchemaTableName table, String metadataLocation)
+    {
+        return cache.map(cache -> cache.getIfPresent(new CacheKey(this, table, metadataLocation)))
+                .flatMap(CachedMetadata::metadata)
+                .isPresent();
+    }
+
     /**
      * Drops the metadata cached for the table, as a dropped or unregistered table can later be registered again
      * with different content at a metadata location it used before. Entries of other catalogs of this plugin are

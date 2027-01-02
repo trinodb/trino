@@ -4602,8 +4602,8 @@ public class IcebergMetadata
 
     /**
      * Returns the table for reading the snapshot of the handle. Shared metadata counts the manifest list of the
-     * current snapshot only, so reading another snapshot, as time travel does, uses a private copy of the metadata,
-     * made once per transaction.
+     * current snapshot only, so reading another snapshot of it, as time travel does, uses a private copy, made once
+     * per transaction.
      */
     Table getIcebergTable(ConnectorSession session, IcebergTableHandle table)
     {

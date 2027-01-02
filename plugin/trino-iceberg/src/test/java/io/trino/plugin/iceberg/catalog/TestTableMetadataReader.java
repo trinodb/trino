@@ -257,6 +257,26 @@ final class TestTableMetadataReader
         assertThat(reader.read(TABLE, fileIo, metadataLocation)).isSameAs(cached);
     }
 
+    // Scans of other snapshots copy only the metadata that queries share
+    @Test
+    void testIsShared()
+    {
+        String metadataLocation = writeMetadata(ImmutableMap.of());
+        String notSharedMetadataLocation = writeMetadataWithSnapshot("\"total-records\": \"1\"");
+        TableMetadataReader reader = new TableMetadataReader(new IcebergConfig());
+        assertThat(reader.isShared(TABLE, metadataLocation)).isFalse();
+
+        reader.read(TABLE, fileIo, metadataLocation);
+        reader.read(TABLE, fileIo, notSharedMetadataLocation);
+        assertThat(reader.isShared(TABLE, metadataLocation)).isTrue();
+        assertThat(reader.isShared(TABLE, notSharedMetadataLocation)).isFalse();
+        assertThat(new TableMetadataReader(new IcebergConfig()).isShared(TABLE, metadataLocation)).isFalse();
+
+        TableMetadataReader uncached = TableMetadataReader.uncached();
+        uncached.read(TABLE, fileIo, metadataLocation);
+        assertThat(uncached.isShared(TABLE, metadataLocation)).isFalse();
+    }
+
     @Test
     void testInvalidate()
     {

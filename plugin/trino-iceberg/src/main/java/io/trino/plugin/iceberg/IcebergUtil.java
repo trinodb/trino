@@ -32,6 +32,7 @@ import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.hive.HiveCompressionCodec;
 import io.trino.plugin.hive.HiveCompressionOption;
 import io.trino.plugin.iceberg.PartitionTransforms.ColumnTransform;
+import io.trino.plugin.iceberg.catalog.AbstractIcebergTableOperations;
 import io.trino.plugin.iceberg.catalog.IcebergTableOperations;
 import io.trino.plugin.iceberg.catalog.IcebergTableOperationsProvider;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
@@ -1680,18 +1681,19 @@ public final class IcebergUtil
     }
 
     /**
-     * Returns the table with its own copy of the metadata, for scans that load the manifest lists of snapshots
-     * other than the current one, which would otherwise stay in the metadata that queries share.
+     * Returns the table with its own copy of the metadata that queries share, for scans that load the manifest
+     * lists of snapshots other than the current one, which would otherwise stay in the shared metadata.
      */
     public static Table withPrivateMetadata(Table icebergTable)
     {
         BaseTable table = (BaseTable) icebergTable;
-        TableMetadata metadata = table.operations().current();
-        // Serializing a snapshot that embeds its manifests replaces those it did not load with placeholders, whose
-        // length cannot be read. Such metadata is not shared, so the table can load the manifests itself.
-        if (hasInlineManifests(metadata)) {
+        // Metadata that is not shared, such as that of a REST catalog, belongs to the transaction already. This
+        // includes metadata whose snapshots embed their manifests, which a copy would replace with placeholders
+        // whose length cannot be read.
+        if (!(table.operations() instanceof AbstractIcebergTableOperations operations) || !operations.isMetadataShared()) {
             return icebergTable;
         }
+        TableMetadata metadata = operations.current();
         TableMetadata copy = TableMetadataParser.fromJson(metadata.metadataFileLocation(), TableMetadataParser.toJson(metadata));
         return new BaseTable(new StaticTableOperations(copy, table.io()), table.name(), table.reporter());
     }
