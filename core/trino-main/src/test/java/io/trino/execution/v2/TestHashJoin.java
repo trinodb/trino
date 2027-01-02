@@ -3494,6 +3494,7 @@ final class TestHashJoin
                 ImmutableList.of(0),
                 ImmutableList.of(1),
                 Optional.empty(),
+                false,
                 filterFactory,
                 ImmutableList.of(),
                 false,
@@ -4640,6 +4641,7 @@ final class TestHashJoin
                 ImmutableList.of(0),
                 ImmutableList.of(2, 3),
                 Optional.empty(),
+                false,
                 filterFactory,
                 ImmutableList.of(3, 2),
                 false,
@@ -4731,7 +4733,7 @@ final class TestHashJoin
 
         var spilling = new SpillTask(SPILL_AT_BUDGET);
         DirectJoinFilterFunctionFactory filterFactory = _ -> (leftPos, leftPage, _, _) -> VARCHAR.getSlice(leftPage.getBlock(0), leftPos).length() == 400;
-        var join = new HashJoin(STRATEGY_COMPILER, 1, types, ImmutableList.of(0), ImmutableList.of(1), Optional.empty(), filterFactory, ImmutableList.of(1), false, Optional.of(spilling.storage), true, Optional.empty());
+        var join = new HashJoin(STRATEGY_COMPILER, 1, types, ImmutableList.of(0), ImmutableList.of(1), Optional.empty(), false, filterFactory, ImmutableList.of(1), false, Optional.of(spilling.storage), true, Optional.empty());
         // Leave headroom above unfilteredPeak but strictly below filteredPeak so filterPages tips into spill
         long margin = (filteredPeak - unfilteredPeak) / 2;
         var ballast = spilling.task.aggregateUserMemoryContext().newLocalMemoryContext("ballast");
@@ -4813,6 +4815,7 @@ final class TestHashJoin
                 ImmutableList.of(0),
                 ImmutableList.of(1),
                 Optional.empty(),
+                false,
                 countingFilter,
                 ImmutableList.of(1, 2),
                 false,
@@ -5086,7 +5089,7 @@ final class TestHashJoin
         DirectJoinFilterFunctionFactory filter = _ -> {
             throw failure;
         };
-        var join = new HashJoin(STRATEGY_COMPILER, 1, ImmutableList.of(BIGINT, BIGINT), ImmutableList.of(0), ImmutableList.of(1), Optional.empty(), filter, ImmutableList.of(), false, Optional.of(spilling.storage), true, Optional.empty());
+        var join = new HashJoin(STRATEGY_COMPILER, 1, ImmutableList.of(BIGINT, BIGINT), ImmutableList.of(0), ImmutableList.of(1), Optional.empty(), false, filter, ImmutableList.of(), false, Optional.of(spilling.storage), true, Optional.empty());
         var tablesLent = join.localTablesLent();
         var build = join.buildFactory(1, ID);
         var source = onePageSource(new Page(createLongsBlock(7, 9), createLongsBlock(70, 90)));
@@ -7654,7 +7657,7 @@ final class TestHashJoin
         DUPLICATE_KEYS_ACROSS_PRODUCERS,
         // Overflow on one partition publishes ALL and frees all other partitions' shard memory at once
         OVERFLOW_RELEASES_ALL_PARTITIONS,
-        // Replicated task-0 build whose probes finish mid-build stops as in stock, publishing nothing for other stages
+        // Replicated task-0 build whose probes finish mid-build stops, publishing a filter that matches every row for other stages
         REPLICATED_AFTER_PROBES_CLOSE,
         // Short-circuit abandonment publishes none and closes every partition shard's memory
         ABANDON_RELEASES_SHARDS,
@@ -7796,13 +7799,13 @@ final class TestHashJoin
                 assertThat(task.getMemoryReservation().toBytes()).isPositive();
 
                 // Probes finish -> short-circuit stops stager + finalizers and releases all shard memory. A partitioned
-                // build publishes none, and task 0 of a replicated build no partial domain.
+                // build publishes none, and task 0 of a replicated build, whose values are unknown, publishes all.
                 join.noMoreProbes();
                 assertThatThrownBy(() -> stager.done().get(10, SECONDS)).hasCauseInstanceOf(DownstreamFinishedException.class);
                 for (TestingExchangeDriver finalizer : finalizers) {
                     assertThatThrownBy(() -> finalizer.done().get(10, SECONDS)).hasCauseInstanceOf(DownstreamFinishedException.class);
                 }
-                assertThat(domains()).isEqualTo(replicated ? ImmutableMap.of() : ImmutableMap.of(FILTER, Domain.none(BIGINT)));
+                assertThat(domains()).isEqualTo(ImmutableMap.of(FILTER, replicated ? Domain.all(BIGINT) : Domain.none(BIGINT)));
                 assertReservation(0);
             }
             case CONTAINER_KEY_BORROW_SAFETY -> {
