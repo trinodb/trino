@@ -98,6 +98,7 @@ import io.trino.memory.MemoryManagerConfig;
 import io.trino.memory.NodeMemoryConfig;
 import io.trino.metadata.AnalyzePropertyManager;
 import io.trino.metadata.BlockEncodingManager;
+import io.trino.metadata.BranchPropertyManager;
 import io.trino.metadata.CatalogManager;
 import io.trino.metadata.ColumnPropertyManager;
 import io.trino.metadata.DisabledSystemSecurityMetadata;
@@ -111,6 +112,7 @@ import io.trino.metadata.LanguageFunctionManager;
 import io.trino.metadata.MaterializedViewPropertyManager;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.MetadataManager;
+import io.trino.metadata.ProcedureRegistry;
 import io.trino.metadata.QualifiedObjectName;
 import io.trino.metadata.SchemaPropertyManager;
 import io.trino.metadata.SessionPropertyManager;
@@ -138,6 +140,7 @@ import io.trino.operator.OutputFactory;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexPageSorter;
 import io.trino.operator.TaskContext;
+import io.trino.operator.TaskStats;
 import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.index.IndexJoinLookupStats;
 import io.trino.operator.index.IndexManager;
@@ -252,10 +255,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -267,6 +272,7 @@ import static io.airlift.tracing.Tracing.noopTracer;
 import static io.opentelemetry.api.OpenTelemetry.noop;
 import static io.trino.connector.CatalogServiceProviderModule.createAccessControlProvider;
 import static io.trino.connector.CatalogServiceProviderModule.createAnalyzePropertyManager;
+import static io.trino.connector.CatalogServiceProviderModule.createBranchPropertyManager;
 import static io.trino.connector.CatalogServiceProviderModule.createColumnPropertyManager;
 import static io.trino.connector.CatalogServiceProviderModule.createFunctionProvider;
 import static io.trino.connector.CatalogServiceProviderModule.createIndexProvider;
@@ -274,6 +280,7 @@ import static io.trino.connector.CatalogServiceProviderModule.createMaterialized
 import static io.trino.connector.CatalogServiceProviderModule.createNodePartitioningProvider;
 import static io.trino.connector.CatalogServiceProviderModule.createPageSinkProvider;
 import static io.trino.connector.CatalogServiceProviderModule.createPageSourceProviderFactory;
+import static io.trino.connector.CatalogServiceProviderModule.createProceduresProvider;
 import static io.trino.connector.CatalogServiceProviderModule.createSchemaPropertyManager;
 import static io.trino.connector.CatalogServiceProviderModule.createSplitManagerProvider;
 import static io.trino.connector.CatalogServiceProviderModule.createTableFunctionProvider;
@@ -294,6 +301,7 @@ import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.testing.TreeAssertions.assertFormattedSql;
 import static io.trino.testing.TransactionBuilder.transaction;
 import static io.trino.util.EmbedVersion.testingVersionEmbedder;
+import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
@@ -340,6 +348,9 @@ public class PlanTester
     private final ViewPropertyManager viewPropertyManager;
     private final MaterializedViewPropertyManager materializedViewPropertyManager;
     private final AnalyzePropertyManager analyzePropertyManager;
+    private final BranchPropertyManager branchPropertyManager;
+    private final ProcedureRegistry procedureRegistry;
+    private final TestingGroupProviderManager groupProvider;
 
     private final PageFunctionCompiler pageFunctionCompiler;
     private final ExpressionCompiler expressionCompiler;
@@ -360,23 +371,45 @@ public class PlanTester
     private final StatementAnalyzerFactory statementAnalyzerFactory;
     private final JsonCodec<Expression> expressionCodec;
     private final InternalConnectorExpressionEvaluator evaluator;
+    private final boolean validateFormattedSql;
+    private final Optional<NodeVersion> nodeVersion;
+
+    public static Builder builder(Session defaultSession)
+    {
+        return new Builder(defaultSession);
+    }
 
     public static PlanTester create(Session defaultSession)
     {
-        return new PlanTester(defaultSession, 1);
+        return builder(defaultSession).build();
     }
 
     public static PlanTester create(Session defaultSession, int nodeCountForStats)
     {
-        return new PlanTester(defaultSession, nodeCountForStats);
+        return builder(defaultSession)
+                .setNodeCountForStats(nodeCountForStats)
+                .build();
     }
 
-    private PlanTester(Session defaultSession, int nodeCountForStats)
+    private PlanTester(
+            Session defaultSession,
+            int nodeCountForStats,
+            int taskConcurrency,
+            OptionalInt taskMaxWriterCount,
+            int expressionCacheSize,
+            boolean validateFormattedSql,
+            Optional<NodeVersion> nodeVersion)
     {
         requireNonNull(defaultSession, "defaultSession is null");
+        this.validateFormattedSql = validateFormattedSql;
+        this.nodeVersion = requireNonNull(nodeVersion, "nodeVersion is null");
+        NodeVersion runtimeNodeVersion = nodeVersion.orElse(CURRENT_NODE.getNodeVersion());
 
         Tracer tracer = noopTracer();
-        this.taskManagerConfig = new TaskManagerConfig().setTaskConcurrency(4);
+        this.taskManagerConfig = new TaskManagerConfig().setTaskConcurrency(taskConcurrency);
+        taskMaxWriterCount.ifPresent(maxWriterCount -> this.taskManagerConfig
+                .setMaxWriterCount(maxWriterCount)
+                .setMinWriterCount(min(this.taskManagerConfig.getMinWriterCount(), maxWriterCount)));
         this.notificationExecutor = newCachedThreadPool(daemonThreadsNamed("local-query-runner-executor-%s"));
         this.scheduledExecutor = newScheduledThreadPool(2, daemonThreadsNamed("local-query-runner-scheduler-%s"));
         this.finalizerService = new FinalizerService();
@@ -413,8 +446,8 @@ public class PlanTester
                 () -> getPlannerContext().getMetadata(),
                 () -> getPlannerContext().getTypeManager(),
                 () -> getPlannerContext().getFunctionManager());
-        globalFunctionCatalog.addFunctions(SystemFunctionBundle.create(new FeaturesConfig(), typeOperators, blockTypeOperators, CURRENT_NODE.getNodeVersion()));
-        TestingGroupProviderManager groupProvider = new TestingGroupProviderManager();
+        globalFunctionCatalog.addFunctions(SystemFunctionBundle.create(new FeaturesConfig(), typeOperators, blockTypeOperators, runtimeNodeVersion));
+        this.groupProvider = new TestingGroupProviderManager();
         LanguageFunctionManager languageFunctionManager = new LanguageFunctionManager(
                 sqlParser,
                 typeManager,
@@ -448,8 +481,11 @@ public class PlanTester
         this.expressionCodec = codecFactory.jsonCodec(Expression.class);
         this.joinCompiler = new JoinCompiler(typeOperators);
         this.hashStrategyCompiler = new FlatHashStrategyCompiler(typeOperators, new NullSafeHashCompiler(typeOperators));
+        this.fusedAggregationCompiler = new FusedAggregationCompiler();
+        this.orderingCompiler = new OrderingCompiler(typeOperators);
+        this.flatSortCodecCompiler = new FlatSortCodecCompiler(typeOperators);
         PageIndexerFactory pageIndexerFactory = new GroupByHashPageIndexerFactory(hashStrategyCompiler);
-        EventListenerManager eventListenerManager = new EventListenerManager(new EventListenerConfig(), secretsResolver, noop(), tracer, CURRENT_NODE.getNodeVersion());
+        EventListenerManager eventListenerManager = new EventListenerManager(new EventListenerConfig(), secretsResolver, noop(), tracer, runtimeNodeVersion);
         this.accessControl = new TestingAccessControlManager(transactionManager, eventListenerManager, secretsResolver);
         accessControl.loadSystemAccessControl(AllowAllSystemAccessControl.NAME, ImmutableMap.of());
 
@@ -491,6 +527,8 @@ public class PlanTester
         this.viewPropertyManager = createViewPropertyManager(catalogManager);
         this.materializedViewPropertyManager = createMaterializedViewPropertyManager(catalogManager);
         this.analyzePropertyManager = createAnalyzePropertyManager(catalogManager);
+        this.branchPropertyManager = createBranchPropertyManager(catalogManager);
+        this.procedureRegistry = new ProcedureRegistry(createProceduresProvider(catalogManager));
         TableProceduresPropertyManager tableProceduresPropertyManager = createTableProceduresPropertyManager(catalogManager);
 
         accessControl.setConnectorAccessControlProvider(createAccessControlProvider(catalogManager));
@@ -500,13 +538,10 @@ public class PlanTester
                 new JsonValueFunction(functionManager, metadata, typeManager),
                 new JsonQueryFunction(functionManager, metadata, typeManager)));
 
-        this.pageFunctionCompiler = new PageFunctionCompiler(functionManager, metadata, typeManager, 0);
-        ColumnarFilterCompiler filterCompiler = new ColumnarFilterCompiler(plannerContext, 0);
+        this.pageFunctionCompiler = new PageFunctionCompiler(functionManager, metadata, typeManager, expressionCacheSize);
+        ColumnarFilterCompiler filterCompiler = new ColumnarFilterCompiler(plannerContext, expressionCacheSize);
         this.expressionCompiler = new ExpressionCompiler(pageFunctionCompiler, filterCompiler);
         this.joinFilterFunctionCompiler = new JoinFilterFunctionCompiler(functionManager, metadata, typeManager);
-        this.fusedAggregationCompiler = new FusedAggregationCompiler();
-        this.orderingCompiler = new OrderingCompiler(typeOperators);
-        this.flatSortCodecCompiler = new FlatSortCodecCompiler(typeOperators);
 
         this.statementAnalyzerFactory = new StatementAnalyzerFactory(
                 plannerContext,
@@ -668,6 +703,66 @@ public class PlanTester
         return analyzePropertyManager;
     }
 
+    public SchemaPropertyManager getSchemaPropertyManager()
+    {
+        return schemaPropertyManager;
+    }
+
+    public ColumnPropertyManager getColumnPropertyManager()
+    {
+        return columnPropertyManager;
+    }
+
+    public ViewPropertyManager getViewPropertyManager()
+    {
+        return viewPropertyManager;
+    }
+
+    public MaterializedViewPropertyManager getMaterializedViewPropertyManager()
+    {
+        return materializedViewPropertyManager;
+    }
+
+    public BranchPropertyManager getBranchPropertyManager()
+    {
+        return branchPropertyManager;
+    }
+
+    public ProcedureRegistry getProcedureRegistry()
+    {
+        return procedureRegistry;
+    }
+
+    public SessionPropertyManager getSessionPropertyManager()
+    {
+        return sessionPropertyManager;
+    }
+
+    public SqlParser getSqlParser()
+    {
+        return sqlParser;
+    }
+
+    public TestingGroupProviderManager getGroupProvider()
+    {
+        return groupProvider;
+    }
+
+    public ExecutorService getNotificationExecutor()
+    {
+        return notificationExecutor;
+    }
+
+    public ScheduledExecutorService getScheduledExecutor()
+    {
+        return scheduledExecutor;
+    }
+
+    public AnalyzerFactory createAnalyzerFactory()
+    {
+        return createAnalyzerFactory(createQueryExplainerFactory(getPlanOptimizers(false)));
+    }
+
     public NodePartitioningManager getNodePartitioningManager()
     {
         return nodePartitioningManager;
@@ -779,43 +874,70 @@ public class PlanTester
 
     public <T> T executePlan(Function<Session, Plan> planFactory, Output<T> output)
     {
-        accessControl.checkCanExecuteQuery(defaultSession.getIdentity(), defaultSession.getQueryId());
+        return inTransaction(defaultSession, session -> executePlan(session, planFactory, output));
+    }
 
-        return inTransaction(defaultSession, session -> {
-            try (UncheckedCloser closer = UncheckedCloser.create()) {
-                Plan plan = planFactory.apply(session);
-                List<Driver> drivers = createDrivers(session, plan, output.outputFactory());
-                drivers.forEach(closer::register);
+    public <T> T executePlan(Session session, Function<Session, Plan> planFactory, Output<T> output)
+    {
+        return executePlan(session, planFactory, output, null);
+    }
 
-                boolean done = false;
-                while (!done) {
-                    boolean processed = false;
-                    List<ListenableFuture<Void>> blockedFutures = new ArrayList<>();
-                    for (Driver driver : drivers) {
-                        if (!driver.isFinished()) {
-                            ListenableFuture<Void> blocked = driver.processForNumberOfIterations(1);
-                            if (blocked.isDone()) {
-                                processed = true;
-                            }
-                            else {
-                                blockedFutures.add(blocked);
-                            }
-                        }
-                    }
-                    if (!processed && !blockedFutures.isEmpty()) {
-                        SettableFuture<Void> anyUnblocked = SettableFuture.create();
-                        for (ListenableFuture<Void> blocked : blockedFutures) {
-                            blocked.addListener(() -> anyUnblocked.set(null), directExecutor());
-                        }
-                        getFutureValue(anyUnblocked);
-                        processed = true;
-                    }
-                    done = !processed;
-                }
+    public <T> T executePlan(Session session, Function<Session, Plan> planFactory, Output<T> output, Consumer<TaskStats> statsListener)
+    {
+        accessControl.checkCanExecuteQuery(session.getIdentity(), session.getQueryId());
 
-                return output.result(((OutputNode) plan.getRoot()).getColumnNames());
+        try (UncheckedCloser closer = UncheckedCloser.create()) {
+            Plan plan = planFactory.apply(session);
+            DriverExecution execution = createDrivers(session, plan, output.outputFactory());
+            TaskContext taskContext = execution.taskContext();
+            List<Driver> drivers = execution.drivers();
+            drivers.forEach(closer::register);
+
+            long progressIntervalNanos = TimeUnit.MILLISECONDS.toNanos(150);
+            long lastProgressNanos = System.nanoTime();
+            if (statsListener != null) {
+                statsListener.accept(taskContext.getTaskStats());
             }
-        });
+
+            boolean done = false;
+            while (!done) {
+                boolean processed = false;
+                List<ListenableFuture<Void>> blockedFutures = new ArrayList<>();
+                for (Driver driver : drivers) {
+                    if (!driver.isFinished()) {
+                        ListenableFuture<Void> blocked = driver.processForNumberOfIterations(1);
+                        if (blocked.isDone()) {
+                            processed = true;
+                        }
+                        else {
+                            blockedFutures.add(blocked);
+                        }
+                    }
+                }
+                if (statsListener != null) {
+                    long now = System.nanoTime();
+                    if (now - lastProgressNanos >= progressIntervalNanos) {
+                        lastProgressNanos = now;
+                        statsListener.accept(taskContext.getTaskStats());
+                    }
+                }
+                if (!processed && !blockedFutures.isEmpty()) {
+                    SettableFuture<Void> anyUnblocked = SettableFuture.create();
+                    for (ListenableFuture<Void> blocked : blockedFutures) {
+                        blocked.addListener(() -> anyUnblocked.set(null), directExecutor());
+                    }
+                    getFutureValue(anyUnblocked);
+                    processed = true;
+                }
+                done = !processed;
+            }
+
+            if (statsListener != null) {
+                statsListener.accept(taskContext.getTaskStats());
+            }
+
+            return output.result(((OutputNode) plan.getRoot()).getColumnNames());
+        }
     }
 
     public SubPlan createSubPlans(Session session, Plan plan, boolean forceSingleNode)
@@ -824,7 +946,9 @@ public class PlanTester
         return planFragmenter.createSubPlans(session, plan, forceSingleNode, NOOP);
     }
 
-    private List<Driver> createDrivers(Session session, Plan plan, OutputFactory outputFactory)
+    private record DriverExecution(TaskContext taskContext, List<Driver> drivers) {}
+
+    private DriverExecution createDrivers(Session session, Plan plan, OutputFactory outputFactory)
     {
         SubPlan subplan = createSubPlans(session, plan, true);
         if (!subplan.getChildren().isEmpty()) {
@@ -878,7 +1002,7 @@ public class PlanTester
                 hashCompiler,
                 tableExecuteContextManager,
                 exchangeManagerRegistry,
-                CURRENT_NODE.getNodeVersion(),
+                nodeVersion.orElse(CURRENT_NODE.getNodeVersion()),
                 new CompilerConfig());
 
         // plan query
@@ -965,7 +1089,7 @@ public class PlanTester
             driverFactory.noMoreDrivers();
         }
 
-        return ImmutableList.copyOf(drivers);
+        return new DriverExecution(taskContext, ImmutableList.copyOf(drivers));
     }
 
     public Plan createPlan(Session session, @Language("SQL") String sql)
@@ -1008,7 +1132,9 @@ public class PlanTester
 
         PreparedQuery preparedQuery = new QueryPreparer(sqlParser).prepareQuery(session, sql);
 
-        assertFormattedSql(sqlParser, preparedQuery.getStatement());
+        if (validateFormattedSql) {
+            assertFormattedSql(sqlParser, preparedQuery.getStatement());
+        }
 
         PlanNodeIdAllocator idAllocator = new PlanNodeIdAllocator();
 
@@ -1059,7 +1185,7 @@ public class PlanTester
                 plannerContext,
                 statsCalculator,
                 costCalculator,
-                new NodeVersion("test"));
+                nodeVersion.orElseGet(() -> new NodeVersion("test")));
     }
 
     private PlanOptimizersFactory createPlanOptimizersFactory(List<PlanOptimizer> optimizers)
@@ -1128,6 +1254,70 @@ public class PlanTester
                 .findAll().stream()
                 .map(TableFunctionProcessorNode.class::cast)
                 .collect(toImmutableList());
+    }
+
+    public static final class Builder
+    {
+        private final Session defaultSession;
+        private int nodeCountForStats = 1;
+        private int taskConcurrency = 4;
+        private OptionalInt taskMaxWriterCount = OptionalInt.empty();
+        private int expressionCacheSize;
+        private boolean validateFormattedSql = true;
+        private Optional<NodeVersion> nodeVersion = Optional.empty();
+
+        private Builder(Session defaultSession)
+        {
+            this.defaultSession = requireNonNull(defaultSession, "defaultSession is null");
+        }
+
+        public Builder setNodeCountForStats(int nodeCountForStats)
+        {
+            this.nodeCountForStats = nodeCountForStats;
+            return this;
+        }
+
+        public Builder setTaskConcurrency(int taskConcurrency)
+        {
+            this.taskConcurrency = taskConcurrency;
+            return this;
+        }
+
+        public Builder setTaskMaxWriterCount(int taskMaxWriterCount)
+        {
+            this.taskMaxWriterCount = OptionalInt.of(taskMaxWriterCount);
+            return this;
+        }
+
+        public Builder setExpressionCacheSize(int expressionCacheSize)
+        {
+            this.expressionCacheSize = expressionCacheSize;
+            return this;
+        }
+
+        public Builder setValidateFormattedSql(boolean validateFormattedSql)
+        {
+            this.validateFormattedSql = validateFormattedSql;
+            return this;
+        }
+
+        public Builder setNodeVersion(NodeVersion nodeVersion)
+        {
+            this.nodeVersion = Optional.of(requireNonNull(nodeVersion, "nodeVersion is null"));
+            return this;
+        }
+
+        public PlanTester build()
+        {
+            return new PlanTester(
+                    defaultSession,
+                    nodeCountForStats,
+                    taskConcurrency,
+                    taskMaxWriterCount,
+                    expressionCacheSize,
+                    validateFormattedSql,
+                    nodeVersion);
+        }
     }
 
     public interface Output<T>
