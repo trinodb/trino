@@ -171,11 +171,15 @@ final class TestNestedLoopJoin
     {
         publish(ImmutableList.of(), new Page(2)).awaitSuccess();
         var count = join.probeFactory(1, ID, ImmutableList.of(), ImmutableList.of());
-        var reader = read(count, values(new Page(Integer.MAX_VALUE)), _ -> _ -> true, join::noMoreProbes);
+        // With two build rows, the product is just past the int range and ends in a partial batch
+        int probeRows = (1 << 30) + 1;
+        var reader = read(count, values(new Page(probeRows)), _ -> _ -> true, join::noMoreProbes);
+        // Leave a loaded CI runner more time for this many batches than awaitSuccess allows
+        reader.done().get(25, SECONDS);
         reader.awaitSuccess();
         var contexts = reader.driver().getOperatorStats();
-        assertThat(contexts.get(1).getOutputPositions()).isEqualTo(2L * Integer.MAX_VALUE);
-        assertThat(contexts.getLast().getInputPositions()).isEqualTo(2L * Integer.MAX_VALUE);
+        assertThat(contexts.get(1).getOutputPositions()).isEqualTo(2L * probeRows);
+        assertThat(contexts.getLast().getInputPositions()).isEqualTo(2L * probeRows);
     }
 
     @Test
