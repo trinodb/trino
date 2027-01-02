@@ -20,10 +20,8 @@ import com.google.cloud.bigquery.Dataset;
 import com.google.cloud.bigquery.DatasetId;
 import com.google.cloud.bigquery.DatasetInfo;
 import com.google.cloud.bigquery.Job;
-import com.google.cloud.bigquery.JobConfiguration;
 import com.google.cloud.bigquery.JobException;
 import com.google.cloud.bigquery.JobInfo;
-import com.google.cloud.bigquery.JobStatistics;
 import com.google.cloud.bigquery.JobStatistics.QueryStatistics;
 import com.google.cloud.bigquery.QueryJobConfiguration;
 import com.google.cloud.bigquery.Schema;
@@ -97,10 +95,10 @@ import static java.util.stream.Collectors.joining;
 public class BigQueryClient
 {
     private static final Logger log = Logger.get(BigQueryClient.class);
-    private static final RetryPolicy<Object> GET_DESTINATION_TABLE_RETRY_POLICY = RetryPolicy.builder()
+    private static final RetryPolicy<Object> DRY_RUN_RETRY_POLICY = RetryPolicy.builder()
             .withMaxRetries(3)
             .withBackoff(100, 2000, ChronoUnit.MILLIS)
-            .onRetry(event -> log.debug("Getting destination table failed, retrying: %s", event.getLastException()))
+            .onRetry(event -> log.debug("Dry-running query failed, retrying: %s", event.getLastException()))
             .handleIf(BigQueryUtil::isRetryable)
             .build();
     private static final RetryPolicy<Object> LIST_TABLES_RETRY_POLICY = RetryPolicy.builder()
@@ -541,25 +539,37 @@ public class BigQueryClient
         }
     }
 
-    public Schema getSchema(String sql)
+    public DryRunResult dryRunQuery(String sql)
     {
-        log.debug("Get schema from query: %s", sql);
+        log.debug("Dry-run query: %s", sql);
         JobInfo jobInfo = JobInfo.of(QueryJobConfiguration.newBuilder(sql).setDryRun(true).build());
 
-        JobStatistics statistics;
+        Job job;
         try {
-            statistics = bigQuery.create(jobInfo).getStatistics();
+            job = Failsafe.with(DRY_RUN_RETRY_POLICY)
+                    .get(() -> bigQuery.create(jobInfo));
         }
         catch (BigQueryException e) {
-            throw new TrinoException(BIGQUERY_INVALID_STATEMENT, "Failed to get schema for query: " + sql, e);
+            throw new TrinoException(
+                    BIGQUERY_INVALID_STATEMENT,
+                    "Failed to dry-run query. code: %s, reason: %s, retryable: %s, debug: %s, message: %s".formatted(
+                            e.getCode(),
+                            e.getReason(),
+                            e.isRetryable(),
+                            e.getDebugInfo(),
+                            requireNonNullElse(e.getMessage(), e)),
+                    e);
         }
 
-        QueryStatistics queryStatistics = (QueryStatistics) statistics;
-        if (!queryStatistics.getStatementType().equals(SELECT)) {
+        QueryStatistics queryStatistics = job.getStatistics();
+        if (!SELECT.equals(queryStatistics.getStatementType())) {
             throw new TrinoException(BIGQUERY_INVALID_STATEMENT, "Unsupported statement type: " + queryStatistics.getStatementType());
         }
 
-        return requireNonNull(queryStatistics.getSchema(), "Cannot determine schema for query");
+        QueryJobConfiguration jobConfiguration = job.getConfiguration();
+        TableId destinationTable = requireNonNull(jobConfiguration.getDestinationTable(), "Cannot determine destination table for query");
+        Schema schema = requireNonNull(queryStatistics.getSchema(), "Cannot determine schema for query");
+        return new DryRunResult(destinationTable, schema);
     }
 
     public boolean useStorageApi(String sql, TableId destinationTable)
@@ -574,31 +584,6 @@ public class BigQueryClient
             }
         }
         return true;
-    }
-
-    public TableId getDestinationTable(String sql)
-    {
-        log.debug("Get destination table from query: %s", sql);
-        JobInfo jobInfo = JobInfo.of(QueryJobConfiguration.newBuilder(sql).setDryRun(true).build());
-
-        JobConfiguration jobConfiguration;
-        try {
-            jobConfiguration = Failsafe.with(GET_DESTINATION_TABLE_RETRY_POLICY)
-                    .get(() -> bigQuery.create(jobInfo).getConfiguration());
-        }
-        catch (BigQueryException e) {
-            throw new TrinoException(
-                    BIGQUERY_INVALID_STATEMENT,
-                    "Failed to get destination table for query. code: %s, reason: %s, retryable: %s, debug: %s, message: %s".formatted(
-                            e.getCode(),
-                            e.getReason(),
-                            e.isRetryable(),
-                            e.getDebugInfo(),
-                            requireNonNullElse(e.getMessage(), e)),
-                    e);
-        }
-
-        return requireNonNull(((QueryJobConfiguration) jobConfiguration).getDestinationTable(), "Cannot determine destination table for query");
     }
 
     public static String selectSql(TableId table, List<BigQueryColumnHandle> requiredColumns, Optional<String> filter, OptionalLong limit)
@@ -685,6 +670,15 @@ public class BigQueryClient
                 .filter(field -> typeManager.isSupportedType(field, useStorageApi))
                 .map(field -> typeManager.toColumnHandle(field, useStorageApi))
                 .collect(toImmutableList());
+    }
+
+    public record DryRunResult(TableId destinationTable, Schema schema)
+    {
+        public DryRunResult
+        {
+            requireNonNull(destinationTable, "destinationTable is null");
+            requireNonNull(schema, "schema is null");
+        }
     }
 
     public static final class RemoteDatabaseObject

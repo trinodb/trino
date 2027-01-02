@@ -1279,7 +1279,7 @@ public abstract class BaseBigQueryConnectorTest
         assertThat(getQueryRunner().tableExists(getSession(), tableName)).isFalse();
         assertThat(query("SELECT * FROM TABLE(bigquery.system.query(query => 'INSERT INTO test." + tableName + " VALUES (1)'))"))
                 .failure()
-                .hasMessageContaining("Failed to get destination table for query")
+                .hasMessageContaining("Failed to dry-run query")
                 .hasStackTraceContaining("%s was not found", tableName);
     }
 
@@ -1301,7 +1301,7 @@ public abstract class BaseBigQueryConnectorTest
     public void testNativeQueryIncorrectSyntax()
     {
         assertThat(query("SELECT * FROM TABLE(system.query(query => 'some wrong syntax'))"))
-                .failure().hasMessageContaining("Failed to get destination table for query");
+                .failure().hasMessageContaining("Failed to dry-run query");
     }
 
     @Test
