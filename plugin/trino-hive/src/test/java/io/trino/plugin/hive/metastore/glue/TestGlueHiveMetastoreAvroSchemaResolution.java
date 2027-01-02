@@ -193,7 +193,7 @@ final class TestGlueHiveMetastoreAvroSchemaResolution
                     .hasErrorCode(HIVE_INVALID_METADATA)
                     .hasMessageContaining("Failed to resolve the Avro schema of table %s.%s".formatted(testSchema, tableName));
 
-            // HIVE_INVALID_METADATA is an EXTERNAL error, so HiveMetadata#streamTableColumns skips this table
+            // HIVE_INVALID_METADATA is an EXTERNAL error, so HiveMetadata#streamRelationColumns skips this table
             // instead of failing the listing for the whole schema
             assertQuery("SELECT count(*) FROM information_schema.columns WHERE table_name = '%s'".formatted(tableName), "VALUES 0");
         }
