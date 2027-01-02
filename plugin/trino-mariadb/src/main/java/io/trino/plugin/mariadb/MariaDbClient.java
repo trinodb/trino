@@ -92,10 +92,12 @@ import java.util.Calendar;
 import java.util.Collection;
 import java.util.Date;
 import java.util.GregorianCalendar;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.TimeZone;
 import java.util.function.BiFunction;
 import java.util.stream.Stream;
@@ -166,7 +168,6 @@ import static java.lang.String.join;
 import static java.time.ZoneOffset.UTC;
 import static java.util.Map.entry;
 import static java.util.Objects.requireNonNull;
-import static java.util.Objects.requireNonNullElse;
 import static java.util.stream.Collectors.joining;
 
 public class MariaDbClient
@@ -827,20 +828,21 @@ public class MariaDbClient
                 Handle handle = Jdbi.open(connection)) {
             StatisticsDao statisticsDao = new StatisticsDao(handle);
 
-            Long rowCount = statisticsDao.getTableRowCount(table);
-            Long indexMaxCardinality = statisticsDao.getTableMaxColumnIndexCardinality(table);
-            log.debug("Estimated row count of table %s is %s, and max index cardinality is %s", table, rowCount, indexMaxCardinality);
+            TableStatisticsData tableStatisticsData = statisticsDao.readTableStatistics(table);
+            OptionalLong tableRowCount = tableStatisticsData.rowCount();
+            OptionalLong indexMaxCardinality = tableStatisticsData.indexMaxCardinality();
+            log.debug("Estimated row count of table %s is %s, and max index cardinality is %s", table, tableRowCount, indexMaxCardinality);
 
-            if (rowCount != null && rowCount == 0) {
+            if (tableRowCount.isPresent() && tableRowCount.orElseThrow() == 0) {
                 // MariaDB may report 0 row count until a table is analyzed for the first time.
-                rowCount = null;
+                tableRowCount = OptionalLong.empty();
             }
 
-            if (rowCount == null && indexMaxCardinality == null) {
+            if (tableRowCount.isEmpty() && indexMaxCardinality.isEmpty()) {
                 // Table not found, or is a view, or has no usable statistics
                 return TableStatistics.empty();
             }
-            rowCount = max(requireNonNullElse(rowCount, 0L), requireNonNullElse(indexMaxCardinality, 0L));
+            long rowCount = max(tableRowCount.orElse(0L), indexMaxCardinality.orElse(0L));
 
             TableStatistics.Builder tableStatistics = TableStatistics.builder();
             tableStatistics.setRowCount(Estimate.of(rowCount));
@@ -852,7 +854,7 @@ public class MariaDbClient
             // TODO add support for histograms https://mariadb.com/kb/en/histogram-based-statistics/
 
             // statistics based on existing indexes
-            Map<String, ColumnIndexStatistics> columnStatisticsFromIndexes = statisticsDao.getColumnIndexStatistics(table);
+            Map<String, ColumnIndexStatistics> columnStatisticsFromIndexes = tableStatisticsData.columnIndexStatistics();
 
             if (columnStatistics.isEmpty() && columnStatisticsFromIndexes.isEmpty()) {
                 log.debug("No column and index statistics read");
@@ -932,35 +934,99 @@ public class MariaDbClient
             this.handle = requireNonNull(handle, "handle is null");
         }
 
-        Long getTableRowCount(JdbcTableHandle table)
+        public TableStatisticsData readTableStatistics(JdbcTableHandle table)
         {
             RemoteTableName remoteTableName = table.getRequiredNamedRelation().getRemoteTableName();
-            return handle.createQuery(
+            List<StatisticsRow> rows = handle.createQuery(
                             """
-                            SELECT TABLE_ROWS FROM INFORMATION_SCHEMA.TABLES
+                            SELECT
+                                1 AS is_table_row,
+                                NULL AS column_name,
+                                NULL AS seq_in_index,
+                                NULL AS sub_part,
+                                NULL AS nullable,
+                                TABLE_ROWS AS cardinality
+                            FROM INFORMATION_SCHEMA.TABLES
                             WHERE TABLE_SCHEMA = :schema AND TABLE_NAME = :table_name
                             AND TABLE_TYPE = 'BASE TABLE'
-                            """)
-                    .bind("schema", remoteTableName.getCatalogName().orElse(null))
-                    .bind("table_name", remoteTableName.getTableName())
-                    .mapTo(Long.class)
-                    .findOne()
-                    .orElse(null);
-        }
-
-        Long getTableMaxColumnIndexCardinality(JdbcTableHandle table)
-        {
-            RemoteTableName remoteTableName = table.getRequiredNamedRelation().getRemoteTableName();
-            return handle.createQuery(
-                            """
-                            SELECT max(CARDINALITY) AS row_count FROM INFORMATION_SCHEMA.STATISTICS
+                            UNION ALL
+                            SELECT
+                                0 AS is_table_row,
+                                COLUMN_NAME AS column_name,
+                                SEQ_IN_INDEX AS seq_in_index,
+                                SUB_PART AS sub_part,
+                                NULLABLE AS nullable,
+                                CARDINALITY AS cardinality
+                            FROM INFORMATION_SCHEMA.STATISTICS
                             WHERE TABLE_SCHEMA = :schema AND TABLE_NAME = :table_name
                             """)
                     .bind("schema", remoteTableName.getCatalogName().orElse(null))
                     .bind("table_name", remoteTableName.getTableName())
-                    .mapTo(Long.class)
-                    .findOne()
-                    .orElse(null);
+                    .map((rs, _) -> {
+                        int isTableRowValue = rs.getInt("is_table_row");
+                        checkState(!rs.wasNull() && (isTableRowValue == 0 || isTableRowValue == 1), "Unexpected is_table_row value: %s", isTableRowValue);
+                        boolean isTableRow = isTableRowValue == 1;
+
+                        long rawCardinality = rs.getLong("cardinality");
+                        OptionalLong cardinality = rs.wasNull() ? OptionalLong.empty() : OptionalLong.of(rawCardinality);
+
+                        if (isTableRow) {
+                            return new StatisticsRow(true, Optional.empty(), OptionalLong.empty(), false, Optional.empty(), cardinality);
+                        }
+
+                        Optional<String> columnName = Optional.ofNullable(rs.getString("column_name"));
+                        long rawSeqInIndex = rs.getLong("seq_in_index");
+                        OptionalLong seqInIndex = rs.wasNull() ? OptionalLong.empty() : OptionalLong.of(rawSeqInIndex);
+                        boolean hasSubPart = rs.getObject("sub_part") != null;
+                        Optional<String> nullable = Optional.ofNullable(rs.getString("nullable"));
+                        return new StatisticsRow(false, columnName, seqInIndex, hasSubPart, nullable, cardinality);
+                    })
+                    .list();
+
+            boolean seenTableRow = false;
+            OptionalLong tableRowCount = OptionalLong.empty();
+            OptionalLong indexMaxCardinality = OptionalLong.empty();
+            Map<String, ColumnIndexStatistics> columnIndexStatistics = new HashMap<>();
+
+            for (StatisticsRow row : rows) {
+                if (row.isTableRow()) {
+                    checkState(!seenTableRow, "Expected at most one table statistics row for %s", table);
+                    seenTableRow = true;
+                    tableRowCount = row.cardinality();
+                    continue;
+                }
+
+                if (row.cardinality().isEmpty()) {
+                    // CARDINALITY might be null (https://stackoverflow.com/a/42242729/65458)
+                    continue;
+                }
+
+                long cardinality = row.cardinality().orElseThrow();
+                if (indexMaxCardinality.isEmpty() || cardinality > indexMaxCardinality.orElseThrow()) {
+                    indexMaxCardinality = OptionalLong.of(cardinality);
+                }
+
+                // Only include non-zero cardinalities from the first column of non-prefix indexes
+                if (row.columnName().isEmpty()
+                        || row.seqInIndex().isEmpty()
+                        || row.seqInIndex().orElseThrow() != 1
+                        || row.hasSubPart()
+                        || cardinality == 0) {
+                    // CARDINALITY is initially 0 until analyzed
+                    continue;
+                }
+
+                checkState(row.nullable().isPresent(), "NULLABLE is null");
+                boolean nullable = row.nullable().orElseThrow().equalsIgnoreCase("YES");
+                columnIndexStatistics.merge(
+                        row.columnName().orElseThrow(),
+                        new ColumnIndexStatistics(nullable, cardinality),
+                        (existing, current) -> new ColumnIndexStatistics(
+                                existing.nullable() || current.nullable(),
+                                max(existing.cardinality(), current.cardinality())));
+            }
+
+            return new TableStatisticsData(tableRowCount, indexMaxCardinality, columnIndexStatistics);
         }
 
         Map<String, AnalyzeColumnStatistics> getColumnStatistics(JdbcTableHandle table)
@@ -985,38 +1051,26 @@ public class MariaDbClient
                     })
                     .collect(toImmutableMap(Entry::getKey, Entry::getValue));
         }
+    }
 
-        Map<String, ColumnIndexStatistics> getColumnIndexStatistics(JdbcTableHandle table)
+    private record StatisticsRow(
+            boolean isTableRow,
+            Optional<String> columnName,
+            OptionalLong seqInIndex,
+            boolean hasSubPart,
+            Optional<String> nullable,
+            OptionalLong cardinality) {}
+
+    private record TableStatisticsData(
+            OptionalLong rowCount,
+            OptionalLong indexMaxCardinality,
+            Map<String, ColumnIndexStatistics> columnIndexStatistics)
+    {
+        private TableStatisticsData
         {
-            RemoteTableName remoteTableName = table.getRequiredNamedRelation().getRemoteTableName();
-            return handle.createQuery(
-                            """
-                            SELECT
-                                COLUMN_NAME,
-                                MAX(NULLABLE) AS NULLABLE,
-                                MAX(CARDINALITY) AS CARDINALITY
-                            FROM INFORMATION_SCHEMA.STATISTICS
-                            WHERE TABLE_SCHEMA = :schema AND TABLE_NAME = :table_name
-                            AND SEQ_IN_INDEX = 1 -- first column in the index
-                            AND SUB_PART IS NULL -- ignore cases where only a column prefix is indexed
-                            AND CARDINALITY IS NOT NULL -- CARDINALITY might be null (https://stackoverflow.com/a/42242729/65458)
-                            AND CARDINALITY != 0 -- CARDINALITY is initially 0 until analyzed
-                            GROUP BY COLUMN_NAME -- there might be multiple indexes on a column
-                            """)
-                    .bind("schema", remoteTableName.getCatalogName().orElse(null))
-                    .bind("table_name", remoteTableName.getTableName())
-                    .map((rs, _) -> {
-                        String columnName = rs.getString("COLUMN_NAME");
-
-                        boolean nullable = rs.getString("NULLABLE").equalsIgnoreCase("YES");
-                        checkState(!rs.wasNull(), "NULLABLE is null");
-
-                        long cardinality = rs.getLong("CARDINALITY");
-                        checkState(!rs.wasNull(), "CARDINALITY is null");
-
-                        return entry(columnName, new ColumnIndexStatistics(nullable, cardinality));
-                    })
-                    .collect(toImmutableMap(Entry::getKey, Entry::getValue));
+            requireNonNull(rowCount, "rowCount is null");
+            requireNonNull(indexMaxCardinality, "indexMaxCardinality is null");
+            columnIndexStatistics = ImmutableMap.copyOf(requireNonNull(columnIndexStatistics, "columnIndexStatistics is null"));
         }
     }
 
