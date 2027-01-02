@@ -45,11 +45,14 @@ import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
+import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import io.trino.sql.gen.lambda.BinaryFunctionInterface;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.type.BlockTypeOperators;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -65,6 +68,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
@@ -317,6 +321,54 @@ final class TestV2HashAggregationOperator
                 .row("F", null, 1L, 24L, null);
         List<Page> result = aggregate(FINAL, keys, ImmutableList.of(0, 1), combine, states);
         assertThat(result).singleElement().satisfies(page -> assertPageEquals(expected.getTypes(), page, expected.buildPage()));
+    }
+
+    @Test
+    void testAggregationOperatorsDoNotShareLambdaProviders()
+    {
+        FunctionType sumType = new FunctionType(ImmutableList.of(BIGINT, BIGINT), BIGINT);
+        TestingAggregationFunction reduceAgg = FUNCTIONS.getAggregateFunction("reduce_agg", fromTypes(BIGINT, BIGINT, sumType, sumType));
+        BinaryFunctionInterface sum = (left, right) -> (long) left + (long) right;
+        List<Supplier<Object>> usedProviders = new ArrayList<>();
+        Supplier<Supplier<Object>> providerFactory = () -> new Supplier<>()
+        {
+            @Override
+            public Object get()
+            {
+                usedProviders.add(this);
+                return sum;
+            }
+        };
+        List<AggregatorFactory> aggregators = ImmutableList.of(new AggregatorFactory(
+                reduceAgg.getFactory(),
+                PARTIAL,
+                reduceAgg.getIntermediateType(),
+                reduceAgg.getFinalType(),
+                ImmutableList.of(1, 2),
+                OptionalInt.empty(),
+                true,
+                ImmutableList.of(providerFactory, providerFactory)));
+        PlanNodeId id = new PlanNodeId("aggregate");
+        List<Type> keyTypes = ImmutableList.of(BIGINT);
+        List<Integer> keyChannels = ImmutableList.of(0);
+        List<OperatorFactory> operators = ImmutableList.of(
+                GlobalAggregationOperator.createOperatorFactory(1, id, aggregators, false),
+                StreamingAggregationOperator.createOperatorFactory(1, id, keyTypes, keyChannels, aggregators, new BlockTypeOperators(TYPE_OPERATORS), false),
+                hashAggregation(1, id, keyTypes, keyChannels, PARTIAL, aggregators, 1, LIMIT, HASH_STRATEGY_COMPILER));
+        List<Page> input = rowPagesBuilder(BIGINT, BIGINT, BIGINT).addSequencePage(10, 0, 0, 0).build();
+        assertThat(operators).allSatisfy(operator -> {
+            usedProviders.clear();
+            harness.run(input, operator);
+            List<Supplier<Object>> firstOperatorProviders = ImmutableList.copyOf(usedProviders);
+            assertThat(firstOperatorProviders).isNotEmpty();
+            usedProviders.clear();
+            harness.run(input, operator);
+
+            assertThat(usedProviders)
+                    .describedAs(operator.name())
+                    .isNotEmpty()
+                    .doesNotContainAnyElementsOf(firstOperatorProviders);
+        });
     }
 
     private List<Page> stockSingle(List<Type> keyTypes, List<Integer> keys, AggregatorFactory sum, List<Page> input)
