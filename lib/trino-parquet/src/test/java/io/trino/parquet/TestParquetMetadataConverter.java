@@ -13,10 +13,12 @@
  */
 package io.trino.parquet;
 
+import org.apache.parquet.bytes.BytesUtils;
 import org.apache.parquet.column.statistics.BinaryStatistics;
 import org.apache.parquet.format.LogicalType;
 import org.apache.parquet.format.Statistics;
 import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.ColumnOrder;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.junit.jupiter.api.Test;
@@ -36,6 +38,28 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TestParquetMetadataConverter
 {
     private static final int TRUNCATE_LENGTH = 64;
+
+    @Test
+    void testSingleValueStatisticsIgnoredForUndefinedColumnOrder()
+    {
+        PrimitiveType type = Types.optional(PrimitiveType.PrimitiveTypeName.INT32)
+                .columnOrder(ColumnOrder.undefined())
+                .named("c");
+        byte[] value = BytesUtils.intToBytes(5);
+        Statistics statistics = new Statistics().setMin_value(value).setMax_value(value);
+
+        assertThat(fromParquetStatistics(null, statistics, type).hasNonNullValue()).isFalse();
+    }
+
+    @Test
+    void testSingleValueStatisticsUsedForInt96()
+    {
+        PrimitiveType type = Types.optional(PrimitiveType.PrimitiveTypeName.INT96).named("c");
+        byte[] value = new byte[12];
+        Statistics statistics = new Statistics().setMin_value(value).setMax_value(value);
+
+        assertThat(fromParquetStatistics(null, statistics, type).hasNonNullValue()).isTrue();
+    }
 
     @Test
     void testBinaryMaxStatisticsOmittedForAllFFBytes()

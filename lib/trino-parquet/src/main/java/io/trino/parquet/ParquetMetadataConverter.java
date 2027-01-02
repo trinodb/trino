@@ -410,7 +410,7 @@ public final class ParquetMetadataConverter
                 byte[] max = statistics.max_value.array();
                 // NaN-excluding bounds cannot be used for pruning, see toTypeDefinedOrder
                 boolean containsNaN = isFloatingPointType(type) && statistics.isSetNan_count() && statistics.getNan_count() > 0;
-                if (!containsNaN && (isMinMaxStatsSupported(type) || minMaxStatsAreExactSingleValue(type, min, max))) {
+                if (!containsNaN && (isMinMaxStatsSupported(type) || (type.getPrimitiveTypeName() == PrimitiveTypeName.INT96 && minMaxStatsAreExactSingleValue(type, min, max)))) {
                     statsBuilder.withMin(min);
                     statsBuilder.withMax(max);
                 }

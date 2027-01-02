@@ -37,6 +37,7 @@ import org.apache.parquet.format.SchemaElement;
 import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.schema.ColumnOrder;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
@@ -49,6 +50,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Locale;
@@ -247,13 +249,20 @@ public class ParquetMetadata
         validateParquet(!schema.isEmpty(), dataSourceId, "Schema is empty");
 
         ListIterator<SchemaElement> schemaIterator = schema.listIterator();
+        Optional<Iterator<org.apache.parquet.format.ColumnOrder>> columnOrders = Optional.ofNullable(parquetMetadata.getColumn_orders()).map(List::iterator);
         SchemaElement rootSchema = schemaIterator.next();
         Types.MessageTypeBuilder builder = Types.buildMessage();
-        readTypeSchema(builder, schema, schemaIterator, rootSchema.getNum_children(), false);
+        readTypeSchema(builder, schema, schemaIterator, columnOrders, rootSchema.getNum_children(), false);
         return builder.named(rootSchema.name);
     }
 
-    private static void readTypeSchema(Types.GroupBuilder<?> builder, List<SchemaElement> schema, ListIterator<SchemaElement> schemaIterator, int typeCount, boolean insideVariant)
+    private static void readTypeSchema(
+            Types.GroupBuilder<?> builder,
+            List<SchemaElement> schema,
+            ListIterator<SchemaElement> schemaIterator,
+            Optional<Iterator<org.apache.parquet.format.ColumnOrder>> columnOrders,
+            int typeCount,
+            boolean insideVariant)
     {
         for (int i = 0; i < typeCount; i++) {
             int elementIndex = schemaIterator.nextIndex();
@@ -261,7 +270,7 @@ public class ParquetMetadata
             Types.Builder<?, ?> typeBuilder;
             if (element.type == null) {
                 typeBuilder = builder.group(Type.Repetition.valueOf(element.repetition_type.name()));
-                readTypeSchema((Types.GroupBuilder<?>) typeBuilder, schema, schemaIterator, element.num_children, insideVariant || isShreddedOrAnnotatedVariant(schema, elementIndex));
+                readTypeSchema((Types.GroupBuilder<?>) typeBuilder, schema, schemaIterator, columnOrders, element.num_children, insideVariant || isShreddedOrAnnotatedVariant(schema, elementIndex));
             }
             else {
                 Types.PrimitiveBuilder<?> primitiveBuilder = builder.primitive(getPrimitive(element.type), Type.Repetition.valueOf(element.repetition_type.name()));
@@ -273,6 +282,11 @@ public class ParquetMetadata
                 }
                 if (element.isSetScale()) {
                     primitiveBuilder.scale(element.scale);
+                }
+                // column_orders has one entry per leaf column, in schema order.
+                // Statistics must be ignored when the column order is not known to the reader.
+                if (columnOrders.isPresent() && !isKnownColumnOrder(columnOrders.get())) {
+                    primitiveBuilder.columnOrder(ColumnOrder.undefined());
                 }
                 typeBuilder = primitiveBuilder;
             }
@@ -362,6 +376,15 @@ public class ParquetMetadata
             index++;
         }
         return index;
+    }
+
+    private static boolean isKnownColumnOrder(Iterator<org.apache.parquet.format.ColumnOrder> columnOrders)
+    {
+        if (!columnOrders.hasNext()) {
+            return false;
+        }
+        org.apache.parquet.format.ColumnOrder columnOrder = columnOrders.next();
+        return columnOrder.isSetTYPE_ORDER() || columnOrder.isSetIEEE_754_TOTAL_ORDER();
     }
 
     private static Optional<ColumnMetaData> decryptColumnMetadata(ColumnPath columnPath, RowGroup rowGroup, byte[] columnKeyMetadata, ColumnChunk columnChunk, FileDecryptionContext decryptionContext, int columnOrdinal)
