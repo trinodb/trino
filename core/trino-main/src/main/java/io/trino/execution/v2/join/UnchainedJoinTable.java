@@ -24,6 +24,7 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
@@ -52,6 +53,7 @@ import static io.trino.execution.v2.join.JoinVariableWidthData.MAX_PACKED_CHUNKS
 import static io.trino.execution.v2.join.ProbeScratch.BATCH_SIZE;
 import static io.trino.operator.FixedSizeRecords.MAX_SLAB_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static it.unimi.dsi.fastutil.HashCommon.murmurHash3;
 import static java.lang.Math.addExact;
 import static java.lang.Math.max;
@@ -255,14 +257,15 @@ public final class UnchainedJoinTable
 
     /**
      * Exact upper bound on additional bytes {@link #fromRecords} will allocate when reloading a
-     * finalized segment described by {@code header}, including exact pre-materialized filter pages.
+     * finalized segment described by {@code header}, including exact pre-materialized filter pages
+     * and the scratch that fills them.
      */
     public static long fromRecordsAdditionalBytes(JoinSlabRunCodec.Header header, boolean trackMatches, boolean sorted)
     {
         requireNonNull(header, "header is null");
         checkArgument(header.kind() == JoinSlabRunCodec.Kind.FINALIZED, "not a finalized segment: %s", header.kind());
         long bytes = fromRecordsAdditionalBytes(header.rowCount(), header.indexCapacity(), trackMatches, sorted);
-        return addExact(bytes, header.filterBytes());
+        return addExact(bytes, addExact(header.filterBytes(), filterScratchBytes(header.filterBytes())));
     }
 
     /**
@@ -520,8 +523,8 @@ public final class UnchainedJoinTable
 
     /**
      * The most bytes the Pass 2 build that made this table held at once, sampled after each of its allocations, so a
-     * test can check it against {@link Builder#finalizePeakBytes}. A table from {@link #fromRecords} only grows, so it
-     * reports 0 and its retained size is its peak.
+     * test can check it against {@link Builder#finalizePeakBytes}. A table from {@link #fromRecords} frees nothing
+     * but the scratch for its filter pages, so it reports 0.
      */
     @VisibleForTesting
     long buildPeakBytes()
@@ -585,11 +588,15 @@ public final class UnchainedJoinTable
         }
         int end = start + count;
         boolean bigintKey = format.bigintKey();
+        boolean intKey = format.intKey();
         int[] captured = packedPointers != null && format.variableWidth() && !format.widePointer() ? packedPointers : null;
         for (int batchStart = start; batchStart < end; batchStart += BATCH_SIZE) {
             int batchCount = min(BATCH_SIZE, end - batchStart);
             if (bigintKey) {
                 probeBigint(keyBlocks, bigintKeys, positions, hashes, batchStart, batchCount, rowTag, result, captured, scratch);
+            }
+            else if (intKey) {
+                probeInt(keyBlocks[0], positions, hashes, batchStart, batchCount, rowTag, result, captured, scratch);
             }
             else {
                 probeGeneric(keyBlocks, positions, hashes, batchStart, batchCount, rowTag, result, captured, scratch);
@@ -738,6 +745,114 @@ public final class UnchainedJoinTable
                 return;
             }
             row = nextGroupStart(continuations, row);
+        }
+    }
+
+    private void probeInt(
+            Block keyBlock,
+            int[] positions,
+            long[] hashes,
+            int base,
+            int live,
+            long rowTag,
+            long[] result,
+            @Nullable int[] packedPointers,
+            ProbeScratch scratch)
+    {
+        int candidateCount = probeDirectory(hashes, base, live, scratch);
+        if (candidateCount == 0) {
+            return;
+        }
+
+        byte[][] slabs = records.slabs();
+        int shift = records.shift();
+        int mask = records.mask();
+        int recordSize = records.recordSize();
+        int keyOffset = format.intKeyOffset();
+        int pointerOffset = format.variableWidthPointerOffset();
+        long[] entries = scratch.directoryEntries;
+        int[] candidates = scratch.candidates;
+        int[] starts = scratch.slotStarts;
+        long[] firstKeys = scratch.firstKeys;
+        int[] firstPointers = scratch.firstPointers;
+        if (packedPointers != null) {
+            for (int k = 0; k < candidateCount; k++) {
+                int row = starts[k];
+                byte[] slab = slabs[row >>> shift];
+                int offset = (row & mask) * recordSize;
+                firstKeys[k] = (int) INT_HANDLE.get(slab, offset + keyOffset);
+                firstPointers[k] = (int) INT_HANDLE.get(slab, offset + pointerOffset);
+            }
+        }
+        else {
+            for (int k = 0; k < candidateCount; k++) {
+                int row = starts[k];
+                firstKeys[k] = (int) INT_HANDLE.get(slabs[row >>> shift], (row & mask) * recordSize + keyOffset);
+            }
+        }
+        long[] candidateKeys = scratch.keys;
+        if (keyBlock instanceof IntArrayBlock intBlock) {
+            int[] rawValues = intBlock.getRawValues();
+            int rawOffset = intBlock.getRawValuesOffset();
+            for (int k = 0; k < candidateCount; k++) {
+                candidateKeys[k] = rawValues[rawOffset + positions[base + candidates[k]]];
+            }
+        }
+        else if (keyBlock instanceof DictionaryBlock dictionaryBlock && dictionaryBlock.getDictionary() instanceof IntArrayBlock intDictionary) {
+            int[] rawValues = intDictionary.getRawValues();
+            int rawOffset = intDictionary.getRawValuesOffset();
+            int[] rawIds = dictionaryBlock.getRawIds();
+            int idsOffset = dictionaryBlock.getRawIdsOffset();
+            for (int k = 0; k < candidateCount; k++) {
+                candidateKeys[k] = rawValues[rawOffset + rawIds[idsOffset + positions[base + candidates[k]]]];
+            }
+        }
+        else {
+            for (int k = 0; k < candidateCount; k++) {
+                candidateKeys[k] = INTEGER.getInt(keyBlock, positions[base + candidates[k]]);
+            }
+        }
+        for (int k = 0; k < candidateCount; k++) {
+            int i = candidates[k];
+            int position = positions[base + i];
+            long key = candidateKeys[k];
+            int start = starts[k];
+            if (firstKeys[k] == key) {
+                result[position] = rowTag | start;
+                if (packedPointers != null) {
+                    packedPointers[position] = firstPointers[k];
+                }
+                continue;
+            }
+            matchIntCollision(slabs, shift, mask, recordSize, keyOffset, pointerOffset, start + 1, (int) (entries[i] >>> 32), (int) key, rowTag, position, result, packedPointers);
+        }
+    }
+
+    private static void matchIntCollision(
+            byte[][] slabs,
+            int shift,
+            int mask,
+            int recordSize,
+            int keyOffset,
+            int pointerOffset,
+            int fromRow,
+            int endRow,
+            int key,
+            long rowTag,
+            int position,
+            long[] result,
+            @Nullable int[] packedPointers)
+    {
+        for (int row = fromRow; row < endRow; row++) {
+            byte[] slab = slabs[row >>> shift];
+            int offset = (row & mask) * recordSize;
+            if ((int) INT_HANDLE.get(slab, offset + keyOffset) == key) {
+                result[position] = rowTag | row;
+                if (packedPointers != null) {
+                    packedPointers[position] = (int) INT_HANDLE.get(slab, offset + pointerOffset);
+                }
+                return;
+            }
         }
     }
 
@@ -1208,6 +1323,15 @@ public final class UnchainedJoinTable
         return sizeOfByteArray(multiplyExact(scratchRows, recordSize));
     }
 
+    // buildFilterPages holds a gather scratch until its last page is built; a table without filter pages takes none
+    private static long filterScratchBytes(long filterPagesBytes)
+    {
+        if (filterPagesBytes == 0) {
+            return 0;
+        }
+        return GatherScratch.retainedSizeInBytes();
+    }
+
     private static long fixedRecordsBytesForRows(int recordSize, int expectedRows, int rowCount)
     {
         return new FixedSizeRecords(recordSize, expectedRows).bytesRequiredToAppend(rowCount);
@@ -1630,7 +1754,7 @@ public final class UnchainedJoinTable
             long filterPagesBytes = format.filterPagesUpperBoundBytes(nonNullRows, filterVariableBytes, FILTER_PAGE_SHIFT);
 
             long postScatterPeak = chunkBytes + directoryBytes + targetBytes + continuationsBytes + groupEndsBytes
-                    + max(scratchBytes, addExact(matchedBytes, filterPagesBytes));
+                    + max(scratchBytes, addExact(matchedBytes, addExact(filterPagesBytes, filterScratchBytes(filterPagesBytes))));
             if ((long) nonNullRows * recordSize <= directScatterBytes
                     || (directScatterBytes > 0 && (long) (nonNullRows - maxBucketRows) * recordSize <= directScatterBytes)) {
                 long directPeak = stagedBytes + directoryBytes + targetBytes;
@@ -2316,7 +2440,7 @@ public final class UnchainedJoinTable
                 FilterPages builtFilterPages = buildFilterPages(format, target, variableData, nonNullRowCount);
                 Page[] filterPages = builtFilterPages != null ? builtFilterPages.pages() : null;
                 long filterPagesBytes = builtFilterPages != null ? builtFilterPages.retainedSizeInBytes() : 0;
-                notePeak(matchedBytes + filterPagesBytes);
+                notePeak(matchedBytes + filterPagesBytes + filterScratchBytes(filterPagesBytes));
 
                 long[][] tableContinuations = continuations;
                 long tableContinuationsBytes = continuationsBytes;
