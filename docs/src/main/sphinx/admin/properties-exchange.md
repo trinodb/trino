@@ -194,7 +194,7 @@ and also when the node runs out of memory. This includes broadcast output, to
 which `sink.max-broadcast-buffer-size` does not apply in this case. Output with
 a single consumer is never spilled.
 
-This requires at least one directory in `spiller-spill-path`, as described in
+This requires `node.local-storage-path` or `spiller-spill-path`, as described in
 {doc}`properties-spilling`, or [](spill-object-storage). It does not depend on
 `spill-enabled`, and the spilled output is always encrypted.
 

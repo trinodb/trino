@@ -31,6 +31,7 @@ import java.util.Map;
 
 import static io.trino.FeaturesConfig.SPILLER_SPILL_PATH;
 import static io.trino.cache.SafeCaches.buildNonEvictableCacheWithWeakInvalidateAll;
+import static io.trino.disk.LocalStorageConfig.LOCAL_STORAGE_PATH;
 import static io.trino.spi.StandardErrorCode.OUT_OF_SPILL_SPACE;
 import static java.nio.file.Files.createDirectories;
 import static java.nio.file.Files.createTempFile;
@@ -64,10 +65,10 @@ public final class SpillPathSelector
                 createDirectories(path);
             }
             catch (IOException e) {
-                throw new IllegalArgumentException("could not create spill path %s; adjust %s config property or filesystem permissions".formatted(path, SPILLER_SPILL_PATH), e);
+                throw new IllegalArgumentException("could not create spill path %s; adjust %s or %s config property or filesystem permissions".formatted(path, LOCAL_STORAGE_PATH, SPILLER_SPILL_PATH), e);
             }
             if (!isAccessible(path)) {
-                throw new IllegalArgumentException("spill path %s is not accessible, it must be +rwx; adjust %s config property or filesystem permissions".formatted(path, SPILLER_SPILL_PATH));
+                throw new IllegalArgumentException("spill path %s is not accessible, it must be +rwx; adjust %s or %s config property or filesystem permissions".formatted(path, LOCAL_STORAGE_PATH, SPILLER_SPILL_PATH));
             }
         });
         this.log = requireNonNull(log, "log is null");

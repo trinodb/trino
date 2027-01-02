@@ -38,6 +38,7 @@ import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.TestingLocalCatalogPruneTask;
 import io.trino.connector.WorkerDynamicCatalogManager;
 import io.trino.disk.LocalDiskSpaceManager;
+import io.trino.disk.LocalStorageConfig;
 import io.trino.exchange.ExchangeManagerConfig;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
@@ -209,7 +210,7 @@ public class TestSqlTaskManagerRaceWithCatalogPrune
     {
         ConnectorServicesProvider workerConnectorServiceProvider = new WorkerDynamicCatalogManager(
                 MOCK_CATALOG_FACTORY,
-                new CacheManagerRegistry(OpenTelemetry.noop(), noopTracer(), new LocalDiskSpaceManager(), new SecretsResolver(ImmutableMap.of()), new CacheManagerConfig()));
+                new CacheManagerRegistry(OpenTelemetry.noop(), noopTracer(), new LocalDiskSpaceManager(), new SecretsResolver(ImmutableMap.of()), new CacheManagerConfig(), new LocalStorageConfig()));
         SqlTaskManager workerTaskManager = getWorkerTaskManagerWithConnectorServiceProvider(workerConnectorServiceProvider);
 
         CatalogPruneTask catalogPruneTask = new TestingLocalCatalogPruneTask(

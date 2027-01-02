@@ -2,10 +2,42 @@
 
 These properties control {doc}`spill`.
 
+(prop-node-local-storage-path)=
+## `node.local-storage-path`
+
+- **Type:** {ref}`prop-type-string`
+- **No default value.**
+
+Directory on a fast local disk of the node, such as an NVMe instance store, for
+data that Trino can lose at any time. Use a comma separated list with one
+directory for each disk. The directories must exist, and every directory can only
+be used by one Trino server. Set the property on all nodes, including the
+coordinator, as some joins only spill when it is set there too.
+
+Trino uses the disks for both spilling and caching, without any other
+configuration:
+
+- Spilled data is written to the `spill` subdirectory. `max-spill-per-node` and
+  `query-max-spill-per-node` default to the size of the disks, so that only
+  `spiller-max-used-space-threshold` limits how much can be spilled. When
+  `experimental.v2-execution-enabled` is `true`, `spill-enabled` defaults to
+  `true`.
+- The `local` cache manager keeps the
+  [file system cache](/object-storage/file-system-cache) in the `cache`
+  subdirectory. The cache uses up to 85 percent of each disk, and gives the space
+  back when spilling needs it. Only catalogs with `fs.cache.enabled` set to `true`
+  use the cache.
+
+Explicitly configured spill properties take precedence over these defaults. Trino
+fails to start when this property is used together with `spiller-spill-path`, with
+`fs.cache.directories` in a cache manager configuration, or with the `alluxio`
+cache manager.
+
 ## `spill-enabled`
 
 - **Type:** {ref}`prop-type-boolean`
-- **Default value:** `false`
+- **Default value:** `false`, or `true` when `node.local-storage-path` is set and
+  `experimental.v2-execution-enabled` is `true`
 - **Session property:** `spill_enabled`
 
 Try spilling memory to disk to avoid exceeding memory limits for the query.
@@ -18,8 +50,10 @@ reduce memory usage required for other join types.
 ## `spiller-spill-path`
 
 - **Type:** {ref}`prop-type-string`
-- **No default value.** Must be set when spilling to local disk is enabled.
-  Optional when `spill.tier.enabled` is `true`, see [](spill-object-storage).
+- **Default value:** The `spill` subdirectory of each directory in
+  `node.local-storage-path`. Must be set when spilling to local disk is enabled
+  without `node.local-storage-path`. Optional when `spill.tier.enabled` is
+  `true`, see [](spill-object-storage).
 
 Directory where spilled content is written. It can be a comma separated
 list to spill simultaneously to multiple directories, which helps to utilize
@@ -63,7 +97,8 @@ to saturate the underlying spilling device (for example, when using RAID).
 ## `max-spill-per-node`
 
 - **Type:** {ref}`prop-type-data-size`
-- **Default value:** `100GB`
+- **Default value:** `100GB`, or the total size of the disks when
+  `node.local-storage-path` is set
 
 Max spill space to use by all queries on a single node. This only needs to be
 configured on worker nodes. When `spill.tier.enabled` is `true`, this limits only
@@ -74,7 +109,8 @@ limit. Any other spill still fails the query when it exceeds the limit.
 ## `query-max-spill-per-node`
 
 - **Type:** {ref}`prop-type-data-size`
-- **Default value:** `100GB`
+- **Default value:** `100GB`, or the total size of the disks when
+  `node.local-storage-path` is set
 
 Max spill space to use by a single query on a single node. This only needs to be
 configured on worker nodes. When `spill.tier.enabled` is `true`, this limits only
@@ -120,8 +156,8 @@ belong in [](config-properties), and only take effect when `spill.tier.enabled` 
 
 For the parts of a query that [support it](spill-object-storage), move spilled data
 to object storage when the local disks fill up, or write it there directly when
-`spiller-spill-path` is not set. Requires the object storage to be configured in
-`etc/spill-storage.properties`.
+neither `node.local-storage-path` nor `spiller-spill-path` is set. Requires the
+object storage to be configured in `etc/spill-storage.properties`.
 
 ### `max-remote-spill-per-node`
 

@@ -102,11 +102,31 @@ also when hosted in public cloud provider systems.
 
 Configuring the cache takes two steps:
 
-1. Configure one or more cache managers on every node of the cluster, as
-   described in [](fs-cache-managers). All nodes must use the same
-   configuration.
+1. Set `node.local-storage-path`, as described in [](fs-cache-local-storage), or
+   configure one or more [cache managers](fs-cache-managers) on every node of the
+   cluster. All nodes must use the same configuration.
 2. Enable caching in each catalog that must use it, as described in
    [](fs-cache-catalogs).
+
+(fs-cache-local-storage)=
+### Local storage of the node
+
+When nodes have fast local disks, set
+[`node.local-storage-path`](prop-node-local-storage-path) to a directory on each
+disk in `etc/config.properties` on every node, instead of configuring a cache
+manager:
+
+```properties
+node.local-storage-path=/mnt/nvme0,/mnt/nvme1
+```
+
+Trino then uses the `local` cache manager and shares the disks with
+[spilling](/admin/spill), as described for that property. Catalogs still have to
+[enable caching](fs-cache-catalogs).
+
+To change other properties of the cache, such as `fs.cache.ttl`, add a cache
+manager configuration with `cache-manager.name=local` and without
+`fs.cache.directories`.
 
 (fs-cache-managers)=
 ### Cache managers
@@ -265,8 +285,9 @@ that must cache table data:
 fs.cache.enabled=true
 ```
 
-Every node must have a cache manager that can cache table data, `alluxio` or
-`local`, when a catalog enables caching. Trino fails to start the catalog otherwise.
+Every node must have a cache manager that can cache table data when a catalog
+enables caching, either `alluxio` or `local`, which `node.local-storage-path` also
+provides. Trino fails to start the catalog otherwise.
 
 A catalog that enables table data caching serves coordinator metadata reads
 from the same cache manager as well and does not use the `memory` cache.
@@ -324,9 +345,9 @@ attach one or more dedicated storage devices for the cache on each node. Storage
 should be local, dedicated on each node, and not shared with other
 applications.
 
-A cache directory can use the same disk as the [spill](/admin/spill)
-directories of the node. The cache then gives space back
-when spilling needs it, and the cache and spill together are limited by
+A cache directory can use the same disk as the [spill](/admin/spill) directories
+of the node. The cache then gives space back when spilling needs it, and the
+cache and spill together are limited by
 [`spiller-max-used-space-threshold`](/admin/properties-spilling) of that disk.
 The threshold is enforced by reclaiming cache space and can be exceeded until a
 later disk space reading triggers a successful reclaim.
