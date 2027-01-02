@@ -100,7 +100,7 @@ public class TestIcebergFileMetastoreCreateTableFailure
                         .setCatalogDirectory("local://"))
         {
             @Override
-            public synchronized void createTable(Table table, PrincipalPrivileges principalPrivileges)
+            public void createTable(Table table, PrincipalPrivileges principalPrivileges)
             {
                 RuntimeException failure = createTableFailure.get();
                 // Persist the table on a normal create, and when simulating a commit that landed before the injected failure
@@ -137,7 +137,7 @@ public class TestIcebergFileMetastoreCreateTableFailure
             }
 
             @Override
-            public synchronized Optional<Table> getTable(String databaseName, String tableName)
+            public Optional<Table> getTable(String databaseName, String tableName)
             {
                 if (metastoreUnavailable.get()) {
                     throw new RuntimeException("simulated metastore unavailable");
