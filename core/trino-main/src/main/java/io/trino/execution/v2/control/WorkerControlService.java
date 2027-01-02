@@ -26,6 +26,7 @@ import io.trino.execution.TaskId;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.v2.control.ControlFrames.CommandPayload;
 import io.trino.execution.v2.control.ControlFrames.ControlProtocolException;
+import io.trino.execution.v2.control.ControlFrames.ExternalPayload;
 import io.trino.execution.v2.control.ControlFrames.Frame;
 import io.trino.execution.v2.control.ControlMessages.CommandRejected;
 import io.trino.execution.v2.control.ControlMessages.TaskCommand;
@@ -44,6 +45,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -68,7 +70,6 @@ import static io.trino.execution.v2.control.ControlFrames.WELCOME;
 import static io.trino.execution.v2.control.ControlFrames.isCommand;
 import static io.trino.execution.v2.control.ControlFrames.workerPayloadId;
 import static java.lang.Math.max;
-import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -87,8 +88,8 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
  * A command too large for a frame is uploaded on its own request and kept until the command is
  * applied or its coordinator restarts. The stored payloads are bounded by a total size, and an upload
  * beyond it is refused until applied commands free their payloads. A message of the worker too large
- * for a frame waits in its session until the coordinator fetches it, and counts separately, so the
- * messages of the worker never crowd out the commands of the coordinator.
+ * for a frame waits with its stream until the coordinator fetches it or the stream closes, and counts
+ * separately, so the messages of the worker never crowd out the commands of the coordinator.
  */
 @ThreadSafe
 public final class WorkerControlService
@@ -219,18 +220,18 @@ public final class WorkerControlService
     }
 
     /**
-     * Hands a coordinator a payload the worker sent in place of a frame, and drops it, since nothing
-     * fetches a payload twice. A fetch that fails breaks the stream, and the worker sends its messages
-     * again with new payloads on the next one. A payload too large for the coordinator ends its task
-     * instead.
+     * Hands a coordinator a payload its current stream sent in place of a frame, and drops it, since
+     * nothing fetches a payload twice. A fetch that fails breaks the stream, and the worker sends its
+     * messages again with new payloads on the next one. A payload too large for the coordinator ends its
+     * task instead.
      */
     public Optional<byte[]> takePayload(String coordinatorId, String payloadId)
     {
         OwnerSession owner = owners.get(coordinatorId);
-        if (owner == null) {
-            return Optional.empty();
+        if (owner != null && owner.current() instanceof ServedStream stream) {
+            return stream.takePayload(payloadId);
         }
-        return owner.takePayload(payloadId);
+        return Optional.empty();
     }
 
     @Managed
@@ -291,7 +292,7 @@ public final class WorkerControlService
             // the coordinator restarted, so nothing will ever read the tasks of its previous instance
             if (owners.remove(coordinatorId, owner)) {
                 owner.abandon();
-                endSession(owner, "Coordinator %s restarted".formatted(coordinatorId));
+                host.abandon(owner.key, "Coordinator %s restarted".formatted(coordinatorId));
                 // nothing applies the commands of the previous instance, while the new one may have uploaded payloads already
                 removePayloads(key -> key.coordinatorId().equals(coordinatorId) && key.coordinatorInstanceId().equals(owner.coordinatorInstanceId));
             }
@@ -309,25 +310,18 @@ public final class WorkerControlService
                 }
             }
             for (OwnerSession owner : owners.values()) {
-                owner.removeExpiredPayloads(now);
                 if (!owner.local && owner.expire(now)) {
                     owners.remove(owner.coordinatorId, owner);
                     expiredLeases.update(1);
                     log.warn("Control session of coordinator %s expired, aborting its tasks", owner.coordinatorId);
-                    endSession(owner, "Coordinator %s did not renew the lease of its tasks within %s ms".formatted(owner.coordinatorId, NANOSECONDS.toMillis(leaseNanos)));
+                    // uploads outlive the session, since the next session of the same coordinator instance sends again the commands this one did not apply
+                    host.abandon(owner.key, "Coordinator %s did not renew the lease of its tasks within %s ms".formatted(owner.coordinatorId, NANOSECONDS.toMillis(leaseNanos)));
                 }
             }
         }
         catch (Throwable t) {
             log.error(t, "Error expiring control session leases");
         }
-    }
-
-    private void endSession(OwnerSession owner, String reason)
-    {
-        host.abandon(owner.key, reason);
-        // uploads outlive the session, since the next session of the same coordinator instance sends again the commands this one did not apply
-        owner.removeSentPayloads();
     }
 
     private void removePayload(PayloadKey key)
@@ -424,8 +418,6 @@ public final class WorkerControlService
         // rejections are not state a replay sends again, so keep the ones no stream took off its queue
         @GuardedBy("this")
         private final List<CommandRejected> undeliveredRejections = new ArrayList<>();
-        // the messages of the worker too large for a frame, until the coordinator fetches them
-        private final ConcurrentMap<String, StoredPayload> sentPayloads = new ConcurrentHashMap<>();
 
         private OwnerSession(String coordinatorId, String coordinatorInstanceId, boolean local)
         {
@@ -558,45 +550,6 @@ public final class WorkerControlService
             return current;
         }
 
-        public String keepPayload(Optional<TaskId> taskId, byte[] payload)
-        {
-            String payloadId = workerPayloadId(taskId);
-            sentPayloads.put(payloadId, new StoredPayload(payload, ticker.read() + payloadRetentionNanos));
-            sentPayloadBytes.addAndGet(payload.length);
-            return payloadId;
-        }
-
-        public Optional<byte[]> takePayload(String payloadId)
-        {
-            StoredPayload removed = sentPayloads.remove(payloadId);
-            if (removed == null) {
-                return Optional.empty();
-            }
-            sentPayloadBytes.addAndGet(-removed.payload().length);
-            return Optional.of(removed.payload());
-        }
-
-        public void removeExpiredPayloads(long now)
-        {
-            sentPayloads.forEach((payloadId, payload) -> {
-                if (payload.expiry() - now < 0) {
-                    removeSentPayload(payloadId, payload);
-                }
-            });
-        }
-
-        public void removeSentPayloads()
-        {
-            sentPayloads.forEach(this::removeSentPayload);
-        }
-
-        private void removeSentPayload(String payloadId, StoredPayload payload)
-        {
-            if (sentPayloads.remove(payloadId, payload)) {
-                sentPayloadBytes.addAndGet(-payload.payload().length);
-            }
-        }
-
         @Override
         public void taskStatus(TaskStatusMessage status)
         {
@@ -697,7 +650,7 @@ public final class WorkerControlService
             this.coordinatorId = coordinatorId;
             this.type = frame.type();
             this.payload = CommandPayload.decode(frame.payload());
-            this.external = frame.isExternal() ? Optional.of(new PayloadKey(coordinatorId, coordinatorInstanceId, new String(payload.body(), UTF_8))) : Optional.empty();
+            this.external = frame.isExternal() ? Optional.of(new PayloadKey(coordinatorId, coordinatorInstanceId, ExternalPayload.decode(payload.body()).id())) : Optional.empty();
         }
 
         @Override
@@ -831,6 +784,9 @@ public final class WorkerControlService
         private final ArrayDeque<QueuedFrame> frames = new ArrayDeque<>();
         @GuardedBy("this")
         private long heartbeatToEcho = -1;
+        // the messages too large for a frame, until the coordinator fetches them
+        @GuardedBy("this")
+        private final Map<String, byte[]> sentPayloads = new HashMap<>();
         @GuardedBy("this")
         private boolean closed;
 
@@ -938,7 +894,7 @@ public final class WorkerControlService
                     if (!isCommand(frame.type())) {
                         throw new ControlProtocolException("Unexpected control frame type %s from a coordinator".formatted(frame.type()));
                     }
-                    // only the task and sequence are read here; a body that cannot be decoded fails its task, not the stream
+                    // only the task, the sequence and the id of an external body are read here; a command that cannot be decoded fails its task, not the stream
                     if (!owner.submit(this, new FramedCommand(owner.coordinatorId, owner.coordinatorInstanceId, frame))) {
                         return;
                     }
@@ -976,10 +932,8 @@ public final class WorkerControlService
                     frames.addAll(filterFrames);
                     putStatus(status);
                     notifyAll();
-                    return;
                 }
             }
-            filterFrames.forEach(frame -> discard(frame.frame()));
         }
 
         @GuardedBy("this")
@@ -1025,17 +979,14 @@ public final class WorkerControlService
             }
         }
 
-        private boolean enqueue(QueuedFrame frame)
+        private synchronized boolean enqueue(QueuedFrame frame)
         {
-            synchronized (this) {
-                if (!closed) {
-                    frames.add(frame);
-                    notifyAll();
-                    return true;
-                }
+            if (closed) {
+                return false;
             }
-            discard(frame.frame());
-            return false;
+            frames.add(frame);
+            notifyAll();
+            return true;
         }
 
         /**
@@ -1046,17 +997,29 @@ public final class WorkerControlService
             if (payload.length <= MAX_PAYLOAD_BYTES) {
                 return new Frame(type, 0, payload);
             }
-            return new Frame(type, FLAG_EXTERNAL, owner.keepPayload(taskId, payload).getBytes(UTF_8));
+            String payloadId = workerPayloadId(taskId);
+            keepPayload(payloadId, payload);
+            return new Frame(type, FLAG_EXTERNAL, new ExternalPayload(payload.length, payloadId).encode());
         }
 
-        /**
-         * Drops the payload of a frame the stream never sent, which the coordinator therefore never fetches.
-         */
-        private void discard(Frame frame)
+        private synchronized void keepPayload(String payloadId, byte[] payload)
         {
-            if (frame.isExternal()) {
-                owner.takePayload(new String(frame.payload(), UTF_8));
+            if (closed) {
+                // nothing fetches the payload, and the next stream brings the current state of the task
+                return;
             }
+            sentPayloads.put(payloadId, payload);
+            sentPayloadBytes.addAndGet(payload.length);
+        }
+
+        private synchronized Optional<byte[]> takePayload(String payloadId)
+        {
+            byte[] payload = sentPayloads.remove(payloadId);
+            if (payload == null) {
+                return Optional.empty();
+            }
+            sentPayloadBytes.addAndGet(-payload.length);
+            return Optional.of(payload);
         }
 
         private static void write(OutputStream output, Frame frame)
@@ -1067,7 +1030,9 @@ public final class WorkerControlService
 
         /**
          * Closes the stream, and hands the rejections it did not send to the session, for the stream
-         * that replaces this one.
+         * that replaces this one. That stream gets the current state of every task again, so the
+         * payloads the coordinator did not fetch go away with this one. Only the reason of a rejection
+         * too large for a frame can be lost that way.
          */
         @Override
         void close()
@@ -1078,8 +1043,9 @@ public final class WorkerControlService
                 notifyAll();
                 unsent = ImmutableList.copyOf(frames);
                 frames.clear();
+                sentPayloads.values().forEach(payload -> sentPayloadBytes.addAndGet(-payload.length));
+                sentPayloads.clear();
             }
-            unsent.forEach(frame -> discard(frame.frame()));
             unsent.stream()
                     .flatMap(frame -> frame.rejection().stream())
                     .forEach(owner::deliver);

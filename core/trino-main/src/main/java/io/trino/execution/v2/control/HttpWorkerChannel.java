@@ -35,6 +35,8 @@ import io.airlift.units.Duration;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskInfo;
 import io.trino.execution.v2.control.ControlFrames.CommandPayload;
+import io.trino.execution.v2.control.ControlFrames.ControlProtocolException;
+import io.trino.execution.v2.control.ControlFrames.ExternalPayload;
 import io.trino.execution.v2.control.ControlFrames.Frame;
 import io.trino.execution.v2.control.ControlMessages.CommandRejected;
 import io.trino.execution.v2.control.ControlMessages.ReleaseTaskCommand;
@@ -78,6 +80,8 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static io.airlift.concurrent.MoreFutures.addExceptionCallback;
+import static io.airlift.concurrent.MoreFutures.addSuccessCallback;
 import static io.airlift.http.client.FullJsonResponseHandler.createFullJsonResponseHandler;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
 import static io.airlift.http.client.HttpUriBuilder.uriBuilderFrom;
@@ -110,7 +114,6 @@ import static io.trino.spi.StandardErrorCode.REMOTE_HOST_GONE;
 import static io.trino.spi.StandardErrorCode.REMOTE_TASK_ERROR;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
-import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -146,6 +149,8 @@ public final class HttpWorkerChannel
     private final String coordinatorInstanceId;
     private final org.eclipse.jetty.client.HttpClient streamClient;
     private final HttpClient sideClient;
+    // the most bytes a stream holds in payloads fetched and not yet handed on
+    private final long payloadBudgetBytes;
     private final Supplier<Map<String, String>> authenticationHeaders;
     private final ControlCodecs codecs;
     private final Executor executor;
@@ -197,6 +202,7 @@ public final class HttpWorkerChannel
             String coordinatorInstanceId,
             org.eclipse.jetty.client.HttpClient streamClient,
             HttpClient sideClient,
+            long payloadBudgetBytes,
             Supplier<Map<String, String>> authenticationHeaders,
             ControlCodecs codecs,
             Executor executor,
@@ -214,6 +220,7 @@ public final class HttpWorkerChannel
         this.coordinatorInstanceId = requireNonNull(coordinatorInstanceId, "coordinatorInstanceId is null");
         this.streamClient = requireNonNull(streamClient, "streamClient is null");
         this.sideClient = requireNonNull(sideClient, "sideClient is null");
+        this.payloadBudgetBytes = payloadBudgetBytes;
         this.authenticationHeaders = requireNonNull(authenticationHeaders, "authenticationHeaders is null");
         this.codecs = requireNonNull(codecs, "codecs is null");
         this.executor = requireNonNull(executor, "executor is null");
@@ -310,7 +317,7 @@ public final class HttpWorkerChannel
         }
         else {
             String payloadId = UUID.randomUUID().toString();
-            outbound = new Outbound(command.sequence(), commandFrame(command, FLAG_EXTERNAL, payloadId.getBytes(UTF_8)), SettableFuture.create());
+            outbound = new Outbound(command.sequence(), commandFrame(command, FLAG_EXTERNAL, new ExternalPayload(payload.length, payloadId).encode()), SettableFuture.create());
             upload(command.taskId(), payloadId, payload, outbound.uploaded, 0, 0);
         }
         synchronized (this) {
@@ -620,69 +627,98 @@ public final class HttpWorkerChannel
             case HEARTBEAT_ACK -> {}
             case TASK_STATUS -> payload(stream, frame, payload -> onStatus(codecs.decodeTaskStatus(payload)));
             case TASK_FILTERS -> payload(stream, frame, payload -> onFilters(codecs.decodeTaskFilters(payload)));
-            case COMMAND_REJECTED -> payload(stream, frame, payload -> onRejected(codecs.decodeCommandRejected(payload)));
-            default -> throw new ControlFrames.ControlProtocolException("Unexpected frame type %s from node %s".formatted(frame.type(), nodeId));
+            case COMMAND_REJECTED -> {
+                if (frame.isExternal()) {
+                    payload(stream, frame, payload -> onRejected(codecs.decodeCommandRejected(payload)));
+                }
+                else {
+                    // waits for nothing, since the next stream would not bring the reason again
+                    onRejected(codecs.decodeCommandRejected(frame.payload()));
+                }
+            }
+            default -> throw new ControlProtocolException("Unexpected frame type %s from node %s".formatted(frame.type(), nodeId));
         }
     }
 
     /**
-     * Hands the frames of a stream on in the order they came. A payload too large for a frame comes on its own
+     * Hands frames of a stream on in the order they came. A payload too large for a frame comes on its own
      * request, and the frames behind it wait for it, since a done status must not overtake the filters ahead of
-     * it. A payload that cannot be fetched breaks the stream, and the worker sends its current state again on the
-     * next one. A payload larger than the coordinator accepts would break that one too, so it ends its task instead.
+     * it. Payloads are fetched ahead of their turn, which saves a round trip for each, but only while the ones
+     * fetched and not yet handed on fit the largest response the coordinator accepts. The rest stay on the worker.
+     * A payload that cannot be fetched breaks the stream, and the worker sends its current state again on the next
+     * one. A payload larger than the coordinator accepts would break that one too, so it ends its task instead.
      */
     private void payload(Stream stream, Frame frame, Consumer<byte[]> consumer)
+            throws ControlProtocolException
     {
-        if (stream.delivered.isDone()) {
-            if (stream.delivered.state() != Future.State.SUCCESS) {
-                // a frame ahead of this one was lost, so the stream is breaking, and its successor brings the current state
-                return;
-            }
-            if (!frame.isExternal()) {
+        Future.State previous = stream.delivered.state();
+        if (previous == Future.State.FAILED || previous == Future.State.CANCELLED) {
+            // a frame ahead of this one was lost, so the stream is breaking, and its successor brings the current state
+            return;
+        }
+        if (!frame.isExternal()) {
+            if (previous == Future.State.SUCCESS) {
                 consumer.accept(frame.payload());
-                return;
-            }
-        }
-        ListenableFuture<Optional<byte[]>> bytes;
-        if (frame.isExternal()) {
-            // TODO bound the payloads held here: they are all fetched at once, while each waits for the ones ahead of it
-            String payloadId = new String(frame.payload(), UTF_8);
-            Request request = prepareGet()
-                    .setUri(uriBuilderFrom(controlUri).appendPath("payload").appendPath(payloadId).build())
-                    .setHeader(HeaderName.of(COORDINATOR_ID_HEADER), coordinatorId)
-                    .build();
-            bytes = sideClient.executeAsync(request, new BytesResponseHandler());
-        }
-        else {
-            bytes = immediateFuture(Optional.of(frame.payload()));
-        }
-        ListenableFuture<Void> previous = stream.delivered;
-        ListenableFuture<Void> delivered = Futures.whenAllSucceed(previous, bytes).call(() -> {
-            Optional<byte[]> payload = Futures.getDone(bytes);
-            if (payload.isPresent()) {
-                consumer.accept(payload.get());
             }
             else {
-                onPayloadTooLarge(new String(frame.payload(), UTF_8));
+                deliver(stream, frame, immediateFuture(frame.payload()), consumer);
             }
-            return null;
-        }, executor);
-        stream.delivered = delivered;
-        Futures.addCallback(delivered, new FutureCallback<>()
-        {
-            @Override
-            public void onSuccess(Void result) {}
+            return;
+        }
+        ExternalPayload external = ExternalPayload.decode(frame.payload());
+        ListenableFuture<Optional<byte[]>> fetched = stream.fetch(external);
+        // a failed fetch breaks the stream at once, not only when its turn comes
+        addExceptionCallback(fetched, t -> onFrameLost(stream, frame, t));
+        deliver(stream, frame, fetched, payload -> payload.ifPresentOrElse(consumer, () -> onPayloadTooLarge(external.id())));
+        addSuccessCallback(stream.delivered, () -> stream.release(external));
+    }
 
-            @Override
-            public void onFailure(Throwable t)
-            {
-                // every frame behind a lost one fails with it, and only the lost one is worth a warning
-                if (!previous.isDone() || previous.state() == Future.State.SUCCESS) {
-                    log.warn(t, "Failed to take a %s frame of the control stream from node %s", frame.type(), nodeId);
-                }
-                stream.abort(t);
+    /**
+     * Hands a frame on once the frames ahead of it were handed on and its content is here.
+     */
+    private <T> void deliver(Stream stream, Frame frame, ListenableFuture<T> content, Consumer<T> consumer)
+    {
+        stream.delivered = Futures.transform(
+                Futures.transformAsync(stream.delivered, _ -> content, directExecutor()),
+                value -> {
+                    consumer.accept(value);
+                    return null;
+                },
+                executor);
+        addExceptionCallback(stream.delivered, t -> onFrameLost(stream, frame, t));
+    }
+
+    private void onFrameLost(Stream stream, Frame frame, Throwable t)
+    {
+        // every frame behind a lost one is lost with it, and only the first one is worth a warning
+        if (stream.stopFetches()) {
+            if (isEndedOrReplaced(stream)) {
+                // the worker drops the payloads of a stream when it closes, and the next one brings the current state
+                log.debug(t, "Failed to take a %s frame of ended control stream %s from node %s", frame.type(), stream.generation, nodeId);
             }
-        }, directExecutor());
+            else {
+                log.warn(t, "Failed to take a %s frame of the control stream from node %s", frame.type(), nodeId);
+            }
+        }
+        stream.abort(t);
+    }
+
+    private ListenableFuture<Optional<byte[]>> fetchPayload(String payloadId)
+    {
+        Request request = prepareGet()
+                .setUri(uriBuilderFrom(controlUri).appendPath("payload").appendPath(payloadId).build())
+                .setHeader(HeaderName.of(COORDINATOR_ID_HEADER), coordinatorId)
+                .build();
+        return sideClient.executeAsync(request, new BytesResponseHandler());
+    }
+
+    /**
+     * Whether the stream ended, or another one took its place or is about to. The worker closes the
+     * older stream before the welcome of the newer one reaches this channel.
+     */
+    private synchronized boolean isEndedOrReplaced(Stream stream)
+    {
+        return stream != pending && (stream != current || pending != null);
     }
 
     private void onPayloadTooLarge(String payloadId)
@@ -928,6 +964,8 @@ public final class HttpWorkerChannel
 
     private record Outbound(long sequence, Frame frame, SettableFuture<Void> uploaded) {}
 
+    private record PayloadFetch(ExternalPayload payload, SettableFuture<Optional<byte[]>> bytes) {}
+
     private final class Stream
     {
         private final long generation;
@@ -945,6 +983,14 @@ public final class HttpWorkerChannel
         private volatile Optional<String> reportedInstance = Optional.empty();
         // the delivery of the last frame, set only by the reader of the response
         private ListenableFuture<Void> delivered = immediateVoidFuture();
+        // the payloads that wait for room in the budget, in stream order
+        @GuardedBy("this")
+        private final ArrayDeque<PayloadFetch> waitingFetches = new ArrayDeque<>();
+        // the sizes of the payloads from the start of their fetch until they were handed on
+        @GuardedBy("this")
+        private long heldBytes;
+        @GuardedBy("this")
+        private boolean fetchesStopped;
 
         private Stream(long generation)
         {
@@ -1068,6 +1114,63 @@ public final class HttpWorkerChannel
             }
             finally {
                 content.close();
+            }
+        }
+
+        /**
+         * Fetches a payload once the payloads the stream named before it are on their way, and it fits the
+         * budget or nothing else is held.
+         */
+        private ListenableFuture<Optional<byte[]>> fetch(ExternalPayload payload)
+        {
+            PayloadFetch fetch = new PayloadFetch(payload, SettableFuture.create());
+            synchronized (this) {
+                // on a breaking stream the delivery fails with the lost frame ahead of it, so nothing waits for these bytes
+                if (!fetchesStopped) {
+                    waitingFetches.add(fetch);
+                }
+            }
+            startFetches();
+            return fetch.bytes();
+        }
+
+        /**
+         * Gives back the room of a payload that was handed on.
+         */
+        private void release(ExternalPayload payload)
+        {
+            synchronized (this) {
+                heldBytes -= payload.size();
+            }
+            startFetches();
+        }
+
+        /**
+         * Drops the fetches that wait, and returns whether this call was the one to stop them.
+         */
+        private synchronized boolean stopFetches()
+        {
+            waitingFetches.clear();
+            boolean stopped = !fetchesStopped;
+            fetchesStopped = true;
+            return stopped;
+        }
+
+        private void startFetches()
+        {
+            while (true) {
+                PayloadFetch fetch;
+                synchronized (this) {
+                    fetch = waitingFetches.peek();
+                    // a payload larger than the budget is fetched alone
+                    if (fetch == null || (heldBytes > 0 && heldBytes + fetch.payload().size() > payloadBudgetBytes)) {
+                        return;
+                    }
+                    waitingFetches.remove();
+                    heldBytes += fetch.payload().size();
+                }
+                // a client that refuses the request fails the fetch, so the stream breaks
+                fetch.bytes().setFuture(Futures.submitAsync(() -> fetchPayload(fetch.payload().id()), directExecutor()));
             }
         }
 

@@ -33,8 +33,8 @@ import static java.util.Objects.requireNonNull;
  * The binary envelope of the control session. Every frame has an eight byte header, the protocol
  * version, the frame type, flags and the payload length, followed by the payload. A payload is
  * at most {@link #MAX_PAYLOAD_BYTES}, so one large message cannot hold back the frames behind it on
- * the ordered stream. A larger message travels on its own request, and its frame carries only the
- * id it was stored under, marked with {@link #FLAG_EXTERNAL}.
+ * the ordered stream. A larger message travels on its own request, and its frame carries only its
+ * size and the id it was stored under, marked with {@link #FLAG_EXTERNAL}. See {@link ExternalPayload}.
  * <p>
  * The payload of a command frame starts with the task and the sequence of the command, ahead of
  * its body, so a worker hands the command to its task without decoding the body. See
@@ -46,7 +46,7 @@ public final class ControlFrames
     public static final int HEADER_BYTES = 8;
     public static final int MAX_PAYLOAD_BYTES = 64 * 1024;
 
-    // the payload is the id of a payload uploaded on its own request
+    // the message travels on its own request, and the frame has its size and id instead
     public static final int FLAG_EXTERNAL = 1;
     private static final int KNOWN_FLAGS = FLAG_EXTERNAL;
 
@@ -221,8 +221,8 @@ public final class ControlFrames
     }
 
     /**
-     * The payload of a command frame. The body is the encoded command, or the id it was uploaded
-     * under for an external frame.
+     * The payload of a command frame. The body is the encoded command, or the {@link ExternalPayload}
+     * that names it for an external frame.
      */
     public record CommandPayload(TaskId taskId, long sequence, byte[] body)
     {
@@ -270,6 +270,41 @@ public final class ControlFrames
                 throw new ControlProtocolException("Control command has an invalid task id");
             }
             return new CommandPayload(taskId, buffer.getLong(Short.BYTES + idLength), Arrays.copyOfRange(payload, bodyOffset, payload.length));
+        }
+    }
+
+    /**
+     * Stands in a frame for a message that travels on its own request: the size of the message in bytes,
+     * so the receiver can plan for it before it fetches it, and the id it is stored under.
+     */
+    public record ExternalPayload(int size, String id)
+    {
+        public ExternalPayload
+        {
+            checkArgument(size >= 0, "size is negative: %s", size);
+            requireNonNull(id, "id is null");
+        }
+
+        public byte[] encode()
+        {
+            byte[] id = this.id.getBytes(UTF_8);
+            return ByteBuffer.allocate(Integer.BYTES + id.length)
+                    .putInt(size)
+                    .put(id)
+                    .array();
+        }
+
+        public static ExternalPayload decode(byte[] body)
+                throws ControlProtocolException
+        {
+            if (body.length < Integer.BYTES) {
+                throw new ControlProtocolException("External control payload of %s bytes is shorter than its size field".formatted(body.length));
+            }
+            int size = ByteBuffer.wrap(body).getInt();
+            if (size < 0) {
+                throw new ControlProtocolException("External control payload has negative size %s".formatted(size));
+            }
+            return new ExternalPayload(size, new String(body, Integer.BYTES, body.length - Integer.BYTES, UTF_8));
         }
     }
 

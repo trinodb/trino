@@ -91,6 +91,7 @@ public final class WorkerChannels
     private final WorkerControlService localService;
     private final ControlCodecs codecs;
     private final HttpClient sideClient;
+    private final long payloadBudgetBytes;
     private final InternalAuthenticationManager authenticationManager;
     private final Duration heartbeatInterval;
     private final Duration sessionRotationInterval;
@@ -130,6 +131,7 @@ public final class WorkerChannels
         this.localService = requireNonNull(localService, "localService is null");
         this.codecs = requireNonNull(codecs, "codecs is null");
         this.sideClient = requireNonNull(sideClient, "sideClient is null");
+        this.payloadBudgetBytes = sideClientConfig.getMaxResponseContentLength().toBytes();
         this.authenticationManager = requireNonNull(authenticationManager, "authenticationManager is null");
         this.heartbeatInterval = config.getHeartbeatInterval();
         this.sessionRotationInterval = config.getSessionRotationInterval();
@@ -250,6 +252,7 @@ public final class WorkerChannels
                 coordinatorInstanceId,
                 streamClient,
                 sideClient,
+                payloadBudgetBytes,
                 this::authenticationHeaders,
                 codecs,
                 executor,
