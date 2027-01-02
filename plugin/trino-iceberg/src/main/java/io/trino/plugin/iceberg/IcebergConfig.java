@@ -78,6 +78,8 @@ public class IcebergConfig
     private CatalogType catalogType = HIVE_METASTORE;
     private Duration dynamicFilteringWaitTimeout = new Duration(1, SECONDS);
     private boolean tableStatisticsEnabled = true;
+    private Duration tableStatisticsCacheTtl = new Duration(1, HOURS);
+    private DataSize tableStatisticsCacheMaxRetainedSize = DataSize.of(128, MEGABYTE);
     private boolean collectExtendedStatisticsOnWrite = true;
     private NdvSketchAlgorithm ndvSketchAlgorithm = NdvSketchAlgorithm.THETA;
     private boolean projectionPushdownEnabled = true;
@@ -274,6 +276,34 @@ public class IcebergConfig
     public IcebergConfig setTableStatisticsEnabled(boolean tableStatisticsEnabled)
     {
         this.tableStatisticsEnabled = tableStatisticsEnabled;
+        return this;
+    }
+
+    @NotNull
+    public Duration getTableStatisticsCacheTtl()
+    {
+        return tableStatisticsCacheTtl;
+    }
+
+    @Config("iceberg.table-statistics.cache-ttl")
+    @ConfigDescription("Caching duration for table statistics computed from manifests and statistics files. 0s disables the cache")
+    public IcebergConfig setTableStatisticsCacheTtl(Duration tableStatisticsCacheTtl)
+    {
+        this.tableStatisticsCacheTtl = tableStatisticsCacheTtl;
+        return this;
+    }
+
+    @NotNull
+    public DataSize getTableStatisticsCacheMaxRetainedSize()
+    {
+        return tableStatisticsCacheMaxRetainedSize;
+    }
+
+    @Config("iceberg.table-statistics.cache-max-retained-size")
+    @ConfigDescription("Maximum retained size of table statistics stored in cache")
+    public IcebergConfig setTableStatisticsCacheMaxRetainedSize(DataSize tableStatisticsCacheMaxRetainedSize)
+    {
+        this.tableStatisticsCacheMaxRetainedSize = tableStatisticsCacheMaxRetainedSize;
         return this;
     }
 

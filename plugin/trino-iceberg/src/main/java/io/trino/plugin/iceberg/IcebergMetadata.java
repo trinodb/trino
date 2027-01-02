@@ -403,6 +403,7 @@ import static io.trino.plugin.iceberg.IcebergUtil.getTopLevelColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.isGcEnabled;
 import static io.trino.plugin.iceberg.IcebergUtil.loadDataManifestsFromSnapshot;
 import static io.trino.plugin.iceberg.IcebergUtil.newCreateTableTransaction;
+import static io.trino.plugin.iceberg.IcebergUtil.scanPlanningExecutor;
 import static io.trino.plugin.iceberg.IcebergUtil.schemaFromMetadata;
 import static io.trino.plugin.iceberg.IcebergUtil.validateOrcBloomFilterColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.validateParquetBloomFilterColumns;
@@ -414,6 +415,7 @@ import static io.trino.plugin.iceberg.SortFieldUtils.parseSortFields;
 import static io.trino.plugin.iceberg.StructLikeWrapperWithFieldIdToIndex.createStructLikeWrapper;
 import static io.trino.plugin.iceberg.TableStatisticsReader.columnsWithNdvSketch;
 import static io.trino.plugin.iceberg.TableStatisticsReader.getLatestStatisticsFile;
+import static io.trino.plugin.iceberg.TableStatisticsReader.mergeColumnStatistics;
 import static io.trino.plugin.iceberg.TableStatisticsReader.resolveNdvSketchAlgorithm;
 import static io.trino.plugin.iceberg.TableStatisticsWriter.StatsUpdateMode.INCREMENTAL_UPDATE;
 import static io.trino.plugin.iceberg.TableStatisticsWriter.StatsUpdateMode.REPLACE;
@@ -1098,7 +1100,7 @@ public class IcebergMetadata
                 TableScan tableScan = icebergTable.newScan()
                         .useSnapshot(snapshotId)
                         .filter(toIcebergExpression(enforcedPredicate, schemaFor(icebergTable, snapshotId)))
-                        .planWith(icebergPlanningExecutor);
+                        .planWith(scanPlanningExecutor(icebergTable.snapshot(snapshotId), icebergTable.io(), icebergPlanningExecutor));
 
                 Map<Integer, PartitionSpec> specsById = icebergTable.specs();
                 try (CloseableIterable<FileScanTask> fileScanTasks = tableScan.planFiles()) {
@@ -5181,18 +5183,6 @@ public class IcebergMetadata
             valueHolder.set(merged);
             return merged;
         }
-    }
-
-    private static TableStatistics mergeColumnStatistics(TableStatistics currentStats, TableStatistics newStats)
-    {
-        requireNonNull(newStats, "newStats is null");
-        TableStatistics.Builder statisticsBuilder = TableStatistics.builder();
-        if (currentStats != null) {
-            currentStats.getColumnStatistics().forEach(statisticsBuilder::setColumnStatistics);
-        }
-        statisticsBuilder.setRowCount(newStats.getRowCount());
-        newStats.getColumnStatistics().forEach(statisticsBuilder::setColumnStatistics);
-        return statisticsBuilder.build();
     }
 
     private static void checkDefaultValueCompatibility(int formatVersion, ColumnMetadata column)

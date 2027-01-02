@@ -73,6 +73,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableScan;
 import org.apache.iceberg.encryption.EncryptedInputFile;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.encryption.NativeEncryptionInputFile;
@@ -116,6 +117,7 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Sets.intersection;
 import static com.google.common.math.LongMath.saturatedAdd;
 import static com.google.common.primitives.Ints.saturatedCast;
+import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.airlift.concurrent.MoreFutures.toCompletableFuture;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
@@ -134,6 +136,7 @@ import static io.trino.plugin.iceberg.IcebergUtil.getModificationTime;
 import static io.trino.plugin.iceberg.IcebergUtil.getPartitionKeys;
 import static io.trino.plugin.iceberg.IcebergUtil.getPartitionValues;
 import static io.trino.plugin.iceberg.IcebergUtil.getPathDomain;
+import static io.trino.plugin.iceberg.IcebergUtil.hasFewManifests;
 import static io.trino.plugin.iceberg.StructLikeWrapperWithFieldIdToIndex.createStructLikeWrapper;
 import static io.trino.plugin.iceberg.TransformUtils.ICEBERG_BUCKET_PATTERN;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
@@ -361,6 +364,12 @@ public class IcebergSplitSource
                                 // Newly added column may not be found in current snapshot schema until new files are added
                                 .filter(Objects::nonNull)
                                 .collect(toImmutableList()));
+            }
+
+            // Plan a snapshot of few manifests on this thread, as described in scanPlanningExecutor. The split manager
+            // leaves the decision here, so that reading a manifest list that is not cached does not hold up its caller
+            if (tableScan instanceof TableScan dataScan && hasFewManifests(dataScan.snapshot(), fileIo)) {
+                scan = (Scan) scan.planWith(newDirectExecutorService());
             }
 
             synchronized (closer) {

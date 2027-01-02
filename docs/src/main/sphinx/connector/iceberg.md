@@ -150,6 +150,18 @@ implementation is used:
     query plan and therefore improve query processing performance. Setting to
     `false` is not recommended and does not disable statistics gathering.
   - `true`
+* - `iceberg.table-statistics.cache-ttl`
+  - Caching duration for table statistics computed from manifests and
+    statistics files. Statistics are cached for each table metadata file,
+    snapshot, and predicate, so a repeated query on an unchanged table reuses
+    them. Any change to the table, including `ANALYZE`, writes a new metadata
+    file, so the cache never returns outdated statistics. The value `0s`
+    disables the cache.
+  - `1h`
+* - `iceberg.table-statistics.cache-max-retained-size`
+  - Maximum retained size of table statistics stored in cache. Must be
+    specified in [](prop-type-data-size) values such as `64MB`.
+  - `128MB`
 * - `iceberg.extended-statistics.collect-on-write`
   - Enable collection of extended statistics for write operations. The
     equivalent catalog session property is

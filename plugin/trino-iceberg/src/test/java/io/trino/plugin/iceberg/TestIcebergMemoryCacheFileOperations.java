@@ -159,6 +159,32 @@ public class TestIcebergMemoryCacheFileOperations
     }
 
     @Test
+    public void testStatisticsOfNoMatchingDataFile()
+    {
+        assertUpdate("CREATE TABLE test_statistics_no_matching_data_file(key varchar, data varchar) WITH (partitioning = ARRAY['key'])");
+        assertUpdate("INSERT INTO test_statistics_no_matching_data_file VALUES ('p1', '1-abc'), ('p3', '3-xyz')", 2);
+
+        // The manifest holds partitions p1 to p3, so it is decoded to find that no data file matches
+        assertFileSystemAccesses(
+                "SHOW STATS FOR (SELECT * FROM test_statistics_no_matching_data_file WHERE key = 'p2')",
+                ImmutableMultiset.<CacheOperation>builder()
+                        .add(new CacheOperation("BlobCache.get", METADATA_JSON))
+                        .add(new CacheOperation("Input.readFully", METADATA_JSON))
+                        .add(new CacheOperation("InputFile.length", METADATA_JSON))
+                        .addCopies(new CacheOperation("BlobCache.get", SNAPSHOT), 2)
+                        .add(new CacheOperation("BlobCache.get", MANIFEST))
+                        .add(new CacheOperation("Input.readFully", MANIFEST))
+                        .build());
+
+        // The statistics of no rows are cached
+        assertFileSystemAccesses(
+                "SHOW STATS FOR (SELECT * FROM test_statistics_no_matching_data_file WHERE key = 'p2')",
+                ImmutableMultiset.<CacheOperation>builder()
+                        .add(new CacheOperation("BlobCache.get", METADATA_JSON))
+                        .build());
+    }
+
+    @Test
     public void testJoin()
     {
         assertUpdate("CREATE TABLE test_join_t1 AS SELECT 2 AS age, 'id1' AS id", 1);
@@ -176,11 +202,12 @@ public class TestIcebergMemoryCacheFileOperations
                         .addCopies(new CacheOperation("BlobCache.get", DATA), 2)
                         .build());
 
+        // The table statistics are cached, so only the splits read the manifests
         assertFileSystemAccesses("SELECT name, age FROM test_join_t1 JOIN test_join_t2 ON test_join_t2.id = test_join_t1.id",
                 ImmutableMultiset.<CacheOperation>builder()
                         .addCopies(new CacheOperation("BlobCache.get", METADATA_JSON), 2)
                         .addCopies(new CacheOperation("BlobCache.get", SNAPSHOT), 4)
-                        .addCopies(new CacheOperation("BlobCache.get", MANIFEST), 4)
+                        .addCopies(new CacheOperation("BlobCache.get", MANIFEST), 2)
                         .addCopies(new CacheOperation("BlobCache.get", DATA), 2)
                         .build());
     }

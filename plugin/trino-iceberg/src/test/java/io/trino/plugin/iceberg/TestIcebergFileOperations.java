@@ -121,8 +121,9 @@ public class TestIcebergFileOperations
         queryRunner.installPlugin(new TestingIcebergPlugin(dataDirectory));
         queryRunner.createCatalog(ICEBERG_CATALOG, "iceberg", ImmutableMap.<String, String>builder()
                 .put("iceberg.split-manager-threads", "0")
-                // FS accesses with metadata cache are tested separately in io.trino.plugin.iceberg.TestIcebergMemoryCacheFileOperations
+                // FS accesses with metadata cache and table statistics cache are tested separately in io.trino.plugin.iceberg.TestIcebergMemoryCacheFileOperations
                 .put("iceberg.metadata-cache.enabled", "false")
+                .put("iceberg.table-statistics.cache-ttl", "0s")
                 .buildOrThrow());
 
         metastore = getHiveMetastore(queryRunner);
@@ -549,6 +550,16 @@ public class TestIcebergFileOperations
                 ALL_FILES,
                 ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(MANIFEST, "InputFile.newStream"))
+                        .add(new FileOperation(METADATA_JSON, "InputFile.newStream"))
+                        .add(new FileOperation(SNAPSHOT, "InputFile.length"))
+                        .add(new FileOperation(SNAPSHOT, "InputFile.newStream"))
+                        .build());
+
+        // The manifest list holds the row count, so no manifest is read
+        assertFileSystemAccesses(
+                "SELECT count(*) FROM test_aggregation_pushdown",
+                ALL_FILES,
+                ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(METADATA_JSON, "InputFile.newStream"))
                         .add(new FileOperation(SNAPSHOT, "InputFile.length"))
                         .add(new FileOperation(SNAPSHOT, "InputFile.newStream"))

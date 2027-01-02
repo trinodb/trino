@@ -26,6 +26,7 @@ import io.trino.testing.QueryRunner;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.testing.sql.TestTable;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.data.GenericRecord;
@@ -139,6 +140,9 @@ public class TestIcebergAggregationPushdown
 
             // Deleting every row removes the data files instead of writing delete files
             assertUpdate("DELETE FROM " + table.getName(), 2);
+            assertThat(query("SELECT count(*) FROM " + table.getName()))
+                    .isFullyPushedDown()
+                    .matches("VALUES BIGINT '0'");
             assertThat(query("SELECT count(*), min(x) FROM " + table.getName()))
                     .isFullyPushedDown()
                     .matches("VALUES (BIGINT '0', CAST(NULL AS bigint))");
@@ -261,6 +265,7 @@ public class TestIcebergAggregationPushdown
             assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 1), (2, 1), (3, 2), (4, 2)", 4);
             assertUpdate("DELETE FROM " + table.getName() + " WHERE x = 2", 1);
 
+            assertNotPushedDown("SELECT count(*) FROM " + table.getName());
             assertNotPushedDown("SELECT count(*), max(x) FROM " + table.getName());
             assertNotPushedDown("SELECT count(*), max(x) FROM " + table.getName() + " WHERE part = 1");
             // The delete file applies only to the files of the other partition
@@ -271,12 +276,14 @@ public class TestIcebergAggregationPushdown
         try (TestTable table = newTrinoTable("test_deletion_vectors_", "(x bigint) WITH (format_version = 3)")) {
             assertUpdate("INSERT INTO " + table.getName() + " VALUES 1, 2, 3", 3);
             assertUpdate("DELETE FROM " + table.getName() + " WHERE x = 3", 1);
+            assertNotPushedDown("SELECT count(*) FROM " + table.getName());
             assertNotPushedDown("SELECT count(*), max(x) FROM " + table.getName());
         }
 
         try (TestTable table = newTrinoTable("test_equality_deletes_", "(x bigint, y bigint)")) {
             assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 10), (2, 20), (3, 30)", 3);
             writeEqualityDeleteForTable(loadTable(table.getName()), fileSystemFactory, Optional.empty(), Optional.empty(), ImmutableMap.of("x", 3L), Optional.empty());
+            assertNotPushedDown("SELECT count(*) FROM " + table.getName());
             assertNotPushedDown("SELECT count(*), max(x), max(y) FROM " + table.getName())
                     .matches("VALUES (BIGINT '2', BIGINT '2', BIGINT '20')");
         }
@@ -365,6 +372,7 @@ public class TestIcebergAggregationPushdown
 
     @Test
     public void testTimeTravel()
+            throws IOException
     {
         try (TestTable table = newTrinoTable("test_time_travel_", "(x bigint)")) {
             assertUpdate("INSERT INTO " + table.getName() + " VALUES 1, 2", 2);
@@ -389,6 +397,19 @@ public class TestIcebergAggregationPushdown
                     .skipResultsCorrectnessCheckForPushdown()
                     .isFullyPushedDown()
                     .matches("VALUES (1, BIGINT '1')");
+        }
+
+        try (TestTable table = newTrinoTable("test_time_travel_new_branch_", "(x bigint)")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 1, 2, 3", 3);
+            // The snapshot that creates a branch keeps the files of main, while its summary counts only the files it adds
+            BaseTable icebergTable = loadTable(table.getName());
+            icebergTable.newAppend()
+                    .appendFile(writeIcebergFile(icebergTable, List.of(Map.<String, Object>of("x", 10L))))
+                    .toBranch("new_branch")
+                    .commit();
+            assertThat(query("SELECT count(*) FROM " + table.getName() + " FOR VERSION AS OF 'new_branch'"))
+                    .isFullyPushedDown()
+                    .matches("VALUES BIGINT '4'");
         }
     }
 
@@ -473,6 +494,12 @@ public class TestIcebergAggregationPushdown
     private static void appendIcebergWrittenFile(BaseTable icebergTable, List<Map<String, Object>> rows)
             throws IOException
     {
+        icebergTable.newAppend().appendFile(writeIcebergFile(icebergTable, rows)).commit();
+    }
+
+    private static DataFile writeIcebergFile(BaseTable icebergTable, List<Map<String, Object>> rows)
+            throws IOException
+    {
         Schema schema = icebergTable.schema();
         List<Record> records = rows.stream()
                 .map(row -> {
@@ -495,6 +522,6 @@ public class TestIcebergAggregationPushdown
                 writer.write(record);
             }
         }
-        icebergTable.newAppend().appendFile(writer.toDataFile()).commit();
+        return writer.toDataFile();
     }
 }

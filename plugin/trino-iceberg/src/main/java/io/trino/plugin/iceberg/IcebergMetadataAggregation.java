@@ -13,9 +13,11 @@
  */
 package io.trino.plugin.iceberg;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.log.Logger;
+import io.trino.plugin.iceberg.IcebergUtil.SnapshotManifests;
 import io.trino.spi.connector.AggregateFunction;
 import io.trino.spi.connector.AggregationApplicationResult;
 import io.trino.spi.connector.Assignment;
@@ -28,6 +30,7 @@ import io.trino.spi.predicate.TupleDomain;
 import jakarta.annotation.Nullable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -45,6 +48,7 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -61,9 +65,12 @@ import static io.trino.plugin.iceberg.ColumnIdentity.primitiveColumnIdentity;
 import static io.trino.plugin.iceberg.ExpressionConverter.toIcebergExpression;
 import static io.trino.plugin.iceberg.IcebergUtil.getIdentityPartitions;
 import static io.trino.plugin.iceberg.IcebergUtil.getPartitionKeys;
+import static io.trino.plugin.iceberg.IcebergUtil.loadManifests;
+import static io.trino.plugin.iceberg.IcebergUtil.scanPlanningExecutor;
 import static io.trino.plugin.iceberg.TableType.DATA;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static java.lang.Double.isNaN;
+import static java.lang.Math.addExact;
 import static java.util.Objects.requireNonNull;
 import static org.apache.iceberg.FileFormat.PARQUET;
 import static org.apache.iceberg.types.Conversions.fromByteBuffer;
@@ -73,7 +80,8 @@ import static org.apache.iceberg.util.SnapshotUtil.schemaFor;
 
 /**
  * Answers {@code count(*)}, {@code count(column)}, {@code min(column)} and {@code max(column)}, globally or grouped by
- * identity partition columns, from the file metrics in the table manifests.
+ * identity partition columns, from the file metrics in the table manifests. An unfiltered {@code count(*)} is answered
+ * from the row counts in the manifest list without reading the manifests, when no delete files are live.
  * <p>
  * The answer must equal what reading the data files would produce, so the pushdown is refused whenever any matching
  * file has delete files, a filter is not fully decided by the partition values, or a metric the answer needs is
@@ -347,18 +355,31 @@ final class IcebergMetadataAggregation
         }
 
         long snapshotId = table.getSnapshotId().orElseThrow();
-        // Without a filter a live delete file almost always applies to some scanned file, so refuse from the manifest list alone
-        if (table.getEnforcedPredicate().isAll() &&
-                icebergTable.snapshot(snapshotId).deleteManifests(icebergTable.io()).stream()
-                        .anyMatch(manifest -> manifest.hasAddedFiles() || manifest.hasExistingFiles())) {
-            return decline(table, "the snapshot has delete files");
+        if (table.getEnforcedPredicate().isAll()) {
+            SnapshotManifests manifests = loadManifests(icebergTable.snapshot(snapshotId), icebergTable.io());
+            // Without a filter a live delete file almost always applies to some scanned file, so refuse from the manifest list alone
+            if (manifests.deleteManifests().stream().anyMatch(manifest -> manifest.hasAddedFiles() || manifest.hasExistingFiles())) {
+                return decline(table, "the snapshot has delete files");
+            }
+            if (groupingColumns.isEmpty() && aggregates.stream().allMatch(aggregate -> aggregate.kind() == AggregateKind.COUNT_ALL)) {
+                OptionalLong recordCount = recordCount(manifests.dataManifests());
+                if (recordCount.isPresent()) {
+                    // As in the file scan, no rows create no group
+                    if (recordCount.orElseThrow() > 0) {
+                        groups.put(ImmutableList.of(), aggregates.stream()
+                                .<Accumulator>map(_ -> new CountAccumulator(Optional.empty(), recordCount.orElseThrow()))
+                                .collect(toImmutableList()));
+                    }
+                    return Optional.of(groups);
+                }
+            }
         }
 
         Schema snapshotSchema = schemaFor(icebergTable, snapshotId);
         TableScan scan = icebergTable.newScan()
                 .useSnapshot(snapshotId)
                 .filter(toIcebergExpression(table.getEnforcedPredicate(), snapshotSchema))
-                .planWith(planningExecutor);
+                .planWith(scanPlanningExecutor(icebergTable.snapshot(snapshotId), icebergTable.io(), planningExecutor));
         List<NestedField> statisticsFields = aggregates.stream().flatMap(aggregate -> aggregate.field().stream()).distinct().collect(toImmutableList());
         // A column added after the snapshot is not in its schema
         if (statisticsFields.stream().anyMatch(field -> snapshotSchema.findField(field.fieldId()) == null)) {
@@ -413,6 +434,46 @@ final class IcebergMetadataAggregation
             throw new UncheckedIOException(e);
         }
         return Optional.of(groups);
+    }
+
+    /**
+     * Returns the number of rows in the data manifests from the row counts of the manifest list, or empty when any count is
+     * missing or inconsistent. The counts are supplied by the committer and not verified here, while Iceberg Java always
+     * derives them from the manifests it writes.
+     */
+    @VisibleForTesting
+    static OptionalLong recordCount(List<ManifestFile> dataManifests)
+    {
+        long recordCount = 0;
+        // As in scan planning, a manifest listed twice is read once
+        Set<String> manifestPaths = new HashSet<>();
+        for (ManifestFile manifest : dataManifests) {
+            if (!manifestPaths.add(manifest.path())) {
+                continue;
+            }
+            Integer addedFiles = manifest.addedFilesCount();
+            Integer existingFiles = manifest.existingFilesCount();
+            Long addedRows = manifest.addedRowsCount();
+            Long existingRows = manifest.existingRowsCount();
+            if (addedFiles == null || existingFiles == null || addedRows == null || existingRows == null ||
+                    addedFiles < 0 || existingFiles < 0 || addedRows < 0 || existingRows < 0) {
+                return OptionalLong.empty();
+            }
+            if (addedFiles == 0 && existingFiles == 0) {
+                // As in scan planning, a manifest without added or existing files is skipped, so it must hold no rows either
+                if (addedRows != 0 || existingRows != 0) {
+                    return OptionalLong.empty();
+                }
+                continue;
+            }
+            try {
+                recordCount = addExact(recordCount, addExact(addedRows, existingRows));
+            }
+            catch (ArithmeticException _) {
+                return OptionalLong.empty();
+            }
+        }
+        return OptionalLong.of(recordCount);
     }
 
     private static Optional<List<Optional<String>>> groupKey(PartitionSpec spec, DataFile file, List<IcebergColumnHandle> groupingColumns)
@@ -520,7 +581,13 @@ final class IcebergMetadataAggregation
 
         public CountAccumulator(Optional<NestedField> field)
         {
+            this(field, 0);
+        }
+
+        public CountAccumulator(Optional<NestedField> field, long count)
+        {
             this.field = requireNonNull(field, "field is null");
+            this.count = count;
         }
 
         @Override

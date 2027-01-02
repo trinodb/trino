@@ -14,14 +14,20 @@
 package io.trino.plugin.iceberg;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
+import com.google.common.cache.Weigher;
 import com.google.common.collect.AbstractSequentialIterator;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.primitives.Ints;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
+import io.trino.cache.CacheStatsMBean;
+import io.trino.cache.EvictableCacheBuilder;
 import io.trino.cache.NonEvictableLoadingCache;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
@@ -38,6 +44,7 @@ import io.trino.spi.type.VariantType;
 import jakarta.annotation.Nullable;
 import org.apache.iceberg.BlobMetadata;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.PartitionSpec;
@@ -48,6 +55,8 @@ import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.ManifestEvaluator;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Types;
+import org.weakref.jmx.Managed;
+import org.weakref.jmx.Nested;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -62,6 +71,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
@@ -69,22 +79,30 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.collect.Sets.difference;
 import static com.google.common.collect.Streams.stream;
+import static io.airlift.slice.SizeOf.estimatedSizeOf;
+import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.plugin.base.util.ExecutorUtil.processWithAdditionalThreads;
 import static io.trino.plugin.iceberg.ExpressionConverter.toIcebergExpression;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_INVALID_METADATA;
+import static io.trino.plugin.iceberg.IcebergMetadataColumn.FILE_MODIFIED_TIME;
+import static io.trino.plugin.iceberg.IcebergUtil.INLINE_MANIFEST_DECODE_THRESHOLD;
 import static io.trino.plugin.iceberg.IcebergUtil.getPathDomain;
 import static io.trino.plugin.iceberg.IcebergUtil.loadDataManifests;
 import static io.trino.plugin.iceberg.NdvSketchAlgorithm.HLL;
 import static io.trino.plugin.iceberg.NdvSketchAlgorithm.THETA;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
+import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Long.parseLong;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.function.Function.identity;
 import static java.util.stream.Collectors.groupingBy;
 import static java.util.stream.Collectors.toUnmodifiableMap;
@@ -96,22 +114,142 @@ public final class TableStatisticsReader
 
     public static final String NDV_PROPERTY = "ndv";
 
-    @VisibleForTesting
-    static final int INLINE_MANIFEST_DECODE_THRESHOLD = 4;
+    private static final long TABLE_STATISTICS_INSTANCE_SIZE = instanceSize(TableStatistics.class) + instanceSize(Estimate.class);
+    private static final long COLUMN_STATISTICS_INSTANCE_SIZE = instanceSize(ColumnStatistics.class) + 4 * instanceSize(Estimate.class) + instanceSize(DoubleRange.class);
 
     private final TypeManager typeManager;
     private final ExecutorService icebergPlanningExecutor;
+    private final Cache<CacheKey, TableStatistics> cache;
 
     @Inject
     public TableStatisticsReader(
             TypeManager typeManager,
-            @ForIcebergPlanning ExecutorService icebergPlanningExecutor)
+            @ForIcebergPlanning ExecutorService icebergPlanningExecutor,
+            IcebergConfig config)
     {
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.icebergPlanningExecutor = requireNonNull(icebergPlanningExecutor, "icebergPlanningExecutor is null");
+        this.cache = EvictableCacheBuilder.newBuilder()
+                .expireAfterWrite(config.getTableStatisticsCacheTtl().toMillis(), MILLISECONDS)
+                .weigher((Weigher<CacheKey, TableStatistics>) (key, value) -> Ints.saturatedCast(key.retainedSizeInBytes() + retainedSizeInBytes(value)))
+                .maximumWeight(config.getTableStatisticsCacheMaxRetainedSize().toBytes())
+                .shareNothingWhenDisabled()
+                .recordStats()
+                .build();
     }
 
+    @Managed
+    @Nested
+    public CacheStatsMBean getTableStatisticsCacheStats()
+    {
+        return new CacheStatsMBean(cache);
+    }
+
+    /**
+     * Returns statistics of {@code projectedColumns}. They are cached across queries for each
+     * metadata file, snapshot and predicate: a metadata file is never rewritten, and every commit, including
+     * one that only replaces the statistics files, writes a new one.
+     */
     public TableStatistics getTableStatistics(
+            IcebergTableHandle tableHandle,
+            Set<IcebergColumnHandle> projectedColumns,
+            Table icebergTable)
+    {
+        Optional<CacheKey> key = cacheKey(tableHandle, icebergTable);
+        if (key.isEmpty()) {
+            return loadTableStatistics(tableHandle, projectedColumns, icebergTable);
+        }
+        AtomicBoolean loaded = new AtomicBoolean();
+        TableStatistics cached;
+        try {
+            cached = uncheckedCacheGet(cache, key.get(), () -> {
+                loaded.set(true);
+                return loadTableStatistics(tableHandle, projectedColumns, icebergTable);
+            });
+        }
+        catch (UncheckedExecutionException e) {
+            // Another query's load failed, for example because it was cancelled; that failure says nothing about this query
+            if (!loaded.get() && !Thread.currentThread().isInterrupted()) {
+                return loadTableStatistics(tableHandle, projectedColumns, icebergTable);
+            }
+            throwIfUnchecked(e.getCause());
+            throw new TrinoException(GENERIC_INTERNAL_ERROR, "Error reading table statistics from cache", e.getCause());
+        }
+        if (loaded.get()) {
+            return cached;
+        }
+        // Statistics of no rows without column statistics cover every column
+        if (isNoRowsWithoutColumns(cached) || cached.getColumnStatistics().keySet().containsAll(projectedColumns)) {
+            return withColumns(cached, projectedColumns);
+        }
+        Set<IcebergColumnHandle> missingColumns = ImmutableSet.copyOf(difference(projectedColumns, cached.getColumnStatistics().keySet()));
+        TableStatistics merged = mergeColumnStatistics(cached, loadTableStatistics(tableHandle, missingColumns, icebergTable));
+        cache.asMap().replace(key.get(), cached, merged);
+        return withColumns(merged, projectedColumns);
+    }
+
+    private static boolean isNoRowsWithoutColumns(TableStatistics statistics)
+    {
+        return statistics.getColumnStatistics().isEmpty() && !statistics.getRowCount().isUnknown() && statistics.getRowCount().getValue() == 0;
+    }
+
+    /**
+     * Restricts cached statistics, which hold the columns of every query that read them, to the requested columns,
+     * so a query gets the same estimates regardless of what other queries cached. The statistics must cover
+     * {@code columns}, or have no column statistics.
+     */
+    private static TableStatistics withColumns(TableStatistics statistics, Set<IcebergColumnHandle> columns)
+    {
+        Map<ColumnHandle, ColumnStatistics> columnStatistics = statistics.getColumnStatistics();
+        if (columnStatistics.size() <= columns.size()) {
+            return statistics;
+        }
+        ImmutableMap.Builder<ColumnHandle, ColumnStatistics> requested = ImmutableMap.builderWithExpectedSize(columns.size());
+        for (IcebergColumnHandle column : columns) {
+            requested.put(column, columnStatistics.get(column));
+        }
+        return new TableStatistics(statistics.getRowCount(), requested.buildOrThrow());
+    }
+
+    private static Optional<CacheKey> cacheKey(IcebergTableHandle tableHandle, Table icebergTable)
+    {
+        if (!(icebergTable instanceof HasTableOperations table)) {
+            return Optional.empty();
+        }
+        // Metadata that was not read from a file has no stable identity to cache by
+        String metadataLocation = table.operations().current().metadataFileLocation();
+        if (metadataLocation == null) {
+            return Optional.empty();
+        }
+        return Optional.of(new CacheKey(
+                metadataLocation,
+                tableHandle.getSnapshotId(),
+                // Skip $file_modified_time in cache key as the statistics do not depend on it
+                tableHandle.getEnforcedPredicate().filter((column, _) -> FILE_MODIFIED_TIME.getId() != column.getId()),
+                tableHandle.getUnenforcedPredicate()));
+    }
+
+    static TableStatistics mergeColumnStatistics(@Nullable TableStatistics currentStats, TableStatistics newStats)
+    {
+        requireNonNull(newStats, "newStats is null");
+        TableStatistics.Builder statisticsBuilder = TableStatistics.builder();
+        if (currentStats != null) {
+            currentStats.getColumnStatistics().forEach(statisticsBuilder::setColumnStatistics);
+        }
+        statisticsBuilder.setRowCount(newStats.getRowCount());
+        newStats.getColumnStatistics().forEach(statisticsBuilder::setColumnStatistics);
+        return statisticsBuilder.build();
+    }
+
+    private static long retainedSizeInBytes(TableStatistics statistics)
+    {
+        return TABLE_STATISTICS_INSTANCE_SIZE + estimatedSizeOf(
+                statistics.getColumnStatistics(),
+                column -> ((IcebergColumnHandle) column).getRetainedSizeInBytes(),
+                _ -> COLUMN_STATISTICS_INSTANCE_SIZE);
+    }
+
+    private TableStatistics loadTableStatistics(
             IcebergTableHandle tableHandle,
             Set<IcebergColumnHandle> projectedColumns,
             Table icebergTable)
@@ -469,5 +607,30 @@ public final class TableStatisticsReader
                                         "record_count"))
                                 .filterRows(filter)),
                 dataFile -> dataFile.copyWithStats(columnIds));
+    }
+
+    private record CacheKey(
+            String metadataLocation,
+            OptionalLong snapshotId,
+            TupleDomain<IcebergColumnHandle> enforcedPredicate,
+            TupleDomain<IcebergColumnHandle> unenforcedPredicate)
+    {
+        private static final int INSTANCE_SIZE = instanceSize(CacheKey.class);
+
+        private CacheKey
+        {
+            requireNonNull(metadataLocation, "metadataLocation is null");
+            requireNonNull(snapshotId, "snapshotId is null");
+            requireNonNull(enforcedPredicate, "enforcedPredicate is null");
+            requireNonNull(unenforcedPredicate, "unenforcedPredicate is null");
+        }
+
+        public long retainedSizeInBytes()
+        {
+            return INSTANCE_SIZE
+                    + estimatedSizeOf(metadataLocation)
+                    + enforcedPredicate.getRetainedSizeInBytes(IcebergColumnHandle::getRetainedSizeInBytes)
+                    + unenforcedPredicate.getRetainedSizeInBytes(IcebergColumnHandle::getRetainedSizeInBytes);
+        }
     }
 }
