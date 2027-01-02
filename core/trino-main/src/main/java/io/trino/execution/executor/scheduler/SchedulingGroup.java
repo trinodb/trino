@@ -31,7 +31,10 @@ import static io.trino.execution.executor.scheduler.State.RUNNING;
 final class SchedulingGroup<T>
 {
     private State state;
+    private boolean isNew = true;
     private long weight;
+    // The part of the weight that stands for the time running tasks are expected to use
+    private long uncommittedWeight;
     private final Map<T, Task> tasks = new HashMap<>();
     private final PriorityQueue<T> runnableQueue = new PriorityQueue<>();
     private final Set<T> blocked = new HashSet<>();
@@ -44,6 +47,7 @@ final class SchedulingGroup<T>
 
     public void enqueue(T handle, long deltaWeight)
     {
+        isNew = false;
         Task task = tasks.get(handle);
 
         if (task == null) {
@@ -57,10 +61,7 @@ final class SchedulingGroup<T>
             task.addWeight(baselineWeight());
         }
 
-        weight -= task.uncommittedWeight();
-        weight += deltaWeight;
-
-        task.commitWeight(deltaWeight);
+        commitWeight(task, deltaWeight);
         task.setState(RUNNABLE);
         runnableQueue.add(handle, task.weight());
         baselineWeights.addOrReplace(handle, task.weight());
@@ -78,6 +79,7 @@ final class SchedulingGroup<T>
         info.setUncommittedWeight(expectedWeight);
         info.setState(RUNNING);
         weight += expectedWeight;
+        uncommittedWeight += expectedWeight;
 
         baselineWeights.addOrReplace(task, info.weight());
 
@@ -91,8 +93,7 @@ final class SchedulingGroup<T>
         Task task = tasks.remove(handle);
         checkArgument(task != null, "Unknown task: %s", handle);
 
-        weight -= task.uncommittedWeight();
-        weight += deltaWeight;
+        commitWeight(task, deltaWeight);
 
         blocked.remove(handle);
         runnableQueue.removeIfPresent(handle);
@@ -108,10 +109,7 @@ final class SchedulingGroup<T>
 
         Task task = tasks.get(handle);
 
-        weight -= task.uncommittedWeight();
-        weight += deltaWeight;
-
-        task.commitWeight(deltaWeight);
+        commitWeight(task, deltaWeight);
         task.setState(BLOCKED);
         // the baseline includes this task, so its saved weight stays non-negative
         baselineWeights.addOrReplace(handle, task.weight());
@@ -136,6 +134,21 @@ final class SchedulingGroup<T>
         weight += delta;
     }
 
+    /// Whether the group never had a task
+    public boolean isNew()
+    {
+        return isNew;
+    }
+
+    /// Replace the weight that was charged when the task started to run with that of the time it used
+    private void commitWeight(Task task, long deltaWeight)
+    {
+        weight -= task.uncommittedWeight();
+        uncommittedWeight -= task.uncommittedWeight();
+        weight += deltaWeight;
+        task.commitWeight(deltaWeight);
+    }
+
     private void updateState()
     {
         if (blocked.size() == tasks.size()) {
@@ -152,6 +165,13 @@ final class SchedulingGroup<T>
     public long weight()
     {
         return weight;
+    }
+
+    /// The weight without the time that running tasks are only expected to use, which must not count against groups
+    /// that start to compete
+    public long committedWeight()
+    {
+        return weight - uncommittedWeight;
     }
 
     public Set<T> tasks()

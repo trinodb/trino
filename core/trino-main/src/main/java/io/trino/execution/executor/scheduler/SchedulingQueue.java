@@ -26,9 +26,12 @@ import java.util.stream.Collectors;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
+import static io.trino.execution.executor.scheduler.FairScheduler.QUANTUM_NANOS;
 import static io.trino.execution.executor.scheduler.State.BLOCKED;
 import static io.trino.execution.executor.scheduler.State.RUNNABLE;
 import static io.trino.execution.executor.scheduler.State.RUNNING;
+import static java.lang.Math.max;
+import static java.lang.Math.min;
 
 /**
  * <p>A queue of tasks that are scheduled for execution. Modeled after
@@ -103,7 +106,6 @@ import static io.trino.execution.executor.scheduler.State.RUNNING;
  *
  * <h2>Implementation notes</h2>
  * <ul>
- *     <li>TODO: Initial weight upon registration</li>
  *     <li>TODO: Weight adjustment during blocking / unblocking</li>
  *     <li>TODO: Uncommitted weight on dequeue</li>
  * </ul>
@@ -115,6 +117,9 @@ final class SchedulingQueue<G, T>
     private final PriorityQueue<G> runnableQueue = new PriorityQueue<>();
     private final Map<G, SchedulingGroup<T>> groups = new HashMap<>();
     private final PriorityQueue<G> baselineWeights = new PriorityQueue<>();
+    // The weight of a group that always got an even share of the time. New groups start here, because the lowest weight
+    // stands still while short tasks keep arriving and leaving, and long ones would never run.
+    private long arrivalWeight;
 
     public void startGroup(G group)
     {
@@ -161,6 +166,7 @@ final class SchedulingQueue<G, T>
         SchedulingGroup<T> info = groups.get(group);
 
         State previousState = info.state();
+        advanceArrivalWeight(info, deltaWeight);
         info.finish(task, deltaWeight);
 
         doTransition(group, info, previousState, info.state());
@@ -173,17 +179,22 @@ final class SchedulingQueue<G, T>
         SchedulingGroup<T> info = groups.get(group);
 
         State previousState = info.state();
+        long startWeight = baselineWeight();
+        if (info.isNew()) {
+            startWeight = max(startWeight, arrivalWeight);
+        }
+        advanceArrivalWeight(info, deltaWeight);
         info.enqueue(task, deltaWeight);
         verify(info.state() == RUNNABLE);
 
         if (previousState == BLOCKED) {
-            // When transitioning from blocked, set the baseline weight to the minimum current weight
-            // to avoid the newly unblocked group from monopolizing the queue while it catches up
-            info.addWeight(baselineWeight());
+            // When transitioning from blocked, start at the minimum current weight, or at the arrival weight for a new
+            // group, to keep the group from monopolizing the queue while it catches up
+            info.addWeight(startWeight);
         }
 
         runnableQueue.addOrReplace(group, info.weight());
-        baselineWeights.addOrReplace(group, info.weight());
+        baselineWeights.addOrReplace(group, info.committedWeight());
 
         verifyState(group);
     }
@@ -195,6 +206,7 @@ final class SchedulingQueue<G, T>
         checkArgument(info.state() == RUNNABLE || info.state() == RUNNING, "Group is already blocked: %s", group);
 
         State previousState = info.state();
+        advanceArrivalWeight(info, deltaWeight);
         info.block(task, deltaWeight);
 
         doTransition(group, info, previousState, info.state());
@@ -214,7 +226,7 @@ final class SchedulingQueue<G, T>
         T task = info.dequeue(expectedWeight);
         verify(task != null);
 
-        baselineWeights.addOrReplace(group, info.weight());
+        baselineWeights.addOrReplace(group, info.committedWeight());
         if (info.state() == RUNNABLE) {
             runnableQueue.add(group, info.weight());
         }
@@ -250,10 +262,24 @@ final class SchedulingQueue<G, T>
         return info.state();
     }
 
+    private void advanceArrivalWeight(SchedulingGroup<T> group, long deltaWeight)
+    {
+        if (deltaWeight > 0) {
+            long baselineWeight = baselineWeight();
+            // a blocked group is not in the baseline yet
+            int competingGroups = baselineWeights.size() + (group.state() == BLOCKED ? 1 : 0);
+            long share = deltaWeight / competingGroups;
+            // Groups that cannot use their share fall behind. Without a limit, such a group would hold up all new ones
+            // while it catches up.
+            arrivalWeight = min(max(arrivalWeight, baselineWeight) + share, baselineWeight + QUANTUM_NANOS);
+        }
+    }
+
     private long baselineWeight()
     {
         if (baselineWeights.isEmpty()) {
-            return 0;
+            // Starting over from zero would put the next group ahead of all that arrive later
+            return arrivalWeight;
         }
 
         return baselineWeights.nextPriority();
@@ -263,15 +289,15 @@ final class SchedulingQueue<G, T>
     {
         if (newState == RUNNABLE) {
             runnableQueue.addOrReplace(group, info.weight());
-            baselineWeights.addOrReplace(group, info.weight());
+            baselineWeights.addOrReplace(group, info.committedWeight());
         }
         else if (newState == RUNNING) {
             runnableQueue.removeIfPresent(group);
-            baselineWeights.addOrReplace(group, info.weight());
+            baselineWeights.addOrReplace(group, info.committedWeight());
         }
         else if (newState == BLOCKED && previousState != BLOCKED) {
             // the baseline includes this group, so its saved weight stays non-negative
-            baselineWeights.addOrReplace(group, info.weight());
+            baselineWeights.addOrReplace(group, info.committedWeight());
             info.addWeight(-baselineWeight());
             runnableQueue.removeIfPresent(group);
             baselineWeights.removeIfPresent(group);
