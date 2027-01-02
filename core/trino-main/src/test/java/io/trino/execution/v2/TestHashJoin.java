@@ -14,13 +14,16 @@
 package io.trino.execution.v2;
 
 import com.google.common.collect.ArrayListMultimap;
+import com.google.common.collect.HashMultiset;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.ListMultimap;
+import com.google.common.collect.Multiset;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
+import io.airlift.slice.Slice;
 import io.airlift.stats.TestingGcMonitor;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
@@ -101,6 +104,7 @@ import io.trino.spi.metrics.Metrics;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.SpillSpaceTracker;
@@ -174,6 +178,7 @@ import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
@@ -228,10 +233,15 @@ import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.spi.function.OperatorType.MODULO;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
@@ -251,6 +261,7 @@ import static io.trino.testing.TestingHandles.TEST_TABLE_HANDLE;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertThatTrinoException;
+import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Math.max;
 import static java.lang.Math.toIntExact;
 import static java.util.Collections.nCopies;
@@ -4616,10 +4627,11 @@ final class TestHashJoin
     void testDirectFilterOutOfOrderMixedTypesAndSortedReload(boolean spillAndReload)
             throws Exception
     {
-        // Build [key(0:BIGINT), unused(1:VARCHAR), bTag(2:VARCHAR), bPrice(3:DOUBLE)]
+        // Build [key(0:BIGINT), unused(1:VARCHAR), bTag(2:VARCHAR), bPrice(3:DOUBLE), bCost(4:DECIMAL)]
         // Filter reads build channels [3, 2] (out of order, DOUBLE then VARCHAR) and
         // probe channels [3, 2] from [unused(0:VARCHAR), key(1:BIGINT), pPrice(2:DOUBLE), pTag(3:VARCHAR)]
         // (out of order, VARCHAR then DOUBLE), sorted on bPrice (3) with residual bTag <> pTag.
+        var cost = createDecimalType(12, 2);
         var bPrice = new Symbol(DOUBLE, "bPrice");
         var bTag = new Symbol(VARCHAR, "bTag");
         var pTag = new Symbol(VARCHAR, "pTag");
@@ -4637,9 +4649,9 @@ final class TestHashJoin
         var join = new HashJoin(
                 STRATEGY_COMPILER,
                 1,
-                ImmutableList.of(BIGINT, VARCHAR, VARCHAR, DOUBLE),
+                ImmutableList.of(BIGINT, VARCHAR, VARCHAR, DOUBLE, cost),
                 ImmutableList.of(0),
-                ImmutableList.of(2, 3),
+                ImmutableList.of(2, 3, 4),
                 Optional.empty(),
                 filterFactory,
                 ImmutableList.of(3, 2),
@@ -4652,12 +4664,14 @@ final class TestHashJoin
                 createLongsBlock(1L, 1L),
                 createStringsBlock("x0", "x1"),
                 createStringsBlock("skip", "keepA"),
-                createDoublesBlock(50.0, 30.0));
+                createDoublesBlock(50.0, 30.0),
+                createShortDecimalsBlock("5.50", "3.50"));
         Page buildPage2 = new Page(
                 createLongsBlock(1L, 1L),
                 createStringsBlock("x2", "x3"),
                 createStringsBlock("keepB", "skip"),
-                createDoublesBlock(10.0, 20.0));
+                createDoublesBlock(10.0, 20.0),
+                createShortDecimalsBlock("1.50", "2.50"));
         Page probePage = new Page(
                 createStringsBlock("unused0", "unused1"),
                 createLongsBlock(1L, 1L),
@@ -4675,11 +4689,12 @@ final class TestHashJoin
         List<String> actual = new ArrayList<>();
         Function<ExecutionContext, Sink> collect = _ -> batch -> {
             for (int i = 0; i < batch.positionCount(); i++) {
-                actual.add("%s:%s:%s:%s".formatted(
+                actual.add("%s:%s:%s:%s:%s".formatted(
                         DOUBLE.getObjectValue(batch.block(0), i),
                         VARCHAR.getObjectValue(batch.block(1), i),
                         VARCHAR.getObjectValue(batch.block(2), i),
-                        DOUBLE.getObjectValue(batch.block(3), i)));
+                        DOUBLE.getObjectValue(batch.block(3), i),
+                        cost.getObjectValue(batch.block(4), i)));
             }
             return true;
         };
@@ -4704,7 +4719,7 @@ final class TestHashJoin
 
         // Probe row 0 (pPrice=15.0, pTag=skip): sorted bPrice>=15 -> 20(skip), 30(keepA), 50(skip) => only 30:keepA
         // Probe row 1 (pPrice=25.0, pTag=keepA): sorted bPrice>=25 -> 30(keepA), 50(skip) => only 50:skip
-        assertEqualsIgnoreOrder(actual, ImmutableList.of("15.0:skip:keepA:30.0", "25.0:keepA:skip:50.0"));
+        assertEqualsIgnoreOrder(actual, ImmutableList.of("15.0:skip:keepA:30.0:3.50", "25.0:keepA:skip:50.0:5.50"));
     }
 
     @Test
@@ -5590,6 +5605,158 @@ final class TestHashJoin
         assertThat(info.getJoinType()).isEqualTo(PROBE_OUTER);
         assertThat(info.getLookupSourcePositions()).hasValue(keys.length);
         assertThat(info.getLogHistogramProbes()[0]).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, false", "true, true", "false, false", "false, true"})
+    void testPayloadTypes(boolean packed, boolean spilled)
+            throws Exception
+    {
+        // Rows pack any column whose blocks hold longs, ints or variable-width values, and give it back in blocks of its type
+        var amount = createDecimalType(12, 2);
+        var code = createCharType(8);
+        ImmutableList.Builder<Type> typesBuilder = ImmutableList.<Type>builder()
+                .add(BIGINT, amount, code, TIMESTAMP_MILLIS, REAL, DATE, DOUBLE, VARBINARY, createVarcharType(10), INTEGER, VARCHAR);
+        // The last two of these columns hold only NULL
+        Set<Integer> nullChannels = ImmutableSet.of(9, 10);
+        if (!packed) {
+            typesBuilder.add(createDecimalType(38, 2), SMALLINT, new ArrayType(BIGINT));
+        }
+        List<Type> types = typesBuilder.build();
+        int buildRows = 600;
+        PageBuilder pageBuilder = new PageBuilder(types);
+        for (int row = 0; row < buildRows; row++) {
+            pageBuilder.declarePosition();
+            BIGINT.writeLong(pageBuilder.getBlockBuilder(0), row % 400);
+            for (int channel = 1; channel < types.size(); channel++) {
+                boolean isNull = nullChannels.contains(channel) || (row + channel) % 7 == 0;
+                writeNativeValue(types.get(channel), pageBuilder.getBlockBuilder(channel), isNull ? null : payloadValue(types.get(channel), row));
+            }
+        }
+        Page buildPage = pageBuilder.build();
+
+        // The filter reads build columns through their types
+        JoinFilterFunctionFactory filter = (_, _, pages) -> (buildPosition, _, _) -> {
+            Block amounts = pages.getFirst().getBlock(1);
+            Block codes = pages.getFirst().getBlock(2);
+            return !amounts.isNull(buildPosition) && amount.getLong(amounts, buildPosition) % 2 == 0 &&
+                    !codes.isNull(buildPosition) && !code.getSlice(codes, buildPosition).toStringUtf8().endsWith("4");
+        };
+        Multiset<List<Object>> expected = HashMultiset.create();
+        boolean[] matched = new boolean[buildRows];
+        int probeRows = 500;
+        for (int id = 0; id < probeRows; id++) {
+            boolean joined = false;
+            for (int row = 0; row < buildRows; row++) {
+                // The filter passes a row with an even amount and a code that does not end in 4, neither of them NULL
+                boolean passesFilter = row % 2 == 0 && row % 10 != 4 && (row + 1) % 7 != 0 && (row + 2) % 7 != 0;
+                if (row % 400 == id && passesFilter) {
+                    joined = true;
+                    matched[row] = true;
+                    expected.add(outputRow((long) id, types, buildPage, row));
+                }
+            }
+            if (!joined) {
+                expected.add(outputRow((long) id, types, null, 0));
+            }
+        }
+        for (int row = 0; row < buildRows; row++) {
+            if (!matched[row]) {
+                expected.add(outputRow(null, types, buildPage, row));
+            }
+        }
+
+        var spilling = new SpillTask(SPILL_AT_BUDGET);
+        int partitions = spilled ? 1 : 2;
+        List<Integer> outputChannels = IntStream.range(0, types.size()).boxed().toList();
+        var join = hashJoin(STRATEGY_COMPILER, partitions, types, ImmutableList.of(0), outputChannels, Optional.empty(), Optional.of(filter), ImmutableList.of(1, 2), true, Optional.of(spilling.storage));
+        List<List<Object>> actual = Collections.synchronizedList(new ArrayList<>());
+        Function<ExecutionContext, Sink> collect = _ -> page -> {
+            for (int channel = 0; channel < types.size(); channel++) {
+                assertThat(page.block(channel + 1).getUnderlyingValueBlock()).isInstanceOf(types.get(channel).getValueBlockType());
+            }
+            Page build = new Page(IntStream.rangeClosed(1, types.size()).mapToObj(page::block).toArray(Block[]::new));
+            for (int position = 0; position < page.positionCount(); position++) {
+                actual.add(outputRow((Long) BIGINT.getObjectValue(page.block(0), position), types, build, position));
+            }
+            return true;
+        };
+        var outer = join.outerFactory(2, ID, ImmutableList.of(BIGINT));
+        var outerOutput = new EndpointFactory<>(3, ID, "Result", collect);
+        List<TestingExchangeDriver> drivers = new ArrayList<>();
+        drivers.add(TestingExchangeDriver.submit(scheduler, spilling.readers.addDriverContext(), outer, outerOutput, () -> {
+            outer.close();
+            outerOutput.close();
+        }));
+        var source = values(new Page(createLongSequenceBlock(0, probeRows)));
+        var probe = join.probeFactory(1, ID, FULL_OUTER, ImmutableList.of(BIGINT), ImmutableList.of(0), ImmutableList.of(), ImmutableList.of(0));
+        var output = new EndpointFactory<>(2, ID, "Result", collect);
+        drivers.add(TestingExchangeDriver.submit(scheduler, spilling.readers.addDriverContext(), source, ImmutableList.of(probe), output, () -> {
+            source.close();
+            output.close();
+            join.noMoreProbes();
+        }));
+        List<Page> buildPages = ImmutableList.of(buildPage.getRegion(0, 250), buildPage.getRegion(250, buildRows - 250));
+        if (spilled) {
+            buildSpilling(spilling, join, ImmutableList.of(buildPages), SpillTrigger.EVACUATE);
+        }
+        else {
+            drivers.addAll(submitStagers(spilling.builders, spilling.task, join, buildPages, outputChannels));
+            drivers.addAll(submitFinalizers(spilling.builders, join, partitions));
+        }
+        for (TestingExchangeDriver driver : drivers) {
+            driver.awaitSuccess();
+        }
+        assertThat(HashMultiset.create(actual)).isEqualTo(expected);
+        assertThat(join.hasSpilledOrEvicted()).isEqualTo(spilled);
+        if (!spilled) {
+            assertThat(join.usesSharedGather()).isEqualTo(packed);
+        }
+        spilling.assertReleased();
+    }
+
+    private static Object payloadValue(Type type, int row)
+    {
+        if (type.equals(REAL)) {
+            return switch (row % 5) {
+                // A NaN other than the one Java creates
+                case 0 -> (long) 0x7FC0_0001;
+                case 1 -> (long) floatToRawIntBits(-0.0f);
+                default -> (long) floatToRawIntBits(row + 0.5f);
+            };
+        }
+        if (type.equals(TIMESTAMP_MILLIS)) {
+            return row * 1000L;
+        }
+        if (type.getJavaType() == long.class) {
+            return (long) row;
+        }
+        if (type.getJavaType() == double.class) {
+            return row + 0.5;
+        }
+        if (type.getJavaType() == Slice.class) {
+            return switch (row % 5) {
+                case 0 -> EMPTY_SLICE;
+                case 1 -> utf8Slice("ab");
+                default -> utf8Slice("value" + row);
+            };
+        }
+        if (type.getJavaType() == Int128.class) {
+            return Int128.valueOf(row);
+        }
+        return createLongsBlock((long) row, null);
+    }
+
+    // The probe id, then the build columns, NULL without a build page. A REAL is its bits, as all NaN are equal.
+    private static List<Object> outputRow(Long probeId, List<Type> types, @Nullable Page build, int position)
+    {
+        List<Object> row = new ArrayList<>();
+        row.add(probeId);
+        for (int channel = 0; channel < types.size(); channel++) {
+            Type type = types.get(channel).equals(REAL) ? INTEGER : types.get(channel);
+            row.add(build == null ? null : type.getObjectValue(build.getBlock(channel), position));
+        }
+        return row;
     }
 
     private enum WideGather
@@ -6600,7 +6767,6 @@ final class TestHashJoin
         VARCHAR_KEY,
         // Long keys still lie in the entries, ahead of the values that are output
         VARCHAR_KEY_NOT_OUTPUT,
-        MIXED_OVERFLOW,
         MIXED_WIDE_POINTER,
         NON_PACKED,
     }
@@ -6621,19 +6787,18 @@ final class TestHashJoin
         int partitionCount = switch (layout) {
             case SHARED_INLINE, SHARED_OVERFLOW, VARCHAR_KEY, VARCHAR_KEY_NOT_OUTPUT -> 4;
             case SHARED_WIDE_POINTER -> 3;
-            case MIXED_OVERFLOW, MIXED_WIDE_POINTER, NON_PACKED -> 2;
+            case MIXED_WIDE_POINTER, NON_PACKED -> 2;
         };
         int populatedPartitions = switch (layout) {
             case SHARED_INLINE, SHARED_OVERFLOW, VARCHAR_KEY, VARCHAR_KEY_NOT_OUTPUT -> 3; // leave partition 3 empty
             case SHARED_WIDE_POINTER -> 2; // leave partition 2 empty
-            case MIXED_OVERFLOW, MIXED_WIDE_POINTER, NON_PACKED -> 2;
+            case MIXED_WIDE_POINTER, NON_PACKED -> 2;
         };
 
         UnchainedJoinTable[] rawTables = new UnchainedJoinTable[partitionCount];
         for (int p = 0; p < partitionCount; p++) {
             boolean widePayload = switch (layout) {
                 case SHARED_OVERFLOW, SHARED_WIDE_POINTER -> true;
-                case MIXED_OVERFLOW -> p == 1;
                 case SHARED_INLINE, VARCHAR_KEY, VARCHAR_KEY_NOT_OUTPUT, MIXED_WIDE_POINTER, NON_PACKED -> false;
             };
             var builder = new UnchainedJoinTable.Builder(
@@ -6693,10 +6858,6 @@ final class TestHashJoin
         }
 
         switch (layout) {
-            case MIXED_OVERFLOW -> {
-                assertThat(rawTables[0].format().overflow()).isFalse();
-                assertThat(rawTables[1].format().overflow()).isTrue();
-            }
             case MIXED_WIDE_POINTER -> {
                 assertThat(rawTables[0].format().widePointer()).isFalse();
                 assertThat(rawTables[1].format().widePointer()).isTrue();
@@ -6711,7 +6872,7 @@ final class TestHashJoin
         HashJoinTables tables = createTables(rawTables, null, 0);
         boolean expectShared = switch (layout) {
             case SHARED_INLINE, SHARED_OVERFLOW, SHARED_WIDE_POINTER, VARCHAR_KEY, VARCHAR_KEY_NOT_OUTPUT -> true;
-            case MIXED_OVERFLOW, MIXED_WIDE_POINTER, NON_PACKED -> false;
+            case MIXED_WIDE_POINTER, NON_PACKED -> false;
         };
         assertThat(tables.usesSharedGather()).isEqualTo(expectShared);
 
@@ -6794,42 +6955,49 @@ final class TestHashJoin
         assertPageEquals(outputTypes, new Page(actual), expected.build());
     }
 
-    @Test
-    void testMixedOverflowPartitionedJoin()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testNarrowAndWidePartitionsShareLayout(boolean staged)
             throws Exception
     {
-        var router = new LocalPartitionGenerator(createPagePrefixHashGenerator(ImmutableList.of(BIGINT), HASH_COMPILER), 2);
-        List<Long> part0Keys = new ArrayList<>();
-        List<Long> part1Keys = new ArrayList<>();
-        for (long key = 1; part0Keys.size() < 20 || part1Keys.size() < 20; key++) {
-            int p = router.getPartition(new Page(createLongsBlock(key)), 0);
-            if (p == 0 && part0Keys.size() < 20) {
-                part0Keys.add(key);
-            }
-            else if (p == 1 && part1Keys.size() < 20) {
-                part1Keys.add(key);
-            }
-        }
+        // A staged build routes rows to partitions by their hash, any other build by the partitioning of its exchange
+        var keyHasher = new JoinKeyHasher(STRATEGY_COMPILER, ImmutableList.of(BIGINT));
+        var router = staged
+                ? PartitionRouter.hashRouted(keyHasher, 2)
+                : PartitionRouter.stock(keyHasher, 2, () -> new LocalPartitionGenerator(createPagePrefixHashGenerator(ImmutableList.of(BIGINT), HASH_COMPILER), 2));
+        int[] partitions = new int[200];
+        router.route(new Block[] {createLongSequenceBlock(0, partitions.length)}, partitions.length, new long[partitions.length], partitions, -1);
+        List<Long> part0Keys = LongStream.range(0, partitions.length).filter(key -> partitions[(int) key] == 0).limit(20).boxed().toList();
+        List<Long> part1Keys = LongStream.range(0, partitions.length).filter(key -> partitions[(int) key] == 1).limit(20).boxed().toList();
         String wide = "w".repeat(WIDE_VAR_THRESHOLD + 24);
+        // Alone, the rows of each partition would have a layout of their own
         Page build0 = new Page(createLongsBlock(part0Keys), createStringsBlock(part0Keys.stream().map(k -> "s" + k).toList()));
         Page build1 = new Page(createLongsBlock(part1Keys), createStringsBlock(part1Keys.stream().map(k -> wide + k).toList()));
 
         var join = hashJoin(STRATEGY_COMPILER, 2, ImmutableList.of(BIGINT, VARCHAR), 0, ImmutableList.of(1));
-        var buildFactory = join.buildFactory(1, ID);
-        var s0 = source(0, _ -> {
-            Iterator<Page> pages = ImmutableList.of(build0).iterator();
-            return () -> pages.hasNext() ? pages.next() : null;
-        });
-        var s1 = source(1, _ -> {
-            Iterator<Page> pages = ImmutableList.of(build1).iterator();
-            return () -> pages.hasNext() ? pages.next() : null;
-        });
-        var b0 = TestingExchangeDriver.submit(scheduler, builders.addDriverContext(), s0, buildFactory, s0::close);
-        var b1 = TestingExchangeDriver.submit(scheduler, builders.addDriverContext(), s1, buildFactory, s1::close);
-        b0.awaitSuccess();
-        b1.awaitSuccess();
-        buildFactory.close();
-        assertThat(join.usesSharedGather()).isFalse();
+        if (staged) {
+            List<TestingExchangeDriver> stagers = submitStagers(builders, task, join, ImmutableList.of(build0, build1), ImmutableList.of(0, 1));
+            for (TestingExchangeDriver driver : Iterables.concat(stagers, submitFinalizers(builders, join, 2))) {
+                driver.awaitSuccess();
+            }
+        }
+        else {
+            var buildFactory = join.buildFactory(1, ID);
+            var s0 = source(0, _ -> {
+                Iterator<Page> pages = ImmutableList.of(build0).iterator();
+                return () -> pages.hasNext() ? pages.next() : null;
+            });
+            var s1 = source(1, _ -> {
+                Iterator<Page> pages = ImmutableList.of(build1).iterator();
+                return () -> pages.hasNext() ? pages.next() : null;
+            });
+            var b0 = TestingExchangeDriver.submit(scheduler, builders.addDriverContext(), s0, buildFactory, s0::close);
+            var b1 = TestingExchangeDriver.submit(scheduler, builders.addDriverContext(), s1, buildFactory, s1::close);
+            b0.awaitSuccess();
+            b1.awaitSuccess();
+            buildFactory.close();
+        }
+        assertThat(join.usesSharedGather()).isTrue();
 
         List<Long> probeKeys = new ArrayList<>();
         Map<Long, String> expected = new HashMap<>();

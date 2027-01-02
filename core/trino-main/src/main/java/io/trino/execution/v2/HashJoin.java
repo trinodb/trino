@@ -148,10 +148,13 @@ public final class HashJoin
     private final FlatHashStrategyCompiler strategyCompiler;
     final List<Type> buildTypes;
     final List<Integer> buildJoinChannels;
-    // Build types and key channels seen by UnchainedJoinTable; a zero-key join appends one
-    // synthetic constant BIGINT key channel after the real build columns.
+    // The types UnchainedJoinTable stores the build columns as (see JoinRowFormat.packedTypes), and its key channels. A
+    // zero-key join appends one synthetic constant BIGINT key channel after the real build columns.
     private final List<Type> tableBuildTypes;
     private final List<Integer> tableBuildJoinChannels;
+    // Whether build rows store their output-only columns in a separate entry. Unset until the first page of any partition
+    // decides it for all.
+    private final AtomicReference<Boolean> buildOverflows = new AtomicReference<>();
     private final List<Integer> buildOutputChannels;
     // The build channels the residual filter reads
     private final List<Integer> buildFilterChannels;
@@ -392,7 +395,7 @@ public final class HashJoin
         this.strategyCompiler = requireNonNull(strategyCompiler, "strategyCompiler is null");
         this.buildTypes = ImmutableList.copyOf(buildTypes);
         this.buildJoinChannels = ImmutableList.copyOf(buildJoinChannels);
-        this.tableBuildTypes = internalBuildTypes;
+        this.tableBuildTypes = JoinRowFormat.packedTypes(internalBuildTypes, internalJoinChannels, sortBuildChannel);
         this.tableBuildJoinChannels = internalJoinChannels;
         this.buildOutputChannels = ImmutableList.copyOf(buildOutputChannels);
         this.buildFilterChannels = ImmutableList.copyOf(buildFilterChannels);
@@ -1863,7 +1866,16 @@ public final class HashJoin
         return header;
     }
 
-    // The builder of one partition's table. It reports nothing as it allocates: its caller
+    // The builder of one partition's table. Rows of partitions with different layouts cannot be gathered together, so
+    // one partition decides the layout of all.
+    UnchainedJoinTable.Builder newPartitionBuilder()
+    {
+        UnchainedJoinTable.Builder builder = newBuilder();
+        builder.shareOverflow(buildOverflows);
+        return builder;
+    }
+
+    // The builder of a table that is probed on its own. It reports nothing as it allocates: its caller
     // reserves from its projections before it grows.
     UnchainedJoinTable.Builder newBuilder()
     {

@@ -87,6 +87,7 @@ import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static it.unimi.dsi.fastutil.HashCommon.murmurHash3;
 import static java.lang.Math.addExact;
 import static java.lang.Math.min;
@@ -565,6 +566,36 @@ public final class JoinRowFormat
             case INT, PACKED_VARCHAR -> Integer.BYTES;
             case VARCHAR, OTHER -> throw new IllegalArgumentException("not a packed payload kind: " + kind);
         };
+    }
+
+    /**
+     * The types to store the build columns as, so that rows can pack more of them. A table reads the values of a column
+     * only if it is a key or the sort column, so any other column can be stored as the packed type with the same blocks:
+     * BIGINT, INTEGER or VARCHAR. The blocks of DOUBLE hold longs too, but DOUBLE is packed as it is. Keep this in line
+     * with the types {@link #columnKind} packs.
+     */
+    public static List<Type> packedTypes(List<Type> types, List<Integer> keyChannels, int sortChannel)
+    {
+        ImmutableList.Builder<Type> packed = ImmutableList.builder();
+        for (int channel = 0; channel < types.size(); channel++) {
+            Type type = types.get(channel);
+            if (keyChannels.contains(channel) || channel == sortChannel || type.equals(DOUBLE)) {
+                packed.add(type);
+            }
+            else if (type.getValueBlockType() == LongArrayBlock.class) {
+                packed.add(BIGINT);
+            }
+            else if (type.getValueBlockType() == IntArrayBlock.class) {
+                packed.add(INTEGER);
+            }
+            else if (type.getValueBlockType() == VariableWidthBlock.class) {
+                packed.add(VARCHAR);
+            }
+            else {
+                packed.add(type);
+            }
+        }
+        return packed.build();
     }
 
     private static ColumnKind columnKind(Type type)

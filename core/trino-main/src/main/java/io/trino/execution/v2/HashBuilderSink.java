@@ -114,7 +114,7 @@ final class HashBuilderSink
         scratchMemory = context.newLocalMemoryContext(StagingScratch.class.getSimpleName());
         // An empty builder reserves nothing: it holds only its fixed partition counts, which
         // its retained size leaves out
-        idleBuilder.set(join.newBuilder());
+        idleBuilder.set(join.newPartitionBuilder());
         if (shard != null) {
             // The listener can run while finish clears the field
             LocalMemoryContext builderMemory = memory;

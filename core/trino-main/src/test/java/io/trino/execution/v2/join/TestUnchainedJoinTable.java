@@ -63,6 +63,7 @@ import java.util.Optional;
 import java.util.SplittableRandom;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
@@ -1458,6 +1459,40 @@ final class TestUnchainedJoinTable
         scratch.reset();
         assertThat(scratch.retainedSizeInBytes()).isZero();
         table.release();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testPartitionsShareOverflowDecision(boolean wideFirst)
+    {
+        // Partition 0 is sized first, so its page decides the layout of both. Partition 1 adds its page first, and each
+        // page still fits in the bytes reserved for it.
+        Page narrowPage = new Page(bigintBlock(1L, 2L), varcharBlock(List.of("a", "b")));
+        Page widePage = new Page(bigintBlock(3L, 4L), varcharBlock(List.of("x".repeat(80), "y".repeat(80))));
+        AtomicReference<Boolean> sharedOverflow = new AtomicReference<>();
+        UnchainedJoinTable.Builder[] builders = new UnchainedJoinTable.Builder[2];
+        for (int partition = 0; partition < 2; partition++) {
+            builders[partition] = new UnchainedJoinTable.Builder(
+                    STRATEGY_COMPILER,
+                    List.of(BIGINT, VARCHAR),
+                    List.of(0),
+                    List.of(),
+                    List.of(0, 1),
+                    0,
+                    1,
+                    UnchainedJoinTable.WIDE_VAR_THRESHOLD);
+            builders[partition].shareOverflow(sharedOverflow);
+        }
+        Page[] pages = wideFirst ? new Page[] {widePage, narrowPage} : new Page[] {narrowPage, widePage};
+        long[] reserved = new long[2];
+        for (int partition = 0; partition < 2; partition++) {
+            reserved[partition] = builders[partition].retainedSizeInBytes() + builders[partition].bytesToAdd(pages[partition]);
+        }
+        for (int partition = 1; partition >= 0; partition--) {
+            builders[partition].addPage(pages[partition]);
+            assertThat(builders[partition].retainedSizeInBytes()).isLessThanOrEqualTo(reserved[partition]);
+            assertThat(builders[partition].format().overflow()).isEqualTo(wideFirst);
+        }
     }
 
     private static void assertSingleMatchPayload(UnchainedJoinTable table, long key, String expectedPayload, ProbeScratch probeScratch)
