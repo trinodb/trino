@@ -58,9 +58,4 @@ public final class BucketNodeMap
     {
         return bucketToNode.stream().distinct().collect(toImmutableList());
     }
-
-    public ToIntFunction<Split> getSplitToBucketFunction()
-    {
-        return splitToBucket;
-    }
 }
