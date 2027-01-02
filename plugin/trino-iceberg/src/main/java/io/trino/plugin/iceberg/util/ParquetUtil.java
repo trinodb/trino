@@ -95,6 +95,7 @@ public final class ParquetUtil
         Map<Integer, Literal<?>> lowerBounds = new HashMap<>();
         Map<Integer, Literal<?>> upperBounds = new HashMap<>();
         Set<Integer> missingStats = new HashSet<>();
+        Set<Integer> missingBounds = new HashSet<>();
 
         // ignore metrics for fields we failed to determine reliable IDs
         MessageType parquetTypeWithIds = getParquetTypeWithIds(metadata, nameMapping);
@@ -141,6 +142,10 @@ public final class ParquetUtil
                             Literal<?> max = fromParquetPrimitive(field.type(), column.getPrimitiveType(), stats.genericGetMax());
                             updateMax(upperBounds, fieldId, field.type(), max, metricsMode);
                         }
+                        else if (stats.getNumNulls() != column.getValueCount()) {
+                            // The row group has non-null values but no bounds, for example because it may contain NaN
+                            missingBounds.add(fieldId);
+                        }
                     }
                 }
                 else {
@@ -155,6 +160,10 @@ public final class ParquetUtil
             lowerBounds.remove(fieldId);
             upperBounds.remove(fieldId);
         }
+
+        // bounds of the other row groups do not cover the whole file
+        lowerBounds.keySet().removeAll(missingBounds);
+        upperBounds.keySet().removeAll(missingBounds);
 
         updateFromFieldMetrics(fieldMetricsMap, metricsConfig, fileSchema, lowerBounds, upperBounds);
 

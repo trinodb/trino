@@ -25,8 +25,11 @@ import io.trino.testing.sql.TestTable;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
 import java.util.Optional;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -136,6 +139,65 @@ public abstract class BaseIcebergParquetConnectorTest
                     .isLessThan(queryStatsWithoutParquetStatistics.getPhysicalInputPositions());
 
             assertEqualsIgnoreOrder(resultWithParquetStatistics.result(), resultWithoutParquetStatistics.result());
+        }
+    }
+
+    @Test
+    void testFileBoundsWithNaNInOneRowGroup()
+    {
+        for (String type : List.of("double", "real")) {
+            try (TestTable table = newTrinoTable(
+                    "test_file_bounds_nan_",
+                    "(x %1$s, nested ROW(y %1$s)) WITH (parquet_writer_row_group_size = '1kB')".formatted(type))) {
+                // NaN and 1002 are in the first row group, the other row groups have only values below 2
+                assertUpdate(
+                        withSmallRowGroups(getSession()),
+                        """
+                        INSERT INTO %1$s
+                        SELECT CAST(v AS %2$s), ROW(CAST(v AS %2$s))
+                        FROM (
+                            SELECT CASE n WHEN 1 THEN nan() WHEN 2 THEN 1002e0 ELSE n / 1000e0 END v
+                            FROM UNNEST(sequence(1, 1000)) t(n))
+                        """.formatted(table.getName(), type),
+                        1000);
+                assertMultipleRowGroups(table.getName());
+
+                assertThat(query("SELECT x FROM " + table.getName() + " WHERE x = 1002"))
+                        .matches("VALUES CAST(1002 AS " + type + ")");
+                assertThat(query("SELECT nested.y FROM " + table.getName() + " WHERE nested.y > 1000"))
+                        .matches("VALUES CAST(1002 AS " + type + ")");
+                assertQuery("SELECT count(*) FROM " + table.getName() + " WHERE is_nan(x)", "VALUES 1");
+                assertThat(query("SELECT lower_bounds[1], upper_bounds[1], lower_bounds[2], upper_bounds[2] FROM \"" + table.getName() + "$files\""))
+                        .matches("VALUES (CAST(NULL AS %1$s), CAST(NULL AS %1$s), CAST(NULL AS %1$s), CAST(NULL AS %1$s))".formatted(type));
+            }
+        }
+    }
+
+    @Test
+    void testFileBoundsWithOnlyNullsInOneRowGroup()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_file_bounds_nulls_",
+                "(id integer, x double) WITH (parquet_writer_row_group_size = '1kB')")) {
+            assertUpdate(
+                    withSmallRowGroups(getSession()),
+                    "INSERT INTO " + table.getName() + " SELECT n, IF(n > 500, CAST(n AS double)) FROM UNNEST(sequence(1, 1000)) t(n)",
+                    1000);
+            assertMultipleRowGroups(table.getName());
+
+            assertThat(query("SELECT lower_bounds[2], upper_bounds[2] FROM \"" + table.getName() + "$files\""))
+                    .matches("VALUES (501e0, 1000e0)");
+        }
+    }
+
+    private void assertMultipleRowGroups(String tableName)
+    {
+        try {
+            ParquetMetadata metadata = getParquetFileMetadata(fileSystem.newInputFile(Location.of(getOnlyTableFilePath(tableName))));
+            assertThat(metadata.getBlocks()).hasSizeGreaterThan(1);
+        }
+        catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 
