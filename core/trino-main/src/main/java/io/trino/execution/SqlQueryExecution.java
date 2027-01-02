@@ -61,6 +61,8 @@ import io.trino.server.RuntimeConstraintService;
 import io.trino.server.protocol.Slug;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
+import io.trino.split.PeekingSplitSource;
+import io.trino.split.SplitSource;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.analyzer.Analysis;
 import io.trino.sql.analyzer.Analyzer;
@@ -74,11 +76,13 @@ import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.PlanFragmenter;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.PlanOptimizersFactory;
+import io.trino.sql.planner.SingleTaskPlan;
 import io.trino.sql.planner.SplitSourceFactory;
 import io.trino.sql.planner.SubPlan;
 import io.trino.sql.planner.optimizations.AdaptivePlanOptimizer;
 import io.trino.sql.planner.optimizations.PlanOptimizer;
 import io.trino.sql.planner.plan.OutputNode;
+import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.tree.ExplainAnalyze;
 import io.trino.sql.tree.Query;
 
@@ -86,6 +90,7 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
@@ -95,15 +100,18 @@ import java.util.function.Consumer;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.throwIfInstanceOf;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.airlift.units.Duration.succinctDuration;
 import static io.trino.SystemSessionProperties.getQueryMaxStageCount;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
+import static io.trino.SystemSessionProperties.getSingleTaskMaxSplits;
 import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
 import static io.trino.execution.ParameterExtractor.bindParameters;
 import static io.trino.execution.QueryState.FAILED;
 import static io.trino.execution.QueryState.PLANNING;
+import static io.trino.execution.v2.V2SessionProperties.isV2ControlPlaneEnabled;
 import static io.trino.operator.join.JoinUtils.hasBloomFilterJoin;
 import static io.trino.operator.join.JoinUtils.isBloomFilterJoinEnabled;
 import static io.trino.spi.StandardErrorCode.STACK_OVERFLOW;
@@ -117,6 +125,9 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 public class SqlQueryExecution
         implements QueryExecution
 {
+    // every plan has to list the splits, but a slow listing must not hold back a distributed query that could start on its first splits
+    private static final Duration MAX_SPLIT_WAIT = new Duration(200, MILLISECONDS);
+
     private final QueryStateMachine stateMachine;
     private final Slug slug;
     private final Tracer tracer;
@@ -599,18 +610,19 @@ public class SqlQueryExecution
         // planning is the last reader of the analysis
         Analysis analysis = this.analysis.getAndSet(null);
         checkState(analysis != null, "Query is already planned or pruned");
-        Plan plan = logicalPlanner.plan(analysis);
+        ChosenPlan chosenPlan = choosePlan(logicalPlanner.plan(analysis));
+        Plan plan = chosenPlan.plan();
         queryPlan.set(plan);
 
         // fragment the plan
         SubPlan fragmentedPlan;
         try (var _ = scopedSpan(tracer, "fragment-plan")) {
-            fragmentedPlan = planFragmenter.createSubPlans(stateMachine.getSession(), plan, false, stateMachine.getWarningCollector());
+            fragmentedPlan = planFragmenter.createSubPlans(stateMachine.getSession(), plan, chosenPlan.singleTask(), stateMachine.getWarningCollector());
         }
 
         Optional<AdaptiveJoinPlan> adaptiveJoinPlan = createAdaptiveJoinPlan(fragmentedPlan);
         boolean explainAnalyze = analysis.getStatement() instanceof ExplainAnalyze;
-        PlanRoot planRoot = new PlanRoot(fragmentedPlan, adaptiveJoinPlan, !explainAnalyze);
+        PlanRoot planRoot = new PlanRoot(fragmentedPlan, adaptiveJoinPlan, !explainAnalyze, chosenPlan.splitSourceFactory());
 
         // extract inputs
         try (var _ = scopedSpan(tracer, "extract-inputs")) {
@@ -620,6 +632,42 @@ public class SqlQueryExecution
         stateMachine.setOutput(analysis.getTarget());
 
         return planRoot;
+    }
+
+    /**
+     * Chooses whether one task runs the whole query. That saves a small query the tasks and the exchanges of its other stages, but
+     * only the splits show how much there is to read. Whichever plan wins, the query reads the splits that were listed here.
+     */
+    private ChosenPlan choosePlan(Plan distributedPlan)
+    {
+        Session session = getSession();
+        int maxSplits = getSingleTaskMaxSplits(session);
+        if (maxSplits == 0 ||
+                // the other schedulers place the tasks of a stage themselves
+                getRetryPolicy(session) == RetryPolicy.TASK ||
+                (v2ControlPlane.isPresent() && isV2ControlPlaneEnabled(session))) {
+            return new ChosenPlan(distributedPlan, false, splitSourceFactory);
+        }
+        Optional<SingleTaskPlan> singleTaskPlan = SingleTaskPlan.create(session, distributedPlan);
+        if (singleTaskPlan.isEmpty()) {
+            return new ChosenPlan(distributedPlan, false, splitSourceFactory);
+        }
+
+        Entry<PlanNodeId, SplitSource> tableScan = getOnlyElement(splitSourceFactory.createSplitSources(session, session.getQuerySpan(), distributedPlan.getRoot()).entrySet());
+        PeekingSplitSource splitSource = new PeekingSplitSource(tableScan.getValue());
+        // the query can end before a stage takes over the split source
+        stateMachine.addStateChangeListener(state -> {
+            if (state.isDone()) {
+                splitSource.close();
+            }
+        });
+        boolean singleTask = splitSource.peekAll(maxSplits, MAX_SPLIT_WAIT)
+                .filter(singleTaskPlan.get()::canProcess)
+                .isPresent();
+        return new ChosenPlan(
+                singleTask ? singleTaskPlan.get().getPlan() : distributedPlan,
+                singleTask,
+                splitSourceFactory.withStartedSplitSource(tableScan.getKey(), splitSource));
     }
 
     private Optional<AdaptiveJoinPlan> createAdaptiveJoinPlan(SubPlan plan)
@@ -668,7 +716,7 @@ public class SqlQueryExecution
                     runtimeConstraintService,
                     tableExecuteContextManager,
                     plannerContext.getMetadata(),
-                    splitSourceFactory,
+                    plan.getSplitSourceFactory(),
                     coordinatorTaskManager);
             case TASK -> new EventDrivenFaultTolerantQueryScheduler(
                     stateMachine,
@@ -882,17 +930,28 @@ public class SqlQueryExecution
         return true;
     }
 
+    private record ChosenPlan(Plan plan, boolean singleTask, SplitSourceFactory splitSourceFactory)
+    {
+        private ChosenPlan
+        {
+            requireNonNull(plan, "plan is null");
+            requireNonNull(splitSourceFactory, "splitSourceFactory is null");
+        }
+    }
+
     private static class PlanRoot
     {
         private final SubPlan root;
         private final Optional<AdaptiveJoinPlan> adaptiveJoinPlan;
         private final boolean summarizeTaskInfos;
+        private final SplitSourceFactory splitSourceFactory;
 
-        public PlanRoot(SubPlan root, Optional<AdaptiveJoinPlan> adaptiveJoinPlan, boolean summarizeTaskInfos)
+        public PlanRoot(SubPlan root, Optional<AdaptiveJoinPlan> adaptiveJoinPlan, boolean summarizeTaskInfos, SplitSourceFactory splitSourceFactory)
         {
             this.root = requireNonNull(root, "root is null");
             this.adaptiveJoinPlan = requireNonNull(adaptiveJoinPlan, "adaptiveJoinPlan is null");
             this.summarizeTaskInfos = summarizeTaskInfos;
+            this.splitSourceFactory = requireNonNull(splitSourceFactory, "splitSourceFactory is null");
         }
 
         public SubPlan getRoot()
@@ -916,6 +975,11 @@ public class SqlQueryExecution
         public boolean isSummarizeTaskInfos()
         {
             return summarizeTaskInfos;
+        }
+
+        public SplitSourceFactory getSplitSourceFactory()
+        {
+            return splitSourceFactory;
         }
     }
 

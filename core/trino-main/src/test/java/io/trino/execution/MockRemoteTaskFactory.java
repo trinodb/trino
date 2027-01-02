@@ -441,6 +441,11 @@ public class MockRemoteTaskFactory
             updateSplitQueueSpace();
         }
 
+        public synchronized boolean isNoMoreSplits(PlanNodeId sourceId)
+        {
+            return noMoreSplits.contains(sourceId);
+        }
+
         @Override
         public synchronized void noMoreSplits(PlanNodeId sourceId)
         {

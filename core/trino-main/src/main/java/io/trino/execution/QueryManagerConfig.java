@@ -74,6 +74,7 @@ public class QueryManagerConfig
 
     private int scheduleSplitBatchSize = 1000;
     private int minScheduleSplitBatchSize = 100;
+    private int singleTaskMaxSplits = 4;
     private int maxConcurrentQueries = 1000;
     private int maxQueuedQueries = 5000;
 
@@ -205,6 +206,20 @@ public class QueryManagerConfig
     public QueryManagerConfig setMinScheduleSplitBatchSize(int minScheduleSplitBatchSize)
     {
         this.minScheduleSplitBatchSize = minScheduleSplitBatchSize;
+        return this;
+    }
+
+    @Min(0)
+    public int getSingleTaskMaxSplits()
+    {
+        return singleTaskMaxSplits;
+    }
+
+    @Config("query.single-task-max-splits")
+    @ConfigDescription("Run a query that reads one table as a single task when the table has at most this many splits, 0 to always distribute the query")
+    public QueryManagerConfig setSingleTaskMaxSplits(int singleTaskMaxSplits)
+    {
+        this.singleTaskMaxSplits = singleTaskMaxSplits;
         return this;
     }
 

@@ -178,6 +178,34 @@ public class TestSourcePartitionedScheduler
     }
 
     @Test
+    public void testTaskStartsWithAllSplits()
+    {
+        PlanFragment plan = createFragment();
+        NodeTaskMap nodeTaskMap = new NodeTaskMap(finalizerService);
+        List<Boolean> startedWithAllSplits = new ArrayList<>();
+        StageExecution stage = createStageExecution(plan, nodeTaskMap, new TaskLifecycleListener()
+        {
+            @Override
+            public void taskCreated(PlanFragmentId fragmentId, RemoteTask task)
+            {
+                startedWithAllSplits.add(((MockRemoteTask) task).isNoMoreSplits(TABLE_SCAN_NODE_ID));
+            }
+
+            @Override
+            public void noMoreTasks(PlanFragmentId fragmentId) {}
+        });
+
+        StageScheduler scheduler = getSourcePartitionedScheduler(createFixedSplitSource(3, TestingSplit::createRemoteSplit), stage, nodeManager, nodeTaskMap, 10, STAGE);
+        ScheduleResult scheduleResult = scheduler.schedule();
+
+        assertThat(scheduleResult.getSplitsScheduled()).isEqualTo(3);
+        assertThat(startedWithAllSplits).containsExactly(true, true, true);
+        assertEffectivelyFinished(scheduleResult, scheduler);
+
+        stage.abort();
+    }
+
+    @Test
     public void testDoesNotScheduleEmptySplit()
     {
         PlanFragment plan = createFragment();
@@ -789,6 +817,11 @@ public class TestSourcePartitionedScheduler
 
     private StageExecution createStageExecution(PlanFragment fragment, NodeTaskMap nodeTaskMap)
     {
+        return createStageExecution(fragment, nodeTaskMap, TaskLifecycleListener.NO_OP);
+    }
+
+    private StageExecution createStageExecution(PlanFragment fragment, NodeTaskMap nodeTaskMap, TaskLifecycleListener taskLifecycleListener)
+    {
         StageId stageId = new StageId(QUERY_ID, 0);
         SqlStage stage = SqlStage.createSqlStage(
                 dummyMetadata(),
@@ -813,7 +846,7 @@ public class TestSourcePartitionedScheduler
         return createPipelinedStageExecution(
                 stage,
                 outputBuffers.buildOrThrow(),
-                TaskLifecycleListener.NO_OP,
+                taskLifecycleListener,
                 TestingInternalNodeManager.createDefault(),
                 queryExecutor,
                 OptionalInt.empty(),

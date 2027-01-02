@@ -88,6 +88,7 @@ public final class SystemSessionProperties
     public static final String QUERY_MAX_SCAN_PHYSICAL_BYTES = "query_max_scan_physical_bytes";
     public static final String QUERY_MAX_WRITE_PHYSICAL_SIZE = "query_max_write_physical_size";
     public static final String QUERY_MAX_STAGE_COUNT = "query_max_stage_count";
+    public static final String SINGLE_TASK_MAX_SPLITS = "single_task_max_splits";
     public static final String QUERY_MAX_INITIAL_PLAN_NODES = "query_max_initial_plan_nodes";
     public static final String REDISTRIBUTE_WRITES = "redistribute_writes";
     public static final String USE_PREFERRED_WRITE_PARTITIONING = "use_preferred_write_partitioning";
@@ -451,6 +452,12 @@ public final class SystemSessionProperties
                         "Temporary: Maximum number of stages a query can have",
                         queryManagerConfig.getMaxStageCount(),
                         true),
+                integerProperty(
+                        SINGLE_TASK_MAX_SPLITS,
+                        "Run a query that reads one table as a single task when the table has at most this many splits, 0 to always distribute the query",
+                        queryManagerConfig.getSingleTaskMaxSplits(),
+                        value -> validateIntegerValue(value, SINGLE_TASK_MAX_SPLITS, 0, false),
+                        false),
                 integerProperty(
                         QUERY_MAX_INITIAL_PLAN_NODES,
                         "Maximum number of nodes in the query plan before optimization",
@@ -1440,6 +1447,11 @@ public final class SystemSessionProperties
     public static int getQueryMaxStageCount(Session session)
     {
         return session.getSystemProperty(QUERY_MAX_STAGE_COUNT, Integer.class);
+    }
+
+    public static int getSingleTaskMaxSplits(Session session)
+    {
+        return session.getSystemProperty(SINGLE_TASK_MAX_SPLITS, Integer.class);
     }
 
     public static int getQueryMaxInitialPlanNodes(Session session)

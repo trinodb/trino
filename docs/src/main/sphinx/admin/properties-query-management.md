@@ -207,6 +207,26 @@ to get killed with `REMOTE_TASK_ERROR` and the message
 `Max requests queued per destination exceeded for HttpDestination ...`
 :::
 
+## `query.single-task-max-splits`
+
+- **Type:** {ref}`prop-type-integer`
+- **Default value:** `4`
+- **Minimum value:** `0`
+- **Session property:** `single_task_max_splits`
+
+Runs a query that reads a single table as one task on one node when the table has
+at most this many splits after pruning. A small query then avoids the cost of
+scheduling several stages and exchanging data between them.
+
+Queries that write data, join tables, or are expected to read more than
+`optimizer.min-input-rows-per-task` rows or `optimizer.min-input-size-per-task`
+of data are always distributed. Queries that group, sort, or partition rows are
+also distributed when their input might not fit within
+`query.max-memory-per-node`. `EXPLAIN` and `EXPLAIN ANALYZE` always use the
+distributed plan. This property has no effect when `retry-policy` is `TASK`.
+
+Set to `0` to run all queries as distributed queries.
+
 ## `query.max-state-machine-callback-threads`
 
 - **Type:** {ref}`prop-type-integer`
