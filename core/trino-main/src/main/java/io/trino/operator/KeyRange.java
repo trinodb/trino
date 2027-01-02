@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import io.trino.spi.block.Bitmap;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.ValueBlock;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -41,14 +42,16 @@ record KeyRange(long first, long last)
     /**
      * The smallest range with all keys at the positions from {@code offset} on.
      */
-    public static KeyRange ofKeys(ValueBlock block, int offset)
+    public static KeyRange ofKeys(Block block, int offset)
     {
-        Bitmap validity = block.getValidityBitmap().orElse(null);
+        ValueBlock values = block.getUnderlyingValueBlock();
+        Bitmap validity = values.getValidityBitmap().orElse(null);
         long first = EMPTY.first;
         long last = EMPTY.last;
         for (int position = offset; position < block.getPositionCount(); position++) {
-            if (validity == null || validity.isSet(position)) {
-                long key = IntegerKeys.getKey(block, position);
+            int valuePosition = block.getUnderlyingValuePosition(position);
+            if (validity == null || validity.isSet(valuePosition)) {
+                long key = IntegerKeys.getKey(values, valuePosition);
                 first = min(first, key);
                 last = max(last, key);
             }

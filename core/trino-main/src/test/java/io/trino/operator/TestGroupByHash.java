@@ -774,6 +774,23 @@ public class TestGroupByHash
     }
 
     @Test
+    public void testDenseCombinationLookupOfDictionary()
+    {
+        // a scan can return a dictionary for one column, next to plain values for the others
+        // the far key is in the dictionary, but not in the page
+        Block dictionary = createLongsBlock(7L, null, 1_000_000_000L, 9L);
+        Page page = new Page(
+                createIntsBlock(1, 1, 1, 2, 1, 1),
+                // a region, so that the ids have an offset
+                DictionaryBlock.create(7, dictionary, new int[] {2, 0, 1, 3, 0, 1, 0}).getRegion(1, 6));
+        FlatGroupByHash groupByHash = createTwoKeyGroupByHash();
+        assertThat(getGroupIds(groupByHash, page)).containsExactly(0, 1, 2, 3, 1, 0);
+        assertThat(groupByHash.getDenseSlotCount()).isPositive();
+        // the same keys without a dictionary are in the same groups
+        assertThat(getGroupIds(groupByHash, new Page(createIntsBlock(2, 1, 1), createLongsBlock(7L, null, 9L)))).containsExactly(3, 1, 2);
+    }
+
+    @Test
     public void testDenseCombinationLookupOfTooManyGroups()
     {
         Page encoded = new Page(RunLengthEncodedBlock.create(createIntsBlock(1_000_000), 100), createLongSequenceBlock(0, 100));

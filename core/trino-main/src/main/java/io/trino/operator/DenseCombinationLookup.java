@@ -15,6 +15,7 @@ package io.trino.operator;
 
 import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.ValueBlock;
@@ -84,12 +85,13 @@ final class DenseCombinationLookup
     }
 
     /**
-     * Dictionary and run length encoded blocks have faster paths of their own.
+     * A scan can return a dictionary for one column next to plain values for the others, which none of the paths for dictionaries
+     * can process. A page with a run length encoded block is left to the hash table, or to a path for pages with only encoded blocks.
      */
     private static boolean isSupported(Block[] blocks)
     {
         for (Block block : blocks) {
-            if (!(block instanceof ValueBlock)) {
+            if (!(block instanceof ValueBlock) && !(block instanceof DictionaryBlock)) {
                 return false;
             }
         }
@@ -207,11 +209,17 @@ final class DenseCombinationLookup
         }
         int[] slots = this.slots;
         for (int column = 0; column < blocks.length; column++) {
-            ValueBlock block = (ValueBlock) blocks[column];
-            Bitmap validity = block.getValidityBitmap().orElse(null);
             long base = bases[column];
             int radix = radixes[column];
             int weight = weights[column];
+            if (blocks[column] instanceof DictionaryBlock dictionaryBlock) {
+                if (!addDictionaryKeys(dictionaryBlock, offset, length, base, radix, weight, column == 0, slots)) {
+                    return false;
+                }
+                continue;
+            }
+            ValueBlock block = (ValueBlock) blocks[column];
+            Bitmap validity = block.getValidityBitmap().orElse(null);
             boolean inRange;
             if (validity == null && block instanceof IntArrayBlock ints) {
                 int valuesOffset = ints.getRawValuesOffset() + offset;
@@ -290,6 +298,27 @@ final class DenseCombinationLookup
         return true;
     }
 
+    private static boolean addDictionaryKeys(DictionaryBlock block, int offset, int length, long base, int radix, int weight, boolean firstColumn, int[] slots)
+    {
+        ValueBlock dictionary = block.getDictionary();
+        Bitmap validity = dictionary.getValidityBitmap().orElse(null);
+        int[] ids = block.getRawIds();
+        int idsOffset = block.getRawIdsOffset() + offset;
+        for (int i = 0; i < length; i++) {
+            int id = ids[idsOffset + i];
+            int digit = 0;
+            if (validity == null || validity.isSet(id)) {
+                long distance = IntegerKeys.getKey(dictionary, id) - base;
+                if (Long.compareUnsigned(distance - 1, radix - 1) >= 0) {
+                    return false;
+                }
+                digit = (int) distance;
+            }
+            slots[i] = (firstColumn ? 0 : slots[i]) + digit * weight;
+        }
+        return true;
+    }
+
     /**
      * Extends the range of each column to its keys at the positions from {@code offset} on. Returns false, and leaves the lookup as
      * it is, if there would be too many combinations.
@@ -300,7 +329,7 @@ final class DenseCombinationLookup
         KeyRange[] ranges = getUsedRanges();
         long slotCount = 1;
         for (int column = 0; column < columnCount; column++) {
-            KeyRange range = ranges[column].union(KeyRange.ofKeys((ValueBlock) blocks[column], offset));
+            KeyRange range = ranges[column].union(KeyRange.ofKeys(blocks[column], offset));
             if (range.isLargerThan(MAX_SLOTS)) {
                 return false;
             }
@@ -322,7 +351,7 @@ final class DenseCombinationLookup
                     int radix = range.size() + 1;
                     long otherSlots = slotCount / radix;
                     int newRadix = (int) min(nextPowerOfTwo(radix), MAX_SLOTS / otherSlots);
-                    ranges[column] = range.expand(newRadix - 1, currentRange, IntegerKeys.possibleKeys((ValueBlock) blocks[column]));
+                    ranges[column] = range.expand(newRadix - 1, currentRange, IntegerKeys.possibleKeys(blocks[column].getUnderlyingValueBlock()));
                     slotCount = otherSlots * (ranges[column].size() + 1);
                 }
             }
