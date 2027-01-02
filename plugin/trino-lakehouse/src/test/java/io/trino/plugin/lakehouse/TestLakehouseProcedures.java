@@ -68,8 +68,8 @@ final class TestLakehouseProcedures
     void testOptimizeDeltaTable()
     {
         try (TestTable table = newTrinoTable("test_optimize_delta", "WITH (type = 'DELTA') AS SELECT 1 id")) {
-            // the local file system provides no Delta transaction log synchronizer, so the statement resolves and then fails on the write
-            assertQueryFails("ALTER TABLE " + table.getName() + " EXECUTE optimize", "Writes are not enabled on the file filesystem.*");
+            // HDFS serves the file scheme here and provides no Delta transaction log synchronizer, so the statement resolves and then fails on the write
+            assertQueryFails("ALTER TABLE " + table.getName() + " EXECUTE optimize", "Cannot write to table in file:.*; file not supported");
 
             assertQueryFails("ALTER TABLE " + table.getName() + " EXECUTE optimize (sorted_by => ARRAY['id'])", "sorted_by option not supported for DELTA tables: OPTIMIZE");
             assertQueryFails("ALTER TABLE " + table.getName() + " EXECUTE \"OPTIMIZE\" (\"SORTED_BY\" => ARRAY['id'])", "sorted_by option not supported for DELTA tables: OPTIMIZE");

@@ -28,13 +28,13 @@ import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
 
-public class GcsTransactionLogSynchronizer
+public class ExclusiveCreateTransactionLogSynchronizer
         implements TransactionLogSynchronizer
 {
     private final DeltaLakeFileSystemFactory fileSystemFactory;
 
     @Inject
-    public GcsTransactionLogSynchronizer(DeltaLakeFileSystemFactory fileSystemFactory)
+    public ExclusiveCreateTransactionLogSynchronizer(DeltaLakeFileSystemFactory fileSystemFactory)
     {
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
     }
@@ -50,7 +50,7 @@ public class GcsTransactionLogSynchronizer
         }
         catch (FileAlreadyExistsException | FileMayHaveAlreadyExistedException e) {
             // TODO (https://github.com/trinodb/trino/issues/19277): the entry may be our own commit when the create was retried, so read it back before reporting a conflict
-            throw new TransactionConflictException("Conflict detected while writing Transaction Log entry " + newLogEntryPath + " to GCS", e);
+            throw new TransactionConflictException("Conflict detected while writing Transaction Log entry " + newLogEntryPath, e);
         }
         catch (IOException e) {
             throw new UncheckedIOException(e);

@@ -23,23 +23,44 @@ support:
   - Activate the support for local file system access. Defaults to `false`. Set
     to `true` to use local file system and enable all other properties.
 * - `local.location`
-  - Local path on all nodes to the root of the shared file system using the prefix
-    `local://` with the path to the mount point.
+  - Plain file system path, not a URI, to the root of the shared file system on
+    all nodes, for example `/storage/datalake`.
 
 :::
+
+## Location schemes
+
+Locations can use the `local://` or the `file://` scheme. Paths in both schemes
+are relative to `local.location`. For example, with
+`local.location=/storage/datalake`, the locations `local:///default/table1` and
+`file:///default/table1` are both the directory
+`/storage/datalake/default/table1`.
+
+A `file://` location is therefore not an absolute path on the node. With
+`local.location=/data/warehouse`, the location `file:///data/warehouse` is the
+directory `/data/warehouse/data/warehouse`.
+
+Locations outside of `local.location` are rejected.
+
+## Example
 
 The following example displays the related section from a
 `etc/catalog/example.properties` catalog configuration using the Hive connector.
 The coordinator and all worker nodes have an external storage mounted at
-`/storage/datalake`, resulting in the location `local:///storage/datalake`.
+`/storage/datalake`.
 
 ```properties
 connector.name=hive
 ...
 fs.local.enabled=true
-local.location=local:///storage/datalake
+local.location=/storage/datalake
 ```
 
 Creating a schema named `default` results in the path
 `/storage/datalake/default`. Tables within that schema result in separated
 directories such as `/storage/datalake/default/table1`.
+
+## Limitations
+
+- Delta Lake commits create transaction log files with hard links. The mount
+  must support hard links and fail to create a link when the target exists.

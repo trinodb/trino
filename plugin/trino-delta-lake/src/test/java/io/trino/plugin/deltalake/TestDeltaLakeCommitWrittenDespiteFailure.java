@@ -19,9 +19,7 @@ import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
-import io.trino.plugin.deltalake.transactionlog.writer.TestingLocalTransactionLogSynchronizer;
 import io.trino.plugin.deltalake.transactionlog.writer.TransactionConflictException;
-import io.trino.plugin.deltalake.transactionlog.writer.TransactionLogSynchronizerManager;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
@@ -71,7 +69,7 @@ final class TestDeltaLakeCommitWrittenDespiteFailure
     @AfterEach
     void clearInjectedActions()
     {
-        synchronizer().clearInjectedActions();
+        localFileSystem().clearInjectedActions();
     }
 
     @Test
@@ -119,7 +117,7 @@ final class TestDeltaLakeCommitWrittenDespiteFailure
         Location tableLocation = tableLocation(tableName);
         Set<Location> dataFiles = listDataFiles(tableLocation);
 
-        synchronizer().beforeNextWrite(() -> getQueryRunner().execute("COMMENT ON TABLE " + tableName + " IS 'concurrent'"));
+        localFileSystem().beforeNextWrite(() -> getQueryRunner().execute("COMMENT ON TABLE " + tableName + " IS 'concurrent'"));
         assertQueryFails("INSERT INTO " + tableName + " VALUES (3, 'c')", "Failed to write Delta Lake transaction log entry");
 
         assertThat(latestVersion(tableName)).isEqualTo(version + 1);
@@ -140,7 +138,7 @@ final class TestDeltaLakeCommitWrittenDespiteFailure
         Location tableLocation = tableLocation(tableName);
         Set<Location> dataFiles = listDataFiles(tableLocation);
 
-        synchronizer().beforeNextWrite(() -> {
+        localFileSystem().beforeNextWrite(() -> {
             throw new TransactionConflictException("Transaction log entry not written, reported as a conflict");
         });
         assertQueryFails("CREATE OR REPLACE TABLE " + tableName + " AS SELECT * FROM (VALUES (3, 'c')) t(id, value)", "Failed to write Delta Lake transaction log entry");
@@ -163,7 +161,7 @@ final class TestDeltaLakeCommitWrittenDespiteFailure
         Set<Location> dataFiles = listDataFiles(tableLocation);
         Location entry = getTransactionLogJsonEntryPath(getTransactionLogDir(tableLocation.toString()), version + 1);
 
-        synchronizer().beforeNextWrite(() -> {
+        localFileSystem().beforeNextWrite(() -> {
             try {
                 fileSystem().newOutputFile(entry).createOrOverwrite("{\"commitInfo\":{".getBytes(UTF_8));
             }
@@ -193,7 +191,7 @@ final class TestDeltaLakeCommitWrittenDespiteFailure
         Location tableLocation = tableLocation(tableName);
         Set<Location> dataFiles = listDataFiles(tableLocation);
 
-        synchronizer().beforeNextWrite(() -> {
+        localFileSystem().beforeNextWrite(() -> {
             throw new UncheckedIOException(new IOException("Transaction log entry write timed out"));
         });
         assertQueryFails("INSERT INTO " + tableName + " VALUES (3, 'c')", "Failed to write Delta Lake transaction log entry");
@@ -225,14 +223,14 @@ final class TestDeltaLakeCommitWrittenDespiteFailure
             long landedVersion;
             if (concurrentStatementFormat.isPresent()) {
                 String concurrentStatement = concurrentStatementFormat.get().formatted(tableName);
-                synchronizer().beforeNextWrite(() -> {
+                localFileSystem().beforeNextWrite(() -> {
                     getQueryRunner().execute(concurrentStatement);
-                    synchronizer().failAfterNextWrite(failure);
+                    localFileSystem().failAfterNextWrite(failure);
                 });
                 landedVersion = version + 2;
             }
             else {
-                synchronizer().failAfterNextWrite(failure);
+                localFileSystem().failAfterNextWrite(failure);
                 landedVersion = version + 1;
             }
             String statement = statementFormat.formatted(tableName);
@@ -292,9 +290,8 @@ final class TestDeltaLakeCommitWrittenDespiteFailure
                 .create(ConnectorIdentity.ofUser("test"));
     }
 
-    private TestingLocalTransactionLogSynchronizer synchronizer()
+    private TestingDeltaLakeLocalFileSystemFactory localFileSystem()
     {
-        return (TestingLocalTransactionLogSynchronizer) getConnectorService(getQueryRunner(), TransactionLogSynchronizerManager.class)
-                .getSynchronizer("local:///");
+        return getConnectorService(getQueryRunner(), TestingDeltaLakeLocalFileSystemFactory.class);
     }
 }
