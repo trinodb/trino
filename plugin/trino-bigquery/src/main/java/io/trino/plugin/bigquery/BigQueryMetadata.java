@@ -73,6 +73,7 @@ import io.trino.spi.connector.InMemoryRecordSet;
 import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.ProjectionApplicationResult;
 import io.trino.spi.connector.RecordCursor;
+import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.RelationCommentMetadata;
 import io.trino.spi.connector.RetryMode;
 import io.trino.spi.connector.SampleApplicationResult;
@@ -80,7 +81,6 @@ import io.trino.spi.connector.SampleType;
 import io.trino.spi.connector.SaveMode;
 import io.trino.spi.connector.SchemaNotFoundException;
 import io.trino.spi.connector.SchemaTableName;
-import io.trino.spi.connector.SchemaTablePrefix;
 import io.trino.spi.connector.SystemTable;
 import io.trino.spi.connector.TableFunctionApplicationResult;
 import io.trino.spi.connector.TableNotFoundException;
@@ -153,6 +153,7 @@ import static io.trino.spi.connector.SaveMode.IGNORE;
 import static io.trino.spi.connector.SaveMode.REPLACE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static java.lang.String.format;
+import static java.util.Collections.emptyIterator;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
@@ -469,25 +470,38 @@ public class BigQueryMetadata
         return ((BigQueryColumnHandle) columnHandle).getColumnMetadata();
     }
 
-    @SuppressWarnings("deprecation") // TODO Remove this method when https://github.com/trinodb/trino/pull/21920 is merged
     @Override
-    public Map<SchemaTableName, List<ColumnMetadata>> listTableColumns(ConnectorSession session, SchemaTablePrefix prefix)
+    public Iterator<RelationColumnsMetadata> streamRelationColumns(
+            ConnectorSession session,
+            Optional<String> schemaName,
+            UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
-        BigQueryClient client = bigQueryClientFactory.create(session);
-        List<SchemaTableName> tables = prefix.toOptionalSchemaTableName()
-                .<List<SchemaTableName>>map(ImmutableList::of)
-                .orElseGet(() -> listTables(session, prefix.getSchema()));
+        Set<SchemaTableName> tables = relationFilter.apply(ImmutableSet.copyOf(listTables(session, schemaName)));
+        if (tables.isEmpty()) {
+            return emptyIterator();
+        }
 
-        List<TableInfo> tableInfos = processInParallel(tables, table -> getTableInfoIgnoringConflicts(session, table))
+        BigQueryClient client = bigQueryClientFactory.create(session);
+        List<Entry<SchemaTableName, TableInfo>> tableInfos = processInParallel(
+                ImmutableList.copyOf(tables),
+                table -> getTableInfoIgnoringConflicts(session, table)
+                        .map(tableInfo -> Map.entry(table, tableInfo)))
                 .flatMap(Optional::stream)
                 .collect(toImmutableList());
 
         return tableInfos.stream()
-                .collect(toImmutableMap(
-                        table -> new SchemaTableName(table.getTableId().getDataset(), table.getTableId().getTable()),
-                        table -> client.buildColumnHandles(table, useStorageApi(session, table.getTableId().getTable(), table.getDefinition())).stream()
-                                .map(BigQueryColumnHandle::getColumnMetadata)
-                                .collect(toImmutableList())));
+                .map(entry -> {
+                    TableInfo tableInfo = entry.getValue();
+                    List<ColumnMetadata> columns = client.buildColumnHandles(
+                                    tableInfo,
+                                    useStorageApi(session, tableInfo.getTableId().getTable(), tableInfo.getDefinition()))
+                            .stream()
+                            .map(BigQueryColumnHandle::getColumnMetadata)
+                            .collect(toImmutableList());
+                    return RelationColumnsMetadata.forTable(entry.getKey(), columns);
+                })
+                .collect(toImmutableList())
+                .iterator();
     }
 
     protected <T, R> Stream<R> processInParallel(List<T> list, Function<T, R> function)
