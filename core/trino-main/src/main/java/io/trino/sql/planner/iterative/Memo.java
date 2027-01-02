@@ -247,6 +247,13 @@ public class Memo
         return groups.size();
     }
 
+    /// Returns the id of the next group to be created. Group ids increase monotonically and are
+    /// never reused, so every group created after this call has an id at least as large as the result.
+    public int getNextGroupId()
+    {
+        return nextGroupId;
+    }
+
     private static final class Group
     {
         static Group withMember(PlanNode member)

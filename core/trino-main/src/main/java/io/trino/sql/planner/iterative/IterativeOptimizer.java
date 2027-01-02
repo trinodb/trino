@@ -124,7 +124,7 @@ public class IterativeOptimizer
                 context.warningCollector(),
                 context.tableStatsProvider(),
                 context.runtimeInfoProvider());
-        exploreGroup(memo.getRootGroup(), optimizerContext, changedPlanNodeIds);
+        exploreGroup(memo.getRootGroup(), 0, optimizerContext, changedPlanNodeIds);
         context.planOptimizersStatsCollector().add(optimizerContext.getIterativeOptimizerStatsCollector());
         return new Result(memo.extract(), ImmutableSet.copyOf(changedPlanNodeIds));
     }
@@ -145,14 +145,26 @@ public class IterativeOptimizer
         return rules;
     }
 
-    private boolean exploreGroup(int group, Context context, Set<PlanNodeId> changedPlanNodeIds)
+    /// Explores `group` and the groups reachable from it until none of them changes.
+    ///
+    /// Reachable groups with an id below `convergedBelow` have already reached that fixed point,
+    /// so they are not explored again. This relies on how rules interact with the memo: a rule
+    /// replaces only the group it matched, it can only reference groups in that group's subtree,
+    /// and whether it applies depends only on that subtree. Group ids are never reused, so once
+    /// the children of a group have converged, a later rewrite of the group can only add groups
+    /// with ids at or above the memo's next group id at the time of the rewrite.
+    private boolean exploreGroup(int group, int convergedBelow, Context context, Set<PlanNodeId> changedPlanNodeIds)
     {
         // tracks whether this group or any children groups change as
         // this method executes
         boolean progress = exploreNode(group, context, changedPlanNodeIds);
 
-        while (exploreChildren(group, context, changedPlanNodeIds)) {
+        int childrenConvergedBelow = convergedBelow;
+        while (exploreChildren(group, childrenConvergedBelow, context, changedPlanNodeIds)) {
             progress = true;
+
+            // the children have converged, so only groups created after this point need exploring
+            childrenConvergedBelow = context.memo.getNextGroupId();
 
             // if children changed, try current group again
             // in case we can match additional rules
@@ -257,7 +269,7 @@ public class IterativeOptimizer
         return Rule.Result.empty();
     }
 
-    private boolean exploreChildren(int group, Context context, Set<PlanNodeId> changedPlanNodeIds)
+    private boolean exploreChildren(int group, int convergedBelow, Context context, Set<PlanNodeId> changedPlanNodeIds)
     {
         boolean progress = false;
 
@@ -265,7 +277,8 @@ public class IterativeOptimizer
         for (PlanNode child : expression.getSources()) {
             checkState(child instanceof GroupReference, "Expected child to be a group reference. Found: %s", child.getClass().getName());
 
-            if (exploreGroup(((GroupReference) child).getGroupId(), context, changedPlanNodeIds)) {
+            int childGroup = ((GroupReference) child).getGroupId();
+            if (childGroup >= convergedBelow && exploreGroup(childGroup, convergedBelow, context, changedPlanNodeIds)) {
                 progress = true;
             }
         }
