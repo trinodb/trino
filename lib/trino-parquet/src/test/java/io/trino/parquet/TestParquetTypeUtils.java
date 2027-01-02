@@ -51,6 +51,55 @@ public class TestParquetTypeUtils
     private static final ParquetDataSourceId DATA_SOURCE_ID = new ParquetDataSourceId("test");
 
     @Test
+    public void testUnannotatedRepeatedGroup()
+    {
+        MessageType schema = MessageTypeParser.parseMessageType(
+                """
+                message schema {
+                  repeated group r {
+                    optional int32 x;
+                  }
+                }
+                """);
+        Type type = new ArrayType(rowType(field("x", INTEGER)));
+
+        GroupField array = (GroupField) constructField(type, columnIO(schema)).orElseThrow();
+        assertThat(array.isRequired()).isTrue();
+        assertThat(array.getRepetitionLevel()).isZero();
+        assertThat(array.getDefinitionLevel()).isZero();
+        GroupField row = (GroupField) array.getChildren().get(0).orElseThrow();
+        assertThat(row.isRequired()).isTrue();
+        assertThat(row.getRepetitionLevel()).isOne();
+        assertThat(row.getDefinitionLevel()).isOne();
+        assertThat(row.getChildren().get(0).orElseThrow().getDefinitionLevel()).isEqualTo(2);
+    }
+
+    @Test
+    public void testUnannotatedRepeatedGroupInOptionalRow()
+    {
+        MessageType schema = MessageTypeParser.parseMessageType(
+                """
+                message schema {
+                  optional group s {
+                    repeated group g {
+                      required int32 a;
+                      optional int32 b;
+                    }
+                  }
+                }
+                """);
+        Type type = rowType(field("g", new ArrayType(rowType(field("a", INTEGER), field("b", INTEGER)))));
+
+        GroupField outer = (GroupField) constructField(type, columnIO(schema)).orElseThrow();
+        GroupField array = (GroupField) outer.getChildren().get(0).orElseThrow();
+        assertThat(array.getDefinitionLevel()).isOne();
+        assertThat(array.getRepetitionLevel()).isZero();
+        GroupField row = (GroupField) array.getChildren().get(0).orElseThrow();
+        assertThat(row.getDefinitionLevel()).isEqualTo(2);
+        assertThat(row.getChildren()).hasSize(2);
+    }
+
+    @Test
     public void testNestedLegacyArrayList()
             throws ParquetCorruptionException
     {
