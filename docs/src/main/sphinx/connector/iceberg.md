@@ -2658,7 +2658,9 @@ The connector skips aggregation pushdown in the following cases:
   table has delete files.
 - A matching file lacks a statistic the answer needs, such as the null count of
   the column.
-- The table has a name mapping, as tables migrated from Hive do.
+- `count(column)`, `min`, or `max` is computed on a table with a name mapping,
+  as tables loaded with the `add_files`, `add_files_from_table`, or `migrate`
+  procedures have. `count(*)` is still answered for these tables.
 - The aggregation produces more than 1,000 groups, or a result too large to
   answer from the metadata.
 

@@ -15,9 +15,11 @@ package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
+import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.metadata.QualifiedObjectName;
 import io.trino.metastore.HiveMetastore;
+import io.trino.plugin.hive.TestingHivePlugin;
 import io.trino.spi.security.ViewExpression;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.query.QueryAssertions.QueryAssert;
@@ -32,7 +34,6 @@ import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.io.DataWriter;
-import org.apache.iceberg.mapping.MappingUtil;
 import org.apache.iceberg.parquet.Parquet;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
@@ -51,8 +52,6 @@ import static io.trino.plugin.iceberg.IcebergTestUtils.getHiveMetastore;
 import static io.trino.plugin.iceberg.util.EqualityDeleteUtils.writeEqualityDeleteForTable;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.testing.TestingNames.randomNameSuffix;
-import static org.apache.iceberg.TableProperties.DEFAULT_NAME_MAPPING;
-import static org.apache.iceberg.mapping.NameMappingParser.toJson;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestIcebergAggregationPushdown
@@ -65,9 +64,16 @@ public class TestIcebergAggregationPushdown
     protected QueryRunner createQueryRunner()
             throws Exception
     {
-        QueryRunner queryRunner = IcebergQueryRunner.builder().build();
+        QueryRunner queryRunner = IcebergQueryRunner.builder()
+                .addIcebergProperty("iceberg.add-files-procedure.enabled", "true")
+                .build();
         metastore = getHiveMetastore(queryRunner);
         fileSystemFactory = getFileSystemFactory(queryRunner);
+
+        // Hive writes Parquet files without field ids, in the file system root of the Iceberg catalog, for add_files
+        queryRunner.installPlugin(new TestingHivePlugin(queryRunner.getCoordinator().getBaseDataDir().resolve("iceberg_data")));
+        queryRunner.createCatalog("hive", "hive", Map.of("hive.security", "allow-all"));
+        queryRunner.execute("CREATE SCHEMA hive.tpch");
         return queryRunner;
     }
 
@@ -344,14 +350,6 @@ public class TestIcebergAggregationPushdown
             assertNotPushedDown("SELECT max(z) FROM " + table.getName());
             assertThat(query("SELECT count(z) FROM " + table.getName()))
                     .isFullyPushedDown();
-
-            // A name mapping matches file columns by name, which the file metrics may not agree with
-            BaseTable icebergTable = loadTable(table.getName());
-            icebergTable.updateProperties()
-                    .set(DEFAULT_NAME_MAPPING, toJson(MappingUtil.create(icebergTable.schema())))
-                    .commit();
-            assertNotPushedDown("SELECT count(*) FROM " + table.getName())
-                    .matches("VALUES BIGINT '3'");
         }
 
         try (TestTable table = newTrinoTable("test_initial_default_", "(x integer) WITH (format_version = 3)")) {
@@ -360,6 +358,26 @@ public class TestIcebergAggregationPushdown
             assertUpdate("INSERT INTO " + table.getName() + " VALUES (3, 30)", 1);
             assertNotPushedDown("SELECT count(y), min(y), max(y) FROM " + table.getName())
                     .matches("VALUES (BIGINT '3', 7, 30)");
+        }
+    }
+
+    @Test
+    public void testNameMapping()
+    {
+        try (TestTable table = newTrinoTable("test_name_mapping_", "(x bigint, y bigint)")) {
+            addHiveWrittenFiles(table.getName(), "SELECT * FROM (VALUES (BIGINT '1', BIGINT '10'), (3, NULL)) t(x, y)");
+            assertUpdate("ALTER TABLE " + table.getName() + " RENAME COLUMN y TO z");
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN y bigint");
+            assertThat(query("SELECT count(*) FROM " + table.getName()))
+                    .isFullyPushedDown()
+                    .matches("VALUES BIGINT '2'");
+            // The reader gives the values of the file to the new column, while the file metrics still describe the renamed column
+            assertNotPushedDown("SELECT count(*), count(z) FROM " + table.getName())
+                    .matches("VALUES (BIGINT '2', BIGINT '0')");
+            assertNotPushedDown("SELECT min(z) FROM " + table.getName())
+                    .matches("VALUES CAST(NULL AS bigint)");
+            assertNotPushedDown("SELECT max(z) FROM " + table.getName())
+                    .matches("VALUES CAST(NULL AS bigint)");
         }
     }
 
@@ -459,6 +477,18 @@ public class TestIcebergAggregationPushdown
     {
         assertThat(computeScalar("EXPLAIN " + sql).toString()).doesNotContain("metadata aggregation");
         return assertThat(query(sql)).hasCorrectResultsRegardlessOfPushdown();
+    }
+
+    /**
+     * Adds the Parquet files of a new Hive table, which have no field ids, so the reader matches their columns through the
+     * name mapping. The Hive table is kept, since dropping it deletes the files.
+     */
+    private void addHiveWrittenFiles(String tableName, @Language("SQL") String query)
+    {
+        String hiveTableName = "hive.tpch.test_hive_written_" + randomNameSuffix();
+        getQueryRunner().execute("CREATE TABLE " + hiveTableName + " WITH (format = 'PARQUET') AS " + query);
+        String path = (String) computeScalar("SELECT \"$path\" FROM " + hiveTableName + " LIMIT 1");
+        assertUpdate("ALTER TABLE " + tableName + " EXECUTE add_files('" + Location.of(path).parentDirectory() + "', 'PARQUET')");
     }
 
     private BaseTable loadTable(String tableName)
