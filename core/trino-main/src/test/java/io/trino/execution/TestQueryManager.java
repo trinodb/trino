@@ -428,5 +428,11 @@ public class TestQueryManager
 
         @Override
         public void addFinalQueryInfoListener(StateChangeListener<QueryInfo> stateChangeListener) {}
+
+        @Override
+        public ListenableFuture<Void> getFinalQueryInfoFuture()
+        {
+            throw new UnsupportedOperationException();
+        }
     }
 }

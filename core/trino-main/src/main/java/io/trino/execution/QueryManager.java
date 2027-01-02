@@ -290,6 +290,18 @@ public class QueryManager
     }
 
     /**
+     * Gets a future that completes when the final query info is set, without waiting for listeners
+     * added by {@link #addFinalQueryInfoListener}.
+     * If the query does not exist, the future will contain a {@link NoSuchElementException}
+     */
+    public ListenableFuture<Void> getFinalQueryInfoFuture(QueryId queryId)
+    {
+        return queryTracker.tryGetQuery(queryId)
+                .map(QueryExecution::getFinalQueryInfoFuture)
+                .orElseGet(() -> immediateFailedFuture(new NoSuchElementException()));
+    }
+
+    /**
      * @throws NoSuchElementException if query does not exist
      */
     public QueryState getQueryState(QueryId queryId)

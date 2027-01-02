@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.http.client.testing.TestingHttpClient;
 import io.airlift.jaxrs.testing.MockUriInfo;
 import io.airlift.json.JsonCodec;
@@ -97,6 +98,7 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -246,6 +248,22 @@ class TestQuery
             }
             assertThat(output.toString(StandardCharsets.UTF_8))
                     .isEqualTo("[[\"added_files_count\",3]]");
+        }
+    }
+
+    @Test
+    void testLastResponseWaitsForFinalQueryInfo()
+    {
+        Session session = testSessionBuilder().build();
+        try (QueryFixture fixture = createQueryFixture(session, List.of(), false)) {
+            fixture.query.markResultsConsumedIfReady();
+
+            ExternalUriInfo externalUriInfo = new ExternalUriInfo(MockUriInfo.from("http://coordinator:8080/v1/statement/executing/q/s/0"), "");
+            ListenableFuture<QueryResultsResponse> response = fixture.query.waitForResults(0, externalUriInfo, new Duration(1, MINUTES));
+            assertThat(response).isNotDone();
+
+            fixture.queryManager.finalQueryInfoFuture.set(null);
+            assertThat(response).succeedsWithin(10, SECONDS);
         }
     }
 
@@ -428,6 +446,7 @@ class TestQuery
         private final ResultQueryInfo resultQueryInfo;
         private final Optional<Map<String, Long>> callResult;
         private final AtomicInteger resultsConsumedCalls = new AtomicInteger();
+        private final SettableFuture<Void> finalQueryInfoFuture = SettableFuture.create();
 
         RecordingQueryManager(ClusterMemoryManager memoryManager, ResultQueryInfo resultQueryInfo, Optional<Map<String, Long>> callResult)
         {
@@ -467,6 +486,12 @@ class TestQuery
         public ListenableFuture<QueryState> getStateChange(QueryId queryId, QueryState currentState)
         {
             return immediateFuture(QueryState.FINISHED);
+        }
+
+        @Override
+        public ListenableFuture<Void> getFinalQueryInfoFuture(QueryId queryId)
+        {
+            return finalQueryInfoFuture;
         }
 
         @Override

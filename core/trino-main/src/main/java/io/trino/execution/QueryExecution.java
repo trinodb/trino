@@ -93,6 +93,12 @@ public interface QueryExecution
      */
     void addFinalQueryInfoListener(StateChangeListener<QueryInfo> stateChangeListener);
 
+    /**
+     * Gets a future that completes when the final query info is set, without waiting for listeners
+     * added by {@link #addFinalQueryInfoListener}.
+     */
+    ListenableFuture<Void> getFinalQueryInfoFuture();
+
     default Optional<Map<String, Long>> callResult()
     {
         return Optional.empty();

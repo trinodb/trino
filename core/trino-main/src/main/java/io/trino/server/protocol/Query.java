@@ -20,7 +20,6 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.AbstractFuture;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
-import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.log.Logger;
@@ -159,10 +158,6 @@ class Query
 
     private volatile boolean resultsConsumed;
 
-    private final SettableFuture<Void> finalQueryInfoCollected = SettableFuture.create();
-    // Shared between concurrent pollers so it must not be cancellable
-    private final ListenableFuture<Void> finalQueryInfoFuture = ignoreCancellation(finalQueryInfoCollected);
-
     @GuardedBy("this")
     private List<Column> columns;
 
@@ -240,8 +235,6 @@ class Query
         Query result = new Query(session, slug, queryManager, queryInfoUrl, exchangeDataSource, dataProcessorExecutor, timeoutExecutor, blockEncodingSerde);
 
         result.queryManager.setOutputInfoListener(result.getQueryId(), result::setQueryOutputInfo);
-
-        result.queryManager.addFinalQueryInfoListener(result.getQueryId(), _ -> result.finalQueryInfoCollected.set(null));
 
         result.queryManager.addStateChangeListener(result.getQueryId(), state -> {
             // Wait for the query info to become available and close the exchange client if there is no output stage for the query results to be pulled from.
@@ -776,8 +769,8 @@ class Query
             return immediateVoidFuture();
         }
         if (currentState.isDone()) {
-            // getNextResult keeps providing nextUri until the final query info is collected
-            return finalQueryInfoFuture;
+            // getNextResult keeps providing nextUri until the final query info is set
+            return queryManager.getFinalQueryInfoFuture(queryId);
         }
         return Futures.transformAsync(queryManager.getStateChange(queryId, currentState), this::queryDoneFuture, directExecutor());
     }

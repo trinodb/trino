@@ -1437,6 +1437,15 @@ public class QueryStateMachine
         finalQueryInfo.addStateChangeListener(fireOnceStateChangeListener);
     }
 
+    /**
+     * Gets a future that completes when the final query info is set, without waiting for listeners
+     * added by {@link #addQueryInfoStateChangeListener}.
+     */
+    public ListenableFuture<Void> getFinalQueryInfoFuture()
+    {
+        return Futures.transform(finalQueryInfo.getStateChange(Optional.empty()), _ -> null, directExecutor());
+    }
+
     public ListenableFuture<QueryState> getStateChange(QueryState currentState)
     {
         return queryState.getStateChange(currentState);
