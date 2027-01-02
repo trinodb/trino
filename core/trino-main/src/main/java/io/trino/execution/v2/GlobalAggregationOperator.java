@@ -27,6 +27,7 @@ import java.util.List;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.math.LongMath.saturatedAdd;
+import static io.trino.util.MoreLists.mappedCopy;
 
 public final class GlobalAggregationOperator
         implements Operator
@@ -70,7 +71,7 @@ public final class GlobalAggregationOperator
     {
         this.context = context;
         this.inputs = inputs;
-        this.factories = factories;
+        this.factories = mappedCopy(factories, AggregatorFactory::duplicate);
         this.detachBorrowedInput = detachBorrowedInput;
         memory = OperatorMemory.create(context);
         state = memory.allocate("GlobalAggregation");

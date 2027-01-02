@@ -33,6 +33,7 @@ import java.util.List;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.math.LongMath.saturatedAdd;
+import static io.trino.util.MoreLists.mappedCopy;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -116,7 +117,7 @@ public final class StreamingAggregationOperator
         this.groupByTypes = groupByTypes;
         this.groupByChannels = groupByChannels;
         this.identicalOperators = identicalOperators;
-        this.aggregatorFactories = aggregatorFactories;
+        this.aggregatorFactories = mappedCopy(aggregatorFactories, AggregatorFactory::duplicate);
         this.detachBorrowedInput = detachBorrowedInput;
         this.pageBuilder = new PageBuilder(outputTypes);
     }

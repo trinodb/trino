@@ -67,6 +67,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.math.LongMath.saturatedAdd;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
+import static io.trino.util.MoreLists.mappedCopy;
 import static it.unimi.dsi.fastutil.HashCommon.murmurHash3;
 import static java.util.Objects.requireNonNull;
 
@@ -151,7 +152,7 @@ public final class HashAggregationOperator
             int channel = groupIdChannel.orElseThrow();
             checkArgument(channel >= 0 && channel < keyTypes.size() && keyTypes.get(channel) instanceof BigintType, "Group ID must be a BIGINT grouping key");
             List<Integer> ids = ImmutableList.copyOf(defaultGroupIds);
-            defaultOutput = metrics -> InMemoryHashAggregationBuilder.buildGlobalAggregationOutput(keyTypes, ids, groupIdChannel, factories, metrics);
+            defaultOutput = metrics -> InMemoryHashAggregationBuilder.buildGlobalAggregationOutput(keyTypes, ids, groupIdChannel, mappedCopy(factories, AggregatorFactory::duplicate), metrics);
         }
         AtomicInteger activeOperators = new AtomicInteger();
         AtomicLong partialFactoryBytes = new AtomicLong();
@@ -177,8 +178,8 @@ public final class HashAggregationOperator
                         activeOperators,
                         partialFactoryBytes,
                         defaultOutput,
-                        (updateMemory, metrics, initialGroups, spillable) -> new InMemoryHashAggregationBuilder(
-                                factories,
+                        (duplicatedFactories, updateMemory, metrics, initialGroups, spillable) -> new InMemoryHashAggregationBuilder(
+                                duplicatedFactories,
                                 step,
                                 initialGroups,
                                 keyTypes,
@@ -196,7 +197,7 @@ public final class HashAggregationOperator
     @FunctionalInterface
     private interface BuilderFactory
     {
-        InMemoryHashAggregationBuilder create(UpdateMemory updateMemory, AggregationMetrics metrics, int expectedGroups, boolean spillable);
+        InMemoryHashAggregationBuilder create(List<AggregatorFactory> aggregatorFactories, UpdateMemory updateMemory, AggregationMetrics metrics, int expectedGroups, boolean spillable);
     }
 
     private record BucketedRun(
@@ -342,7 +343,7 @@ public final class HashAggregationOperator
         this.step = step;
         this.keyTypes = keyTypes;
         this.mergeKeyChannels = mergeKeyChannels;
-        this.aggregatorFactories = aggregatorFactories;
+        this.aggregatorFactories = mappedCopy(aggregatorFactories, AggregatorFactory::duplicate);
         this.expectedGroups = expectedGroups;
         this.hashStrategyCompiler = hashStrategyCompiler;
         this.spillStorage = spillStorage;
@@ -407,7 +408,7 @@ public final class HashAggregationOperator
             // A flush can drop the builder before finish. Only an entirely
             // empty input produces default groups.
             defaultOutput = null;
-            builder = builderFactory.create(this, metrics, expectedGroups, false);
+            builder = builderFactory.create(aggregatorFactories, this, metrics, expectedGroups, false);
             state.reserve(builder.getSizeInMemory());
         }
 
@@ -471,7 +472,7 @@ public final class HashAggregationOperator
             // Match stock SpillableHashAggregationBuilder: cache hashes on spillable builders
             // from the first table so spilling avoids key re-hashing while bucketing runs.
             // Non-spillable and PARTIAL builders pass false and keep exact stock memory.
-            builder = builderFactory.create(this, metrics, initialGroupCount(), canSpill);
+            builder = builderFactory.create(aggregatorFactories, this, metrics, initialGroupCount(), canSpill);
             state.reserve(saturatedAdd(builder.getSizeInMemory(), detachedBytes));
             updatePartialFactoryBytes(state.bytes());
             if (canSpill) {
