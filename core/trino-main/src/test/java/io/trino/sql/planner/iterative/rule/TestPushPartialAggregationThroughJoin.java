@@ -35,10 +35,13 @@ import java.util.Optional;
 
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregation;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregationFunction;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.globalAggregation;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.singleGroupingSet;
@@ -58,12 +61,13 @@ public class TestPushPartialAggregationThroughJoin
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final ResolvedFunction ADD_BIGINT = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(BIGINT, BIGINT));
     private static final ResolvedFunction DIVIDE_DOUBLE = FUNCTIONS.resolveOperator(OperatorType.DIVIDE, ImmutableList.of(DOUBLE, DOUBLE));
+    private static final ResolvedFunction RANDOM = FUNCTIONS.resolveFunction("random", ImmutableList.of());
 
     @Test
     public void testPushesPartialAggregationThroughJoinToLeftChildWithoutProjection()
     {
         // push to left child; a join filter that only compares double columns treats 0.0 and -0.0 alike
-        tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithoutProjection())
+        tester().assertThat(new PushPartialAggregationThroughJoin(tester().getPlannerContext()).pushPartialAggregationThroughJoinWithoutProjection())
                 .on(p -> p.aggregation(ab -> ab
                         .source(
                                 p.join(
@@ -95,7 +99,7 @@ public class TestPushPartialAggregationThroughJoin
                                 .right(values("RIGHT_EQUI", "RIGHT_NON_EQUI")))));
 
         // push to right child
-        tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithoutProjection())
+        tester().assertThat(new PushPartialAggregationThroughJoin(tester().getPlannerContext()).pushPartialAggregationThroughJoinWithoutProjection())
                 .on(p -> p.aggregation(ab -> ab
                         .source(
                                 p.join(
@@ -130,7 +134,7 @@ public class TestPushPartialAggregationThroughJoin
     @Test
     public void testDoesNotPushPartialAggregationForExpandingJoin()
     {
-        tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithoutProjection())
+        tester().assertThat(new PushPartialAggregationThroughJoin(tester().getPlannerContext()).pushPartialAggregationThroughJoinWithoutProjection())
                 .overrideStats(CHILD_ID.toString(), new PlanNodeStatsEstimate(10.0, ImmutableMap.of()))
                 .overrideStats(JOIN_ID.toString(), new PlanNodeStatsEstimate(20.0, ImmutableMap.of()))
                 .on(p -> p.aggregation(ab -> ab
@@ -155,7 +159,7 @@ public class TestPushPartialAggregationThroughJoin
     public void testDoesNotPushPartialAggregationIfPushedGroupingSetIsLarger()
     {
         // partial aggregation should not be pushed down because it would require extra grouping symbols
-        tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithoutProjection())
+        tester().assertThat(new PushPartialAggregationThroughJoin(tester().getPlannerContext()).pushPartialAggregationThroughJoinWithoutProjection())
                 .on(p -> p.aggregation(ab -> ab
                         .source(
                                 p.join(
@@ -172,7 +176,7 @@ public class TestPushPartialAggregationThroughJoin
                 .doesNotFire();
 
         // partial aggregation should not be pushed down because it would require extra grouping symbols (with projection)
-        tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithProjection())
+        tester().assertThat(new PushPartialAggregationThroughJoin(tester().getPlannerContext()).pushPartialAggregationThroughJoinWithProjection())
                 .on(p -> p.aggregation(ab -> ab
                         .source(
                                 p.project(
@@ -199,7 +203,7 @@ public class TestPushPartialAggregationThroughJoin
     @Test
     public void testDoesNotPushPartialAggregationIfPushedGroupingSetIsSame()
     {
-        tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithoutProjection())
+        tester().assertThat(new PushPartialAggregationThroughJoin(tester().getPlannerContext()).pushPartialAggregationThroughJoinWithoutProjection())
                 .on(p -> p.aggregation(ab -> ab
                         .source(
                                 p.join(
@@ -232,7 +236,7 @@ public class TestPushPartialAggregationThroughJoin
     public void testDoesNotPushPartialAggregationIfJoinFilterReadsDistinguishableEqualValues()
     {
         // 0.0 and -0.0 share a group, so below the join, a filter that tells them apart, as 1 / PRICE does, would see only one of them
-        tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithoutProjection())
+        tester().assertThat(new PushPartialAggregationThroughJoin(tester().getPlannerContext()).pushPartialAggregationThroughJoinWithoutProjection())
                 .on(p -> p.aggregation(ab -> ab
                         .source(
                                 p.join(
@@ -248,9 +252,86 @@ public class TestPushPartialAggregationThroughJoin
     }
 
     @Test
+    public void testPushesGlobalPartialAggregationThroughCrossJoin()
+    {
+        // a global aggregation produces a row for empty input either way
+        tester().assertThat(new PushPartialAggregationThroughJoin(tester().getPlannerContext()).pushPartialAggregationThroughJoinWithoutProjection())
+                .on(p -> p.aggregation(ab -> ab
+                        .source(
+                                p.join(
+                                        INNER,
+                                        p.values(p.symbol("AMOUNT")),
+                                        p.values(p.symbol("GROUP_BY"))))
+                        .addAggregation(p.symbol("AVG", DOUBLE), aggregation("avg", ImmutableList.of(new Reference(BIGINT, "AMOUNT"))), ImmutableList.of(DOUBLE))
+                        .globalGrouping()
+                        .step(PARTIAL)))
+                .matches(project(ImmutableMap.of("AVG", PlanMatchPattern.expression(new Reference(DOUBLE, "AVG"))),
+                        join(INNER, builder -> builder
+                                .left(
+                                        aggregation(
+                                                globalAggregation(),
+                                                ImmutableMap.of(Optional.of("AVG"), aggregationFunction("avg", ImmutableList.of("AMOUNT"))),
+                                                Optional.empty(),
+                                                PARTIAL,
+                                                values("AMOUNT")))
+                                .right(values("GROUP_BY")))));
+    }
+
+    @Test
+    public void testPushesPartialAggregationWithoutGroupingKeysThroughCrossJoin()
+    {
+        // without grouping keys, the pushed aggregation produces a row for empty input, so the rule filters it out
+        tester().assertThat(new PushPartialAggregationThroughJoin(tester().getPlannerContext()).pushPartialAggregationThroughJoinWithoutProjection())
+                .on(p -> p.aggregation(ab -> ab
+                        .source(
+                                p.join(
+                                        INNER,
+                                        p.values(p.symbol("AMOUNT")),
+                                        p.values(p.symbol("GROUP_BY"))))
+                        .addAggregation(p.symbol("AVG", DOUBLE), aggregation("avg", ImmutableList.of(new Reference(BIGINT, "AMOUNT"))), ImmutableList.of(DOUBLE))
+                        .singleGroupingSet(p.symbol("GROUP_BY"))
+                        .step(PARTIAL)))
+                .matches(project(ImmutableMap.of(
+                                "GROUP_BY", PlanMatchPattern.expression(new Reference(BIGINT, "GROUP_BY")),
+                                "AVG", PlanMatchPattern.expression(new Reference(DOUBLE, "AVG"))),
+                        join(INNER, builder -> builder
+                                .left(
+                                        filter(
+                                                comparison(GREATER_THAN, new Reference(BIGINT, "COUNT"), new Constant(BIGINT, 0L)),
+                                                aggregation(
+                                                        globalAggregation(),
+                                                        ImmutableMap.of(
+                                                                Optional.of("AVG"), aggregationFunction("avg", ImmutableList.of("AMOUNT")),
+                                                                Optional.of("COUNT"), aggregationFunction("count", ImmutableList.of())),
+                                                        Optional.empty(),
+                                                        PARTIAL,
+                                                        values("AMOUNT"))))
+                                .right(values("GROUP_BY")))));
+    }
+
+    @Test
+    public void testDoesNotPushPartialAggregationIfJoinFilterIsNonDeterministic()
+    {
+        // below the join, one random value would decide for all rows of a group
+        tester().assertThat(new PushPartialAggregationThroughJoin(tester().getPlannerContext()).pushPartialAggregationThroughJoinWithoutProjection())
+                .on(p -> p.aggregation(ab -> ab
+                        .source(
+                                p.join(
+                                        INNER,
+                                        p.values(p.symbol("FACT_DATE_ID"), p.symbol("AMOUNT")),
+                                        p.values(p.symbol("DATE_DIM_DATE_ID"), p.symbol("DATE_DIM_YEAR")),
+                                        comparison(LESS_THAN_OR_EQUAL, new Call(RANDOM, ImmutableList.of()), new Constant(DOUBLE, 0.5)),
+                                        new EquiJoinClause(p.symbol("FACT_DATE_ID"), p.symbol("DATE_DIM_DATE_ID"))))
+                        .addAggregation(p.symbol("AVG", DOUBLE), aggregation("avg", ImmutableList.of(new Reference(BIGINT, "AMOUNT"))), ImmutableList.of(DOUBLE))
+                        .singleGroupingSet(p.symbol("DATE_DIM_YEAR"))
+                        .step(PARTIAL)))
+                .doesNotFire();
+    }
+
+    @Test
     public void testDoesNotPushPartialAggregationIfGroupingSymbolHasBigNDV()
     {
-        tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithoutProjection())
+        tester().assertThat(new PushPartialAggregationThroughJoin(tester().getPlannerContext()).pushPartialAggregationThroughJoinWithoutProjection())
                 .overrideStats(
                         CHILD_ID.toString(),
                         new PlanNodeStatsEstimate(10.0, ImmutableMap.of(
@@ -274,7 +355,7 @@ public class TestPushPartialAggregationThroughJoin
     @Test
     public void testKeepsIntermediateAggregation()
     {
-        tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithoutProjection())
+        tester().assertThat(new PushPartialAggregationThroughJoin(tester().getPlannerContext()).pushPartialAggregationThroughJoinWithoutProjection())
                 .on(p -> p.aggregation(ab -> ab
                         .source(
                                 p.join(
@@ -310,7 +391,7 @@ public class TestPushPartialAggregationThroughJoin
                                                 .right(values("DATE_DIM_DATE_ID", "DATE_DIM_YEAR"))))));
 
         // intermediate aggregation should not be added if pushed aggregation has same (in terms of symbols) or smaller grouping set
-        tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithoutProjection())
+        tester().assertThat(new PushPartialAggregationThroughJoin(tester().getPlannerContext()).pushPartialAggregationThroughJoinWithoutProjection())
                 .on(p -> p.aggregation(ab -> ab
                         .source(
                                 p.join(
@@ -343,7 +424,7 @@ public class TestPushPartialAggregationThroughJoin
     @Test
     public void testPushesPartialAggregationThroughJoinWithProjection()
     {
-        tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithProjection())
+        tester().assertThat(new PushPartialAggregationThroughJoin(tester().getPlannerContext()).pushPartialAggregationThroughJoinWithProjection())
                 .on(p -> p.aggregation(ab -> ab
                         .source(
                                 p.project(
