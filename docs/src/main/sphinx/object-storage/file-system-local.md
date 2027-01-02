@@ -43,3 +43,12 @@ local.location=local:///storage/datalake
 Creating a schema named `default` results in the path
 `/storage/datalake/default`. Tables within that schema result in separated
 directories such as `/storage/datalake/default/table1`.
+
+## Parquet reads
+
+When a query needs only parts of a Parquet file, Trino reads parts that are
+close together with a single read, including the unneeded bytes between them. By
+default, a read includes gaps of up to `1MB`, which suits file systems with a
+high latency, such as a network file system. If the files are on local NVMe
+drives, set the catalog configuration property `parquet.max-merge-distance` to
+`64kB` to read less unneeded data.

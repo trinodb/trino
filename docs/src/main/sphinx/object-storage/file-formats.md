@@ -102,6 +102,11 @@ with Parquet files performed by supported object storage connectors:
     default. The equivalent catalog session property is
     `parquet_use_bloom_filter`.
   - `true`
+* - `parquet.max-merge-distance`
+  - Maximum size of an unneeded gap between two parts of a Parquet file that are
+    read together. Consider a smaller value for a [local file
+    system](/object-storage/file-system-local) on NVMe drives.
+  - `1MB`
 * - `parquet.use-column-index`
   - Skip reading Parquet pages by using Parquet column indices. The equivalent
     catalog session property is `parquet_use_column_index`.
