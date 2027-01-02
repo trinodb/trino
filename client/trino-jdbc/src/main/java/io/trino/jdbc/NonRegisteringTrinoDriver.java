@@ -34,11 +34,16 @@ import static io.trino.jdbc.DriverInfo.DRIVER_NAME;
 import static io.trino.jdbc.DriverInfo.DRIVER_VERSION;
 import static io.trino.jdbc.DriverInfo.DRIVER_VERSION_MAJOR;
 import static io.trino.jdbc.DriverInfo.DRIVER_VERSION_MINOR;
+import static java.util.concurrent.TimeUnit.MINUTES;
 
 public class NonRegisteringTrinoDriver
         implements Driver, Closeable
 {
     private static final String USER_AGENT = createUserAgent(DRIVER_NAME, DRIVER_VERSION);
+
+    // The pool is shared by all connections of the driver, and segments are prefetched on up to 32 threads across them.
+    // A connection closed for being idle has to be opened again for the next segment.
+    private static final int MAX_IDLE_CONNECTIONS = 32;
 
     private final Dispatcher dispatcher;
     private final ConnectionPool pool;
@@ -46,7 +51,7 @@ public class NonRegisteringTrinoDriver
     protected NonRegisteringTrinoDriver()
     {
         this.dispatcher = new Dispatcher();
-        this.pool = new ConnectionPool();
+        this.pool = new ConnectionPool(MAX_IDLE_CONNECTIONS, 5, MINUTES);
     }
 
     @Override

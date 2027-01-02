@@ -190,6 +190,7 @@ class TestResultRowsDecoder
         AtomicInteger loaded = new AtomicInteger();
         AtomicInteger acknowledged = new AtomicInteger();
         try (ResultRowsDecoder decoder = new ResultRowsDecoder(new StaticLoader(loaded, acknowledged), false)) {
+            // These segments omit SEGMENT_SIZE, so SegmentsIterator skips prefetching and loads them lazily
             Iterator<List<Object>> iterator = decoder.toRows(fromSegments(spooledSegment(2), spooledSegment(2)))
                     .iterator();
 
