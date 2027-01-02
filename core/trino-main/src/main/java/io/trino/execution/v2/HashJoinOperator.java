@@ -497,6 +497,7 @@ final class HashJoinOperator
                         context.yieldSignal(),
                         buildOutputTypes,
                         joinType,
+                        join.outputSingleMatch,
                         loadedKeyChannels,
                         join.partitionCount(),
                         filter,
