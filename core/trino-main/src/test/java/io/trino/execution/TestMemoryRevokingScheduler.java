@@ -31,7 +31,7 @@ import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.executor.TaskExecutor;
 import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
 import io.trino.memory.MemoryPool;
-import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
+import io.trino.memory.NodeMemoryConfig;
 import io.trino.memory.QueryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.DriverContext;
@@ -110,7 +110,7 @@ public class TestMemoryRevokingScheduler
                 noopTracer(),
                 new TaskManagerConfig(),
                 false,
-                V2BudgetMode.FIXED,
+                new NodeMemoryConfig(),
                 () -> {});
 
         allOperatorContexts = null;

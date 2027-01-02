@@ -23,6 +23,7 @@ import io.trino.FeaturesConfig;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.v2.memory.MaintenanceHeadroom;
 import io.trino.execution.v2.spill.TieredSpillConfig;
+import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
 import io.trino.spi.memory.MemoryPoolInfo;
 
 import java.lang.management.ManagementFactory;
@@ -82,10 +83,10 @@ public final class LocalMemoryManager
         requireNonNull(taskManagerConfig, "taskManagerConfig is null");
         requireNonNull(featuresConfig, "featuresConfig is null");
         requireNonNull(tieredSpillConfig, "tieredSpillConfig is null");
-        validateHeapHeadroom(config, availableMemory);
+        long limitPerQuery = fixedLimitPerQuery(config, taskManagerConfig);
+        validateHeapHeadroom(config, limitPerQuery, availableMemory);
         long totalPoolBytes = availableMemory - config.getHeapHeadroom().toBytes();
         verify(totalPoolBytes > 0, "memory pool size is 0");
-        long maxCarveBytes = totalPoolBytes - config.getMaxQueryMemoryPerNode().toBytes();
 
         Optional<DataSize> configuredHeadroom = config.getMaintenanceHeadroom();
         if (!taskManagerConfig.isV2ExecutionEnabled()) {
@@ -101,10 +102,10 @@ public final class LocalMemoryManager
                         headroomBytes,
                         totalPoolBytes));
             }
-            if (headroomBytes > maxCarveBytes) {
+            if (headroomBytes > totalPoolBytes - limitPerQuery) {
                 throw new IllegalArgumentException(format(
                         "Invalid memory configuration. The sum of max query memory per node (%s), heap headroom (%s) and maintenance headroom (%s) cannot be larger than the available heap memory (%s)",
-                        config.getMaxQueryMemoryPerNode().toBytes(),
+                        limitPerQuery,
                         config.getHeapHeadroom().toBytes(),
                         headroomBytes,
                         availableMemory));
@@ -113,7 +114,7 @@ public final class LocalMemoryManager
             maintenanceHeadroom = headroomBytes == 0 ? MaintenanceHeadroom.NONE : new MaintenanceHeadroom(headroomBytes);
         }
         else if (!featuresConfig.getSpillerSpillPaths().isEmpty() || tieredSpillConfig.isEnabled()) {
-            long headroomBytes = defaultMaintenanceHeadroomBytes(totalPoolBytes, maxCarveBytes);
+            long headroomBytes = defaultMaintenanceHeadroomBytes(totalPoolBytes);
             memoryPool = new MemoryPool(DataSize.ofBytes(totalPoolBytes - headroomBytes));
             maintenanceHeadroom = headroomBytes == 0 ? MaintenanceHeadroom.NONE : new MaintenanceHeadroom(headroomBytes);
         }
@@ -124,21 +125,30 @@ public final class LocalMemoryManager
         }
     }
 
-    private static long defaultMaintenanceHeadroomBytes(long totalPoolBytes, long maxCarveBytes)
+    // Does not depend on the limit per query, because a query that can use the whole pool needs the headroom the most
+    private static long defaultMaintenanceHeadroomBytes(long totalPoolBytes)
     {
-        return Math.min(Math.min(DEFAULT_MAX_MAINTENANCE_HEADROOM_BYTES, totalPoolBytes / 10), maxCarveBytes);
+        return Math.min(DEFAULT_MAX_MAINTENANCE_HEADROOM_BYTES, totalPoolBytes / 10);
     }
 
-    private void validateHeapHeadroom(NodeMemoryConfig config, long availableMemory)
+    // Returns 0 for an elastic budget without a configured limit, because it follows the size of the pool
+    private static long fixedLimitPerQuery(NodeMemoryConfig config, TaskManagerConfig taskManagerConfig)
     {
-        long maxQueryTotalMemoryPerNode = config.getMaxQueryMemoryPerNode().toBytes();
+        if (taskManagerConfig.isV2ExecutionEnabled() && config.getV2BudgetMode() == V2BudgetMode.ELASTIC) {
+            return config.configuredMaxQueryMemoryPerNode().map(DataSize::toBytes).orElse(0L);
+        }
+        return config.getMaxQueryMemoryPerNode().toBytes();
+    }
+
+    private static void validateHeapHeadroom(NodeMemoryConfig config, long limitPerQuery, long availableMemory)
+    {
         long heapHeadroom = config.getHeapHeadroom().toBytes();
-        // (availableMemory - maxQueryTotalMemoryPerNode) bytes will be available for the memory pool and the
+        // (availableMemory - limitPerQuery) bytes will be available for the memory pool and the
         // headroom/untracked allocations, so the heapHeadroom cannot be larger than that space.
-        if (heapHeadroom < 0 || heapHeadroom + maxQueryTotalMemoryPerNode > availableMemory) {
+        if (heapHeadroom < 0 || heapHeadroom + limitPerQuery > availableMemory) {
             throw new IllegalArgumentException(
                     format("Invalid memory configuration. The sum of max query memory per node (%s) and heap headroom (%s) cannot be larger than the available heap memory (%s)",
-                            maxQueryTotalMemoryPerNode,
+                            limitPerQuery,
                             heapHeadroom,
                             availableMemory));
         }

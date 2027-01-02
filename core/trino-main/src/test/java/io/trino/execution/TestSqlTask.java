@@ -45,7 +45,7 @@ import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
 import io.trino.execution.v2.memory.MaintenanceHeadroom;
 import io.trino.execution.v2.memory.SharedMemoryAccount;
 import io.trino.memory.MemoryPool;
-import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
+import io.trino.memory.NodeMemoryConfig;
 import io.trino.memory.QueryContext;
 import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.PipelineContext;
@@ -169,7 +169,7 @@ public class TestSqlTask
                 noopTracer(),
                 new TaskManagerConfig(),
                 false,
-                V2BudgetMode.FIXED,
+                new NodeMemoryConfig(),
                 () -> {});
         v2SqlTaskExecutionFactory = new SqlTaskExecutionFactory(
                 taskNotificationExecutor,
@@ -179,7 +179,7 @@ public class TestSqlTask
                 noopTracer(),
                 new TaskManagerConfig(),
                 false,
-                V2BudgetMode.FIXED,
+                new NodeMemoryConfig(),
                 () -> {});
     }
 

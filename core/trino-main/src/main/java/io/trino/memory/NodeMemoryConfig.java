@@ -46,7 +46,9 @@ public class NodeMemoryConfig
         KILL,
     }
 
-    private DataSize maxQueryMemoryPerNode = HeapSizeParser.DEFAULT.parse("30%");
+    private static final DataSize DEFAULT_MAX_QUERY_MEMORY_PER_NODE = HeapSizeParser.DEFAULT.parse("30%");
+
+    private Optional<DataSize> configuredMaxQueryMemoryPerNode = Optional.empty();
     private DataSize heapHeadroom = HeapSizeParser.DEFAULT.parse("30%");
     private Optional<DataSize> maintenanceHeadroom = Optional.empty();
     private V2BudgetMode v2BudgetMode = V2BudgetMode.FIXED;
@@ -55,14 +57,22 @@ public class NodeMemoryConfig
     @NotNull
     public DataSize getMaxQueryMemoryPerNode()
     {
-        return maxQueryMemoryPerNode;
+        return configuredMaxQueryMemoryPerNode.orElse(DEFAULT_MAX_QUERY_MEMORY_PER_NODE);
     }
 
     @Config("query.max-memory-per-node")
     public NodeMemoryConfig setMaxQueryMemoryPerNode(String maxQueryMemoryPerNode)
     {
-        this.maxQueryMemoryPerNode = HeapSizeParser.DEFAULT.parse(maxQueryMemoryPerNode);
+        this.configuredMaxQueryMemoryPerNode = Optional.of(HeapSizeParser.DEFAULT.parse(maxQueryMemoryPerNode));
         return this;
+    }
+
+    /**
+     * The limit that the operator chose. An elastic budget is limited by it, but not by the default.
+     */
+    public Optional<DataSize> configuredMaxQueryMemoryPerNode()
+    {
+        return configuredMaxQueryMemoryPerNode;
     }
 
     @NotNull
@@ -86,7 +96,7 @@ public class NodeMemoryConfig
     }
 
     @Config("experimental.v2-maintenance-headroom")
-    @ConfigDescription("Memory carved out of the node memory pool for V2 spill writes, compaction and run merges. Ignored when experimental.v2-execution-enabled is false. When unset and spill paths are configured or tiered spill is enabled, the smallest of 256MB, 10% of the pool and the pool minus query.max-memory-per-node is carved instead")
+    @ConfigDescription("Memory carved out of the node memory pool for V2 spill writes, compaction and run merges. Ignored when experimental.v2-execution-enabled is false. When unset and spill paths are configured or tiered spill is enabled, the smaller of 256MB and 10% of the pool is carved instead")
     public NodeMemoryConfig setMaintenanceHeadroom(DataSize maintenanceHeadroom)
     {
         this.maintenanceHeadroom = Optional.ofNullable(maintenanceHeadroom);
@@ -100,7 +110,7 @@ public class NodeMemoryConfig
     }
 
     @Config("experimental.v2-budget-mode")
-    @ConfigDescription("Initial per-query budget policy for V2 execution: FIXED uses query.max-memory-per-node; ELASTIC starts spillable V2 queries at the worker pool size and ignores session query_max_memory_per_node, also for the tasks of these queries that run on the stock engine")
+    @ConfigDescription("Initial per-query budget policy for V2 execution: FIXED uses query.max-memory-per-node; ELASTIC lets V2 queries that can spill use the whole worker pool unless a limit per node is set, and shrinks them under memory pressure. The tasks of these queries that run on the stock engine have the same limit")
     public NodeMemoryConfig setV2BudgetMode(V2BudgetMode v2BudgetMode)
     {
         this.v2BudgetMode = requireNonNull(v2BudgetMode, "v2BudgetMode is null");
