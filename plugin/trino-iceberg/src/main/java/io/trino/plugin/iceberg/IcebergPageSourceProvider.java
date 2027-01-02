@@ -347,7 +347,8 @@ public class IcebergPageSourceProvider
                     typeManager,
                     fileIO,
                     columns.stream().map(SystemColumnHandle.class::cast).map(SystemColumnHandle::columnName).collect(toImmutableList()),
-                    filesTableSplit);
+                    filesTableSplit,
+                    memoryContext);
         }
 
         IcebergSplit split = (IcebergSplit) connectorSplit;

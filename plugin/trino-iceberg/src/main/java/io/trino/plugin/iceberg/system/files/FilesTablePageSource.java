@@ -25,6 +25,7 @@ import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.RowEntryBuilder;
 import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.TypeDescriptor;
@@ -120,6 +121,7 @@ public final class FilesTablePageSource
     private final Iterator<FileEntryWithMetadata> entryIterator;
     private final Map<String, Integer> columnNameToIndex;
     private final PageBuilder pageBuilder;
+    private final MemoryContext memoryContext;
     private final long completedBytes;
     private long completedPositions;
     private long readTimeNanos;
@@ -129,8 +131,10 @@ public final class FilesTablePageSource
             TypeManager typeManager,
             FileIO fileIO,
             List<String> requiredColumns,
-            FilesTableSplit split)
+            FilesTableSplit split,
+            MemoryContext memoryContext)
     {
+        this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
         this.closer = Closer.create();
         this.schema = SchemaParser.fromJson(requireNonNull(split.schemaJson(), "schema is null"));
         this.metadataSchema = SchemaParser.fromJson(requireNonNull(split.metadataTableJson(), "metadataSchema is null"));
@@ -279,20 +283,16 @@ public final class FilesTablePageSource
         }
 
         if (!pageBuilder.isEmpty()) {
+            memoryContext.setBytes(pageBuilder.getRetainedSizeInBytes());
             Page page = pageBuilder.build();
             completedPositions += page.getPositionCount();
             pageBuilder.reset();
+            memoryContext.setBytes(pageBuilder.getRetainedSizeInBytes());
             return SourcePage.create(page);
         }
 
         close();
         return null;
-    }
-
-    @Override
-    public long getMemoryUsage()
-    {
-        return pageBuilder.getRetainedSizeInBytes();
     }
 
     @Override
@@ -302,6 +302,7 @@ public final class FilesTablePageSource
             return;
         }
         closed = true;
+        memoryContext.setBytes(0);
 
         try {
             closer.close();

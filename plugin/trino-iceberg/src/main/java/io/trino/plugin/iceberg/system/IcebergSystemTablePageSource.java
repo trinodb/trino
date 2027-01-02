@@ -19,6 +19,7 @@ import io.trino.spi.PageBuilder;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.TimeZoneKey;
 import io.trino.spi.type.Type;
@@ -52,6 +53,7 @@ public final class IcebergSystemTablePageSource
     private final RowWriter rowWriter;
     private final Map<String, Integer> columnNameToPosition;
     private final PageBuilder pageBuilder;
+    private final MemoryContext memoryContext;
     private final Closer closer = Closer.create();
     private final Iterator<FileScanTask> fileScanTasksIterator;
 
@@ -64,13 +66,15 @@ public final class IcebergSystemTablePageSource
             TimeZoneKey timeZoneKey,
             RowWriter rowWriter,
             Map<String, Integer> columnNameToPosition,
-            TableScan tableScan)
+            TableScan tableScan,
+            MemoryContext memoryContext)
     {
         this.types = requireNonNull(types, "types is null");
         this.timeZoneKey = requireNonNull(timeZoneKey, "timeZoneKey is null");
         this.rowWriter = requireNonNull(rowWriter, "rowWriter is null");
         this.columnNameToPosition = requireNonNull(columnNameToPosition, "columnNameToPosition is null");
         this.pageBuilder = new PageBuilder(types);
+        this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
         CloseableIterable<FileScanTask> fileScanTasks = closer.register(tableScan.planFiles());
         this.fileScanTasksIterator = closer.register(fileScanTasks.iterator());
         this.currentChannel = -1;
@@ -113,15 +117,11 @@ public final class IcebergSystemTablePageSource
             finished = true;
         }
 
+        memoryContext.setBytes(pageBuilder.getRetainedSizeInBytes());
         Page page = pageBuilder.build();
         pageBuilder.reset();
+        memoryContext.setBytes(pageBuilder.getRetainedSizeInBytes());
         return SourcePage.create(page);
-    }
-
-    @Override
-    public long getMemoryUsage()
-    {
-        return pageBuilder.getRetainedSizeInBytes();
     }
 
     @Override
@@ -137,6 +137,7 @@ public final class IcebergSystemTablePageSource
             return;
         }
         closed = true;
+        memoryContext.setBytes(0);
         try {
             closer.close();
         }

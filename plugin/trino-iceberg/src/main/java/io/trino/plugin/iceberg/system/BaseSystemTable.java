@@ -35,6 +35,7 @@ import java.util.concurrent.ExecutorService;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.Streams.mapWithIndex;
+import static io.trino.spi.connector.MemoryContext.NO_LIMIT;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static java.util.Objects.requireNonNull;
 import static org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance;
@@ -86,7 +87,8 @@ public abstract class BaseSystemTable
                 UTC_KEY,
                 this::addRow,
                 columnNameToPosition,
-                tableScan);
+                tableScan,
+                NO_LIMIT);
     }
 
     protected abstract void addRow(IcebergSystemTablePageSource pageSource, Row row, TimeZoneKey timeZoneKey);
