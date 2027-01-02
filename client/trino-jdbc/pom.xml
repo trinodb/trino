@@ -445,6 +445,8 @@
                         <configuration>
                             <createSourcesJar>true</createSourcesJar>
                             <shadeSourcesContent>true</shadeSourcesContent>
+                            <!-- Keeps only reachable classes and registered services. Other classes loaded by name need a filter below. -->
+                            <minimizeJar>true</minimizeJar>
                             <artifactSet>
                                 <excludes>
                                     <exclude>io.netty:*</exclude>
@@ -506,6 +508,13 @@
                             </relocations>
                             <filters>
                                 <filter>
+                                    <!-- The minimizer ignores references from classes with a dash in the name, such as okio.internal.-Buffer, so keep all of Okio -->
+                                    <artifact>com.squareup.okio:okio-jvm</artifact>
+                                    <includes>
+                                        <include>**</include>
+                                    </includes>
+                                </filter>
+                                <filter>
                                     <artifact>io.airlift:units</artifact>
                                     <excludes>
                                         <exclude>ValidationMessages.properties</exclude>
@@ -555,6 +564,8 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-failsafe-plugin</artifactId>
                         <configuration>
+                            <!-- JdbcDriverIT starts a server, which needs the incubating Vector API module -->
+                            <argLine>${air.test.jvm.additional-arguments}</argLine>
                             <systemPropertyVariables>
                                 <jdbc-jar>${project.build.directory}/${project.name}-${project.version}.jar</jdbc-jar>
                             </systemPropertyVariables>

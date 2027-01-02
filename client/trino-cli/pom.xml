@@ -191,6 +191,25 @@
                         <configuration>
                             <shadedArtifactAttached>true</shadedArtifactAttached>
                             <shadedClassifierName>executable</shadedClassifierName>
+                            <!-- Keeps only reachable classes and registered services. Other classes loaded by name need a filter below and a check in TrinoCliIT. -->
+                            <minimizeJar>true</minimizeJar>
+                            <filters combine.children="append">
+                                <filter>
+                                    <!-- The line editor loads Nano by name to edit the current statement (Ctrl-X Ctrl-E) -->
+                                    <artifact>org.jline:jline-builtins</artifact>
+                                    <excludeDefaults>false</excludeDefaults>
+                                    <includes>
+                                        <include>org/jline/builtins/Nano</include>
+                                    </includes>
+                                </filter>
+                                <filter>
+                                    <!-- The minimizer ignores references from classes with a dash in the name, such as okio.internal.-Buffer, so keep all of Okio -->
+                                    <artifact>com.squareup.okio:okio-jvm</artifact>
+                                    <includes>
+                                        <include>**</include>
+                                    </includes>
+                                </filter>
+                            </filters>
                             <transformers>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <manifestEntries>
@@ -238,4 +257,31 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <profile>
+            <id>ci</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <configuration>
+                            <systemPropertyVariables>
+                                <cli-jar>${project.build.directory}/${project.name}-${project.version}-executable.jar</cli-jar>
+                            </systemPropertyVariables>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <goals>
+                                    <goal>integration-test</goal>
+                                    <goal>verify</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>
