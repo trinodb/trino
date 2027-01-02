@@ -20,6 +20,8 @@ import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.testing.AbstractTestQueries;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.util.Map;
@@ -27,6 +29,7 @@ import java.util.Map;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.util.UUID.randomUUID;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestDistributedSpilledQueries
         extends AbstractTestQueries
@@ -36,6 +39,23 @@ public class TestDistributedSpilledQueries
             throws Exception
     {
         return createSpillingQueryRunner();
+    }
+
+    @Test
+    public void testSpillEnabledOnWorkersOnly(@TempDir Path spillPath)
+            throws Exception
+    {
+        // Each node has its own default of spill_enabled, and the coordinator decides which joins can spill
+        try (QueryRunner queryRunner = DistributedQueryRunner.builder(testSessionBuilder().setCatalog("tpch").setSchema(TINY_SCHEMA_NAME).build())
+                .setWorkerCount(1)
+                .addExtraProperty("spill-enabled", "true")
+                .addExtraProperty("spiller-spill-path", spillPath.toString())
+                .addCoordinatorProperty("spill-enabled", "false")
+                .build()) {
+            queryRunner.installPlugin(new TpchPlugin());
+            queryRunner.createCatalog("tpch", "tpch");
+            assertThat(queryRunner.execute("SELECT count(*) FROM orders JOIN customer USING (custkey)").getOnlyValue()).isEqualTo(15000L);
+        }
     }
 
     public static QueryRunner createSpillingQueryRunner()

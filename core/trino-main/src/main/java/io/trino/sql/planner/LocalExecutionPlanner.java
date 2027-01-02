@@ -2425,8 +2425,9 @@ public class LocalExecutionPlanner
 
             // Plan build
             boolean buildOuter = node.getType() == RIGHT || node.getType() == FULL;
+            // Each node has its own default of spill_enabled. When only the coordinator has it off, it does not decide whether the join can spill.
             boolean spillEnabled = isSpillEnabled(session)
-                    && node.isSpillable().orElseThrow(() -> new IllegalArgumentException("spillable not yet set"))
+                    && node.isSpillable().orElse(false)
                     && !buildOuter;
 
             boolean consumedLocalDynamicFilters = !localDynamicFilters.isEmpty();
