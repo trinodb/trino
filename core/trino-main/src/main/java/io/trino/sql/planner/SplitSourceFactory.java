@@ -81,6 +81,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.Iterables.getOnlyElement;
@@ -96,22 +97,44 @@ public class SplitSourceFactory
     private final SplitManager splitManager;
     private final DynamicFilterService dynamicFilterService;
     private final JsonCodec<Expression> serializer;
+    // split sources that exist before the stage that reads them
+    private final Map<PlanNodeId, SplitSource> startedSplitSources;
 
     @Inject
     public SplitSourceFactory(SplitManager splitManager, DynamicFilterService dynamicFilterService, JsonCodec<Expression> serializer)
     {
+        this(splitManager, dynamicFilterService, serializer, ImmutableMap.of());
+    }
+
+    private SplitSourceFactory(SplitManager splitManager, DynamicFilterService dynamicFilterService, JsonCodec<Expression> serializer, Map<PlanNodeId, SplitSource> startedSplitSources)
+    {
         this.splitManager = requireNonNull(splitManager, "splitManager is null");
         this.dynamicFilterService = requireNonNull(dynamicFilterService, "dynamicFilterService is null");
         this.serializer = requireNonNull(serializer, "serializer is null");
+        this.startedSplitSources = new ConcurrentHashMap<>(requireNonNull(startedSplitSources, "startedSplitSources is null"));
+    }
+
+    /**
+     * Returns a factory that uses the given split source the first time a stage scans the table, such as the source of a query that
+     * looked at its splits to choose its plan. The split source must belong to the same query as the stage.
+     */
+    public SplitSourceFactory withStartedSplitSource(PlanNodeId tableScanId, SplitSource splitSource)
+    {
+        return new SplitSourceFactory(splitManager, dynamicFilterService, serializer, ImmutableMap.of(tableScanId, splitSource));
     }
 
     public Map<PlanNodeId, SplitSource> createSplitSources(Session session, Span stageSpan, PlanFragment fragment)
     {
+        return createSplitSources(session, stageSpan, fragment.getRoot());
+    }
+
+    public Map<PlanNodeId, SplitSource> createSplitSources(Session session, Span parentSpan, PlanNode root)
+    {
         ImmutableList.Builder<SplitSource> allSplitSources = ImmutableList.builder();
         try {
-            // get splits for this fragment, this is lazy so split assignments aren't actually calculated here
-            return fragment.getRoot().accept(
-                    new Visitor(session, stageSpan, allSplitSources),
+            // get splits for this plan, this is lazy so split assignments aren't actually calculated here
+            return root.accept(
+                    new Visitor(session, parentSpan, allSplitSources),
                     null);
         }
         catch (Throwable t) {
@@ -165,6 +188,11 @@ public class SplitSourceFactory
 
         private SplitSource createSplitSource(PlanNodeId tableScanNodeId, TableHandle table, Map<Symbol, ColumnHandle> assignments, Optional<Expression> filterPredicate)
         {
+            SplitSource startedSplitSource = startedSplitSources.remove(tableScanNodeId);
+            if (startedSplitSource != null) {
+                return startedSplitSource;
+            }
+
             List<DynamicFilters.Descriptor> dynamicFilters = filterPredicate
                     .map(DynamicFilters::extractDynamicFilters)
                     .map(DynamicFilters.ExtractResult::dynamicConjuncts)

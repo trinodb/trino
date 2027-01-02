@@ -150,6 +150,7 @@ import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_BROADCAST_DIST
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SCALED_WRITER_HASH_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION;
+import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SOURCE_DISTRIBUTION;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPLICATE;
@@ -1312,6 +1313,20 @@ public class PipelinedQueryScheduler
                 // todo this should asynchronously wait a standard timeout period before failing
                 checkCondition(!partitionToNode.isEmpty(), NO_NODES_AVAILABLE, "No worker nodes available");
                 return new FixedCountScheduler(stageExecution, partitionToNode);
+            }
+
+            if (partitioningHandle.equals(SINGLE_DISTRIBUTION) && splitSources.size() == 1 && fragment.getRemoteSourceNodes().isEmpty()) {
+                // the whole query is one task, which reads all splits
+                Entry<PlanNodeId, SplitSource> entry = getOnlyElement(splitSources.entrySet());
+                return newSourcePartitionedSchedulerAsStageScheduler(
+                        stageExecution,
+                        entry.getKey(),
+                        entry.getValue(),
+                        new SingleNodeSplitPlacementPolicy(nodeScheduler.createNodeSelector(session)),
+                        splitBatchSize,
+                        dynamicFilterService,
+                        tableExecuteContextManager,
+                        () -> false);
             }
 
             // contains local source
