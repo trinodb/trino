@@ -1460,7 +1460,7 @@ public class WindowOperator
     }
 
     // Assumes input grouped on relevant pagesHashStrategy columns
-    private static int findLastGroupStart(Page page, PagesHashStrategy pagesHashStrategy)
+    public static int findLastGroupStart(Page page, PagesHashStrategy pagesHashStrategy)
     {
         int lastPosition = page.getPositionCount() - 1;
         if (pagesHashStrategy.rowIdenticalToRow(0, page, lastPosition, page)) {

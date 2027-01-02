@@ -14,6 +14,7 @@
 package io.trino.execution.v2;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
@@ -195,12 +196,16 @@ final class TestV2WindowOperator
             .row(2L, 15L, 9L)
             .row(1L, 20L, 3L)
             .build();
-    // Grouped on the first column across and within batches
+    // Grouped on the first column across and within batches. Groups 3 and 4 start and end in the second batch.
     private static final List<Page> MULTI_BATCH_PAGES = rowPagesBuilder(PREFIX_TYPES)
             .row(2L, 20L, 1L)
             .row(2L, 10L, 2L)
             .pageBreak()
             .row(2L, 20L, 3L)
+            .row(3L, 10L, 6L)
+            .row(3L, 5L, 8L)
+            .row(3L, 10L, 7L)
+            .row(4L, 10L, 9L)
             .row(1L, 10L, 4L)
             .pageBreak()
             .row(1L, 10L, 5L)
@@ -377,6 +382,10 @@ final class TestV2WindowOperator
                 .row(2L, 10L, 2L, 2L)
                 .row(2L, 20L, 1L, 2L)
                 .row(2L, 20L, 3L, 4L)
+                .row(3L, 5L, 8L, 3L)
+                .row(3L, 10L, 6L, 3L)
+                .row(3L, 10L, 7L, 6L)
+                .row(4L, 10L, 9L, 4L)
                 .row(1L, 10L, 4L, 1L)
                 .row(1L, 10L, 5L, 2L)
                 .build();
@@ -395,15 +404,16 @@ final class TestV2WindowOperator
     void testMetrics(Evaluation evaluation)
             throws Exception
     {
-        // The first column is pre-grouped, so each of its two values gets its own index, or sorted rows evaluated by column
+        // The first column is pre-grouped. The groups that continue in another batch get an index, or sorted rows
+        // evaluated by column, each. The two groups of one batch share one.
         DriverContext driver = harness.task().addPipelineContext(0, true, true, false).addDriverContext();
         harness.submit(driver, values(MULTI_BATCH_PAGES), ImmutableList.of(partialPreGroupedSum(evaluation)), collect(2, new ArrayList<>()), Optional.empty()).awaitSuccess();
 
         Map<String, Metric<?>> metrics = driver.getOperatorStats().get(1).getMetrics().getMetrics();
-        assertThat(((TDigestHistogram) metrics.get("Index size distribution (bytes)")).getTotal()).isEqualTo(2);
-        assertDistribution(metrics, "Index rows distribution", 2, 2, 3);
-        assertDistribution(metrics, "Indexes per driver distribution", 1, 2, 2);
-        assertDistribution(metrics, "Partition rows distribution", 3, 1, 2);
+        assertThat(((TDigestHistogram) metrics.get("Index size distribution (bytes)")).getTotal()).isEqualTo(3);
+        assertDistribution(metrics, "Index rows distribution", 3, 2, 4);
+        assertDistribution(metrics, "Indexes per driver distribution", 1, 3, 3);
+        assertDistribution(metrics, "Partition rows distribution", 6, 1, 2);
     }
 
     private static void assertDistribution(Map<String, Metric<?>> metrics, String name, long count, double min, double max)
@@ -415,11 +425,12 @@ final class TestV2WindowOperator
     }
 
     @ParameterizedTest
-    @EnumSource(value = Evaluation.class, names = {"INDEX", "FLAT"})
-    void testStopDuringPreGroupedFlush(Evaluation evaluation)
+    @CsvSource({"INDEX, 1", "INDEX, 2", "FLAT_COLUMNAR_SUM, 2"})
+    void testStopDuringPreGroupedFlush(Evaluation evaluation, int pages)
             throws Exception
     {
-        // Downstream stop during a mid-input pre-grouped flush stops before the third page and frees inputCopy.
+        // Downstream stop during a mid-input pre-grouped flush, or the evaluation of the groups of one
+        // page that follows it, stops before the third page and frees inputCopy.
         List<Page> stoppedOut = new ArrayList<>();
         int[] emittedPages = {0};
         harness.submit(
@@ -434,13 +445,15 @@ final class TestV2WindowOperator
                 ImmutableList.of(partialPreGroupedSum(evaluation)),
                 sink(2, _ -> batch -> {
                     collectPages(stoppedOut).emit(batch);
-                    return false;
+                    return stoppedOut.size() < pages;
                 })).awaitSuccess();
         assertThat(emittedPages[0]).isEqualTo(2);
-        assertSameDataInOrder(
-                PREFIX_RESULT_TYPES,
-                stoppedOut,
-                rowPagesBuilder(PREFIX_RESULT_TYPES).row(2L, 10L, 2L, 2L).row(2L, 20L, 1L, 2L).row(2L, 20L, 3L, 4L).build());
+        RowPagesBuilder expected = rowPagesBuilder(PREFIX_RESULT_TYPES).row(2L, 10L, 2L, 2L).row(2L, 20L, 1L, 2L).row(2L, 20L, 3L, 4L);
+        if (pages == 2) {
+            expected.row(3L, 5L, 8L, 3L).row(3L, 10L, 6L, 3L).row(3L, 10L, 7L, 6L).row(4L, 10L, 9L, 4L);
+        }
+        assertSameDataInOrder(PREFIX_RESULT_TYPES, stoppedOut, expected.build());
+        harness.assertReservation(0);
     }
 
     @Test
@@ -489,8 +502,8 @@ final class TestV2WindowOperator
                 Optional.empty());
         assertSameDataInOrder(
                 ImmutableList.of(BIGINT, BIGINT),
-                run(PRE_SORTED_PAGES, custom),
-                rowPagesBuilder(BIGINT, BIGINT).row(2L, 4L).row(2L, 4L).row(2L, 4L).row(2L, 4L).row(1L, 1L).build());
+                run(MULTI_BATCH_PAGES, custom),
+                rowPagesBuilder(BIGINT, BIGINT).row(2L, 3L).row(2L, 3L).row(2L, 3L).row(3L, 3L).row(3L, 3L).row(3L, 3L).row(4L, 1L).row(1L, 2L).row(1L, 2L).build());
     }
 
     @Test
@@ -515,6 +528,79 @@ final class TestV2WindowOperator
             assertColumnarMatchesRegular(types, input, partitions, order, rowFunctions, Optional.empty());
             assertColumnarMatchesRegular(types, input, ImmutableList.of(), order, rowFunctions, Optional.empty());
         }
+    }
+
+    @Test
+    void testColumnarFunctionsMatchRegularPartitionsForGroupedInput()
+            throws Exception
+    {
+        // The same rows arrive grouped by partition or its first key, and sorted or not. Most groups start and end in
+        // one page, and their rows are evaluated by column even when they are in an index. Reading one row at a time
+        // evaluates each group on its own.
+        List<Type> types = COLUMNAR_TYPES;
+        List<Integer> allChannels = IntStream.range(0, types.size()).boxed().collect(toImmutableList());
+        ColumnarCase functions = columnarCase(GROWING_FRAMES);
+        List<WindowFunctionDefinition> rowNumber = functions.functions().subList(0, 1);
+        List<Page> grouped = encodedPages(run(encodedPages(columnarInput(types)), columnarWindow(types, ImmutableList.of(0, 1), ImmutableList.of(2, 3), rowNumber, ImmutableList.of(), Optional.empty())).stream()
+                .map(page -> page.getColumns(Ints.toArray(allChannels)))
+                .collect(toImmutableList()));
+        List<Page> singleRows = grouped.stream()
+                .flatMap(page -> IntStream.range(0, page.getPositionCount()).mapToObj(page::getSingleValuePage))
+                .collect(toImmutableList());
+        List<Type> resultTypes = functions.resultTypes(types);
+        for (int preSortedPrefix = 0; preSortedPrefix <= 2; preSortedPrefix++) {
+            OperatorFactory regular = groupedWindow(ImmutableList.of(0, 1), preSortedPrefix, functions.functions(), ImmutableList.of(), Optional.empty());
+            OperatorFactory columnar = groupedWindow(ImmutableList.of(0, 1), preSortedPrefix, functions.functions(), functions.columnar(), Optional.empty());
+            List<Page> expected = run(singleRows, regular);
+            assertSameDataInOrder(resultTypes, run(grouped, regular), expected);
+            assertSameDataInOrder(resultTypes, run(grouped, columnar), expected);
+            assertSameDataInOrder(resultTypes, runBorrowed(grouped, columnar), expected);
+        }
+        Optional<CompiledSort> ungroupedSort = FLAT_SORTS.compile(types, ImmutableList.of(1, 2, 3), nCopies(3, ASC_NULLS_LAST));
+        assertSameDataInOrder(
+                resultTypes,
+                runBorrowed(grouped, groupedWindow(ImmutableList.of(0), 0, functions.functions(), functions.columnar(), ungroupedSort)),
+                run(grouped, groupedWindow(ImmutableList.of(0), 0, functions.functions(), ImmutableList.of(), ungroupedSort)));
+    }
+
+    @Test
+    void testExpandingGroupsStayInIndex()
+            throws Exception
+    {
+        // The middle group starts and ends in the page, and its sum waits for all its rows. Sorting expands their
+        // dictionary to 16 MB, which must leave a page at a time while the index has the only copy of all of them.
+        int rows = 1000;
+        List<Type> types = ImmutableList.of(BIGINT, BIGINT, VARCHAR);
+        Block strings = createStringsBlock("a".repeat(16 * 1024), "b".repeat(16 * 1024));
+        Page input = new Page(
+                createLongsBlock(IntStream.range(0, rows).mapToObj(row -> row == 0 ? 0L : row == rows - 1 ? 2L : 1L).collect(toImmutableList())),
+                createLongsBlock(IntStream.range(0, rows).mapToObj(row -> (long) -row).collect(toImmutableList())),
+                DictionaryBlock.create(rows, strings, IntStream.range(0, rows).map(row -> row % 2).toArray()));
+        FrameInfo frame = growingFrame(ROWS, UNBOUNDED_FOLLOWING);
+        OperatorFactory operator = windowFactory(
+                types,
+                ImmutableList.of(0),
+                ImmutableList.of(0),
+                ImmutableList.of(1),
+                ImmutableList.of(ASC_NULLS_LAST),
+                0,
+                ImmutableList.of(aggregate("sum", BIGINT, frame)),
+                ImmutableList.of(columnar("sum", ImmutableList.of(0), frame, BIGINT).orElseThrow()),
+                INDEX_FACTORY,
+                Optional.empty(),
+                Optional.empty());
+        AtomicInteger outputRows = new AtomicInteger();
+        AtomicLong peakBytes = new AtomicLong();
+        harness.submit(values(ImmutableList.of(input)), ImmutableList.of(operator), sink(2, context -> batch -> {
+            outputRows.addAndGet(batch.positionCount());
+            peakBytes.accumulateAndGet(windowBytes(context), Math::max);
+            return true;
+        })).awaitSuccess();
+
+        assertThat(outputRows).hasValue(rows);
+        PagesIndex reference = INDEX_FACTORY.newPagesIndex(types, 10_000);
+        reference.addPage(input);
+        assertThat(peakBytes.get()).isLessThan(reference.getEstimatedSize().toBytes() + 4L * DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
     }
 
     @Test
@@ -736,11 +822,11 @@ final class TestV2WindowOperator
         Random random = new Random(7);
         double[] orders = {0.0, -0.0, 1.5, Double.NaN};
         double[] specials = {1.5, -0.0, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, 0.1};
-        Slice payload = allocate(1000);
+        Slice payload = allocate(3000);
         List<Page> pages = new ArrayList<>();
         for (int page = 0; page < 3; page++) {
             PageBuilder builder = new PageBuilder(types);
-            for (int row = 0; row < 2500; row++) {
+            for (int row = 0; row < 1000; row++) {
                 builder.declarePosition();
                 boolean large = random.nextBoolean();
                 long partition = large ? 0 : random.nextInt(40);
@@ -1718,6 +1804,28 @@ final class TestV2WindowOperator
                 ImmutableList.of(),
                 pagesIndexFactory,
                 Optional.empty(),
+                Optional.empty());
+    }
+
+    // A window over partitions of the first two channels ordered by the next two, whose input is grouped and sorted on some of them
+    private static OperatorFactory groupedWindow(
+            List<Integer> preGrouped,
+            int preSortedPrefix,
+            List<WindowFunctionDefinition> functions,
+            List<ColumnarFunction> columnarFunctions,
+            Optional<CompiledSort> compiledSort)
+    {
+        return windowFactory(
+                COLUMNAR_TYPES,
+                ImmutableList.of(0, 1),
+                preGrouped,
+                ImmutableList.of(2, 3),
+                ImmutableList.of(ASC_NULLS_LAST, ASC_NULLS_LAST),
+                preSortedPrefix,
+                functions,
+                columnarFunctions,
+                INDEX_FACTORY,
+                compiledSort,
                 Optional.empty());
     }
 

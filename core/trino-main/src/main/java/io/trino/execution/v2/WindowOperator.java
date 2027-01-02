@@ -68,6 +68,7 @@ import java.util.stream.IntStream;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterators.singletonIterator;
 import static io.trino.execution.v2.IndexedPages.compactExcessSlack;
 import static io.trino.execution.v2.IndexedPages.sharedLeafBytes;
 import static io.trino.execution.v2.spill.SortedRunMerger.bytesPerReader;
@@ -77,6 +78,7 @@ import static io.trino.execution.v2.spill.SortedRunMerger.finalMergeBytes;
 import static io.trino.execution.v2.spill.SortedRunMerger.minPassBytes;
 import static io.trino.operator.PositionSearcher.findEndPosition;
 import static io.trino.operator.WindowOperator.createFrameBoundComparators;
+import static io.trino.operator.WindowOperator.findLastGroupStart;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static java.lang.Math.addExact;
@@ -93,10 +95,11 @@ import static java.util.Objects.requireNonNull;
  * partition keys, a single driver must receive the entire input.
  *
  * <p>When input is pre-grouped on a subset of the partition keys, each
- * contiguous pre-grouped chunk is evaluated and emitted as soon as the
- * pre-grouped key changes, preserving pre-grouped and pre-sorted arrival order.
- * Within a chunk (or across the whole stream when ungrouped), the window sorts
- * by the remaining partition keys and ORDER BY keys. When the query spills at
+ * contiguous pre-grouped chunk is evaluated and emitted with the input page that
+ * ends it, preserving pre-grouped and pre-sorted arrival order. Chunks that
+ * start and end in one input page are evaluated together. Within a chunk (or
+ * across the whole stream when ungrouped), the window sorts by the remaining
+ * partition keys and ORDER BY keys. When the query spills at
  * its budget and the rows do not fit, or the budget asks for memory back,
  * the sorted rows become a run in spill storage and the window continues with
  * no rows in memory. At the end of the chunk, the runs and what remains in memory
@@ -118,7 +121,9 @@ import static java.util.Objects.requireNonNull;
  * While no function waits for a peer group or partition to end, only a few pages are held
  * next to the sorted rows. Otherwise the pages of such a group wait, which holds its rows
  * twice, and all rows can be in one group. Rows sorted in an index are then evaluated in
- * place in regular partitions instead, so that the index stays their only copy.
+ * place in regular partitions instead, so that the index stays their only copy, unless they
+ * are the chunks of one input page and known to be small once sorting expands their
+ * dictionaries and runs.
  */
 public final class WindowOperator
         implements Operator
@@ -253,6 +258,8 @@ public final class WindowOperator
                 Ints.toArray(preGrouped),
                 unGroupedPartitions,
                 preSortedChannels,
+                ImmutableList.copyOf(partitionChannels),
+                ImmutableList.<Integer>builder().addAll(preGrouped).addAll(preSortedChannels).build(),
                 ImmutableList.copyOf(sortChannels),
                 orderChannels,
                 orderOrders,
@@ -279,6 +286,9 @@ public final class WindowOperator
             int[] preGroupedChannels,
             List<Integer> unGroupedPartitions,
             List<Integer> preSortedChannels,
+            List<Integer> partitions,
+            // Input rows that agree on these channels are next to each other
+            List<Integer> arrivalOrder,
             List<Integer> peers,
             List<Integer> orderChannels,
             List<SortOrder> orderOrders,
@@ -435,20 +445,17 @@ public final class WindowOperator
 
     private void appendRows(Batch input)
     {
-        Page stable = input.stablePage();
-        if (layout.compiledSort() != null) {
+        Page rows = input.stablePage();
+        if (rows == null && layout.compiledSort() != null) {
             // The buffer copies the rows, so a borrowed batch is read in place and never retained.
-            addToBuffer(stable != null ? stable : new Page(input.positionCount(), input.blocks(allChannels)));
+            rows = new Page(input.positionCount(), input.blocks(allChannels));
+        }
+        if (rows != null) {
+            appendRows(rows);
             return;
         }
 
         ensureIndex();
-        if (stable != null) {
-            index.addPage(compactExcessSlack(stable));
-            chargeIndex();
-            return;
-        }
-
         // A reclaim can spill the index while the copy waits for memory, so
         // measure the index again at every step of the copy.
         Batch.CopiedPage copied = input.retainFinal(bytes -> storage.setAndWait(addExact(retainedBytes(), bytes)));
@@ -456,6 +463,18 @@ public final class WindowOperator
         Page page = copied.page();
         index.addPage(page);
         sharedLeafOverlap = addExact(sharedLeafOverlap, sharedLeafBytes(index, page, copied.retainedBytes()));
+        chargeIndex();
+    }
+
+    // Add rows of a page, which can be borrowed only when they go to a buffer, which copies them
+    private void appendRows(Page rows)
+    {
+        if (layout.compiledSort() != null) {
+            addToBuffer(rows);
+            return;
+        }
+        ensureIndex();
+        index.addPage(compactExcessSlack(rows));
         chargeIndex();
     }
 
@@ -484,13 +503,12 @@ public final class WindowOperator
             appendRows(input);
             return true;
         }
-        boolean flat = layout.compiledSort() != null;
         Page page;
         if (stable != null) {
             page = stable;
         }
-        else if (flat) {
-            // The buffer copies each group as it is added, so the batch is read in place.
+        else if (layout.compiledSort() != null) {
+            // Each group is copied as it is added or evaluated, so the batch is read in place.
             page = new Page(count, input.blocks(allChannels));
         }
         else {
@@ -498,32 +516,61 @@ public final class WindowOperator
         }
         try {
             Page splitPreGrouped = page.getColumns(layout.preGroupedChannels());
-            int position = 0;
-            while (position < count) {
-                if (position > 0) {
-                    if (!flushGroup(output)) {
-                        return false;
-                    }
-                    startPreGroup(splitPreGrouped, position);
-                }
-                int groupEnd = position == 0
-                        ? firstGroupEnd
-                        : findEndPosition(position, count, (left, right) -> rowPreGroupedStrategy.rowIdenticalToRow(left, splitPreGrouped, right, splitPreGrouped));
-                if (flat) {
-                    addToBuffer(page.getRegion(position, groupEnd - position));
-                }
-                else {
-                    ensureIndex();
-                    index.addPage(compactExcessSlack(page.getRegion(position, groupEnd - position)));
-                    chargeIndex();
-                }
-                position = groupEnd;
+            appendRows(page.getRegion(0, firstGroupEnd));
+            if (!flushGroup(output)) {
+                return false;
             }
+            int lastGroupStart = findLastGroupStart(splitPreGrouped, rowPreGroupedStrategy);
+            if (lastGroupStart > firstGroupEnd && !evaluateCompleteGroups(page.getRegion(firstGroupEnd, lastGroupStart - firstGroupEnd), output)) {
+                return false;
+            }
+            startPreGroup(splitPreGrouped, lastGroupStart);
+            appendRows(page.getRegion(lastGroupStart, count - lastGroupStart));
             return true;
         }
         finally {
             inputCopy.release();
         }
+    }
+
+    // Evaluate the pre-grouped chunks that start and end in one input page together, as setting up
+    // the evaluation costs more than a small chunk. They never spill, because an index of them only
+    // has the blocks of the page.
+    private boolean evaluateCompleteGroups(Page rows, OperatorOutput output)
+    {
+        verify(!hasRows() && runs.isEmpty(), "The previous chunk is not evaluated");
+        finishing = true;
+        try {
+            if (layout.evaluatesByColumn() && layout.orderChannels().isEmpty()) {
+                // The rows are in window order already, so their blocks become output. They are not
+                // borrowed, because only rows for the flat sort are read in place.
+                return evaluateColumns(supplier(singletonIterator(compactExcessSlack(rows))), layout.partitions(), this::chargeEvaluation, output);
+            }
+            index = indexFactory.get();
+            index.addPage(rows);
+            storage.setAndWait(retainedBytes());
+            sortIndex(index, layout.arrivalOrder());
+            context.checkpoint();
+            if (layout.streamsByColumn() || (layout.evaluatesByColumn() && maxExpandedBytes(rows) <= OUTPUT_BYTES)) {
+                return evaluateColumns(supplier(index.getSortedPages()), layout.partitions(), this::chargeEvaluation, output);
+            }
+            return drain(index, layout.partitions(), output);
+        }
+        finally {
+            releaseRows();
+            storage.release();
+            finishing = false;
+        }
+    }
+
+    // The most that a sorted copy of the rows takes, which has the values of dictionaries and runs in every row
+    private static long maxExpandedBytes(Page rows)
+    {
+        long bytes = 0;
+        for (int channel = 0; channel < rows.getChannelCount(); channel++) {
+            bytes += BatchCopy.maxExpandedSizeInBytes(rows.getBlock(channel));
+        }
+        return bytes;
     }
 
     private Page preGroupedColumns(Batch input, int count)
@@ -782,12 +829,12 @@ public final class WindowOperator
                 context.checkpoint();
                 return evaluateSorted(supplier(buffer.sortedPages()), this::chargeEvaluation, output);
             }
-            sortIndex(index);
+            sortIndex(index, layout.preSortedChannels());
             context.checkpoint();
             if (layout.streamsByColumn()) {
-                return evaluateColumns(supplier(index.getSortedPages()), this::chargeEvaluation, output);
+                return evaluateColumns(supplier(index.getSortedPages()), layout.unGroupedPartitions(), this::chargeEvaluation, output);
             }
-            return drain(index, output);
+            return drain(index, layout.unGroupedPartitions(), output);
         }
         finally {
             releaseRows();
@@ -799,18 +846,19 @@ public final class WindowOperator
         }
     }
 
-    private void sortIndex(PagesIndex target)
+    // Sort by the order channels within the rows that agree on the sorted channels
+    private void sortIndex(PagesIndex target, List<Integer> sortedChannels)
     {
         if (target.getPositionCount() <= 1 || layout.orderChannels().isEmpty()) {
             return;
         }
-        if (layout.preSortedChannels().isEmpty()) {
+        if (sortedChannels.isEmpty()) {
             target.sort(layout.orderChannels(), layout.orderOrders(), context.localMemoryContext());
         }
         else {
             target.sortPresortedGroups(
                     target.createPagesIndexComparator(layout.orderChannels(), layout.orderOrders()),
-                    target.createPagesHashStrategy(layout.preSortedChannels()),
+                    target.createPagesHashStrategy(sortedChannels),
                     context.localMemoryContext());
         }
     }
@@ -851,12 +899,10 @@ public final class WindowOperator
         return max(EVALUATION_BYTES, addExact(copyBytes, OUTPUT_BYTES));
     }
 
-    // TODO: Reuse the output builder, index and functions across pre-grouped chunks, so small groups share
-    //  output pages and do not each allocate an index for 10,000 positions
-    private boolean drain(PagesIndex index, OperatorOutput output)
+    private boolean drain(PagesIndex index, List<Integer> partitionChannels, OperatorOutput output)
     {
         var builder = new PageBuilder(layout.outputTypes());
-        if (!evaluate(index, index.getPositionCount(), builder, full -> emit(full, output))) {
+        if (!evaluate(index, partitionChannels, index.getPositionCount(), builder, full -> emit(full, output))) {
             return false;
         }
         return builder.isEmpty() || emit(builder, output);
@@ -864,12 +910,12 @@ public final class WindowOperator
 
     // Evaluate the partitions of a sorted index that end by `end`, emitting
     // each full output page. Returns false once downstream stops.
-    private boolean evaluate(PagesIndex index, int end, PageBuilder builder, Predicate<PageBuilder> emit)
+    private boolean evaluate(PagesIndex index, List<Integer> partitionChannels, int end, PageBuilder builder, Predicate<PageBuilder> emit)
     {
         indexCount++;
         indexSizes.add(index.getEstimatedSize().toBytes());
         indexRows.add(end);
-        PagesHashStrategy partitions = layout.unGroupedPartitions().isEmpty() ? null : index.createPagesHashStrategy(layout.unGroupedPartitions());
+        PagesHashStrategy partitions = partitionChannels.isEmpty() ? null : index.createPagesHashStrategy(partitionChannels);
         PagesHashStrategy peers = index.createPagesHashStrategy(layout.peers());
         Map<FrameBoundKey, PagesIndexComparator> frameBoundComparators = createFrameBoundComparators(index, layout.functions());
         // Functions can retain their current window index. Keep them local
@@ -1007,7 +1053,7 @@ public final class WindowOperator
     private boolean evaluateSorted(Supplier<Page> sortedPages, LongConsumer charge, OperatorOutput output)
     {
         if (layout.evaluatesByColumn()) {
-            return evaluateColumns(sortedPages, charge, output);
+            return evaluateColumns(sortedPages, layout.unGroupedPartitions(), charge, output);
         }
         var builder = new PageBuilder(layout.outputTypes());
         Predicate<PageBuilder> emit = full -> emitSorted(full, charge, output);
@@ -1028,7 +1074,7 @@ public final class WindowOperator
             if (lastStart == 0 || pending.getEstimatedSize().toBytes() < PARTITION_BATCH_BYTES) {
                 continue;
             }
-            if (!evaluate(pending, lastStart, builder, emit)) {
+            if (!evaluate(pending, layout.unGroupedPartitions(), lastStart, builder, emit)) {
                 return false;
             }
             PagesIndex last = indexFactory.get();
@@ -1042,7 +1088,7 @@ public final class WindowOperator
             lastStart = 0;
             charge.accept(addExact(pending.getEstimatedSize().toBytes(), builder.getRetainedSizeInBytes()));
         }
-        if (!evaluate(pending, pending.getPositionCount(), builder, emit)) {
+        if (!evaluate(pending, layout.unGroupedPartitions(), pending.getPositionCount(), builder, emit)) {
             return false;
         }
         return builder.isEmpty() || emitSorted(builder, charge, output);
@@ -1051,13 +1097,13 @@ public final class WindowOperator
     // Evaluate the functions a column at a time over the sorted rows, whose blocks become the output.
     // The charge receives the bytes of the pages that wait for a peer group or partition to end, and
     // of the page being delivered, next to what funds the rows the sorted pages are read from.
-    private boolean evaluateColumns(Supplier<Page> sortedPages, LongConsumer charge, OperatorOutput output)
+    private boolean evaluateColumns(Supplier<Page> sortedPages, List<Integer> partitionChannels, LongConsumer charge, OperatorOutput output)
     {
         var window = new ColumnarWindow(
                 layout.columnarFunctions(),
                 layout.outputChannels(),
                 layout.sourceTypes(),
-                layout.unGroupedPartitions(),
+                partitionChannels,
                 layout.peers(),
                 channel -> keyStrategies.computeIfAbsent(channel, _ -> indexFactory.get().createPagesHashStrategy(ImmutableList.of(channel))),
                 partitionRows::add);
