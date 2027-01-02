@@ -2770,9 +2770,12 @@ final class TestLocalJoinScheduling
                 try {
                     V2LocalExecutionPlan plan = planner.bind(task, prepared(task, fragment), buffer);
                     var execution = new SqlTaskExecution(state, task, Span.getInvalid(), buffer, plan.pipelines(), plan.partitionedSourceOrder(), taskExecutor, noopTracer(), executor);
+                    // FAILING lasts only until the cleanup is done, which can be before this thread looks at the state.
+                    // So ask for the first change before the task starts, while it is still RUNNING.
+                    ListenableFuture<TaskState> firstChange = state.getStateChange(TaskState.RUNNING);
                     execution.start();
                     execution.addSplitAssignments(splits);
-                    assertThat(state.getStateChange(TaskState.RUNNING).get(10, SECONDS)).isEqualTo(TaskState.FAILING);
+                    assertThat(firstChange.get(10, SECONDS)).isEqualTo(TaskState.FAILING);
                     assertThat(state.getStateChange(TaskState.FAILING).get(10, SECONDS)).isEqualTo(TaskState.FAILED);
                     assertThat(state.getFailureCauses())
                             .anySatisfy(failure -> assertThat(failure)
