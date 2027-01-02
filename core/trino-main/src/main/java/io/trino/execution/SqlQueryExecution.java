@@ -569,6 +569,12 @@ public class SqlQueryExecution
         stateMachine.addQueryInfoStateChangeListener(stateChangeListener);
     }
 
+    @Override
+    public ListenableFuture<Void> getFinalQueryInfoFuture()
+    {
+        return stateMachine.getFinalQueryInfoFuture();
+    }
+
     private PlanRoot planQuery(CachingTableStatsProvider tableStatsProvider)
     {
         Span span = tracer.spanBuilder("planner")

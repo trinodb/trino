@@ -17,6 +17,7 @@ import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import io.airlift.configuration.secrets.SecretsResolver;
 import io.airlift.testing.TestingTicker;
@@ -600,6 +601,28 @@ public class TestQueryStateMachine
         stateMachine.updateFinalQueryInfo(stagesInfoProvider);
         assertThat(stagesInfoBuilds.get()).isEqualTo(1);
         assertThat(stateMachine.getFinalQueryInfo()).isPresent();
+    }
+
+    @Test
+    public void testFinalQueryInfoFutureDoesNotWaitForListeners()
+    {
+        QueryStateMachine stateMachine = createQueryStateMachine();
+        assertThat(stateMachine.transitionToStarting()).isTrue();
+        CountDownLatch releaseListener = new CountDownLatch(1);
+        stateMachine.addQueryInfoStateChangeListener(_ -> awaitUninterruptibly(releaseListener));
+        ListenableFuture<Void> finalQueryInfoFuture = stateMachine.getFinalQueryInfoFuture();
+
+        try {
+            assertThat(stateMachine.transitionToFailed(newFailedCause())).isTrue();
+            assertThat(finalQueryInfoFuture).isNotDone();
+
+            stateMachine.updateQueryInfo(Optional.empty());
+            assertThat(finalQueryInfoFuture).succeedsWithin(10, SECONDS);
+            assertThat(stateMachine.getFinalQueryInfoFuture()).isDone();
+        }
+        finally {
+            releaseListener.countDown();
+        }
     }
 
     private void assertStats(BasicQueryStats stats, int expectedStatsValue)

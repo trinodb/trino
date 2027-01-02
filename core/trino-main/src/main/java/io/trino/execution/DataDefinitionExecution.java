@@ -227,6 +227,12 @@ public class DataDefinitionExecution<T extends Statement>
     }
 
     @Override
+    public ListenableFuture<Void> getFinalQueryInfoFuture()
+    {
+        return stateMachine.getFinalQueryInfoFuture();
+    }
+
+    @Override
     public void fail(Throwable cause)
     {
         stateMachine.transitionToFailed(cause);
