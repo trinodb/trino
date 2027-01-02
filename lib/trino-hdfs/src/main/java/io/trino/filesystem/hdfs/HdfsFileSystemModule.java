@@ -28,6 +28,7 @@ public class HdfsFileSystemModule
     {
         binder.bind(HdfsFileSystemFactory.class).in(SINGLETON);
         binder.bind(TrinoHdfsFileSystemStats.class).in(SINGLETON);
+        binder.bind(ViewFsMountTable.class).in(SINGLETON);
         newExporter(binder).export(TrinoHdfsFileSystemStats.class).withGeneratedName();
     }
 }

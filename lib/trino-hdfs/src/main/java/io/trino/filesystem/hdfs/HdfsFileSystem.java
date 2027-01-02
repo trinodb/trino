@@ -28,7 +28,9 @@ import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.permission.FsPermission;
 import org.apache.hadoop.fs.viewfs.ViewFileSystem;
+import org.apache.hadoop.fs.viewfs.ViewFileSystem.MountPoint;
 import org.apache.hadoop.hdfs.DistributedFileSystem;
+import org.apache.hadoop.hdfs.ViewDistributedFileSystem;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -388,8 +390,17 @@ class HdfsFileSystem
                 // use relative temporary directory on ViewFS
                 String prefix = (rawFileSystem instanceof ViewFileSystem) ? relativePrefix : temporaryPrefix;
 
-                // create a temporary directory on the same file system
+                // create a temporary directory on the same file system and mount point
                 Path temporaryRoot = new Path(targetPath, prefix);
+                if (rawFileSystem instanceof ViewDistributedFileSystem viewDfs) {
+                    MountPoint[] mountPoints = viewDfs.getMountPoints();
+                    if (!mountPointFor(mountPoints, targetPath).equals(mountPointFor(mountPoints, temporaryRoot))) {
+                        if (!fileSystem.exists(targetPath)) {
+                            return Optional.empty();
+                        }
+                        temporaryRoot = new Path(targetPath, relativePrefix);
+                    }
+                }
                 Path temporaryPath = new Path(temporaryRoot, randomUUID().toString());
                 Location temporaryLocation = Location.of(temporaryPath.toString());
 
@@ -419,6 +430,25 @@ class HdfsFileSystem
                 throw new IOException("Create temporary directory for %s failed: %s".formatted(targetLocation, e.getMessage()), e);
             }
         });
+    }
+
+    static Optional<Path> mountPointFor(MountPoint[] mountPoints, Path path)
+    {
+        if (mountPoints == null) {
+            return Optional.empty();
+        }
+        String normalizedPath = path.toUri().getPath();
+        Path bestMatch = null;
+        int bestLength = -1;
+        for (MountPoint mountPoint : mountPoints) {
+            String mountPath = mountPoint.getMountedOnPath().toUri().getPath();
+            boolean matches = mountPath.equals("/") || normalizedPath.equals(mountPath) || normalizedPath.startsWith(mountPath + "/");
+            if (matches && mountPath.length() > bestLength) {
+                bestMatch = mountPoint.getMountedOnPath();
+                bestLength = mountPath.length();
+            }
+        }
+        return Optional.ofNullable(bestMatch);
     }
 
     private boolean hierarchical(FileSystem fileSystem, Location rootLocation)

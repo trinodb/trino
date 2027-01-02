@@ -18,6 +18,7 @@ import com.google.inject.Module;
 import io.airlift.bootstrap.Bootstrap;
 import io.airlift.bootstrap.LifeCycleManager;
 import io.airlift.configuration.ConfigPropertyMetadata;
+import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.hdfs.HdfsModule;
 import io.trino.hdfs.authentication.HdfsAuthenticationModule;
@@ -30,6 +31,9 @@ import org.weakref.jmx.guice.MBeanModule;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
+import java.util.Optional;
+import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
@@ -38,6 +42,7 @@ public final class HdfsFileSystemManager
 {
     private final Bootstrap bootstrap;
     private LifeCycleManager lifecycleManager;
+    private ViewFsMountTable viewFsMountTable;
 
     public HdfsFileSystemManager(
             Map<String, String> config,
@@ -73,7 +78,14 @@ public final class HdfsFileSystemManager
         checkState(lifecycleManager == null, "Already created");
         Injector injector = bootstrap.initialize();
         lifecycleManager = injector.getInstance(LifeCycleManager.class);
+        viewFsMountTable = injector.getInstance(ViewFsMountTable.class);
         return injector.getInstance(HdfsFileSystemFactory.class);
+    }
+
+    public Function<Location, Optional<Entry<Location, Location>>> viewFsResolver()
+    {
+        checkState(viewFsMountTable != null, "Not created");
+        return viewFsMountTable::resolve;
     }
 
     public void stop()
