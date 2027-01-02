@@ -147,6 +147,10 @@ public class IterativeOptimizer
 
     private boolean exploreGroup(int group, Context context, Set<PlanNodeId> changedPlanNodeIds)
     {
+        if (context.memo.isExplored(group)) {
+            return false;
+        }
+
         // tracks whether this group or any children groups change as
         // this method executes
         boolean progress = exploreNode(group, context, changedPlanNodeIds);
@@ -162,6 +166,7 @@ public class IterativeOptimizer
             }
         }
 
+        context.memo.markExplored(group);
         return progress;
     }
 
