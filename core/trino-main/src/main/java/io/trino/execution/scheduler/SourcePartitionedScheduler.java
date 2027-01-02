@@ -305,6 +305,11 @@ public class SourcePartitionedScheduler
             log.debug("stage id: %s, node: %s; blocked on placements", stageExecution.getStageId(), partitionedNode);
         }
 
+        if (pendingSplits.isEmpty() && state == State.SPLITS_SCHEDULED && scheduledTasks.isEmpty()) {
+            // every split is placed and no task exists yet, so the request that creates a task can also say that it has all of its splits
+            stageExecution.schedulingComplete(partitionedNode);
+        }
+
         // assign the splits with successful placements
         overallNewTasks.addAll(assignSplits(splitAssignment));
 
