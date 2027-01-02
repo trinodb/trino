@@ -16,6 +16,7 @@ package io.trino.server.remotetask;
 import com.google.common.base.Ticker;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.concurrent.SetThreadName;
 import io.airlift.http.client.FullJsonResponseHandler;
@@ -34,10 +35,12 @@ import io.trino.execution.TaskId;
 import io.trino.execution.TaskInfo;
 import io.trino.execution.TaskState;
 import io.trino.execution.TaskStatus;
+import io.trino.execution.buffer.CheckpointSegment;
 import io.trino.execution.buffer.SpoolingOutputStats;
 import io.trino.operator.RetryPolicy;
 
 import java.net.URI;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
@@ -51,6 +54,7 @@ import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.net.MediaType.JSON_UTF_8;
+import static com.google.common.util.concurrent.Futures.nonCancellationPropagating;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
 import static io.airlift.http.client.HttpUriBuilder.uriBuilderFrom;
 import static io.airlift.http.client.Request.Builder.prepareGet;
@@ -93,6 +97,8 @@ public class TaskInfoFetcher
     private final Optional<DataSize> estimatedMemory;
 
     private final AtomicReference<SpoolingOutputStats.Snapshot> spoolingOutputStats = new AtomicReference<>();
+
+    private final SettableFuture<List<CheckpointSegment>> checkpointSegments = SettableFuture.create();
 
     private final RetryPolicy retryPolicy;
 
@@ -216,6 +222,11 @@ public class TaskInfoFetcher
         SpoolingOutputStats.Snapshot result = spoolingOutputStats.getAndSet(ALREADY_RETRIEVED_MARKER);
         checkState(result != ALREADY_RETRIEVED_MARKER, "spooling output stats were already retrieved");
         return Optional.ofNullable(result);
+    }
+
+    public ListenableFuture<List<CheckpointSegment>> getCheckpointSegments()
+    {
+        return nonCancellationPropagating(checkpointSegments);
     }
 
     private synchronized void scheduleNextUpdate()
@@ -393,6 +404,13 @@ public class TaskInfoFetcher
 
         if (estimatedMemory.isPresent()) {
             newTaskInfo = newTaskInfo.withEstimatedMemory(estimatedMemory.get());
+        }
+
+        // The segments have keys that the query info must not show
+        Optional<List<CheckpointSegment>> newCheckpointSegments = newTaskInfo.outputBuffers().checkpointSegments();
+        if (newCheckpointSegments.isPresent()) {
+            checkpointSegments.set(newCheckpointSegments.get());
+            newTaskInfo = newTaskInfo.pruneCheckpointSegments();
         }
 
         boolean missingSpoolingOutputStats = false;

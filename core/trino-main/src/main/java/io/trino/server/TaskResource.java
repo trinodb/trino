@@ -83,6 +83,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeoutException;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.addTimeout;
 import static io.airlift.jaxrs.AsyncResponseHandler.bindAsyncResponse;
@@ -169,7 +170,9 @@ public class TaskResource
     @Produces(MediaType.APPLICATION_JSON)
     public List<TaskInfo> getAllTaskInfo(@Context UriInfo uriInfo)
     {
-        return taskManager.getAllTaskInfo(shouldSummarize(uriInfo));
+        return taskManager.getAllTaskInfo(shouldSummarize(uriInfo)).stream()
+                .map(TaskInfo::pruneCheckpointSegments)
+                .collect(toImmutableList());
     }
 
     @POST
@@ -238,7 +241,12 @@ public class TaskResource
 
         boolean summarize = shouldSummarize(uriInfo);
         if (currentVersion == null || maxWait == null) {
-            asyncResponse.resume(taskManager.getTaskInfo(taskId, summarize));
+            TaskInfo taskInfo = taskManager.getTaskInfo(taskId, summarize);
+            if (expectedNodeInstanceId == null) {
+                // Only the coordinator, which names the node instance, may learn the keys of a checkpoint. The web UI shows other responses.
+                taskInfo = taskInfo.pruneCheckpointSegments();
+            }
+            asyncResponse.resume(taskInfo);
             return;
         }
 

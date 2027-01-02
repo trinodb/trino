@@ -19,13 +19,8 @@ import com.google.inject.ConfigurationException;
 import com.google.inject.Key;
 import io.trino.execution.v2.ExecutionContext;
 import io.trino.server.testing.TestingTrinoServer;
-import io.trino.spi.Plugin;
-import io.trino.spi.spill.SpillObjectStore;
-import io.trino.spi.spill.SpillObjectStoreContext;
-import io.trino.spi.spill.SpillObjectStoreFactory;
 import org.junit.jupiter.api.Test;
 
-import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
@@ -99,29 +94,6 @@ final class TestTieredSpillModule
                         .describedAs("%s of a server without tiered spill", key)
                         .isInstanceOf(ConfigurationException.class);
             }
-        }
-    }
-
-    private record TestingSpillPlugin(SpillObjectStore store)
-            implements Plugin
-    {
-        @Override
-        public Iterable<SpillObjectStoreFactory> getSpillObjectStoreFactories()
-        {
-            return ImmutableList.of(new SpillObjectStoreFactory()
-            {
-                @Override
-                public String getName()
-                {
-                    return "testing";
-                }
-
-                @Override
-                public SpillObjectStore create(Map<String, String> config, SpillObjectStoreContext context)
-                {
-                    return store;
-                }
-            });
         }
     }
 }

@@ -153,6 +153,9 @@ public class LazyExchangeDataSource
                     ExchangeManager exchangeManager = exchangeManagerRegistry.getExchangeManager();
                     dataSource = new SpoolingExchangeDataSource(exchangeManager.createSource(), memoryContext);
                 }
+                else if (input instanceof CheckpointExchangeInput) {
+                    dataSource = new CheckpointExchangeDataSource(exchangeManagerRegistry.getCheckpointStore(), memoryContext);
+                }
                 else {
                     throw new IllegalArgumentException("Unexpected input: " + input);
                 }

@@ -669,7 +669,8 @@ public class SqlQueryExecution
                     tableExecuteContextManager,
                     plannerContext.getMetadata(),
                     splitSourceFactory,
-                    coordinatorTaskManager);
+                    coordinatorTaskManager,
+                    exchangeManagerRegistry::getCheckpointStore);
             case TASK -> new EventDrivenFaultTolerantQueryScheduler(
                     stateMachine,
                     plannerContext.getMetadata(),

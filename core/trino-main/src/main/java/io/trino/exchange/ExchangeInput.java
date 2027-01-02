@@ -22,6 +22,7 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
 @JsonSubTypes({
         @JsonSubTypes.Type(value = DirectExchangeInput.class, name = "direct"),
         @JsonSubTypes.Type(value = SpoolingExchangeInput.class, name = "spool"),
+        @JsonSubTypes.Type(value = CheckpointExchangeInput.class, name = "checkpoint"),
 })
 public interface ExchangeInput
 {

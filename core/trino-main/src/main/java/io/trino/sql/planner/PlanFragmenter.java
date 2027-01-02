@@ -74,6 +74,7 @@ import java.util.stream.Stream;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.SystemSessionProperties.getCheckpointPolicy;
 import static io.trino.SystemSessionProperties.getQueryMaxStageCount;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
 import static io.trino.SystemSessionProperties.getShareCommonFragmentsMaxSize;
@@ -82,6 +83,7 @@ import static io.trino.SystemSessionProperties.isShareCommonFragments;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.QUERY_HAS_TOO_MANY_STAGES;
 import static io.trino.spi.connector.StandardWarningCode.TOO_MANY_STAGES;
+import static io.trino.sql.planner.CheckpointPlacement.placeCheckpoints;
 import static io.trino.sql.planner.SchedulingOrderVisitor.scheduleOrder;
 import static io.trino.sql.planner.SystemPartitioningHandle.COORDINATOR_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
@@ -173,6 +175,10 @@ public class PlanFragmenter
         // with new output buffers, so the consumers of a shared fragment start over together with it.
         if (isShareCommonFragments(session) && getRetryPolicy(session) != RetryPolicy.TASK && unchangedSubPlans.isEmpty()) {
             subPlan = CommonFragmentDeduplicator.deduplicate(subPlan, getShareCommonFragmentsMaxSize(session), sharedOutputCanSpill);
+        }
+        Optional<CheckpointPolicy> checkpointPolicy = getCheckpointPolicy(session);
+        if (checkpointPolicy.isPresent()) {
+            subPlan = placeCheckpoints(subPlan, checkpointPolicy.get());
         }
 
         checkState(!isForceSingleNodeOutput(session) || subPlan.getFragment().getPartitioning().isSingleNode(), "Root of PlanFragment is not single node");

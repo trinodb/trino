@@ -464,7 +464,8 @@ final class TestAdaptiveOutput
                     Lazy.from(() -> new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "output buffer")),
                     () -> {},
                     new ExchangeManagerRegistry(OpenTelemetry.noop(), noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
-                    Optional.empty());
+                    Optional.empty(),
+                    _ -> {});
             outputBuffer.setOutputBuffers(undecided());
             List<Page> sent = new CopyOnWriteArrayList<>();
             AdaptiveOutput output = new AdaptiveOutput(

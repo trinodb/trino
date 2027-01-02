@@ -235,6 +235,7 @@ final class TestPipelinedStageExecution
                 stage,
                 outputBufferManagers,
                 exchangeConsumers,
+                StageCheckpoints.EMPTY,
                 TaskLifecycleListener.NO_OP,
                 nodeManager,
                 directExecutor(),

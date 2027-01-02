@@ -119,6 +119,10 @@ strongly recommended to configure an {ref}`exchange manager
 <fte-exchange-manager>` that utilizes external storage for spooled data and
 therefore allows for storage of spilled data beyond the in-memory buffer size.
 
+A query that loses a worker starts over by default. To let long queries continue
+from intermediate results in object storage instead, configure
+[](prop-query-checkpoints-mode).
+
 ### TASK
 
 A `TASK` retry policy instructs Trino to retry individual query {ref}`tasks

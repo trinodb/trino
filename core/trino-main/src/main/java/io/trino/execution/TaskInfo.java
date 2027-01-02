@@ -62,6 +62,11 @@ public record TaskInfo(
         return new TaskInfo(taskStatus, lastHeartbeat, outputBuffers.summarize(), noMoreSplits, stats.summarize(), estimatedMemory, needsPlan, runtimeConstraintWiringReport);
     }
 
+    public TaskInfo pruneCheckpointSegments()
+    {
+        return new TaskInfo(taskStatus, lastHeartbeat, outputBuffers.pruneCheckpointSegments(), noMoreSplits, stats, estimatedMemory, needsPlan, runtimeConstraintWiringReport);
+    }
+
     public TaskInfo pruneSpoolingOutputStats()
     {
         return new TaskInfo(taskStatus, lastHeartbeat, outputBuffers.pruneSpoolingOutputStats(), noMoreSplits, stats, estimatedMemory, needsPlan, runtimeConstraintWiringReport);

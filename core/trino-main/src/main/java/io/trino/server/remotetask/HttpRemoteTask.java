@@ -61,6 +61,7 @@ import io.trino.execution.TaskId;
 import io.trino.execution.TaskInfo;
 import io.trino.execution.TaskState;
 import io.trino.execution.TaskStatus;
+import io.trino.execution.buffer.CheckpointSegment;
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.execution.buffer.PipelinedBufferInfo;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
@@ -764,6 +765,12 @@ public final class HttpRemoteTask
     public int getUnacknowledgedPartitionedSplitCount()
     {
         return getPendingSourceSplitCount();
+    }
+
+    @Override
+    public ListenableFuture<List<CheckpointSegment>> getCheckpointSegments()
+    {
+        return taskInfoFetcher.getCheckpointSegments();
     }
 
     @Override

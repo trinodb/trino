@@ -19,6 +19,7 @@ import io.airlift.slice.Slice;
 import io.trino.execution.JoinKeySalting.ExtractedKey;
 import io.trino.execution.JoinKeySalting.InstallationStatus;
 import io.trino.execution.StateMachine.StateChangeListener;
+import io.trino.execution.buffer.CheckpointSegment;
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.execution.buffer.SpoolingOutputStats;
 import io.trino.metadata.Split;
@@ -129,4 +130,11 @@ public interface RemoteTask
      * @return spooling output statistics
      */
     Optional<SpoolingOutputStats.Snapshot> retrieveAndDropSpoolingOutputStats();
+
+    /**
+     * Returns the segments of the checkpoint that the task writes. The future completes when the worker reports them, which is
+     * normally before {@link #addFinalTaskInfoListener(StateChangeListener)} notifies. It never completes if the task writes no
+     * checkpoint or the worker does not report one.
+     */
+    ListenableFuture<List<CheckpointSegment>> getCheckpointSegments();
 }

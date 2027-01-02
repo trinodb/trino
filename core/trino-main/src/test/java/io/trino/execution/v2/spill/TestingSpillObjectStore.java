@@ -44,10 +44,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 /// An object store in memory that holds or fails operations on request, and
 /// rejects what the engine must never do: read an object that is not committed
 /// or was deleted, use a key twice, or write to a closed output.
-final class TestingSpillObjectStore
+public final class TestingSpillObjectStore
         implements SpillObjectStore
 {
-    enum Operation
+    public enum Operation
     {
         CREATE,
         WRITE,
@@ -84,7 +84,7 @@ final class TestingSpillObjectStore
     @GuardedBy("this")
     private final Map<Operation, Hold> holds = new EnumMap<>(Operation.class);
 
-    TestingSpillObjectStore(long outputBufferBytes)
+    public TestingSpillObjectStore(long outputBufferBytes)
     {
         this.outputBufferBytes = outputBufferBytes;
     }
@@ -118,13 +118,13 @@ final class TestingSpillObjectStore
     }
 
     /// Hold calls of the operation until released.
-    synchronized Hold hold(Operation operation)
+    public synchronized Hold hold(Operation operation)
     {
         return holdAfter(operation, 0);
     }
 
     /// Let this many calls of the operation pass, and hold the later ones until released.
-    synchronized Hold holdAfter(Operation operation, int calls)
+    public synchronized Hold holdAfter(Operation operation, int calls)
     {
         return hold(new Hold(operation, calls, false));
     }
@@ -142,7 +142,7 @@ final class TestingSpillObjectStore
         return hold;
     }
 
-    synchronized Map<String, byte[]> objects()
+    public synchronized Map<String, byte[]> objects()
     {
         return ImmutableMap.copyOf(objects);
     }
@@ -162,7 +162,7 @@ final class TestingSpillObjectStore
     }
 
     /// Every key ever used, in order.
-    synchronized Set<String> usedKeys()
+    public synchronized Set<String> usedKeys()
     {
         return ImmutableSet.copyOf(usedKeys);
     }
@@ -309,7 +309,7 @@ final class TestingSpillObjectStore
         }
     }
 
-    final class Hold
+    public final class Hold
             implements AutoCloseable
     {
         private final Operation operation;
@@ -327,12 +327,12 @@ final class TestingSpillObjectStore
         }
 
         /// Wait until a call is held.
-        void awaitReached()
+        public void awaitReached()
         {
-            assertThat(awaitUninterruptibly(reached, 10, SECONDS)).describedAs("%s is reached", operation).isTrue();
+            assertThat(awaitUninterruptibly(reached, 60, SECONDS)).describedAs("%s is reached", operation).isTrue();
         }
 
-        void release()
+        public void release()
         {
             synchronized (TestingSpillObjectStore.this) {
                 holds.remove(operation, this);

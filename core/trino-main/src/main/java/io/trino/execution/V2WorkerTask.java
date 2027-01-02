@@ -187,7 +187,10 @@ public final class V2WorkerTask
                 Lazy.from(() -> queryContext.getTaskContextByTaskId(taskId).aggregateUserMemoryContext().newLocalMemoryContext(LazyOutputBuffer.class.getSimpleName())),
                 this::notifyStatusChanged,
                 exchangeManagerRegistry,
-                Optional.empty());
+                Optional.empty(),
+                _ -> {
+                    throw new UnsupportedOperationException("These tasks do not write checkpoints");
+                });
     }
 
     /**

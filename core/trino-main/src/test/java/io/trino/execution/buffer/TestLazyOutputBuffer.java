@@ -270,6 +270,7 @@ public class TestLazyOutputBuffer
                 Lazy.from(() -> new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), TestLazyOutputBuffer.class.getSimpleName())),
                 notifyStatusChanged,
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
-                spill);
+                spill,
+                _ -> {});
     }
 }

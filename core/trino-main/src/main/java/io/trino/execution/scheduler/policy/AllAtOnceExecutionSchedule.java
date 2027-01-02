@@ -36,7 +36,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
@@ -126,10 +125,7 @@ public class AllAtOnceExecutionSchedule
             if (schedulerOrder.contains(planFragmentId)) {
                 return;
             }
-            PlanFragment planFragment = fragments.get(planFragmentId);
-            checkArgument(planFragment != null, "Fragment not found: %s", planFragmentId);
-
-            planFragment.getRoot().accept(this, null);
+            fragments.get(planFragmentId).getRoot().accept(this, null);
             schedulerOrder.add(planFragmentId);
         }
 
@@ -168,7 +164,9 @@ public class AllAtOnceExecutionSchedule
         @Override
         public Void visitRemoteSource(RemoteSourceNode node, Void context)
         {
-            node.getSourceFragmentIds()
+            node.getSourceFragmentIds().stream()
+                    // there is no stage for a source that has written a checkpoint before
+                    .filter(fragments::containsKey)
                     .forEach(this::processFragment);
             return null;
         }

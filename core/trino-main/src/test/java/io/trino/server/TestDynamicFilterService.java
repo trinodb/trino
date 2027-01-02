@@ -55,6 +55,7 @@ import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.SubPlan;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
+import io.trino.sql.planner.plan.CheckpointNode;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.FilterNode;
@@ -63,6 +64,7 @@ import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.RemoteSourceNode;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.testing.TestingMetadata;
 import io.trino.testing.TestingSession;
 import org.junit.jupiter.api.Test;
@@ -94,6 +96,7 @@ import static io.trino.SystemSessionProperties.FUNCTION_PREIMAGES_ENABLED;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.execution.DynamicFilterConfig.DynamicFilterWaitPolicy.ADAPTIVE;
+import static io.trino.execution.scheduler.CheckpointRegions.ROOT_REGION_ID;
 import static io.trino.metadata.TestingMetadataManager.createTestingMetadataManager;
 import static io.trino.server.DynamicFilterService.getLazyDynamicFilters;
 import static io.trino.server.DynamicFilterService.getOutboundDynamicFilters;
@@ -949,7 +952,7 @@ public class TestDynamicFilterService
         assertThat(dynamicFilterService.getSummary(queryId, filterId)).isEmpty();
 
         // Register query retry
-        dynamicFilterService.registerQueryRetry(queryId, 1);
+        dynamicFilterService.registerRegionRetry(queryId, ROOT_REGION_ID, 1);
         dynamicFilterService.stageCannotScheduleMoreTasks(stageId, 1, 3);
 
         // Ignore update from previous attempt
@@ -977,6 +980,49 @@ public class TestDynamicFilterService
         assertThat(stats.getDynamicFilterDomainStats()).isEqualTo(ImmutableList.of(new DynamicFilterDomainStats(
                 filterId,
                 getSimplifiedRangeDomainString(4L, 6L, INTEGER))));
+    }
+
+    @Test
+    public void testRegionAttempts()
+    {
+        DynamicFilterService dynamicFilterService = createDynamicFilterService();
+        DynamicFilterId rootFilter = new DynamicFilterId("root");
+        DynamicFilterId checkpointFilter = new DynamicFilterId("checkpoint");
+        QueryId queryId = session.getQueryId();
+        PlanFragment build = new PlanFragment(
+                new PlanFragmentId("2"),
+                new ValuesNode(new PlanNodeId("values_id"), 1),
+                ImmutableSet.of(),
+                SINGLE_DISTRIBUTION,
+                OptionalInt.empty(),
+                ImmutableList.of(),
+                new PartitioningScheme(Partitioning.create(SINGLE_DISTRIBUTION, ImmutableList.of()), ImmutableList.of()),
+                OptionalInt.empty(),
+                StatsAndCosts.empty(),
+                ImmutableList.of(),
+                ImmutableMap.of());
+        PlanFragment checkpoint = createPlan(new PlanFragmentId("1"), checkpointFilter, checkpointFilter, FIXED_HASH_DISTRIBUTION, REPARTITION, build.getId());
+        checkpoint = checkpoint.withRoot(new CheckpointNode(new PlanNodeId("checkpoint_id"), checkpoint.getRoot()));
+        PlanFragment root = createPlan(new PlanFragmentId("0"), rootFilter, rootFilter, FIXED_HASH_DISTRIBUTION, REPARTITION, checkpoint.getId());
+        SubPlan plan = new SubPlan(root, ImmutableList.of(new SubPlan(checkpoint, ImmutableList.of(new SubPlan(build, ImmutableList.of())))));
+        dynamicFilterService.registerQuery(session, root.getRoot(), StatsAndCosts.empty(), plan);
+
+        collectDynamicFilter(dynamicFilterService, new TaskId(new StageId(queryId, 1), 0, 0), checkpointFilter, 1);
+        collectDynamicFilter(dynamicFilterService, new TaskId(new StageId(queryId, 0), 0, 0), rootFilter, 2);
+
+        // the region that wrote the checkpoint keeps its filter, and is still at its first attempt
+        dynamicFilterService.registerRegionRetry(queryId, ROOT_REGION_ID, 1);
+        assertThat(dynamicFilterService.getSummary(queryId, checkpointFilter)).isEqualTo(Optional.of(singleValue(INTEGER, 1L)));
+        assertThat(dynamicFilterService.getSummary(queryId, rootFilter)).isEmpty();
+
+        collectDynamicFilter(dynamicFilterService, new TaskId(new StageId(queryId, 0), 0, 1), rootFilter, 3);
+        assertThat(dynamicFilterService.getSummary(queryId, rootFilter)).isEqualTo(Optional.of(singleValue(INTEGER, 3L)));
+    }
+
+    private static void collectDynamicFilter(DynamicFilterService dynamicFilterService, TaskId taskId, DynamicFilterId filterId, long value)
+    {
+        dynamicFilterService.stageCannotScheduleMoreTasks(taskId.stageId(), taskId.attemptId(), 1);
+        dynamicFilterService.addTaskDynamicFilters(taskId, ImmutableMap.of(filterId, singleValue(INTEGER, value)));
     }
 
     @Test
@@ -1277,7 +1323,7 @@ public class TestDynamicFilterService
         assertThat(getFutureValue(lazyDynamicFilter.decided())).isEqualTo(DynamicFilterWaitTier.BENEFICIAL);
 
         // a retry of the query decides again, and gates that are unblocked or keep every value reduce nothing
-        dynamicFilterService.registerQueryRetry(queryId, 1);
+        dynamicFilterService.registerRegionRetry(queryId, ROOT_REGION_ID, 1);
         dynamicFilterService.stageCannotScheduleMoreTasks(stageId, 1, 1);
         lazyDynamicFilter = lazyDynamicFilter(dynamicFilterService, queryId, scan, itemFilter);
         assertThat(lazyDynamicFilter.decided()).isNotDone();
@@ -1347,7 +1393,7 @@ public class TestDynamicFilterService
         dynamicFilterService.registerQuery(querySession, fragment.getRoot(), StatsAndCosts.empty(), new SubPlan(fragment, ImmutableList.of()));
         QueryId queryId = querySession.getQueryId();
         for (int attempt = 1; attempt <= queryAttempt; attempt++) {
-            dynamicFilterService.registerQueryRetry(queryId, attempt);
+            dynamicFilterService.registerRegionRetry(queryId, ROOT_REGION_ID, attempt);
         }
         Symbol symbol = new Symbol(VARCHAR, "column");
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
@@ -1442,6 +1488,17 @@ public class TestDynamicFilterService
             PartitioningHandle stagePartitioning,
             ExchangeNode.Type exchangeType)
     {
+        return createPlan(fragmentId, consumedDynamicFilterId, producedDynamicFilterId, stagePartitioning, exchangeType, new PlanFragmentId("plan_fragment_id"));
+    }
+
+    private static PlanFragment createPlan(
+            PlanFragmentId fragmentId,
+            DynamicFilterId consumedDynamicFilterId,
+            DynamicFilterId producedDynamicFilterId,
+            PartitioningHandle stagePartitioning,
+            ExchangeNode.Type exchangeType,
+            PlanFragmentId buildFragmentId)
+    {
         Symbol symbol = new Symbol(VARCHAR, "column");
         Symbol buildSymbol = new Symbol(VARCHAR, "buildColumn");
 
@@ -1460,7 +1517,7 @@ public class TestDynamicFilterService
                 tableScan,
                 createDynamicFilterExpression(createTestingMetadataManager(), getCharVarcharCoercion(TEST_SESSION), consumedDynamicFilterId, VARCHAR, symbol.toSymbolReference()));
 
-        RemoteSourceNode remote = new RemoteSourceNode(new PlanNodeId("remote_id"), new PlanFragmentId("plan_fragment_id"), ImmutableList.of(buildSymbol), Optional.empty(), exchangeType, RetryPolicy.NONE);
+        RemoteSourceNode remote = new RemoteSourceNode(new PlanNodeId("remote_id"), buildFragmentId, ImmutableList.of(buildSymbol), Optional.empty(), exchangeType, RetryPolicy.NONE);
         return new PlanFragment(
                 fragmentId,
                 new JoinNode(

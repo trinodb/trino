@@ -34,7 +34,8 @@ public record OutputBufferInfo(
         Optional<List<PipelinedBufferInfo>> pipelinedBufferStates,
         Optional<TDigestHistogram> utilization,
         Optional<SpoolingOutputStats.Snapshot> spoolingOutputStats,
-        Optional<Metrics> metrics)
+        Optional<Metrics> metrics,
+        Optional<List<CheckpointSegment>> checkpointSegments)
 {
     public static final String BUFFER_FULL_TIME_METRIC_NAME = "outputBufferFullTime";
     public static final String MEMORY_BLOCKED_TIME_METRIC_NAME = "outputBufferMemoryBlockedTime";
@@ -48,6 +49,24 @@ public record OutputBufferInfo(
         pipelinedBufferStates = requireNonNull(pipelinedBufferStates, "pipelinedBufferStates is null").map(ImmutableList::copyOf);
         requireNonNull(spoolingOutputStats, "spoolingOutputStats is null");
         requireNonNull(metrics, "metrics is null");
+        checkpointSegments = requireNonNull(checkpointSegments, "checkpointSegments is null").map(ImmutableList::copyOf);
+    }
+
+    public OutputBufferInfo(
+            String type,
+            BufferState state,
+            boolean canAddBuffers,
+            boolean canAddPages,
+            long totalBufferedBytes,
+            long totalBufferedPages,
+            long totalRowsSent,
+            long totalPagesSent,
+            Optional<List<PipelinedBufferInfo>> pipelinedBufferStates,
+            Optional<TDigestHistogram> utilization,
+            Optional<SpoolingOutputStats.Snapshot> spoolingOutputStats,
+            Optional<Metrics> metrics)
+    {
+        this(type, state, canAddBuffers, canAddPages, totalBufferedBytes, totalBufferedPages, totalRowsSent, totalPagesSent, pipelinedBufferStates, utilization, spoolingOutputStats, metrics, Optional.empty());
     }
 
     public OutputBufferInfo summarize()
@@ -81,7 +100,8 @@ public record OutputBufferInfo(
                 Optional.empty(),
                 utilization,
                 spoolingOutputStats,
-                metrics);
+                metrics,
+                checkpointSegments);
     }
 
     public OutputBufferInfo pruneSpoolingOutputStats()
@@ -98,6 +118,24 @@ public record OutputBufferInfo(
                 pipelinedBufferStates,
                 utilization,
                 Optional.empty(),
+                metrics,
+                checkpointSegments);
+    }
+
+    public OutputBufferInfo pruneCheckpointSegments()
+    {
+        return new OutputBufferInfo(
+                type,
+                state,
+                canAddBuffers,
+                canAddPages,
+                totalBufferedBytes,
+                totalBufferedPages,
+                totalRowsSent,
+                totalPagesSent,
+                pipelinedBufferStates,
+                utilization,
+                spoolingOutputStats,
                 metrics);
     }
 }

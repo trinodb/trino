@@ -501,11 +501,14 @@ public class PhasedExecutionSchedule
         @Override
         public FragmentSubGraph visitRemoteSource(RemoteSourceNode node, PlanFragmentId currentFragmentId)
         {
-            List<FragmentSubGraph> subGraphs = node.getSourceFragmentIds().stream()
+            // there is no stage for a source that has written a checkpoint before
+            List<PlanFragmentId> sourceFragmentIds = node.getSourceFragmentIds().stream()
+                    .filter(fragments::containsKey)
+                    .collect(toImmutableList());
+            List<FragmentSubGraph> subGraphs = sourceFragmentIds.stream()
                     .map(this::processFragment)
                     .collect(toImmutableList());
-            node.getSourceFragmentIds()
-                    .forEach(sourceFragmentId -> fragmentTopology.putEdge(sourceFragmentId, currentFragmentId));
+            sourceFragmentIds.forEach(sourceFragmentId -> fragmentTopology.putEdge(sourceFragmentId, currentFragmentId));
             return new FragmentSubGraph(
                     subGraphs.stream()
                             .flatMap(source -> source.getUpstreamFragments().stream())

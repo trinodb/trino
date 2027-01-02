@@ -31,6 +31,7 @@ import static java.util.Objects.requireNonNull;
         @JsonSubTypes.Type(value = AggregationNode.class, name = "aggregation"),
         @JsonSubTypes.Type(value = ApplyNode.class, name = "apply"),
         @JsonSubTypes.Type(value = AssignUniqueId.class, name = "assignUniqueId"),
+        @JsonSubTypes.Type(value = CheckpointNode.class, name = "checkpoint"),
         @JsonSubTypes.Type(value = CorrelatedJoinNode.class, name = "correlatedJoin"),
         @JsonSubTypes.Type(value = DistinctLimitNode.class, name = "distinctLimit"),
         @JsonSubTypes.Type(value = DynamicFilterSourceNode.class, name = "dynamicFilterSource"),
