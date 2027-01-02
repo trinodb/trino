@@ -53,15 +53,15 @@ public record TableInfo(SchemaTableName tableName, ExtendedRelationType extended
         {
             return switch (tableType) {
                 case "VIRTUAL_VIEW" -> {
-                    if (PRESTO_VIEW_COMMENT.equals(comment)) {
+                    if (PRESTO_VIEW_COMMENT.equalsIgnoreCase(comment)) {
                         yield TRINO_VIEW;
                     }
-                    if (ICEBERG_MATERIALIZED_VIEW_COMMENT.equals(comment)) {
+                    if (ICEBERG_MATERIALIZED_VIEW_COMMENT.equalsIgnoreCase(comment)) {
                         yield TRINO_MATERIALIZED_VIEW;
                     }
                     yield OTHER_VIEW;
                 }
-                case "MATERIALIZED_VIEW" -> ICEBERG_MATERIALIZED_VIEW_COMMENT.equals(comment) ? TRINO_MATERIALIZED_VIEW : OTHER_MATERIALIZED_VIEW;
+                case "MATERIALIZED_VIEW" -> ICEBERG_MATERIALIZED_VIEW_COMMENT.equalsIgnoreCase(comment) ? TRINO_MATERIALIZED_VIEW : OTHER_MATERIALIZED_VIEW;
                 default -> TABLE;
             };
         }
