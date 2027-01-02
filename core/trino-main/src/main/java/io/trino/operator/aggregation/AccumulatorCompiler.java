@@ -95,7 +95,6 @@ import static io.airlift.classfile.CodeBlock.blockBuilder;
 import static io.airlift.classfile.Parameter.arg;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.aggregation.AggregationLoopBuilder.buildLoop;
-import static io.trino.operator.aggregation.AggregationMaskCompiler.generateAggregationMaskBuilder;
 import static io.trino.sql.gen.LambdaMetafactoryGenerator.generateMetafactory;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.CompilerUtils.makeClassDesc;
@@ -187,8 +186,7 @@ public final class AccumulatorCompiler
                 nonNullArguments.add(argumentIndex);
             }
         }
-        Constructor<? extends AggregationMaskBuilder> maskBuilderConstructor = generateAggregationMaskBuilder(
-                nonNullArguments.stream().mapToInt(Integer::intValue).toArray());
+        int[] nonNullArgumentChannels = nonNullArguments.stream().mapToInt(Integer::intValue).toArray();
 
         // the lambdas are supplied to each accumulator, so the input function alone cannot add input
         Optional<RawInputFunction> rawInputFunction = Optional.empty();
@@ -203,7 +201,7 @@ public final class AccumulatorCompiler
                 implementation.getAccumulatorStateDescriptors(),
                 rawInputFunction,
                 implementation.getLambdaInterfaces(),
-                maskBuilderConstructor);
+                () -> new NonNullArgumentsMaskBuilder(nonNullArgumentChannels));
     }
 
     private static <T> Constructor<? extends T> generateAccumulatorClass(

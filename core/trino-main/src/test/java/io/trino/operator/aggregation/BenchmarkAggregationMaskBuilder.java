@@ -37,7 +37,6 @@ import java.util.concurrent.TimeUnit;
 
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.jmh.Benchmarks.benchmark;
-import static io.trino.operator.aggregation.AggregationMaskCompiler.generateAggregationMaskBuilder;
 import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -52,25 +51,25 @@ public class BenchmarkAggregationMaskBuilder
     private final AggregationMaskBuilder rleNoNullsBuilder = new InterpretedAggregationMaskBuilder(0, 3, 6);
     private final AggregationMaskBuilder rleNoNullsBuilderCurrent = new CurrentAggregationMaskBuilder(0, 3, 6);
     private final AggregationMaskBuilder rleNoNullsBuilderHandCoded = new HandCodedAggregationMaskBuilder(0, 3, 6);
-    private final AggregationMaskBuilder rleNoNullsBuilderCompiled = compiledMaskBuilder(0, 3, 6);
+    private final AggregationMaskBuilder rleNoNullsBuilderNonNullArguments = new NonNullArgumentsMaskBuilder(0, 3, 6);
 
     private final AggregationMaskBuilder noNullsBuilder = new InterpretedAggregationMaskBuilder(1, 4, 7);
     private final AggregationMaskBuilder noNullsBuilderCurrent = new CurrentAggregationMaskBuilder(1, 4, 7);
     private final AggregationMaskBuilder noNullsBuilderHandCoded = new HandCodedAggregationMaskBuilder(1, 4, 7);
-    private final AggregationMaskBuilder noNullsBuilderCompiled = compiledMaskBuilder(1, 4, 7);
+    private final AggregationMaskBuilder noNullsBuilderNonNullArguments = new NonNullArgumentsMaskBuilder(1, 4, 7);
 
     private final AggregationMaskBuilder someNullsBuilder = new InterpretedAggregationMaskBuilder(2, 5, 8);
     private final AggregationMaskBuilder someNullsBuilderCurrent = new CurrentAggregationMaskBuilder(2, 5, 8);
     private final AggregationMaskBuilder someNullsBuilderHandCoded = new HandCodedAggregationMaskBuilder(2, 5, 8);
-    private final AggregationMaskBuilder someNullsBuilderCompiled = compiledMaskBuilder(2, 5, 8);
+    private final AggregationMaskBuilder someNullsBuilderNonNullArguments = new NonNullArgumentsMaskBuilder(2, 5, 8);
 
     private final AggregationMaskBuilder oneBlockSomeNullsBuilder = new InterpretedAggregationMaskBuilder(2);
     private final AggregationMaskBuilder oneBlockSomeNullsBuilderCurrent = new CurrentAggregationMaskBuilder(2, -1, -1);
     private final AggregationMaskBuilder oneBlockSomeNullsBuilderHandCoded = new HandCodedAggregationMaskBuilder(2, -1, -1);
-    private final AggregationMaskBuilder oneBlockSomeNullsBuilderCompiled = compiledMaskBuilder(2);
+    private final AggregationMaskBuilder oneBlockSomeNullsBuilderNonNullArguments = new NonNullArgumentsMaskBuilder(2);
 
     private final AggregationMaskBuilder allBlocksBuilder = new InterpretedAggregationMaskBuilder(0, 1, 2, 3, 4, 5, 6, 7, 8);
-    private final AggregationMaskBuilder allBlocksBuilderCompiled = compiledMaskBuilder(0, 1, 2, 3, 4, 5, 6, 7, 8);
+    private final AggregationMaskBuilder allBlocksBuilderNonNullArguments = new NonNullArgumentsMaskBuilder(0, 1, 2, 3, 4, 5, 6, 7, 8);
 
     private Page arguments;
 
@@ -137,9 +136,9 @@ public class BenchmarkAggregationMaskBuilder
     }
 
     @Benchmark
-    public Object rleNoNullsBlocksCompiled()
+    public Object rleNoNullsBlocksNonNullArguments()
     {
-        return rleNoNullsBuilderCompiled.buildAggregationMask(arguments, Optional.empty());
+        return rleNoNullsBuilderNonNullArguments.buildAggregationMask(arguments, Optional.empty());
     }
 
     @Benchmark
@@ -161,9 +160,9 @@ public class BenchmarkAggregationMaskBuilder
     }
 
     @Benchmark
-    public Object noNullsBlocksCompiled()
+    public Object noNullsBlocksNonNullArguments()
     {
-        return noNullsBuilderCompiled.buildAggregationMask(arguments, Optional.empty());
+        return noNullsBuilderNonNullArguments.buildAggregationMask(arguments, Optional.empty());
     }
 
     @Benchmark
@@ -185,9 +184,9 @@ public class BenchmarkAggregationMaskBuilder
     }
 
     @Benchmark
-    public Object someNullsBlocksCompiled()
+    public Object someNullsBlocksNonNullArguments()
     {
-        return someNullsBuilderCompiled.buildAggregationMask(arguments, Optional.empty());
+        return someNullsBuilderNonNullArguments.buildAggregationMask(arguments, Optional.empty());
     }
 
     @Benchmark
@@ -209,9 +208,9 @@ public class BenchmarkAggregationMaskBuilder
     }
 
     @Benchmark
-    public Object oneBlockSomeNullsCompiled()
+    public Object oneBlockSomeNullsNonNullArguments()
     {
-        return oneBlockSomeNullsBuilderCompiled.buildAggregationMask(arguments, Optional.empty());
+        return oneBlockSomeNullsBuilderNonNullArguments.buildAggregationMask(arguments, Optional.empty());
     }
 
     @Benchmark
@@ -221,9 +220,9 @@ public class BenchmarkAggregationMaskBuilder
     }
 
     @Benchmark
-    public Object allBlocksCompiled()
+    public Object allBlocksNonNullArguments()
     {
-        return allBlocksBuilderCompiled.buildAggregationMask(arguments, Optional.empty());
+        return allBlocksBuilderNonNullArguments.buildAggregationMask(arguments, Optional.empty());
     }
 
     @Benchmark
@@ -235,9 +234,9 @@ public class BenchmarkAggregationMaskBuilder
     }
 
     @Benchmark
-    public Object booleanMaskCompiled(BooleanMaskData data)
+    public Object booleanMaskNonNullArguments(BooleanMaskData data)
     {
-        return data.compiledMaskBuilder.buildAggregationMask(data.page, Optional.of(data.maskBlock));
+        return data.nonNullArgumentsMaskBuilder.buildAggregationMask(data.page, Optional.of(data.maskBlock));
     }
 
     @Benchmark
@@ -257,7 +256,7 @@ public class BenchmarkAggregationMaskBuilder
         @Param({"0.0", "0.1"})
         public double nullRate;
 
-        private final AggregationMaskBuilder compiledMaskBuilder = compiledMaskBuilder();
+        private final AggregationMaskBuilder nonNullArgumentsMaskBuilder = new NonNullArgumentsMaskBuilder();
         private final AggregationMaskBuilder scalarMaskBuilder = new HandCodedAggregationMaskBuilder(-1, -1, -1);
         private final AggregationMask currentMask = AggregationMask.createSelectAll(0);
 
@@ -296,7 +295,7 @@ public class BenchmarkAggregationMaskBuilder
         bench.allBlocksInterpreted();
         bench.someNullsBlocksCurrent();
         bench.someNullsBlocksHandCoded();
-        bench.someNullsBlocksCompiled();
+        bench.someNullsBlocksNonNullArguments();
 
         benchmark(BenchmarkAggregationMaskBuilder.class).run();
     }
@@ -440,15 +439,5 @@ public class BenchmarkAggregationMaskBuilder
             return rle.getValue().isNull(0);
         }
         return false;
-    }
-
-    private static AggregationMaskBuilder compiledMaskBuilder(int... ints)
-    {
-        try {
-            return generateAggregationMaskBuilder(ints).newInstance();
-        }
-        catch (ReflectiveOperationException e) {
-            throw new RuntimeException(e);
-        }
     }
 }
