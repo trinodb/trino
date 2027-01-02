@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.io.Closer;
 import com.google.common.net.HostAndPort;
 import com.google.inject.Inject;
+import io.grpc.Context;
 import io.trino.plugin.pinot.PinotErrorCode;
 import io.trino.plugin.pinot.PinotException;
 import io.trino.plugin.pinot.PinotSplit;
@@ -31,6 +32,7 @@ import org.apache.pinot.common.utils.grpc.ServerGrpcQueryClient;
 import org.apache.pinot.spi.utils.CommonConstants.Query.Response.MetadataKeys;
 import org.apache.pinot.spi.utils.CommonConstants.Query.Response.ResponseType;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
@@ -56,7 +58,7 @@ public class PinotGrpcDataFetcher
     private final PinotGrpcServerQueryClient pinotGrpcClient;
     private final String query;
     private long readTimeNanos;
-    private Iterator<PinotDataTableWithSize> responseIterator;
+    private PinotGrpcServerQueryClient.ResponseIterator responseIterator;
     private boolean isPinotDataFetched;
     private final RowCountChecker rowCountChecker;
     private long estimatedMemoryUsageInBytes;
@@ -111,6 +113,14 @@ public class PinotGrpcDataFetcher
         rowCountChecker.checkTooManyRows(dataTableWithSize.dataTable());
         checkExceptions(dataTableWithSize.dataTable(), split, query);
         return dataTableWithSize;
+    }
+
+    @Override
+    public void close()
+    {
+        if (responseIterator != null) {
+            responseIterator.close();
+        }
     }
 
     public static class Factory
@@ -239,7 +249,7 @@ public class PinotGrpcDataFetcher
             this.proxyUri = pinotGrpcServerQueryClientConfig.getProxyUri();
         }
 
-        public Iterator<PinotDataTableWithSize> queryPinot(String query, String serverHost, List<String> segments)
+        public ResponseIterator queryPinot(String query, String serverHost, List<String> segments)
         {
             HostAndPort mappedHostAndPort = pinotHostMapper.getServerGrpcHostAndPort(serverHost, grpcPort);
             // ServerGrpcQueryClient does not implement Closeable. The idle timeout is 30 minutes (grpc default).
@@ -257,41 +267,71 @@ public class PinotGrpcDataFetcher
                 grpcRequestBuilder.setHostName(mappedHostAndPort.getHost()).setPort(grpcPort);
             }
             Server.ServerRequest serverRequest = grpcRequestBuilder.build();
-            return new ResponseIterator(client.submit(serverRequest), query);
+            Context.CancellableContext context = Context.current().withCancellation();
+            try {
+                Iterator<Server.ServerResponse> responseIterator = context.supply(() -> client.submit(serverRequest));
+                return new ResponseIterator(responseIterator, query, Optional.of(context));
+            }
+            catch (Throwable t) {
+                context.close();
+                throw t;
+            }
         }
 
         public static class ResponseIterator
                 extends AbstractIterator<PinotDataTableWithSize>
+                implements Closeable
         {
             private final Iterator<Server.ServerResponse> responseIterator;
             private final String query;
+            private final Optional<Context.CancellableContext> context;
 
             public ResponseIterator(Iterator<Server.ServerResponse> responseIterator, String query)
             {
+                this(responseIterator, query, Optional.empty());
+            }
+
+            private ResponseIterator(Iterator<Server.ServerResponse> responseIterator, String query, Optional<Context.CancellableContext> context)
+            {
                 this.responseIterator = requireNonNull(responseIterator, "responseIterator is null");
                 this.query = requireNonNull(query, "query is null");
+                this.context = requireNonNull(context, "context is null");
             }
 
             @Override
             protected PinotDataTableWithSize computeNext()
             {
-                if (!responseIterator.hasNext()) {
-                    return endOfData();
-                }
-                Server.ServerResponse response = responseIterator.next();
-                String responseType = response.getMetadataMap().get(MetadataKeys.RESPONSE_TYPE);
-                ByteBuffer buffer = response.getPayload().asReadOnlyByteBuffer();
-                if (responseType.equals(ResponseType.METADATA)) {
-                    // The server reports exceptions that affect the whole response, for example a requested segment it no longer hosts, in the metadata block
-                    if (buffer.hasRemaining()) {
-                        checkNoExceptions(readDataTable(buffer));
+                try {
+                    if (!responseIterator.hasNext()) {
+                        close();
+                        return endOfData();
                     }
-                    return endOfData();
-                }
-                DataTable dataTable = readDataTable(buffer);
-                checkNoExceptions(dataTable);
+                    Server.ServerResponse response = responseIterator.next();
+                    String responseType = response.getMetadataMap().get(MetadataKeys.RESPONSE_TYPE);
+                    ByteBuffer buffer = response.getPayload().asReadOnlyByteBuffer();
+                    if (responseType.equals(ResponseType.METADATA)) {
+                        // The server reports exceptions that affect the whole response, for example a requested segment it no longer hosts, in the metadata block
+                        if (buffer.hasRemaining()) {
+                            checkNoExceptions(readDataTable(buffer));
+                        }
+                        return endOfData();
+                    }
+                    int estimatedSizeInBytes = buffer.remaining();
+                    DataTable dataTable = readDataTable(buffer);
+                    checkNoExceptions(dataTable);
 
-                return new PinotDataTableWithSize(dataTable, buffer.remaining());
+                    return new PinotDataTableWithSize(dataTable, estimatedSizeInBytes);
+                }
+                catch (Throwable t) {
+                    close();
+                    throw t;
+                }
+            }
+
+            @Override
+            public void close()
+            {
+                context.ifPresent(Context.CancellableContext::close);
             }
 
             private static DataTable readDataTable(ByteBuffer buffer)
