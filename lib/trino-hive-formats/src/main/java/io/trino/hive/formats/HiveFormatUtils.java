@@ -23,6 +23,7 @@ import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.SqlTimestamp;
 import io.trino.spi.type.Type;
+import jakarta.annotation.Nullable;
 import org.joda.time.DateTime;
 import org.joda.time.DateTimeFieldType;
 import org.joda.time.MutableDateTime;
@@ -34,6 +35,8 @@ import org.joda.time.format.DateTimeParserBucket;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.Month;
+import java.time.Year;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
@@ -46,6 +49,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static io.trino.hive.formats.HiveFormatsErrorCode.HIVE_INVALID_METADATA;
+import static io.trino.plugin.base.util.NumberParser.longPowerOfTen;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.Decimals.overflows;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
@@ -139,6 +143,10 @@ public final class HiveFormatUtils
 
     private static final String MILLIS_TIMESTAMP_FORMAT = "millis";
 
+    private static final int PLAIN_DATE_LENGTH = "yyyy-MM-dd".length();
+    private static final int PLAIN_TIMESTAMP_LENGTH = "yyyy-MM-dd HH:mm:ss".length();
+    private static final int MAX_PLAIN_TIMESTAMP_LENGTH = "yyyy-MM-dd HH:mm:ss.nnnnnnnnn".length();
+
     private static final DateTime STARTING_TIMESTAMP_VALUE = new DateTime(1970, 1, 1, 0, 0, 0, 0, ISOChronology.getInstanceUTC());
 
     private HiveFormatUtils() {}
@@ -150,7 +158,82 @@ public final class HiveFormatUtils
         if (index != -1) {
             value = value.substring(0, index);
         }
+        if (value.length() == PLAIN_DATE_LENGTH) {
+            LocalDate date = parsePlainDate(value);
+            if (date != null) {
+                return date;
+            }
+        }
         return LocalDate.parse(value, DATE_PARSER);
+    }
+
+    /**
+     * Parses the {@code yyyy-MM-dd} at the start of the value.
+     * Returns null for any other shape and for fields out of range, which the lenient formatters may still accept.
+     */
+    @Nullable
+    private static LocalDate parsePlainDate(String value)
+    {
+        if (value.charAt(4) != '-' || value.charAt(7) != '-') {
+            return null;
+        }
+        int year = parseDigits(value, 0, 4);
+        int month = parseDigits(value, 5, 7);
+        int day = parseDigits(value, 8, 10);
+        if (year < 0 || month < 1 || month > 12 || day < 1 || day > Month.of(month).length(Year.isLeap(year))) {
+            return null;
+        }
+        return LocalDate.of(year, month, day);
+    }
+
+    /**
+     * Parses {@code yyyy-MM-dd HH:mm:ss[.fraction]}, with a space or a {@code T} before the time.
+     * Returns null for any other shape and for fields out of range, which the lenient formatters may still accept.
+     */
+    @Nullable
+    private static LocalDateTime parsePlainTimestamp(String value)
+    {
+        int length = value.length();
+        if (length < PLAIN_TIMESTAMP_LENGTH || length > MAX_PLAIN_TIMESTAMP_LENGTH) {
+            return null;
+        }
+        char separator = value.charAt(10);
+        if ((separator != ' ' && separator != 'T') || value.charAt(13) != ':' || value.charAt(16) != ':') {
+            return null;
+        }
+        LocalDate date = parsePlainDate(value);
+        int hour = parseDigits(value, 11, 13);
+        int minute = parseDigits(value, 14, 16);
+        int second = parseDigits(value, 17, 19);
+        if (date == null || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+            return null;
+        }
+
+        int nanos = 0;
+        if (length > PLAIN_TIMESTAMP_LENGTH) {
+            int fraction = parseDigits(value, PLAIN_TIMESTAMP_LENGTH + 1, length);
+            if (value.charAt(PLAIN_TIMESTAMP_LENGTH) != '.' || fraction < 0) {
+                return null;
+            }
+            nanos = fraction * (int) longPowerOfTen(MAX_PLAIN_TIMESTAMP_LENGTH - length);
+        }
+        return date.atTime(hour, minute, second, nanos);
+    }
+
+    /**
+     * Parses at most nine ASCII digits, or returns -1 when any other character is present.
+     */
+    private static int parseDigits(String value, int start, int end)
+    {
+        int result = 0;
+        for (int index = start; index < end; index++) {
+            int digit = value.charAt(index) - '0';
+            if (digit < 0 || digit > 9) {
+                return -1;
+            }
+            result = result * 10 + digit;
+        }
+        return result;
     }
 
     public static void writeDecimal(String value, DecimalType decimalType, BlockBuilder builder)
@@ -242,15 +325,17 @@ public final class HiveFormatUtils
 
     private static DecodedTimestamp parseTrimmedHiveTimestamp(String value)
     {
-        // Otherwise try default timestamp parsing
-        // default parser uses Java util time
-        LocalDateTime localDateTime;
-        try {
-            localDateTime = LocalDateTime.parse(value, DEFAULT_TIMESTAMP_PARSER);
-        }
-        catch (DateTimeParseException e) {
-            // Try ISO-8601 format
-            localDateTime = LocalDateTime.parse(value, ISO_TIMESTAMP_PARSER);
+        LocalDateTime localDateTime = parsePlainTimestamp(value);
+        if (localDateTime == null) {
+            // Otherwise try default timestamp parsing
+            // default parser uses Java util time
+            try {
+                localDateTime = LocalDateTime.parse(value, DEFAULT_TIMESTAMP_PARSER);
+            }
+            catch (DateTimeParseException e) {
+                // Try ISO-8601 format
+                localDateTime = LocalDateTime.parse(value, ISO_TIMESTAMP_PARSER);
+            }
         }
         return new DecodedTimestamp(localDateTime.toEpochSecond(ZoneOffset.UTC), localDateTime.getNano());
     }

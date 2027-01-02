@@ -36,6 +36,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -45,8 +46,10 @@ import java.util.stream.Collectors;
 
 import static io.trino.jmh.Benchmarks.benchmark;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 
 /**
@@ -71,7 +74,10 @@ public class BenchmarkLineFormats
         VARCHAR_TYPE(VARCHAR),
         BIGINT_TYPE(BIGINT),
         DOUBLE_TYPE(DOUBLE),
-        DECIMAL_TYPE(createDecimalType(12, 2));
+        DECIMAL_TYPE(createDecimalType(12, 2)),
+        DATE_TYPE(DATE),
+        TIMESTAMP_TYPE(TIMESTAMP_MILLIS),
+        ISO_TIMESTAMP_TYPE(TIMESTAMP_MILLIS);
 
         private final Type type;
 
@@ -94,7 +100,23 @@ public class BenchmarkLineFormats
                 case BIGINT_TYPE -> Long.toString(random.nextLong(-1_000_000_000L, 1_000_000_000L));
                 case DOUBLE_TYPE -> String.format(Locale.ROOT, "%.1f", random.nextDouble(-99.9, 99.9));
                 case DECIMAL_TYPE -> String.format(Locale.ROOT, "%.2f", random.nextDouble(-9_999_999.99, 9_999_999.99));
+                case DATE_TYPE -> LocalDate.ofEpochDay(random.nextLong(20_000)).toString();
+                case TIMESTAMP_TYPE -> generateTimestamp(random, ' ');
+                case ISO_TIMESTAMP_TYPE -> generateTimestamp(random, 'T');
             };
+        }
+
+        private static String generateTimestamp(Random random, char separator)
+        {
+            return String.format(
+                    Locale.ROOT,
+                    "%s%s%02d:%02d:%02d.%03d",
+                    DATE_TYPE.generateValue(random),
+                    separator,
+                    random.nextInt(24),
+                    random.nextInt(60),
+                    random.nextInt(60),
+                    random.nextInt(1000));
         }
     }
 
@@ -121,7 +143,7 @@ public class BenchmarkLineFormats
     @Param("4")
     public int columnCount;
 
-    @Param({"VARCHAR_TYPE", "BIGINT_TYPE", "DOUBLE_TYPE", "DECIMAL_TYPE"})
+    @Param({"VARCHAR_TYPE", "BIGINT_TYPE", "DOUBLE_TYPE", "DECIMAL_TYPE", "DATE_TYPE", "TIMESTAMP_TYPE", "ISO_TIMESTAMP_TYPE"})
     public ColumnType columnType;
 
     private byte[] data;
