@@ -17,14 +17,18 @@ import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.TrinoInputStream;
+import io.trino.filesystem.VersionedContent;
 import io.trino.filesystem.encryption.EncryptionKey;
+import software.amazon.awssdk.core.ResponseBytes;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.RequestPayer;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -38,6 +42,7 @@ import static io.trino.filesystem.s3.S3FileSystemConfig.S3SseType.NONE;
 import static io.trino.filesystem.s3.S3SseCUtils.encoded;
 import static io.trino.filesystem.s3.S3SseCUtils.md5Checksum;
 import static io.trino.filesystem.s3.S3SseRequestConfigurator.setEncryptionSettings;
+import static java.net.HttpURLConnection.HTTP_NOT_MODIFIED;
 import static java.util.Objects.requireNonNull;
 
 final class S3InputFile
@@ -102,6 +107,31 @@ final class S3InputFile
             throws IOException
     {
         return headObject();
+    }
+
+    @Override
+    public VersionedContent readIfChanged(Optional<String> knownVersion)
+            throws IOException
+    {
+        GetObjectRequest request = newGetObjectRequest().toBuilder()
+                .ifNoneMatch(knownVersion.orElse(null))
+                .build();
+        try {
+            ResponseBytes<GetObjectResponse> response = client.getObjectAsBytes(request);
+            return new VersionedContent(Optional.ofNullable(response.response().eTag()), Optional.of(response.asByteArrayUnsafe()));
+        }
+        catch (NoSuchKeyException _) {
+            throw new FileNotFoundException(location.toString());
+        }
+        catch (S3Exception e) {
+            if (knownVersion.isPresent() && e.statusCode() == HTTP_NOT_MODIFIED) {
+                return new VersionedContent(knownVersion, Optional.empty());
+            }
+            throw handleS3Exception(e, "S3 GET request failed for file: " + location);
+        }
+        catch (SdkException e) {
+            throw handleS3Exception(e, "S3 GET request failed for file: " + location);
+        }
     }
 
     @Override

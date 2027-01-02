@@ -14,6 +14,7 @@
 package io.trino.plugin.hive.metastore.file;
 
 import com.google.common.base.Splitter;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -23,11 +24,14 @@ import com.google.common.collect.Sets;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.json.JsonCodec;
+import io.airlift.units.DataSize;
+import io.trino.cache.NonEvictableCache;
 import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.TrinoOutputFile;
+import io.trino.filesystem.VersionedContent;
 import io.trino.metastore.Database;
 import io.trino.metastore.HiveBasicStatistics;
 import io.trino.metastore.HiveColumnStatistics;
@@ -89,8 +93,11 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.hash.Hashing.sha256;
+import static com.google.common.primitives.Ints.saturatedCast;
 import static io.airlift.json.JsonCodec.jsonCodec;
 import static io.airlift.json.JsonCodec.listJsonCodec;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.metastore.HivePrivilegeInfo.HivePrivilege.OWNERSHIP;
 import static io.trino.metastore.Partitions.escapePathName;
 import static io.trino.metastore.Partitions.toPartitionValues;
@@ -144,6 +151,9 @@ public class FileHiveMetastore
     // todo there should be a way to manage the admins list
     private static final Set<String> ADMIN_USERS = ImmutableSet.of("admin", "hive", "hdfs");
 
+    // Total size of the JSON files whose parsed form is kept. The parsed form takes about three times as much memory.
+    private static final DataSize SCHEMA_FILE_CACHE_MAX_SIZE = DataSize.of(16, MEGABYTE);
+
     // 128 is equals to the max database name length of Thrift Hive metastore
     private static final int MAX_NAME_LENGTH = 128;
 
@@ -151,6 +161,13 @@ public class FileHiveMetastore
     private final VersionCompatibility versionCompatibility;
     @GuardedBy("this") // filesystem is thread safe, but file system access needs to be synchronized to avoid dirty reads
     private final TrinoFileSystem fileSystem;
+    // Parsed schema files with the version of the content they were parsed from. An entry is only used after storage
+    // confirms that the file still has that version, so nothing has to be invalidated when a file is written.
+    private final NonEvictableCache<Location, CachedSchemaFile> schemaFiles = buildNonEvictableCache(CacheBuilder.newBuilder()
+            .maximumWeight(SCHEMA_FILE_CACHE_MAX_SIZE.toBytes())
+            // Without this, the limit is divided between segments, and a file larger than its share is never kept
+            .concurrencyLevel(1)
+            .<Location, CachedSchemaFile>weigher((location, file) -> saturatedCast((long) location.toString().length() + file.length())));
     private final Location catalogDirectory;
     private final boolean disableLocationChecks;
     private final boolean hideDeltaLakeTables;
@@ -1399,7 +1416,24 @@ public class FileHiveMetastore
     @GuardedBy("this")
     private <T> Optional<T> readSchemaFile(SchemaType type, Location metadataDirectory, JsonCodec<T> codec)
     {
-        return readFile(type + " schema", getSchemaFile(type, metadataDirectory), codec);
+        Location file = getSchemaFile(type, metadataDirectory);
+        CachedSchemaFile cached = schemaFiles.getIfPresent(file);
+        try {
+            VersionedContent content = fileSystem.newInputFile(file).readIfChanged(Optional.ofNullable(cached).map(CachedSchemaFile::version));
+            if (content.data().isEmpty()) {
+                // The location determines the schema type, and so the type of the parsed value
+                @SuppressWarnings("unchecked")
+                T value = (T) requireNonNull(cached, "cached is null").value();
+                return Optional.of(value);
+            }
+            byte[] json = content.data().get();
+            T value = codec.fromJson(json);
+            content.version().ifPresent(version -> schemaFiles.put(file, new CachedSchemaFile(version, value, json.length)));
+            return Optional.of(value);
+        }
+        catch (Exception e) {
+            return emptyIfNotFound(type + " schema", file, e);
+        }
     }
 
     @GuardedBy("this")
@@ -1411,11 +1445,16 @@ public class FileHiveMetastore
             }
         }
         catch (Exception e) {
-            if (getCausalChain(e).stream().anyMatch(FileNotFoundException.class::isInstance)) {
-                return Optional.empty();
-            }
-            throw new TrinoException(HIVE_METASTORE_ERROR, "Could not read %s from %s".formatted(type, file), e);
+            return emptyIfNotFound(type, file, e);
         }
+    }
+
+    private static <T> Optional<T> emptyIfNotFound(String type, Location file, Exception failure)
+    {
+        if (getCausalChain(failure).stream().anyMatch(FileNotFoundException.class::isInstance)) {
+            return Optional.empty();
+        }
+        throw new TrinoException(HIVE_METASTORE_ERROR, "Could not read %s from %s".formatted(type, file), failure);
     }
 
     @GuardedBy("this")
@@ -1581,6 +1620,15 @@ public class FileHiveMetastore
         return columnStatistics.entrySet().stream()
                 .filter(entry -> columnNames.contains(entry.getKey()))
                 .collect(toImmutableMap(Entry::getKey, entry -> entry.getValue().toHiveColumnStatistics(basicStatistics)));
+    }
+
+    private record CachedSchemaFile(String version, Object value, int length)
+    {
+        private CachedSchemaFile
+        {
+            requireNonNull(version, "version is null");
+            requireNonNull(value, "value is null");
+        }
     }
 
     private record RoleGrantee(String role, HivePrincipal grantee)

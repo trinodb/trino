@@ -15,6 +15,7 @@ package io.trino.filesystem;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.Optional;
 
 public interface TrinoInputFile
 {
@@ -38,4 +39,20 @@ public interface TrinoInputFile
             throws IOException;
 
     Location location();
+
+    /**
+     * Reads the whole file, unless its content is still {@code knownVersion}, a version returned by an earlier
+     * read of this location. The check is made by storage and never answered from a cache, so the result is as
+     * current as that of a full read. File systems that cannot identify content by version always return the
+     * data, without a version.
+     *
+     * @throws java.io.FileNotFoundException if the file does not exist
+     */
+    default VersionedContent readIfChanged(Optional<String> knownVersion)
+            throws IOException
+    {
+        try (TrinoInputStream inputStream = newStream()) {
+            return new VersionedContent(Optional.empty(), Optional.of(inputStream.readAllBytes()));
+        }
+    }
 }
