@@ -27,6 +27,7 @@ import jakarta.annotation.Nullable;
 
 import java.lang.ref.WeakReference;
 import java.util.Arrays;
+import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -38,7 +39,6 @@ import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
-import static java.lang.Math.addExact;
 import static java.lang.Math.ceilDiv;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
@@ -63,8 +63,8 @@ public class LongGroupByHash
 
     private final Type type;
     private final int expectedSize;
-    // The keys and their group ids. This is a dense table until the keys do not fit in a small range, and from then on a hash
-    // table with the layout for the width of the type.
+    // The keys and their group ids. This is a dense table while the keys are in a small range, or in one with many groups, and
+    // otherwise a hash table with the layout for the width of the type.
     private GroupKeyTable table;
 
     // whether to use the look-back for every dictionary
@@ -153,16 +153,21 @@ public class LongGroupByHash
     }
 
     /**
-     * The memory for the hash table that replaces the dense table when a key does not fit in a small range. That is more than the
-     * dense table takes for the keys of as many groups.
+     * The memory for the hash table that replaces the dense table when a key is too far from the others, and for the keys that the
+     * dense table gets before that. Instead of being replaced, the dense table can also get more slots, but they take less than the
+     * hash table. Only one of the two happens for a page, because the new slots are for all of its remaining keys. If a dense table
+     * replaces the hash table in turn, it takes no more than a larger hash table.
      */
     private long getMaxReplacementSizeInBytes(DenseKeyTable denseTable, int newGroups)
     {
-        int groupCount = denseTable.getGroupCount();
-        int size = max(expectedSize, addExact(groupCount, newGroups));
-        long sizeInBytes = getHashTableSizeInBytes(size);
-        if (size > max(expectedSize, groupCount + BATCH_SIZE)) {
-            // the new table has room for one batch, so it grows for the next ones, and the last growth reads arrays of half the size
+        long groupCount = denseTable.getGroupCount();
+        // a hash table cannot have more groups than the limit
+        int size = (int) min(max(expectedSize, groupCount + newGroups + BATCH_SIZE), HashKeyTable.MAX_GROUP_COUNT);
+        long sizeInBytes = denseTable.getMaxKeysGrowthSizeInBytes(newGroups) + getHashTableSizeInBytes(size);
+        int firstSize = (int) min(max(expectedSize, groupCount + BATCH_SIZE), HashKeyTable.MAX_GROUP_COUNT);
+        if (HashKeyTable.calculateCapacity(size) > HashKeyTable.calculateCapacity(firstSize)) {
+            // the new table may have room for only some of the groups, so it grows for the others, and the last growth reads arrays of half
+            // the size
             sizeInBytes += getHashTableSizeInBytes(ceilDiv(size, 2));
         }
         return sizeInBytes;
@@ -390,7 +395,7 @@ public class LongGroupByHash
         int groupId = putIfAbsent(table, key);
         if (groupId < 0) {
             // for the whole block, because the entries of a dictionary are looked up in any order
-            if (!widenOrReplaceDenseTable((DenseKeyTable) table, block, 0) || !ensureTableCapacity(1)) {
+            if (!widenOrReplaceDenseTable((DenseKeyTable) table, block, 0) || !ensureTableCapacity(block, 0, 1)) {
                 return -1;
             }
             groupId = putIfAbsent(table, key);
@@ -399,52 +404,76 @@ public class LongGroupByHash
     }
 
     /**
-     * Makes the dense table accept the keys at the positions of the block from {@code offset} on. If they do not fit in a small
-     * range, a hash table replaces it, and every group keeps its id. Returns false if the memory for that is not available.
+     * Makes the dense table accept the keys at the positions of the block from {@code offset} on. If they are too far apart, a
+     * hash table replaces it, and every group keeps its id. Returns false if the memory for that is not available.
      */
     private boolean widenOrReplaceDenseTable(DenseKeyTable denseTable, ValueBlock block, int offset)
     {
-        // The memory for the slots is not reserved first, because they are at most 128 KiB. The caller accounts for it after the page.
-        if (denseTable.tryWiden(block, offset)) {
+        // Always with room for a full batch. For a smaller one, the limit could be less than the one of tryGrow, which could then bring
+        // back the dense table for the next page.
+        int size = max(expectedSize, denseTable.getGroupCount() + BATCH_SIZE);
+        Optional<KeyRange> range = denseTable.findWiderRange(block, offset, DenseKeyTable.getMaxSlots(HashKeyTable.calculateCapacity(size)));
+        if (range.isPresent()) {
+            long sizeInBytes = DenseKeyTable.getWideningSizeInBytes(range.get());
+            if (sizeInBytes > 0 && !reserveGrowth(sizeInBytes)) {
+                return false;
+            }
+            denseTable.widen(range.get());
+            if (sizeInBytes > 0) {
+                releaseGrowthReservation();
+            }
             return true;
         }
 
-        boolean is64BitType = is64BitType(type);
-        // with room for the next batch, so that the new table does not have to grow at once
-        int size = max(expectedSize, denseTable.getGroupCount() + min(block.getPositionCount() - offset, BATCH_SIZE));
-        long sizeInBytes = is64BitType ? LongKeyTable.getInitialSizeInBytes(size) : IntKeyTable.getInitialSizeInBytes(size);
-        preallocatedMemoryInBytes = sizeInBytes + currentPageSizeInBytes;
-        if (!updateMemory.update()) {
-            // reserved memory but has exceeded the limit
+        if (!reserveGrowth(getHashTableSizeInBytes(size))) {
             return false;
         }
 
-        HashKeyTable hashTable = is64BitType ? new LongKeyTable(size) : new IntKeyTable(size);
+        HashKeyTable hashTable = is64BitType(type) ? new LongKeyTable(size) : new IntKeyTable(size);
         denseTable.copyGroupsTo(hashTable);
         table = hashTable;
-
-        preallocatedMemoryInBytes = 0;
-        // release temporary memory reservation
-        updateMemory.update();
+        releaseGrowthReservation();
         return true;
     }
 
-    private boolean tryGrow()
+    /**
+     * Makes room for more groups, for the keys at the positions of the block from {@code offset} on. A dense table replaces a hash
+     * table that has to grow if the keys are close enough together. Returns false if the memory for that is not available.
+     */
+    private boolean tryGrow(ValueBlock block, int offset)
     {
-        // An estimate of how much extra memory is needed before we can go ahead and expand the table.
-        // This includes the arrays of the larger table as well as the page in progress plus the group ids it returns
-        preallocatedMemoryInBytes = table.getGrownSizeInBytes() + currentPageSizeInBytes;
-        if (!updateMemory.update()) {
-            // reserved memory but has exceeded the limit
+        if (!reserveGrowth(table.getGrownSizeInBytes())) {
             return false;
         }
 
-        table.grow();
-
-        preallocatedMemoryInBytes = 0;
-        // release temporary memory reservation
-        updateMemory.update();
+        Optional<DenseKeyTable> denseTable = Optional.empty();
+        if (table instanceof HashKeyTable hashTable) {
+            denseTable = DenseKeyTable.tryReplace(hashTable, block, offset);
+        }
+        if (denseTable.isPresent()) {
+            table = denseTable.get();
+        }
+        else {
+            table.grow();
+        }
+        releaseGrowthReservation();
         return true;
+    }
+
+    /**
+     * Reserves the memory for larger arrays, as well as the page in progress plus the group ids it returns. Returns false if that
+     * exceeds the limit.
+     */
+    private boolean reserveGrowth(long sizeInBytes)
+    {
+        preallocatedMemoryInBytes = sizeInBytes + currentPageSizeInBytes;
+        return updateMemory.update();
+    }
+
+    private void releaseGrowthReservation()
+    {
+        preallocatedMemoryInBytes = 0;
+        updateMemory.update();
     }
 
     /**
@@ -499,7 +528,7 @@ public class LongGroupByHash
      */
     private int registerGroupId(ValueBlock dictionary, int positionInDictionary)
     {
-        if (!ensureTableCapacity(1)) {
+        if (!ensureTableCapacity(dictionary, 0, 1)) {
             return -1;
         }
 
@@ -529,35 +558,42 @@ public class LongGroupByHash
             int positionCount = block.getPositionCount();
             checkState(lastPosition <= positionCount, "position count out of bound");
 
-            // A dense table can become a hash table, but never the other way around, so each has a loop of its own. In a single loop,
-            // the JIT compiler would inline both tables, which can make the loop slower for a hash table. A batch of the dense table
-            // is a method of its own to keep this method small.
-            while (lastPosition < positionCount && table instanceof DenseKeyTable denseTable) {
-                if (!processDenseBatch(denseTable)) {
-                    return false;
+            // Each kind of table has a loop of its own, because in a single loop, the JIT compiler would inline both tables, which can
+            // make the loop slower for a hash table. A batch is a method of its own to keep this method small.
+            while (lastPosition < positionCount) {
+                while (lastPosition < positionCount && table instanceof DenseKeyTable denseTable) {
+                    if (!processDenseBatch(denseTable)) {
+                        return false;
+                    }
                 }
-            }
-
-            int remainingPositions = positionCount - lastPosition;
-            while (remainingPositions != 0) {
-                int batchSize = min(remainingPositions, BATCH_SIZE);
-                if (!ensureTableCapacity(batchSize)) {
-                    return false;
+                while (lastPosition < positionCount && table instanceof HashKeyTable) {
+                    if (!processHashBatch()) {
+                        return false;
+                    }
                 }
-
-                ((HashKeyTable) table).putIfAbsent(block, lastPosition, batchSize);
-
-                lastPosition += batchSize;
-                remainingPositions -= batchSize;
             }
             verify(lastPosition == positionCount);
+            return true;
+        }
+
+        private boolean processHashBatch()
+        {
+            int batchSize = min(block.getPositionCount() - lastPosition, BATCH_SIZE);
+            if (!ensureTableCapacity(block, lastPosition, batchSize)) {
+                return false;
+            }
+            // a dense table can have replaced the hash table
+            if (table instanceof HashKeyTable hashTable) {
+                hashTable.putIfAbsent(block, lastPosition, batchSize);
+                lastPosition += batchSize;
+            }
             return true;
         }
 
         private boolean processDenseBatch(DenseKeyTable denseTable)
         {
             int batchSize = min(block.getPositionCount() - lastPosition, BATCH_SIZE);
-            if (!ensureTableCapacity(batchSize)) {
+            if (!ensureTableCapacity(block, lastPosition, batchSize)) {
                 return false;
             }
 
@@ -638,7 +674,7 @@ public class LongGroupByHash
                 return true;
             }
 
-            if (!ensureTableCapacity(1)) {
+            if (!ensureTableCapacity(block.getValue(), 0, 1)) {
                 return false;
             }
 
@@ -678,33 +714,41 @@ public class LongGroupByHash
             checkState(lastPosition <= positionCount, "position count out of bound");
             checkState(!finished);
 
-            // two loops for the reason given in AddPageWork
-            while (lastPosition < positionCount && table instanceof DenseKeyTable denseTable) {
-                if (!processDenseBatch(denseTable)) {
-                    return false;
+            // two inner loops for the reason given in AddPageWork
+            while (lastPosition < positionCount) {
+                while (lastPosition < positionCount && table instanceof DenseKeyTable denseTable) {
+                    if (!processDenseBatch(denseTable)) {
+                        return false;
+                    }
                 }
-            }
-
-            int remainingPositions = positionCount - lastPosition;
-            while (remainingPositions != 0) {
-                int batchSize = min(remainingPositions, BATCH_SIZE);
-                if (!ensureTableCapacity(batchSize)) {
-                    return false;
+                while (lastPosition < positionCount && table instanceof HashKeyTable) {
+                    if (!processHashBatch()) {
+                        return false;
+                    }
                 }
-
-                ((HashKeyTable) table).putIfAbsent(block, lastPosition, batchSize, groupIds);
-
-                lastPosition += batchSize;
-                remainingPositions -= batchSize;
             }
             verify(lastPosition == positionCount);
+            return true;
+        }
+
+        private boolean processHashBatch()
+        {
+            int batchSize = min(block.getPositionCount() - lastPosition, BATCH_SIZE);
+            if (!ensureTableCapacity(block, lastPosition, batchSize)) {
+                return false;
+            }
+            // a dense table can have replaced the hash table
+            if (table instanceof HashKeyTable hashTable) {
+                hashTable.putIfAbsent(block, lastPosition, batchSize, groupIds);
+                lastPosition += batchSize;
+            }
             return true;
         }
 
         private boolean processDenseBatch(DenseKeyTable denseTable)
         {
             int batchSize = min(block.getPositionCount() - lastPosition, BATCH_SIZE);
-            if (!ensureTableCapacity(batchSize)) {
+            if (!ensureTableCapacity(block, lastPosition, batchSize)) {
                 return false;
             }
 
@@ -804,7 +848,7 @@ public class LongGroupByHash
                 return true;
             }
 
-            if (!ensureTableCapacity(1)) {
+            if (!ensureTableCapacity(block.getValue(), 0, 1)) {
                 return false;
             }
 
@@ -861,10 +905,10 @@ public class LongGroupByHash
         }
     }
 
-    private boolean ensureTableCapacity(int batchSize)
+    private boolean ensureTableCapacity(ValueBlock block, int offset, int batchSize)
     {
         while (table.getAvailableGroups() < batchSize) {
-            if (!tryGrow()) {
+            if (!tryGrow(block, offset)) {
                 return false;
             }
         }

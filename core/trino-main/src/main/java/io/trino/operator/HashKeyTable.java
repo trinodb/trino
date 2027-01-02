@@ -18,8 +18,8 @@ import io.trino.spi.block.ValueBlock;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
-import static it.unimi.dsi.fastutil.HashCommon.arraySize;
 import static it.unimi.dsi.fastutil.HashCommon.murmurHash3;
+import static it.unimi.dsi.fastutil.HashCommon.nextPowerOfTwo;
 import static java.lang.Math.toIntExact;
 
 /**
@@ -31,6 +31,8 @@ abstract sealed class HashKeyTable
 {
     private static final float FILL_RATIO = 0.75f;
     private static final int MAX_CAPACITY = 1 << 30;
+    // the number of groups that the largest table has room for
+    public static final int MAX_GROUP_COUNT = calculateMaxFill(MAX_CAPACITY);
 
     private int capacity;
 
@@ -97,25 +99,28 @@ abstract sealed class HashKeyTable
     @Override
     public final long getGrownSizeInBytes()
     {
-        int newCapacity = calculateGrownCapacity();
+        int newCapacity = getGrownCapacity();
         return getSizeInBytes(newCapacity, calculateMaxFill(newCapacity));
     }
 
     @Override
     public final void grow()
     {
-        int newCapacity = calculateGrownCapacity();
+        int newCapacity = getGrownCapacity();
         int newMaxFill = calculateMaxFill(newCapacity);
         rehash(newCapacity, newMaxFill);
         capacity = newCapacity;
         setMaxGroupCount(newMaxFill);
     }
 
-    private int calculateGrownCapacity()
+    /**
+     * The number of slots after {@link #grow}.
+     */
+    public final int getGrownCapacity()
     {
         long newCapacity = capacity * 2L;
         if (newCapacity > Integer.MAX_VALUE) {
-            throw new TrinoException(GENERIC_INSUFFICIENT_RESOURCES, "Size of hash table cannot exceed 1 billion entries");
+            throw tooManyEntries();
         }
         return toIntExact(newCapacity);
     }
@@ -126,13 +131,25 @@ abstract sealed class HashKeyTable
         return (int) (murmurHash3(key) & mask);
     }
 
-    protected static int calculateCapacity(int expectedSize)
+    /**
+     * The number of slots of a new table with room for {@code expectedSize} groups.
+     */
+    public static int calculateCapacity(int expectedSize)
     {
         checkArgument(expectedSize > 0, "expectedSize must be greater than zero");
-        return arraySize(expectedSize, FILL_RATIO);
+        if (expectedSize > MAX_GROUP_COUNT) {
+            throw tooManyEntries();
+        }
+        // in double, because float rounds a size above 2^24, and the table could have too few slots
+        return toIntExact(nextPowerOfTwo((long) Math.ceil(expectedSize / (double) FILL_RATIO)));
     }
 
-    protected static int calculateMaxFill(int capacity)
+    private static TrinoException tooManyEntries()
+    {
+        return new TrinoException(GENERIC_INSUFFICIENT_RESOURCES, "Size of hash table cannot exceed 1 billion entries");
+    }
+
+    public static int calculateMaxFill(int capacity)
     {
         // the product is exact, because the capacity is a power of two
         return (int) (capacity * FILL_RATIO);

@@ -24,6 +24,7 @@ import io.trino.spi.block.ShortArrayBlockBuilder;
 import io.trino.spi.block.ValueBlock;
 
 import java.util.Arrays;
+import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.instanceSize;
@@ -35,33 +36,37 @@ import static java.lang.Math.max;
 import static java.lang.Math.min;
 
 /**
- * Keys in a small range. The slot of a key is its distance from the smallest key of the range, so a lookup is one load, without
- * a hash and without a comparison of keys. The table starts with an empty range, which {@link #tryWiden} extends.
+ * Keys in a small range, or in a range with many groups. The slot of a key is its distance from the smallest key of the range, so
+ * a lookup is one load, without a hash and without a comparison of keys. The table starts with an empty range, which
+ * {@link #widen} extends.
  */
 final class DenseKeyTable
         extends GroupKeyTable
 {
     private static final int INSTANCE_SIZE = instanceSize(DenseKeyTable.class);
 
-    // with a key in every slot and the null group, the largest group id plus one still fits in a char
-    private static final int MAX_SLOTS = Character.MAX_VALUE - 1;
+    // A table of 256 KiB is fast even if most of the slots are empty. Every key of 16 bits has a slot, so only wider types need a
+    // hash table.
+    private static final int SMALL_SLOTS = 1 << 16;
+    private static final int MAX_SLOTS = 1 << 30;
     private static final int MIN_SLOTS = 16;
     private static final int MIN_KEYS_LENGTH = 1024;
 
     // the key of slot 0
     private long base;
     // indexed by the slot, zero when the slot is empty; null once the output is being released
-    private char[] groupIdsPlusOne;
+    private int[] groupIdsPlusOne;
     // the number of slots, also after they have been released
     private int capacity;
 
-    // Keys are stored as their distance from the origin, which is set once. All of them are in one small range, so it fits.
+    // Keys are stored as their distance from the origin, which is set once. The origin and the first keys are in one range of at most
+    // MAX_SLOTS, and so are the first keys and any later one, so the distance is less than twice that, and it fits.
     private long origin;
     private int[] keyOffsetsByGroupId;
 
     public DenseKeyTable()
     {
-        groupIdsPlusOne = new char[0];
+        groupIdsPlusOne = new int[0];
         // room for the null group
         keyOffsetsByGroupId = new int[1];
         updateMaxGroupCount();
@@ -75,6 +80,64 @@ final class DenseKeyTable
         capacity = other.capacity;
         origin = other.origin;
         keyOffsetsByGroupId = other.keyOffsetsByGroupId.clone();
+    }
+
+    private DenseKeyTable(HashKeyTable table, KeyRange range)
+    {
+        super(table);
+        base = range.first();
+        origin = range.first();
+        groupIdsPlusOne = new int[range.size()];
+        capacity = groupIdsPlusOne.length;
+        // as many as the larger hash table would have, but at most a key for each slot, and null
+        keyOffsetsByGroupId = new int[min(HashKeyTable.calculateMaxFill(table.getGrownCapacity()), capacity + 1)];
+        for (int groupId = 0; groupId < getGroupCount(); groupId++) {
+            if (groupId != getNullGroupId()) {
+                int slot = (int) (table.getKey(groupId) - base);
+                keyOffsetsByGroupId[groupId] = slot;
+                groupIdsPlusOne[slot] = groupId + 1;
+            }
+        }
+        updateMaxGroupCount();
+    }
+
+    /**
+     * The largest number of slots for a table that would otherwise be a hash table with {@code hashCapacity} slots. A slot takes
+     * at most half of the memory of a slot there, so all of them take no more than those of the hash table, unless the table is small.
+     */
+    public static int getMaxSlots(int hashCapacity)
+    {
+        return clamp(hashCapacity * 2L, SMALL_SLOTS, MAX_SLOTS);
+    }
+
+    /**
+     * Returns a table with the same group ids instead of growing the hash table, or empty if the keys are too far apart. It also
+     * has slots for the keys at the positions of the block from {@code offset} on, so that they do not need a hash table again.
+     * If a table is returned, only the keys of the hash table can be read after this. The new arrays take at most
+     * {@link HashKeyTable#getGrownSizeInBytes}.
+     */
+    public static Optional<DenseKeyTable> tryReplace(HashKeyTable table, ValueBlock block, int offset)
+    {
+        // not getMaxSlots, because the slots of a small table could take more than the larger hash table
+        int maxSlots = (int) min(table.getGrownCapacity() * 2L, MAX_SLOTS);
+        KeyRange range = KeyRange.ofKeys(block, offset);
+        if (range.isLargerThan(maxSlots)) {
+            return Optional.empty();
+        }
+        for (int groupId = 0; groupId < table.getGroupCount(); groupId++) {
+            long key = table.getKey(groupId);
+            if (groupId != table.getNullGroupId() && (key < range.first() || key > range.last())) {
+                range = range.union(new KeyRange(key, key));
+                if (range.isLargerThan(maxSlots)) {
+                    // for keys that are far apart, this is after a few of them
+                    return Optional.empty();
+                }
+            }
+        }
+        // Add free slots, because otherwise the next key could be outside of the range, and a hash table would replace this table again
+        range = range.expand(min(nextPowerOfTwo(range.size()), maxSlots), range, IntegerKeys.possibleKeys(block));
+        table.releaseSlots();
+        return Optional.of(new DenseKeyTable(table, range));
     }
 
     @Override
@@ -160,7 +223,22 @@ final class DenseKeyTable
     private int calculateGrownKeysLength()
     {
         // at most a key for each slot, and null
-        return min(max(keyOffsetsByGroupId.length * 2, MIN_KEYS_LENGTH), capacity + 1);
+        return (int) min(max(keyOffsetsByGroupId.length * 2L, MIN_KEYS_LENGTH), capacity + 1L);
+    }
+
+    /**
+     * The most memory that the array of keys takes in addition to the current one while {@code newGroups} groups are added.
+     */
+    public long getMaxKeysGrowthSizeInBytes(int newGroups)
+    {
+        // at most a key for each slot, and null
+        long groupCount = min((long) getGroupCount() + newGroups, MAX_SLOTS + 1);
+        if (groupCount <= keyOffsetsByGroupId.length) {
+            return 0;
+        }
+        // The array doubles until it has room for the groups. The last growth may read an array that is larger than the current one, but
+        // does not have room for them.
+        return sizeOfIntArray(clamp(groupCount * 2, MIN_KEYS_LENGTH, MAX_SLOTS + 1)) + (groupCount - keyOffsetsByGroupId.length) * Integer.BYTES;
     }
 
     private void updateMaxGroupCount()
@@ -170,19 +248,35 @@ final class DenseKeyTable
     }
 
     /**
-     * Extends the range to the keys at the positions of the block from {@code offset} on. Returns false, and leaves the table as
-     * it is, if the range would be too large.
+     * Returns a range with the keys that have a group and the keys at the positions of the block from {@code offset} on, or empty if
+     * this needs more than {@code maxSlots} slots.
      */
-    public boolean tryWiden(ValueBlock block, int offset)
+    public Optional<KeyRange> findWiderRange(ValueBlock block, int offset, int maxSlots)
     {
         KeyRange usedRange = getUsedRange();
         KeyRange range = usedRange.union(KeyRange.ofKeys(block, offset));
-        if (range.isLargerThan(MAX_SLOTS)) {
-            return false;
+        if (range.isLargerThan(maxSlots)) {
+            return Optional.empty();
         }
-        range = range.expand(clamp(nextPowerOfTwo(range.size()), MIN_SLOTS, MAX_SLOTS), usedRange, IntegerKeys.possibleKeys(block));
+        return Optional.of(range.expand(clamp(nextPowerOfTwo(range.size()), MIN_SLOTS, maxSlots), usedRange, IntegerKeys.possibleKeys(block)));
+    }
 
-        char[] newGroupIdsPlusOne = new char[range.size()];
+    /**
+     * The memory to reserve before {@link #widen}, in addition to the current arrays. It is zero for a small range, because its slots
+     * are at most 256 KiB, which the caller accounts for after the page.
+     */
+    public static long getWideningSizeInBytes(KeyRange range)
+    {
+        return range.isLargerThan(SMALL_SLOTS) ? sizeOfIntArray(range.size()) : 0;
+    }
+
+    /**
+     * Replaces the slots with those for a range from {@link #findWiderRange}.
+     */
+    public void widen(KeyRange range)
+    {
+        KeyRange usedRange = getUsedRange();
+        int[] newGroupIdsPlusOne = new int[range.size()];
         if (usedRange.isEmpty()) {
             origin = range.first();
         }
@@ -193,7 +287,6 @@ final class DenseKeyTable
         groupIdsPlusOne = newGroupIdsPlusOne;
         capacity = newGroupIdsPlusOne.length;
         updateMaxGroupCount();
-        return true;
     }
 
     /**
@@ -318,11 +411,11 @@ final class DenseKeyTable
 
     private int putInts(int[] values, int valuesOffset, int offset, int end, int[] groupIds)
     {
-        char[] groupIdsPlusOne = this.groupIdsPlusOne;
+        int[] groupIdsPlusOne = this.groupIdsPlusOne;
         int base = (int) this.base;
         for (int position = offset; position < end; position++) {
             // The distance can wrap around, but a key outside of the range never gets a slot that way, because the slots do not go
-            // past the end of the type, see tryWiden.
+            // past the end of the type, see KeyRange.expand.
             int slot = values[valuesOffset + position] - base;
             if (Integer.compareUnsigned(slot, groupIdsPlusOne.length) >= 0) {
                 return position;
@@ -338,7 +431,7 @@ final class DenseKeyTable
 
     private int putLongs(long[] values, int valuesOffset, int offset, int end, int[] groupIds)
     {
-        char[] groupIdsPlusOne = this.groupIdsPlusOne;
+        int[] groupIdsPlusOne = this.groupIdsPlusOne;
         long base = this.base;
         for (int position = offset; position < end; position++) {
             long distance = values[valuesOffset + position] - base;
@@ -357,7 +450,7 @@ final class DenseKeyTable
 
     private int putInts(int[] values, int valuesOffset, int offset, int end)
     {
-        char[] groupIdsPlusOne = this.groupIdsPlusOne;
+        int[] groupIdsPlusOne = this.groupIdsPlusOne;
         int base = (int) this.base;
         for (int position = offset; position < end; position++) {
             int slot = values[valuesOffset + position] - base;
@@ -373,7 +466,7 @@ final class DenseKeyTable
 
     private int putLongs(long[] values, int valuesOffset, int offset, int end)
     {
-        char[] groupIdsPlusOne = this.groupIdsPlusOne;
+        int[] groupIdsPlusOne = this.groupIdsPlusOne;
         long base = this.base;
         for (int position = offset; position < end; position++) {
             long distance = values[valuesOffset + position] - base;
@@ -395,7 +488,7 @@ final class DenseKeyTable
     {
         int groupId = addGroup();
         keyOffsetsByGroupId[groupId] = (int) (base + slot - origin);
-        groupIdsPlusOne[slot] = (char) (groupId + 1);
+        groupIdsPlusOne[slot] = groupId + 1;
         return groupId + 1;
     }
 }
