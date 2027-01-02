@@ -46,6 +46,7 @@ import java.util.UUID;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.plugin.iceberg.IcebergUtil.buildSchemaIndexes;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -115,6 +116,20 @@ final class TestTableMetadataReader
         assertThat(GraphLayout.parseInstance(readAndPlan(table)).getClasses())
                 .isNotEmpty()
                 .noneMatch(FileIO.class::isAssignableFrom);
+    }
+
+    // Iceberg builds the indexes of a schema on first use without synchronization, so they are built before queries share the schema
+    @Test
+    void testSharedMetadataHasSchemaIndexes()
+    {
+        Table table = createTable(SCHEMA, ImmutableMap.of());
+        table.updateSchema().addColumn("comment", Types.StringType.get()).commit();
+        TableMetadata shared = new TableMetadataReader(MAX_RETAINED_BYTES, new TestingTicker()).read(TABLE, table.io(), currentMetadataLocation(table));
+        assertThat(shared.schemas()).hasSize(2);
+
+        long retainedSize = GraphLayout.parseInstance(shared).totalSize();
+        buildSchemaIndexes(shared);
+        assertThat(GraphLayout.parseInstance(shared).totalSize()).isEqualTo(retainedSize);
     }
 
     // A user whose file system denies the location, such as with S3 security mapping, cannot read metadata that another user loaded
@@ -304,7 +319,7 @@ final class TestTableMetadataReader
     void testEstimatedRetainedBytes()
     {
         TableMetadata metadata = TableMetadata.newTableMetadata(SCHEMA, PartitionSpec.unpartitioned(), "memory:/table", ImmutableMap.of());
-        // Twice the JSON, plus each field of the current schema for its indexes
+        // Twice the JSON, plus each field of the schema for its indexes
         assertThat(TableMetadataReader.estimatedRetainedBytes(metadata, 1000)).isEqualTo(2 * 1000 + 2 * 300);
 
         // Each manifest of the current snapshot
@@ -315,6 +330,12 @@ final class TestTableMetadataReader
         for (String summary : List.of("\"total-records\": \"1\"", "\"manifests-created\": \"invalid\"", "\"manifests-created\": \"-1\"", "\"manifests-created\": \"%s\"".formatted(Long.MAX_VALUE))) {
             assertThat(TableMetadataReader.estimatedRetainedBytes(withCurrentSnapshot(metadata, 2, summary), 1000)).isEqualTo(2 * 1000 + 2 * 300);
         }
+
+        // Each field of every schema, as each schema keeps its indexes
+        TableMetadata withSchemas = TableMetadata.buildFrom(metadata)
+                .setCurrentSchema(new Schema(SCHEMA.columns().get(0), SCHEMA.columns().get(1), Types.NestedField.optional(3, "comment", Types.StringType.get())), 3)
+                .build();
+        assertThat(TableMetadataReader.estimatedRetainedBytes(withSchemas, 1000)).isEqualTo(2 * 1000 + (2 + 3) * 300);
 
         TableMetadata withLargeCounts = withCurrentSnapshot(metadata, 3, "\"manifests-created\": \"%1$s\", \"manifests-kept\": \"%1$s\"".formatted(Integer.MAX_VALUE));
         assertThat(TableMetadataReader.estimatedRetainedBytes(withLargeCounts, 1000)).isEqualTo(Integer.MAX_VALUE);
@@ -358,17 +379,11 @@ final class TestTableMetadataReader
         assertThat(ratio).isBetween(0.4, 2.5);
     }
 
-    // Loads the state that Iceberg fills in when a query first plans the table
+    // Loads the state that Iceberg fills in when a query first plans the table, in addition to the schema indexes that the reader builds
     private static TableMetadata readAndPlan(Table table)
     {
-        String metadataLocation = ((HasTableOperations) table).operations().current().metadataFileLocation();
-        TableMetadata metadata = new TableMetadataReader(MAX_RETAINED_BYTES, new TestingTicker()).read(TABLE, table.io(), metadataLocation);
+        TableMetadata metadata = new TableMetadataReader(MAX_RETAINED_BYTES, new TestingTicker()).read(TABLE, table.io(), currentMetadataLocation(table));
         metadata.currentSnapshot().allManifests(table.io());
-        Schema schema = metadata.schema();
-        schema.findField(1);
-        schema.caseInsensitiveFindField("id");
-        schema.accessorForField(1);
-        schema.asStruct().field(1);
         return metadata;
     }
 
@@ -389,6 +404,11 @@ final class TestTableMetadataReader
         catalog.initialize("test", ImmutableMap.of());
         catalog.createNamespace(Namespace.of("test_schema"));
         return catalog.createTable(TableIdentifier.of("test_schema", "test_table"), schema, PartitionSpec.unpartitioned(), properties);
+    }
+
+    private static String currentMetadataLocation(Table table)
+    {
+        return ((HasTableOperations) table).operations().current().metadataFileLocation();
     }
 
     private static TableMetadata withCurrentSnapshot(TableMetadata metadata, long snapshotId, String summary)

@@ -47,6 +47,7 @@ import java.util.zip.GZIPInputStream;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static io.trino.cache.CacheUtils.invalidateAllIf;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
+import static io.trino.plugin.iceberg.IcebergUtil.buildSchemaIndexes;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
@@ -66,9 +67,9 @@ public final class TableMetadataReader
     // A version that new queries no longer read, such as one replaced by a commit, does not stay cached
     private static final Duration EXPIRE_AFTER_ACCESS = Duration.ofMinutes(5);
 
-    // Parsed metadata keeps about twice the size of its JSON. Once a query plans the table, the current schema
-    // also keeps about 300 bytes for each field in the indexes it builds on first use, and the current snapshot
-    // about 540 bytes for each manifest in its manifest list.
+    // Parsed metadata keeps about twice the size of its JSON, and each schema about 300 bytes for each field in its
+    // indexes. Once a query plans the table, the current snapshot also keeps about 540 bytes for each manifest in its
+    // manifest list.
     private static final long RETAINED_BYTES_PER_JSON_BYTE = 2;
     private static final long INDEXED_FIELD_RETAINED_BYTES = 300;
     private static final long MANIFEST_RETAINED_BYTES = 540;
@@ -160,7 +161,8 @@ public final class TableMetadataReader
         boolean compressed = Codec.fromFileName(file.location()) == Codec.GZIP;
         try (InputStream stream = file.newStream();
                 CountingInputStream json = new CountingInputStream(compressed ? new GZIPInputStream(stream) : stream)) {
-            TableMetadata metadata = TableMetadataParser.fromJson(file, JsonUtil.mapper().readValue(json, JsonNode.class));
+            // Iceberg builds the indexes on first use without synchronization, so they are built before queries share the metadata
+            TableMetadata metadata = buildSchemaIndexes(TableMetadataParser.fromJson(file, JsonUtil.mapper().readValue(json, JsonNode.class)));
             return new CachedMetadata(metadata, estimatedRetainedBytes(metadata, json.getCount()));
         }
         catch (IOException e) {
@@ -171,7 +173,10 @@ public final class TableMetadataReader
     @VisibleForTesting
     static int estimatedRetainedBytes(TableMetadata metadata, long jsonLength)
     {
-        long bytes = RETAINED_BYTES_PER_JSON_BYTE * jsonLength + INDEXED_FIELD_RETAINED_BYTES * metadata.schema().highestFieldId();
+        long indexedFields = metadata.schemas().stream()
+                .mapToLong(schema -> schema.idToName().size())
+                .sum();
+        long bytes = RETAINED_BYTES_PER_JSON_BYTE * jsonLength + INDEXED_FIELD_RETAINED_BYTES * indexedFields;
         Snapshot currentSnapshot = metadata.currentSnapshot();
         if (currentSnapshot != null && currentSnapshot.summary() != null) {
             // The Iceberg Java library writes these counts. Without them, the manifest list is not counted.
