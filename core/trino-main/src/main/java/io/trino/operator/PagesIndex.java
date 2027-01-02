@@ -93,6 +93,10 @@ public class PagesIndex
     // Copying a range has a fixed cost, to find the size of its values and to set up the copy of each column.
     // For a shorter run of rows that costs more than it saves compared to appending the values one at a time.
     private static final int MIN_VARIABLE_WIDTH_RANGE_LENGTH = 8;
+    // A block retains excess bytes when it retains over 12.5% and at least 4 KB more than the data it holds,
+    // for example the few positions a selective filter keeps from a large block
+    private static final int COMPACTION_MAX_SLACK_DIVISOR = 8;
+    private static final long COMPACTION_MIN_SLACK_BYTES = 4 * 1024;
 
     private final OrderingCompiler orderingCompiler;
     private final JoinCompiler joinCompiler;
@@ -246,6 +250,20 @@ public class PagesIndex
 
     public void addPage(Page page)
     {
+        addPage(page, false);
+    }
+
+    /**
+     * Adds a page, copying the blocks that retain far more memory than the data they hold.
+     * This is for callers that keep the pages until the index is complete, such as a join build.
+     */
+    public void addPageCompactingSparseBlocks(Page page)
+    {
+        addPage(page, true);
+    }
+
+    private void addPage(Page page, boolean compactSparseBlocks)
+    {
         modificationCount++;
         // ignore empty pages
         if (page.getPositionCount() == 0) {
@@ -259,8 +277,8 @@ public class PagesIndex
         int pageIndex = (channels.length > 0) ? channels[0].size() : 0;
         for (int i = 0; i < channels.length; i++) {
             Block block = page.getBlock(i);
-            if (eagerCompact) {
-                block = block.copyRegion(0, block.getPositionCount());
+            if (eagerCompact || (compactSparseBlocks && hasExcessRetainedBytes(block))) {
+                block = compactBlock(block);
             }
             channels[i].add(block);
             pagesMemorySize += block.getRetainedSizeInBytes();
@@ -294,8 +312,7 @@ public class PagesIndex
             for (int i = nextBlockToCompact; i < blocks.size(); i++) {
                 Block block = blocks.get(i);
 
-                // Copy the block to compact its size
-                Block compactedBlock = block.copyRegion(0, block.getPositionCount());
+                Block compactedBlock = compactBlock(block);
                 blocks.set(i, compactedBlock);
                 pagesMemorySize -= block.getRetainedSizeInBytes();
                 pagesMemorySize += compactedBlock.getRetainedSizeInBytes();
@@ -303,6 +320,25 @@ public class PagesIndex
         }
         nextBlockToCompact = channels[0].size();
         estimatedSize = calculateEstimatedSize();
+    }
+
+    private static boolean hasExcessRetainedBytes(Block block)
+    {
+        long sizeInBytes = block.getSizeInBytes();
+        long slackBytes = block.getRetainedSizeInBytes() - sizeInBytes;
+        return slackBytes > Math.max(sizeInBytes / COMPACTION_MAX_SLACK_DIVISOR, COMPACTION_MIN_SLACK_BYTES);
+    }
+
+    private static Block compactBlock(Block block)
+    {
+        // Copy the block to compact its size
+        Block compactedBlock = block.copyRegion(0, block.getPositionCount());
+        if (compactedBlock instanceof DictionaryBlock dictionaryBlock) {
+            // copyRegion returns a dictionary block as is when its ids array is already exact,
+            // which leaves the dictionary entries that no position references in place
+            return dictionaryBlock.compact();
+        }
+        return compactedBlock;
     }
 
     private long calculateEstimatedSize()
