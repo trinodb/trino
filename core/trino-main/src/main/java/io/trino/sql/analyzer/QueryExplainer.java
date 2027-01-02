@@ -67,7 +67,7 @@ public class QueryExplainer
             Below is the output for EXPLAIN TYPE DISTRIBUTED. Please update your query.
 
             """;
-    private final List<PlanOptimizer> planOptimizers;
+    private final PlanOptimizersFactory planOptimizersFactory;
     private final PlanFragmenter planFragmenter;
     private final PlannerContext plannerContext;
     private final AnalyzerFactory analyzerFactory;
@@ -84,7 +84,7 @@ public class QueryExplainer
             CostCalculator costCalculator,
             NodeVersion version)
     {
-        this.planOptimizers = requireNonNull(planOptimizersFactory.getPlanOptimizers(), "planOptimizers is null");
+        this.planOptimizersFactory = requireNonNull(planOptimizersFactory, "planOptimizersFactory is null");
         this.planFragmenter = requireNonNull(planFragmenter, "planFragmenter is null");
         this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
         this.analyzerFactory = requireNonNull(analyzerFactory, "analyzerFactory is null");
@@ -180,14 +180,14 @@ public class QueryExplainer
 
     public Plan getLogicalPlan(Session session, Statement statement, List<Expression> parameters, WarningCollector warningCollector, PlanOptimizersStatsCollector planOptimizersStatsCollector)
     {
-        return getLogicalPlan(session, statement, parameters, warningCollector, planOptimizersStatsCollector, planOptimizers);
+        return getLogicalPlan(session, statement, parameters, warningCollector, planOptimizersStatsCollector, planOptimizersFactory.getPlanOptimizers(session));
     }
 
     private Plan getExplainLogicalPlan(Session session, Statement statement, List<Expression> parameters, WarningCollector warningCollector, PlanOptimizersStatsCollector planOptimizersStatsCollector)
     {
         // EXPLAIN never finishes a write, so it must not begin one: beginning a write can have side effects in the
         // connector, such as creating the target table
-        List<PlanOptimizer> optimizers = planOptimizers.stream()
+        List<PlanOptimizer> optimizers = planOptimizersFactory.getPlanOptimizers(session).stream()
                 .filter(optimizer -> !(optimizer instanceof BeginTableWrite))
                 .collect(toImmutableList());
         return getLogicalPlan(session, statement, parameters, warningCollector, planOptimizersStatsCollector, optimizers);
