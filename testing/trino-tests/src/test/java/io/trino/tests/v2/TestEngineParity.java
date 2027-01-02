@@ -2823,7 +2823,7 @@ public class TestEngineParity
                         .build(),
                 statement("json_table", WRITE_AND_SPECIALIZED, "SELECT n.nationkey, j.v FROM nation n, JSON_TABLE(format('[%s, %s]', n.nationkey, n.regionkey), 'lax $[*]' COLUMNS(v bigint PATH 'lax $')) j")
                         .operators("TableFunctionOperator")
-                        .runsOnV2("TableFunctionOperator")
+                        .runsOnV2("StreamingTableFunctionOperator")
                         .build(),
                 statement("table_function_copartitioned", WRITE_AND_SPECIALIZED, "SELECT * FROM TABLE(mock.system.pass_through(TABLE(nation) n PARTITION BY regionkey ORDER BY name, TABLE(region) r PARTITION BY regionkey ORDER BY name COPARTITION (n, r)))")
                         .operators("TableFunctionOperator")

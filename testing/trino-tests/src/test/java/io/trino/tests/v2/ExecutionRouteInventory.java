@@ -348,6 +348,7 @@ public final class ExecutionRouteInventory
             .put("ExplainAnalyzeOperator", ExplainAnalyzeOperator.class)
             .put("LeafTableFunctionSource", LeafTableFunctionOperator.class)
             .put("TableFunctionOperator", TableFunctionOperator.class)
+            .put("StreamingTableFunctionOperator", TableFunctionOperator.class)
             .put("TableScanBatchSource", TableScanOperator.class)
             .put("FilterOperator", FilterAndProjectOperator.class)
             .put("ProjectOperator", FilterAndProjectOperator.class)

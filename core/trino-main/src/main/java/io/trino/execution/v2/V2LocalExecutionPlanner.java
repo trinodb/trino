@@ -3409,7 +3409,7 @@ public final class V2LocalExecutionPlanner
             }
             Optional<DataOrganizationSpecification> specification = node.getSpecification();
             if (specification.isEmpty()) {
-                // Row semantics: each driver's input is one partition; always prune-when-empty.
+                // Row semantics: each driver streams its input; always prune-when-empty.
                 return node.isPruneWhenEmpty();
             }
             DataOrganizationSpecification organization = specification.orElseThrow();
@@ -3921,6 +3921,22 @@ public final class V2LocalExecutionPlanner
                             input.layout.channel(column.symbol()),
                             indexChannel));
                 }
+            }
+            // specification is absent for a single source with row semantics
+            if (node.getSpecification().isEmpty()) {
+                input.builder.add(StreamingTableFunctionOperator.createOperatorFactory(
+                        input.nextOperatorId++,
+                        node.getId(),
+                        provider,
+                        node.getHandle().catalogHandle(),
+                        node.getHandle().functionHandle(),
+                        properChannelsCount,
+                        toIntExact(passThroughSourcesCount),
+                        getOnlyElement(requiredChannels),
+                        passThroughSpecifications.build(),
+                        input.layout.types()));
+                input.layout = new ChannelLayout(node.getOutputSymbols());
+                return;
             }
             List<Integer> partitionChannels = node.getSpecification()
                     .map(DataOrganizationSpecification::partitionBy)
