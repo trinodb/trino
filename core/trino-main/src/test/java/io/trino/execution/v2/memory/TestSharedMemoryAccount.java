@@ -109,6 +109,13 @@ final class TestSharedMemoryAccount
 
         taskMemory.close();
         taskMemory.close(); // idempotent
+        // The owner can still release its bytes in several steps, but it cannot take more.
+        assertThat(leaked.setBytes(128 * 1024).isDone()).isTrue();
+        assertThat(leaked.addBytes(-64 * 1024).isDone()).isTrue();
+        assertThatThrownBy(() -> leaked.setBytes(96 * 1024))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("SharedMemoryAccount is already closed");
+        assertThat(leaked.setBytes(0).isDone()).isTrue();
         assertThat(leaked.getBytes()).isZero();
         assertThat(pointLocator.getBytes()).isZero();
         assertThat(taskMemory.reservedBytes()).isZero();

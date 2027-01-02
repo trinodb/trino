@@ -30,6 +30,7 @@ import java.util.function.Consumer;
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.operator.Operator.NOT_BLOCKED;
+import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
 
 /// Thread-safe exact memory account for cross-driver or task-scoped V2 owners
@@ -63,6 +64,7 @@ public final class SharedMemoryAccount
     private final Consumer<SharedMemoryAccount> onClose;
     private final UncheckedCloseable accountRegistration;
 
+    /// The bytes the owner holds. After [#close] they no longer count as reserved, but the owner may still release them.
     @GuardedBy("this")
     private long usedBytes;
     @GuardedBy("this")
@@ -133,7 +135,9 @@ public final class SharedMemoryAccount
         ListenableFuture<Void> result;
         synchronized (this) {
             if (closed) {
-                if (bytes == 0) {
+                // Closing returned all memory, but the owner may still release its bytes in several steps
+                if (bytes <= usedBytes) {
+                    usedBytes = bytes;
                     return NOT_BLOCKED;
                 }
                 throw new IllegalStateException("SharedMemoryAccount is already closed");
@@ -164,6 +168,7 @@ public final class SharedMemoryAccount
         synchronized (this) {
             if (closed) {
                 if (delta <= 0) {
+                    usedBytes = max(0, usedBytes + delta);
                     return NOT_BLOCKED;
                 }
                 throw new IllegalStateException("SharedMemoryAccount is already closed");
@@ -209,6 +214,7 @@ public final class SharedMemoryAccount
         synchronized (this) {
             if (closed) {
                 if (bytes == 0) {
+                    usedBytes = 0;
                     return true;
                 }
                 throw new IllegalStateException("SharedMemoryAccount is already closed");
@@ -242,7 +248,6 @@ public final class SharedMemoryAccount
             closed = true;
             blockedFuture = NOT_BLOCKED;
             toFree = usedBytes;
-            usedBytes = 0;
             PUBLISHED_USED.setOpaque(this, 0L);
             if (toFree > 0 && taskMemory != null) {
                 taskMemory.recordReservedDelta(-toFree);
