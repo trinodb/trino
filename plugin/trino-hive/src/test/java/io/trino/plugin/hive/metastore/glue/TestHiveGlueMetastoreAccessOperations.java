@@ -53,7 +53,6 @@ import static io.trino.plugin.hive.metastore.glue.GlueMetastoreMethod.BATCH_UPDA
 import static io.trino.plugin.hive.metastore.glue.GlueMetastoreMethod.CREATE_PARTITIONS;
 import static io.trino.plugin.hive.metastore.glue.GlueMetastoreMethod.CREATE_TABLE;
 import static io.trino.plugin.hive.metastore.glue.GlueMetastoreMethod.DELETE_COLUMN_STATISTICS_FOR_PARTITION;
-import static io.trino.plugin.hive.metastore.glue.GlueMetastoreMethod.DELETE_COLUMN_STATISTICS_FOR_TABLE;
 import static io.trino.plugin.hive.metastore.glue.GlueMetastoreMethod.GET_COLUMN_STATISTICS_FOR_PARTITION;
 import static io.trino.plugin.hive.metastore.glue.GlueMetastoreMethod.GET_COLUMN_STATISTICS_FOR_TABLE;
 import static io.trino.plugin.hive.metastore.glue.GlueMetastoreMethod.GET_DATABASE;
@@ -213,8 +212,6 @@ public class TestHiveGlueMetastoreAccessOperations
                             .addCopies(GET_TABLE, 2)
                             .add(CREATE_TABLE)
                             .add(UPDATE_TABLE)
-                            .addCopies(GET_COLUMN_STATISTICS_FOR_TABLE, 2)
-                            .addCopies(DELETE_COLUMN_STATISTICS_FOR_TABLE, 2)
                             .build());
         }
         finally {
@@ -344,6 +341,7 @@ public class TestHiveGlueMetastoreAccessOperations
             assertInvocations("SELECT name, age FROM test_join_t1 JOIN test_join_t2 ON test_join_t2.id = test_join_t1.id",
                     ImmutableMultiset.<GlueMetastoreMethod>builder()
                             .addCopies(GET_TABLE, 2)
+                            .addCopies(GET_COLUMN_STATISTICS_FOR_TABLE, 2)
                             .build());
         }
         finally {
@@ -361,6 +359,7 @@ public class TestHiveGlueMetastoreAccessOperations
             assertInvocations("SELECT child.age, parent.age FROM test_self_join_table child JOIN test_self_join_table parent ON child.parent = parent.id",
                     ImmutableMultiset.<GlueMetastoreMethod>builder()
                             .add(GET_TABLE)
+                            .addCopies(GET_COLUMN_STATISTICS_FOR_TABLE, 2)
                             .build());
         }
         finally {
@@ -377,6 +376,7 @@ public class TestHiveGlueMetastoreAccessOperations
             assertInvocations("EXPLAIN SELECT * FROM test_explain",
                     ImmutableMultiset.<GlueMetastoreMethod>builder()
                             .add(GET_TABLE)
+                            .add(GET_COLUMN_STATISTICS_FOR_TABLE)
                             .build());
         }
         finally {
@@ -393,6 +393,7 @@ public class TestHiveGlueMetastoreAccessOperations
             assertInvocations("SHOW STATS FOR test_show_stats",
                     ImmutableMultiset.<GlueMetastoreMethod>builder()
                             .add(GET_TABLE)
+                            .add(GET_COLUMN_STATISTICS_FOR_TABLE)
                             .build());
         }
         finally {
@@ -409,6 +410,7 @@ public class TestHiveGlueMetastoreAccessOperations
             assertInvocations("SHOW STATS FOR (SELECT * FROM test_show_stats_with_filter where age >= 2)",
                     ImmutableMultiset.<GlueMetastoreMethod>builder()
                             .add(GET_TABLE)
+                            .add(GET_COLUMN_STATISTICS_FOR_TABLE)
                             .build());
         }
         finally {
