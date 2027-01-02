@@ -224,10 +224,13 @@ The `local` cache manager uses the same properties and default values as the
 * Cached data is otherwise kept when Trino restarts. After changing the page
   size, or the number, order, or relative sizes of several directories, previously
   cached data is no longer used and is removed over time.
-* Trino can reuse a length retrieved from storage while the page at offset
-  zero is cached and unexpired, provided the reader that cached the page
-  was allowed to remember the length. Otherwise, Trino requests the length
-  from storage when needed.
+* When Trino caches the first page of a file, it also stores the file length it
+  got from storage, and reuses it while that page is cached and unexpired. A
+  successful read that skips the first page and reaches the last page also keeps
+  the length in a fixed in-memory table of 16,384 entries per node, where another
+  file can take its place. Lengths are neither stored nor reused when the
+  connector supplies the file size or checks the file on every open. The
+  `fs.cache.ttl` period starts at the original length lookup.
 * Deleting or renaming a directory through Trino does not invalidate remembered
   file lengths beneath it, so cached files in that directory may remain readable
   until `fs.cache.ttl` expires.

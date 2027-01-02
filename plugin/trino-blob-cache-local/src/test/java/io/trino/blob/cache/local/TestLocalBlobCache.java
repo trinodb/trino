@@ -39,6 +39,7 @@ import javax.management.MalformedObjectNameException;
 import javax.management.ObjectName;
 
 import java.io.EOFException;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.channels.ClosedByInterruptException;
 import java.nio.file.Files;
@@ -49,9 +50,11 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
@@ -849,6 +852,7 @@ final class TestLocalBlobCache
 
                     @Override
                     public void readFully(long position, byte[] buffer, int offset, int length)
+                            throws IOException
                     {
                         assertThat(reading.compareAndSet(false, true)).isTrue();
                         super.readFully(position, buffer, offset, length);
@@ -976,20 +980,164 @@ final class TestLocalBlobCache
     }
 
     @Test
+    void testRememberLengthWithoutFirstPage()
+            throws IOException
+    {
+        try (TestingCache cache = open()) {
+            // A failed read does not publish the length
+            TestingSource missing = new TestingSource("blob", 2 * PAGE_SIZE, true)
+            {
+                @Override
+                public void readFully(long position, byte[] buffer, int offset, int length)
+                        throws IOException
+                {
+                    throw new FileNotFoundException("missing");
+                }
+            };
+            try (Blob blob = cache.get(missing)) {
+                assertThatThrownBy(() -> blob.read(PAGE_SIZE, new byte[1], 0, 1))
+                        .isInstanceOf(FileNotFoundException.class)
+                        .hasMessage("missing");
+            }
+
+            TestingSource source = new TestingSource("blob", 2 * PAGE_SIZE, true);
+            cache.assertRead(source, PAGE_SIZE, PAGE_SIZE);
+            cache.assertRead(source, PAGE_SIZE, PAGE_SIZE);
+            assertThat(source.lengthCalls).hasValue(1);
+            assertThat(source.takeLoads()).containsExactly(new Load(PAGE_SIZE, PAGE_SIZE));
+            assertThat(cache.path(source, 0)).doesNotExist();
+
+            TestingSource probed = new TestingSource("blob", 2 * PAGE_SIZE, false);
+            cache.assertRead(probed, PAGE_SIZE, PAGE_SIZE);
+            assertThat(probed.lengthCalls).hasValue(1);
+            assertThat(probed.takeLoads()).isEmpty();
+
+            // Without page zero, only the length is invalidated
+            cache.cache.tryInvalidate(source.key, cache.salt);
+            cache.assertRead(source, PAGE_SIZE, PAGE_SIZE);
+            assertThat(source.lengthCalls).hasValue(2);
+            assertThat(source.takeLoads()).isEmpty();
+
+            cache.cache.tryInvalidate(CacheKey.of(CATALOG.toString()), cache.salt);
+            cache.assertRead(source, PAGE_SIZE, PAGE_SIZE);
+            assertThat(source.lengthCalls).hasValue(3);
+            assertThat(source.takeLoads()).containsExactly(new Load(PAGE_SIZE, PAGE_SIZE));
+        }
+    }
+
+    @Test
+    void testCollidingLengthSlots()
+            throws IOException
+    {
+        try (TestingCache cache = open()) {
+            // The catalog salt is random, so colliding names differ between runs
+            Map<Integer, String> names = new HashMap<>();
+            String firstName = null;
+            String secondName = null;
+            for (int i = 0; firstName == null; i++) {
+                secondName = "blob" + i;
+                firstName = names.putIfAbsent(cache.lengthSlot(new TestingSource(secondName, 0)), secondName);
+            }
+            TestingSource first = new TestingSource(firstName, PAGE_SIZE + 17, true);
+            TestingSource second = new TestingSource(secondName, PAGE_SIZE + 31, true);
+
+            cache.assertRead(first, PAGE_SIZE, 17);
+            cache.assertRead(second, PAGE_SIZE, 31);
+            // The second blob displaced the first
+            cache.get(first).close();
+            assertThat(first.lengthCalls).hasValue(2);
+
+            // Invalidating the first blob leaves the length of the second in place
+            cache.cache.tryInvalidate(first.key, cache.salt);
+            cache.assertRead(second, PAGE_SIZE, 31);
+            assertThat(second.lengthCalls).hasValue(1);
+            cache.assertRead(first, PAGE_SIZE, 17);
+            assertThat(first.lengthCalls).hasValue(3);
+        }
+    }
+
+    @Test
+    void testOnlyRememberLengthForEligibleReads()
+            throws IOException
+    {
+        try (TestingCache cache = open()) {
+            TestingSource source = new TestingSource("blob", 2 * PAGE_SIZE + 17, true);
+            cache.assertRead(source, source.content.length, 0);
+            cache.assertRead(source, PAGE_SIZE, 1);
+            cache.assertRead(new TestingSource("blob", 2 * PAGE_SIZE + 17, false), 2 * PAGE_SIZE, 1);
+            cache.assertRead(source, 2 * PAGE_SIZE, 1);
+            assertThat(source.lengthCalls).hasValue(3);
+            assertThat(source.takeLoads()).containsExactly(new Load(PAGE_SIZE, PAGE_SIZE));
+
+            // A declared length takes precedence on open and leaves the remembered length in place
+            TestingSource declared = new TestingSource("blob", PAGE_SIZE, false);
+            try (Blob blob = cache.get(declared)) {
+                assertThat(blob.length()).isEqualTo(PAGE_SIZE);
+            }
+            // Damaging the last page forces a reload, so the length can only come from memory
+            Files.write(cache.path(source, 2), new byte[0]);
+            cache.assertRead(source, 2 * PAGE_SIZE, 1);
+            assertThat(source.lengthCalls).hasValue(3);
+            assertThat(source.takeLoads()).containsExactly(new Load(2 * PAGE_SIZE, 17));
+        }
+    }
+
+    @Test
+    void testInvalidationBetweenOpenAndRead()
+            throws IOException
+    {
+        try (TestingCache cache = open()) {
+            TestingSource source = new TestingSource("blob", 2 * PAGE_SIZE, true)
+            {
+                @Override
+                public long length()
+                        throws IOException
+                {
+                    long length = super.length();
+                    if (lengthCalls.get() == 1) {
+                        cache.cache.tryInvalidate(super.key, cache.salt);
+                    }
+                    return length;
+                }
+            };
+            // The first length lookup spans an invalidation, so its length is not published
+            cache.assertRead(source, PAGE_SIZE, 1);
+            cache.assertRead(source, PAGE_SIZE, 1);
+            assertThat(source.lengthCalls).hasValue(2);
+
+            // A blob opened with a remembered length does not publish it again after an invalidation
+            try (Blob blob = cache.get(source)) {
+                cache.cache.tryInvalidate(source.key, cache.salt);
+                blob.read(PAGE_SIZE, new byte[1], 0, 1);
+            }
+            assertThat(source.lengthCalls).hasValue(2);
+
+            // Invalidating a blob in another slot does not prevent publishing
+            TestingSource other = Stream.iterate(0, i -> i + 1)
+                    .map(i -> new TestingSource("other" + i, 0))
+                    .filter(candidate -> cache.lengthSlot(candidate) != cache.lengthSlot(source))
+                    .findFirst().orElseThrow();
+            try (Blob blob = cache.get(source)) {
+                assertThat(source.lengthCalls).hasValue(3);
+                cache.cache.tryInvalidate(other.key, cache.salt);
+                blob.read(PAGE_SIZE, new byte[1], 0, 1);
+            }
+            cache.assertRead(source, PAGE_SIZE, 1);
+            assertThat(source.lengthCalls).hasValue(3);
+        }
+    }
+
+    @Test
     void testOnlyRememberEligibleFirstPage()
             throws IOException
     {
         try (TestingCache cache = open()) {
             TestingSource source = new TestingSource("blob", 2 * PAGE_SIZE, true);
-            cache.assertRead(source, PAGE_SIZE, PAGE_SIZE);
-            cache.assertRead(source, PAGE_SIZE, PAGE_SIZE);
-            assertThat(source.lengthCalls).hasValue(2);
-
             cache.assertRead(new TestingSource("blob", PAGE_SIZE, false), 0, PAGE_SIZE);
             cache.assertRead(source, 0, PAGE_SIZE);
-            assertThat(source.lengthCalls).hasValue(3);
+            assertThat(source.lengthCalls).hasValue(1);
             cache.assertRead(source, 0, PAGE_SIZE);
-            assertThat(source.lengthCalls).hasValue(3);
+            assertThat(source.lengthCalls).hasValue(1);
 
             TestingSource probed = new TestingSource("blob", 2 * PAGE_SIZE, false);
             cache.assertRead(probed, 0, PAGE_SIZE);
@@ -1041,7 +1189,7 @@ final class TestLocalBlobCache
             assertThat(source.lengthCalls).hasValue(1);
 
             // A blob opened before expiry still has the old lookup time.
-            try (Blob blob = new LocalBlob(noopTracer(), cache.cache, source.key, page, source, metadata, cache.stats)) {
+            try (Blob blob = new LocalBlob(noopTracer(), cache.cache, source.key, page, source, metadata, 0, cache.stats)) {
                 byte[] buffer = new byte[10];
                 blob.read(0, buffer, 0, 5);
                 blob.read(5, buffer, 5, 5);
@@ -1052,6 +1200,20 @@ final class TestLocalBlobCache
             cache.assertRead(source, 0, 10);
             assertThat(source.lengthCalls).hasValue(2);
             assertThat(source.takeLoads()).isEmpty();
+
+            // A length in the memory table also expires with its original lookup
+            TestingSource tail = new TestingSource("tail", 2 * PAGE_SIZE, true);
+            PageId tailPage = PageId.firstPage(tail.key, cache.salt.value(), PAGE_SIZE);
+            BlobMetadata expiring = new BlobMetadata(tail.content.length, Instant.now().minusSeconds(590).getEpochSecond(), true);
+            try (Blob blob = new LocalBlob(noopTracer(), cache.cache, tail.key, tailPage, tail, expiring, 0, cache.stats)) {
+                blob.read(PAGE_SIZE, new byte[1], 0, 1);
+            }
+            cache.get(tail).close();
+            assertThat(tail.lengthCalls).hasValue(0);
+            assertEventually(() -> assertThat(cache.cache.directory(tailPage).canReuseLength(expiring)).isFalse());
+            cache.assertRead(tail, PAGE_SIZE, 1);
+            assertThat(tail.lengthCalls).hasValue(1);
+            assertThat(tail.takeLoads()).containsExactly(new Load(PAGE_SIZE, PAGE_SIZE));
         }
     }
 
@@ -1146,6 +1308,11 @@ final class TestLocalBlobCache
             return cache.path(PageId.firstPage(source.key, salt.value(), cache.pageSize()).withIndex(page));
         }
 
+        public int lengthSlot(TestingSource source)
+        {
+            return LocalBlobCache.lengthSlot(PageId.firstPage(source.key, salt.value(), cache.pageSize()));
+        }
+
         public void awaitInitialized()
         {
             assertEventually(() -> assertThat(cache.isInitialized()).isTrue());
@@ -1207,6 +1374,7 @@ final class TestLocalBlobCache
 
         @Override
         public void readFully(long position, byte[] buffer, int offset, int length)
+                throws IOException
         {
             synchronized (this) {
                 loads.add(new Load(position, length));
