@@ -116,6 +116,7 @@ public final class CachingHiveMetastore
 
     private final HiveMetastore delegate;
     private final Set<ObjectType> cacheMissing;
+    private final boolean tablesCached;
     private final LoadingCache<String, Optional<Database>> databaseCache;
     private final LoadingCache<String, List<String>> databaseNamesCache;
     private final LoadingCache<HiveTableName, Optional<Table>> tableCache;
@@ -199,6 +200,8 @@ public final class CachingHiveMetastore
     {
         this.delegate = requireNonNull(delegate, "delegate is null");
         this.cacheMissing = cacheMissing;
+        // a shared cache can be enabled for statistics only
+        this.tablesCached = cacheFactory != CacheFactory.NEVER_CACHE;
 
         databaseNamesCache = cacheFactory.buildCache(_ -> loadAllDatabases());
         databaseCache = cacheFactory.buildCache(this::loadDatabase);
@@ -750,6 +753,38 @@ public final class CachingHiveMetastore
         invalidateAllIf(tablePrivilegesCache, userTableKey -> userTableKey.matches(databaseName, tableName));
         tableColumnStatisticsCache.invalidate(hiveTableName);
         invalidatePartitionCache(databaseName, tableName);
+    }
+
+    /**
+     * Invalidates the table in this cache and in the shared cache behind it, so that the next read comes from the
+     * metastore.
+     *
+     * @return false if there is no shared cache of tables, in which case nothing is invalidated
+     */
+    public boolean invalidateSharedTable(String databaseName, String tableName)
+    {
+        if (delegate instanceof CachingHiveMetastore sharedCache && sharedCache.tablesCached) {
+            HiveTableName hiveTableName = new HiveTableName(databaseName, tableName);
+            sharedCache.tableCache.invalidate(hiveTableName);
+            tableCache.invalidate(hiveTableName);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Invalidates the table like {@link #invalidateSharedTable(String, String)}, but only if the table in the shared
+     * cache matches the predicate.
+     *
+     * @return whether the table was invalidated
+     */
+    public boolean invalidateSharedTableIf(String databaseName, String tableName, Predicate<Table> outdated)
+    {
+        if (delegate instanceof CachingHiveMetastore sharedCache) {
+            Optional<Table> table = sharedCache.tableCache.getIfPresent(new HiveTableName(databaseName, tableName));
+            return table != null && table.filter(outdated).isPresent() && invalidateSharedTable(databaseName, tableName);
+        }
+        return false;
     }
 
     @Override
