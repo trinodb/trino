@@ -36,8 +36,10 @@ import io.trino.plugin.hive.metastore.thrift.BridgingHiveMetastore;
 import io.trino.plugin.hive.metastore.thrift.ThriftMetastore;
 import io.trino.plugin.hive.metastore.thrift.ThriftMetastoreConfig;
 import io.trino.plugin.hive.metastore.thrift.ThriftMetastoreFactory;
+import io.trino.plugin.iceberg.IcebergConfig;
 import io.trino.plugin.iceberg.IcebergSchemaProperties;
 import io.trino.plugin.iceberg.catalog.BaseTrinoCatalogTest;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.connector.CatalogSchemaTableName;
@@ -95,6 +97,8 @@ public class TestTrinoHiveCatalogWithHiveMetastore
         extends BaseTrinoCatalogTest
 {
     private static final Logger LOG = Logger.get(TestTrinoHiveCatalogWithHiveMetastore.class);
+
+    private final TableMetadataReader tableMetadataReader = new TableMetadataReader(new IcebergConfig());
 
     private final AutoCloseableCloser closer = AutoCloseableCloser.create();
     private HiveFlociDataLake dataLake;
@@ -189,13 +193,15 @@ public class TestTrinoHiveCatalogWithHiveMetastore
                             }
                         },
                         new IcebergHiveCatalogConfig(),
-                        ENCRYPTION_MANAGER_FACTORY),
+                        ENCRYPTION_MANAGER_FACTORY,
+                        tableMetadataReader),
                 useUniqueTableLocations,
                 false,
                 false,
                 hideMaterializedViewStorageTable,
                 directExecutor(),
-                newDirectExecutorService());
+                newDirectExecutorService(),
+                tableMetadataReader);
     }
 
     @ParameterizedTest

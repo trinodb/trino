@@ -21,6 +21,7 @@ import io.trino.plugin.hive.FlociS3AndGlue;
 import io.trino.plugin.hive.metastore.glue.GlueMetastoreStats;
 import io.trino.plugin.iceberg.IcebergConfig;
 import io.trino.plugin.iceberg.catalog.BaseTrinoCatalogTest;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.connector.ConnectorMaterializedViewDefinition;
@@ -66,6 +67,7 @@ public class TestTrinoGlueCatalog
 {
     private static final Logger LOG = Logger.get(TestTrinoGlueCatalog.class);
     private FlociS3AndGlue floci;
+    private final TableMetadataReader tableMetadataReader = new TableMetadataReader(new IcebergConfig());
 
     @BeforeAll
     public void startFloci()
@@ -116,7 +118,8 @@ public class TestTrinoGlueCatalog
                         catalogConfig,
                         new GlueMetastoreStats(),
                         glueClient,
-                        ENCRYPTION_MANAGER_FACTORY),
+                        ENCRYPTION_MANAGER_FACTORY,
+                        tableMetadataReader),
                 "test",
                 new StatsRecordingGlueClient(glueClient, new GlueMetastoreStats()),
                 useSystemSecurity,
@@ -124,7 +127,8 @@ public class TestTrinoGlueCatalog
                 useUniqueTableLocations,
                 new IcebergConfig().isHideMaterializedViewStorageTable(),
                 directExecutor(),
-                newDirectExecutorService());
+                newDirectExecutorService(),
+                tableMetadataReader);
     }
 
     /**

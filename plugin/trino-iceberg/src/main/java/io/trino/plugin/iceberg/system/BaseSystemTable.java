@@ -35,8 +35,10 @@ import java.util.concurrent.ExecutorService;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.Streams.mapWithIndex;
+import static io.trino.plugin.iceberg.IcebergUtil.withPrivateMetadata;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static java.util.Objects.requireNonNull;
+import static org.apache.iceberg.MetadataTableType.ALL_ENTRIES;
 import static org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance;
 
 public abstract class BaseSystemTable
@@ -70,7 +72,9 @@ public abstract class BaseSystemTable
     @Override
     public ConnectorPageSource pageSource(ConnectorTransactionHandle transactionHandle, ConnectorSession session, TupleDomain<Integer> constraint)
     {
-        TableScan tableScan = createMetadataTableInstance(icebergTable, metadataTableType).newScan().planWith(executor);
+        // A scan of all entries loads the manifest list of every snapshot
+        Table table = metadataTableType == ALL_ENTRIES ? withPrivateMetadata(icebergTable) : icebergTable;
+        TableScan tableScan = createMetadataTableInstance(table, metadataTableType).newScan().planWith(executor);
 
         Map<String, Integer> columnNameToPosition = mapWithIndex(
                 tableScan.schema().columns().stream(),

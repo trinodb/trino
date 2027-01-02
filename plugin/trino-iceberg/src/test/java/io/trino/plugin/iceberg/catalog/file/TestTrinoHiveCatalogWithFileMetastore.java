@@ -25,6 +25,7 @@ import io.trino.metastore.cache.CachingHiveMetastore;
 import io.trino.plugin.hive.TrinoViewHiveMetastore;
 import io.trino.plugin.iceberg.IcebergConfig;
 import io.trino.plugin.iceberg.catalog.BaseTrinoCatalogTest;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.catalog.hms.TrinoHiveCatalog;
 import io.trino.spi.catalog.CatalogName;
@@ -71,6 +72,8 @@ public class TestTrinoHiveCatalogWithFileMetastore
 {
     private static final Logger log = Logger.get(TestTrinoHiveCatalogWithFileMetastore.class);
 
+    private final TableMetadataReader tableMetadataReader = new TableMetadataReader(new IcebergConfig());
+
     private Path tempDir;
     private TrinoFileSystemFactory fileSystemFactory;
     private HiveMetastore metastore;
@@ -115,13 +118,14 @@ public class TestTrinoHiveCatalogWithFileMetastore
                 fileSystemFactory,
                 FILE_IO_FACTORY,
                 TESTING_TYPE_MANAGER,
-                new FileMetastoreTableOperationsProvider(fileSystemFactory, FILE_IO_FACTORY, ENCRYPTION_MANAGER_FACTORY),
+                new FileMetastoreTableOperationsProvider(fileSystemFactory, FILE_IO_FACTORY, ENCRYPTION_MANAGER_FACTORY, tableMetadataReader),
                 useUniqueTableLocations,
                 false,
                 false,
                 new IcebergConfig().isHideMaterializedViewStorageTable(),
                 directExecutor(),
-                newDirectExecutorService());
+                newDirectExecutorService(),
+                tableMetadataReader);
     }
 
     @Test

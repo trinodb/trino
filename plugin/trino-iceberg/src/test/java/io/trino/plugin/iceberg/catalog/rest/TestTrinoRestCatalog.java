@@ -133,6 +133,13 @@ public class TestTrinoRestCatalog
         return createTrinoRestCatalog(useUniqueTableLocations, ImmutableMap.of());
     }
 
+    // The REST catalog reads table metadata from the server rather than from metadata files
+    @Override
+    protected boolean supportsSharedTableMetadata()
+    {
+        return false;
+    }
+
     @Override
     protected void createNamespaceWithProperties(TrinoCatalog catalog, String namespace, Map<String, String> properties)
     {

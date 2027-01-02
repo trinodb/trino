@@ -32,6 +32,7 @@ import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.hive.HiveCompressionCodec;
 import io.trino.plugin.hive.HiveCompressionOption;
 import io.trino.plugin.iceberg.PartitionTransforms.ColumnTransform;
+import io.trino.plugin.iceberg.catalog.AbstractIcebergTableOperations;
 import io.trino.plugin.iceberg.catalog.IcebergTableOperations;
 import io.trino.plugin.iceberg.catalog.IcebergTableOperationsProvider;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
@@ -79,9 +80,11 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotUpdate;
 import org.apache.iceberg.SortOrder;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.exceptions.AlreadyExistsException;
@@ -1667,5 +1670,31 @@ public final class IcebergUtil
                     return MappedField.of(mappedField.id(), lowercaseNames, convertToLowercase(mappedField.nestedMapping()));
                 })
                 .collect(toImmutableList());
+    }
+
+    /**
+     * Returns whether a snapshot embeds its manifests rather than a manifest list, as format version 1 allows.
+     */
+    public static boolean hasInlineManifests(TableMetadata metadata)
+    {
+        return metadata.snapshots().stream().anyMatch(snapshot -> snapshot.manifestListLocation() == null);
+    }
+
+    /**
+     * Returns the table with its own copy of the metadata that queries share, for scans that load the manifest
+     * lists of snapshots other than the current one, which would otherwise stay in the shared metadata.
+     */
+    public static Table withPrivateMetadata(Table icebergTable)
+    {
+        BaseTable table = (BaseTable) icebergTable;
+        // Metadata that is not shared, such as that of a REST catalog, belongs to the transaction already. This
+        // includes metadata whose snapshots embed their manifests, which a copy would replace with placeholders
+        // whose length cannot be read.
+        if (!(table.operations() instanceof AbstractIcebergTableOperations operations) || !operations.isMetadataShared()) {
+            return icebergTable;
+        }
+        TableMetadata metadata = operations.current();
+        TableMetadata copy = TableMetadataParser.fromJson(metadata.metadataFileLocation(), TableMetadataParser.toJson(metadata));
+        return new BaseTable(new StaticTableOperations(copy, table.io()), table.name(), table.reporter());
     }
 }
