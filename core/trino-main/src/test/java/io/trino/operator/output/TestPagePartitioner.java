@@ -1753,6 +1753,23 @@ public class TestPagePartitioner
             assertThat(output.longMetric(STATE_PREFIX + "mismatched")).isEqualTo(1);
         }
 
+        // with no wait, as by default, the operator holds no page back: its first page goes out whole, and the filter applies
+        // to the pages after it arrives
+        TestOutputBuffer unwaitedBuffer = new TestOutputBuffer();
+        BloomOutput unwaited = openBloomOutput(pagePartitioner(unwaitedBuffer, BIGINT).withPartitionFunction(hashPartitioning), BLOOM_REQUEST, "0s");
+        unwaited.factory().noMoreOperators();
+        unwaited.operator().addInput(page);
+        assertThat(unwaited.operator().isBlocked().isDone()).isTrue();
+        assertThat(unwaited.operator().needsInput()).isTrue();
+        assertThat(unwaited.operator().getOperatorContext().localUserMemoryContext().getBytes()).isZero();
+        unwaited.publish(RuntimeConstraintSnapshot.finalSnapshot(constraintId, 0, 1, filter));
+        unwaited.operator().addInput(page);
+        unwaited.operator().finish();
+        assertThat(unwaited.longMetric(ROWS_TESTED)).isEqualTo(page.getPositionCount());
+        assertThat(unwaited.longMetric(WAITING_DRIVERS)).isZero();
+        assertThat(unwaited.longMetric(WAIT_TIMEOUTS)).isZero();
+        assertThat(readLongs(unwaitedBuffer.getEnqueuedDeserialized(), 0)).hasSize(page.getPositionCount() + bloomSurvivors(filter, hashPartitioning, page).size());
+
         ScheduledThreadPoolExecutor timerExecutor = new ScheduledThreadPoolExecutor(1, daemonThreadsNamed(getClass().getSimpleName() + "-timer-%s"));
         try {
             timerExecutor.setRemoveOnCancelPolicy(true);
@@ -1831,7 +1848,7 @@ public class TestPagePartitioner
 
     private BloomOutput bloomOutput(PagePartitionerBuilder outputBuilder, RuntimeConstraintRequest request)
     {
-        BloomOutput output = openBloomOutput(outputBuilder, request);
+        BloomOutput output = openBloomOutput(outputBuilder, request, "1h");
         output.factory().noMoreOperators();
         return output;
     }
@@ -1839,10 +1856,10 @@ public class TestPagePartitioner
     /// An output whose factory takes more operators, as a task's does while it runs splits.
     private BloomOutput openBloomOutput(PagePartitionerBuilder outputBuilder)
     {
-        return openBloomOutput(outputBuilder, BLOOM_REQUEST);
+        return openBloomOutput(outputBuilder, BLOOM_REQUEST, "1h");
     }
 
-    private BloomOutput openBloomOutput(PagePartitionerBuilder outputBuilder, RuntimeConstraintRequest request)
+    private BloomOutput openBloomOutput(PagePartitionerBuilder outputBuilder, RuntimeConstraintRequest request, String waitTimeout)
     {
         OperatorFactory factory = outputBuilder.buildPartitionedOutputOperatorFactory();
         PipelineContext pipelineContext = outputBuilder.buildPipelineContext();
@@ -1852,7 +1869,7 @@ public class TestPagePartitioner
                 newSimpleAggregatedMemoryContext().newLocalMemoryContext("test"),
                 () -> {});
         Session session = Session.builder(TEST_SESSION)
-                .setSystemProperty(BLOOM_DYNAMIC_FILTERING_WAIT_TIMEOUT, "1h")
+                .setSystemProperty(BLOOM_DYNAMIC_FILTERING_WAIT_TIMEOUT, waitTimeout)
                 .build();
         List<RuntimeConstraintRequest> stoppedRequests = new ArrayList<>();
         RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(manager, session, stoppedRequests::add);

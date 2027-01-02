@@ -60,7 +60,7 @@ public class TestDynamicFilterConfig
                 .setBlockingMaxWait(new Duration(10, SECONDS))
                 .setBloomFilterEnabled(false)
                 .setBloomFilterMaxSize(DataSize.of(16, MEGABYTE))
-                .setBloomFilterWaitTimeout(new Duration(1, SECONDS))
+                .setBloomFilterWaitTimeout(new Duration(0, SECONDS))
                 .setBloomFilterMaxTotalSizePerQuery(DataSize.of(64, MEGABYTE))
                 // HeapSizeParser rounds relative sizes down
                 .setBloomFilterMaxTotalSizePerCoordinator(DataSize.ofBytes(roundToLong(Runtime.getRuntime().maxMemory() * 5.0 / 100, DOWN)).toString()));
