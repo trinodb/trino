@@ -367,4 +367,44 @@ public class TestExpressions
                 """))
                 .matches("VALUES (true, true, true, true, true, true)");
     }
+
+    @Test
+    public void testLogicalAbsorption()
+    {
+        // Absorption one level up after common-predicate extraction:
+        // x AND ((y AND 1 / d = 1) OR (y AND v) OR (y AND x)) -> x AND y
+        assertThat(assertions.query(
+                """
+                SELECT x AND ((y AND 1 / d = 1) OR (y AND v) OR (y AND x))
+                FROM UNNEST(
+                    ARRAY[true, true, false, CAST(NULL AS boolean), true],
+                    ARRAY[true, false, true, true, CAST(NULL AS boolean)],
+                    ARRAY[false, true, false, false, false],
+                    ARRAY[0, 0, 0, 0, 0]) t(x, y, v, d)
+                """))
+                .matches("VALUES true, false, false, CAST(NULL AS boolean), CAST(NULL AS boolean)");
+
+        // Absorption when another disjunct does not share the absorber:
+        // (a AND b) OR (a AND b AND 1 / d = 1) OR c -> (a AND b) OR c
+        assertThat(assertions.query(
+                """
+                SELECT (a AND b) OR (a AND b AND 1 / d = 1) OR c
+                FROM UNNEST(
+                    ARRAY[true, true, false, false, CAST(NULL AS boolean), true],
+                    ARRAY[true, false, true, false, true, CAST(NULL AS boolean)],
+                    ARRAY[false, true, false, false, false, false],
+                    ARRAY[0, 0, 0, 0, 0, 0]) t(a, b, c, d)
+                """))
+                .matches("VALUES true, true, false, false, CAST(NULL AS boolean), CAST(NULL AS boolean)");
+
+        // Absorber appearing after an intervening failing term moves to the earliest absorbed position,
+        // preserving left-to-right short-circuiting.
+        assertThat(assertions.query(
+                """
+                SELECT x, y
+                FROM UNNEST(ARRAY[0, 1, 2], ARRAY[true, false, false]) t(x, y)
+                WHERE (x = 0 AND y) OR 1 / x > 0 OR x = 0
+                """))
+                .matches("VALUES (0, true), (1, false)");
+    }
 }
