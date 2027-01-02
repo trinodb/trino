@@ -30,6 +30,7 @@ import com.google.inject.Inject;
 import io.airlift.units.DataSize;
 import io.trino.Session;
 import io.trino.cache.NonEvictableCache;
+import io.trino.connector.system.GlobalSystemConnector;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.DynamicFilterConfig;
 import io.trino.execution.ExplainAnalyzeContext;
@@ -39,6 +40,7 @@ import io.trino.execution.TableExecuteContextManager;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.buffer.OutputBuffer;
+import io.trino.execution.v2.ColumnarWindow.ColumnarFunction;
 import io.trino.execution.v2.HashJoin.ProbeBound;
 import io.trino.execution.v2.HashJoin.SortedSearchSpec;
 import io.trino.execution.v2.HashJoin.StagingProducer;
@@ -68,6 +70,7 @@ import io.trino.operator.join.JoinType;
 import io.trino.operator.window.AggregationWindowFunctionSupplier;
 import io.trino.operator.window.FrameInfo;
 import io.trino.operator.window.PartitionerSupplier;
+import io.trino.operator.window.RegularPartitionerSupplier;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.server.protocol.spooling.QueryDataEncoders;
 import io.trino.spi.NodeVersion;
@@ -3816,19 +3819,76 @@ public final class V2LocalExecutionPlanner
                     .collect(toImmutableList());
             List<Integer> partitionChannels = input.layout.channels(node.getPartitionBy());
             List<Integer> preGroupedChannels = input.layout.channels(ImmutableList.copyOf(node.getPrePartitionedInputs()));
+            List<Integer> unGroupedPartitions = partitionChannels.stream()
+                    .filter(channel -> !preGroupedChannels.contains(channel))
+                    .collect(toImmutableList());
             input.builder.add(WindowOperator.createOperatorFactory(
                     input.nextOperatorId++,
                     node.getId(),
                     input.layout.types(),
+                    IntStream.range(0, input.layout.types().size()).boxed().collect(toImmutableList()),
                     partitionChannels,
                     preGroupedChannels,
                     sortChannels,
                     sortOrders,
                     node.getPreSortedOrderPrefix(),
                     functions,
+                    ImmutableList.of(),
+                    new RegularPartitionerSupplier(),
+                    columnarFunctions(node, functions, input.layout),
                     pagesIndexFactory,
-                    windowSpillPlan(partitionChannels, preGroupedChannels, sortChannels, sortOrders, input.layout.types())));
+                    windowFlatSort(unGroupedPartitions, node.getPreSortedOrderPrefix(), sortChannels, sortOrders, input.layout.types()),
+                    windowSpillPlan(unGroupedPartitions, sortChannels, sortOrders, input.layout.types())));
             input.layout = new ChannelLayout(node.getOutputSymbols());
+        }
+
+        // The functions of a window for evaluation by column, or none when some function needs a window partition
+        private static List<ColumnarFunction> columnarFunctions(WindowNode node, List<WindowFunctionDefinition> definitions, ChannelLayout input)
+        {
+            ImmutableList.Builder<ColumnarFunction> columnar = ImmutableList.builder();
+            int index = 0;
+            for (WindowNode.Function function : node.getWindowFunctions().values()) {
+                FrameInfo frame = definitions.get(index++).getFrameInfo().orElseThrow();
+                ResolvedFunction resolved = function.getResolvedFunction();
+                // Function ids are only unique within a catalog
+                if (!resolved.catalogHandle().equals(GlobalSystemConnector.CATALOG_HANDLE)
+                        || function.isDistinct()
+                        || function.isIgnoreNulls()
+                        || function.getOrderingScheme().isPresent()
+                        || !function.getArguments().stream().allMatch(Reference.class::isInstance)) {
+                    return ImmutableList.of();
+                }
+                List<Integer> argumentChannels = function.getArguments().stream()
+                        .map(argument -> input.channel(Symbol.from(argument)))
+                        .collect(toImmutableList());
+                Optional<ColumnarFunction> columnarFunction = ColumnarWindow.columnarFunction(resolved, argumentChannels, frame);
+                if (columnarFunction.isEmpty()) {
+                    return ImmutableList.of();
+                }
+                columnar.add(columnarFunction.get());
+            }
+            return columnar.build();
+        }
+
+        // A window with ungrouped partition keys and no pre-sorted ORDER BY prefix sorts its rows in a flat
+        // sort buffer under the same conditions as a sort, and otherwise in a pages index. It evaluates the
+        // buffer's sorted rows a batch of partitions at a time, which needs ungrouped partition keys.
+        private Optional<CompiledSort> windowFlatSort(
+                List<Integer> unGroupedPartitions,
+                int preSortedOrderPrefix,
+                List<Integer> sortChannels,
+                List<SortOrder> sortOrders,
+                List<Type> types)
+        {
+            if (unGroupedPartitions.isEmpty() || preSortedOrderPrefix > 0) {
+                return Optional.empty();
+            }
+            List<Integer> keyChannels = WindowOperator.sortKeyChannels(unGroupedPartitions, sortChannels);
+            List<SortOrder> keyOrders = WindowOperator.sortKeyOrders(unGroupedPartitions, sortOrders);
+            List<Type> keyTypes = keyChannels.stream().map(types::get).collect(toImmutableList());
+            return isFlatSortBufferEnabled(session) && usesFlatSort(keyTypes)
+                    ? flatSortCodecCompiler.compile(types, keyChannels, keyOrders)
+                    : Optional.empty();
         }
 
         private void patternRecognition(PatternRecognitionNode node, Pipeline input)
@@ -3841,6 +3901,9 @@ public final class V2LocalExecutionPlanner
                     .collect(toImmutableList());
             List<Integer> partitionChannels = input.layout.channels(node.getPartitionBy());
             List<Integer> preGroupedChannels = input.layout.channels(ImmutableList.copyOf(node.getPrePartitionedInputs()));
+            List<Integer> unGroupedPartitions = partitionChannels.stream()
+                    .filter(channel -> !preGroupedChannels.contains(channel))
+                    .collect(toImmutableList());
             List<Integer> outputChannels = node.getRowsPerMatch() == ONE
                     ? partitionChannels
                     : input.layout.channels(node.getSource().getOutputSymbols());
@@ -3867,23 +3930,21 @@ public final class V2LocalExecutionPlanner
                     functions,
                     measureTypes,
                     partitionerSupplier,
+                    ImmutableList.of(),
                     pagesIndexFactory,
-                    windowSpillPlan(partitionChannels, preGroupedChannels, sortChannels, sortOrders, input.layout.types())));
+                    windowFlatSort(unGroupedPartitions, node.getPreSortedOrderPrefix(), sortChannels, sortOrders, input.layout.types()),
+                    windowSpillPlan(unGroupedPartitions, sortChannels, sortOrders, input.layout.types())));
             input.layout = new ChannelLayout(node.getOutputSymbols());
         }
 
         // A window without ungrouped partition keys buffers one partition at a time, which spilling cannot split.
         // A window that never spills never compiles the comparator that merges its runs.
         private Optional<OrderByOperator.SpillPlan> windowSpillPlan(
-                List<Integer> partitionChannels,
-                List<Integer> preGroupedChannels,
+                List<Integer> unGroupedPartitions,
                 List<Integer> sortChannels,
                 List<SortOrder> sortOrders,
                 List<Type> types)
         {
-            List<Integer> unGroupedPartitions = partitionChannels.stream()
-                    .filter(channel -> !preGroupedChannels.contains(channel))
-                    .collect(toImmutableList());
             if (unGroupedPartitions.isEmpty()) {
                 return Optional.empty();
             }

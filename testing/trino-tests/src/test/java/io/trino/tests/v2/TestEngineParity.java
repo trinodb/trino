@@ -2277,6 +2277,25 @@ public class TestEngineParity
                         .runsOnV2("TableScanBatchSource", "WindowOperator")
                         .build(),
                 statement(
+                        "window_growing_count_distinct",
+                        WINDOW,
+                        """
+                        SELECT orderkey, count(DISTINCT orderstatus) OVER (PARTITION BY custkey ORDER BY orderdate, orderkey ROWS UNBOUNDED PRECEDING)
+                        FROM orders
+                        WHERE custkey < 60
+                        """)
+                        .session(TASK_CONCURRENCY, "4")
+                        .operators("WindowOperator")
+                        .runsOnV2("TableScanBatchSource", "WindowOperator")
+                        .build(),
+                statement(
+                        "window_without_input_columns",
+                        WINDOW,
+                        "SELECT rank() OVER (), count(*) OVER (ROWS UNBOUNDED PRECEDING) FROM orders")
+                        .operators("WindowOperator")
+                        .runsOnV2("TableScanBatchSource", "WindowOperator")
+                        .build(),
+                statement(
                         "window_global_unordered_and_presorted",
                         WINDOW,
                         """

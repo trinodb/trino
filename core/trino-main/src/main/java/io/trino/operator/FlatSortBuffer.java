@@ -25,6 +25,7 @@ import io.trino.operator.FlatSortRowLayout.Column;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
+import io.trino.spi.type.VariableWidthType;
 
 import java.lang.invoke.MethodHandle;
 import java.util.Arrays;
@@ -43,6 +44,7 @@ import static io.trino.operator.FlatSortEntries.wordIndex;
 import static io.trino.operator.FlatSortKeyLayout.encodeNullString;
 import static io.trino.operator.FlatSortKeyLayout.encodeString;
 import static io.trino.operator.FlatSortRadixSorter.SMALL_SORT_MAX_ENTRIES;
+import static io.trino.operator.FlatSortRowLayout.SHORT_STRING_MAX_LENGTH;
 import static io.trino.operator.FlatSortRowLayout.isNull;
 import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
@@ -78,7 +80,10 @@ public final class FlatSortBuffer
     private static final int INSTANCE_SIZE = instanceSize(FlatSortBuffer.class);
 
     static final int TILE_ROWS = 128;
-    private static final int MAX_ROWS = 2_000_000_000;
+    /**
+     * A buffer, like a pages index, holds fewer rows than this.
+     */
+    public static final int MAX_ROWS = 2_000_000_000;
 
     private final FlatSortRowLayout rowLayout;
     private final FlatSortCodec codec;
@@ -110,6 +115,8 @@ public final class FlatSortBuffer
     private int[] rowCursors = new int[0];
 
     private int rowCount;
+    // the bytes of the shared strings in a copy of the rows, where every row has its own
+    private long sharedOutputBytes;
     private boolean sorted;
     private boolean released;
 
@@ -155,7 +162,7 @@ public final class FlatSortBuffer
         if (count == 0) {
             return;
         }
-        // like a pages index, cap the rows at a round number, well below the limits of the row and entry indexes
+        // the cap is a round number, well below the limits of the row and entry indexes
         if ((long) rowCount + count >= MAX_ROWS) {
             throw new TrinoException(GENERIC_INSUFFICIENT_RESOURCES, "Size of flat sort buffer cannot exceed 2 billion rows");
         }
@@ -171,7 +178,9 @@ public final class FlatSortBuffer
         for (Column column : rowLayout.copyOrder()) {
             Block block = page.getBlock(column.channel());
             if (shared[column.index()]) {
-                variableBytes[column.index()] += sharedStrings.ingest(column, block, rows.slabs(), firstRow);
+                long bytes = sharedStrings.ingest(column, block, rows.slabs(), firstRow);
+                variableBytes[column.index()] += bytes;
+                sharedOutputBytes += bytes;
             }
             else {
                 variableBytes[column.index()] += ingestColumn(column, block, count, firstRow);
@@ -394,6 +403,20 @@ public final class FlatSortBuffer
     public long retainedSizeInBytes()
     {
         return INSTANCE_SIZE + rows.retainedSizeInBytes() + variableData.getRetainedSizeBytes() + sharedStrings.retainedSizeInBytes() + entries.retainedSizeInBytes();
+    }
+
+    /**
+     * Estimates the memory of a copy of the rows in blocks, as {@link #sortedPages()} makes. Such a copy repeats the
+     * shared strings in every row. Otherwise it is mostly smaller than the rows, which also have sort entries, but a block
+     * stores the bytes of a short string outside its slot, and the blocks of each page have headers. The estimate can be
+     * low for short strings and sparse nulls in arrays and maps, and for variants.
+     */
+    public long estimateCopyBytes()
+    {
+        // the fields of a row type are columns of their own
+        List<Column> columns = rowLayout.columns();
+        long variableWidthColumns = columns.stream().filter(column -> column.type() instanceof VariableWidthType).count();
+        return retainedSizeInBytes() + sharedOutputBytes + rowCount * (columns.size() + variableWidthColumns * SHORT_STRING_MAX_LENGTH);
     }
 
     /**

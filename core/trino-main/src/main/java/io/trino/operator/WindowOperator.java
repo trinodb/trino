@@ -41,7 +41,6 @@ import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
 import io.trino.spi.type.FixedWidthType;
 import io.trino.spi.type.Type;
-import io.trino.spi.type.VariableWidthType;
 import io.trino.spiller.Spiller;
 import io.trino.spiller.SpillerFactory;
 import io.trino.sql.gen.OrderingCompiler;
@@ -67,7 +66,6 @@ import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.concurrent.MoreFutures.asVoid;
 import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
-import static io.trino.operator.FlatSortRowLayout.SHORT_STRING_MAX_LENGTH;
 import static io.trino.operator.PositionSearcher.findEndPosition;
 import static io.trino.operator.WorkProcessor.TransformationState.needsMoreData;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
@@ -1118,7 +1116,7 @@ public class WindowOperator
             localRevocableMemoryContext.setBytes(0);
             // TODO: reserve only what the largest partition needs instead of a copy of all rows, so that inputs with small
             // partitions do not spill once they exceed about half the memory limit
-            if (sortedPagesToPagesIndexes.tryReserveMemory(rowBytes + max(flatSortBuffer.maxSortScratchBytes(), estimateCopyBytes(rowBytes)))) {
+            if (sortedPagesToPagesIndexes.tryReserveMemory(rowBytes + max(flatSortBuffer.maxSortScratchBytes(), flatSortBuffer.estimateCopyBytes()))) {
                 return true;
             }
             // TODO: this might fail (even though we have just released memory), but we don't
@@ -1132,7 +1130,7 @@ public class WindowOperator
             sortedPagesToPagesIndexes.sortRows(flatSortBuffer, spillEnabled);
             long rowBytes = flatSortBuffer.retainedSizeInBytes();
             // without spill there is nothing to fall back to, so the copy is not reserved
-            sortedPagesToPagesIndexes.setSourceMemory(rowBytes, spillEnabled ? estimateCopyBytes(rowBytes) : 0);
+            sortedPagesToPagesIndexes.setSourceMemory(rowBytes, spillEnabled ? flatSortBuffer.estimateCopyBytes() : 0);
 
             Iterator<Page> sortedPages = flatSortBuffer.sortedPages();
             return WorkProcessor.create(new WorkProcessor.Process<Page>()
@@ -1156,19 +1154,6 @@ public class WindowOperator
                     return ProcessState.ofResult(page);
                 }
             }).yielding(operatorContext.getDriverContext().getYieldSignal()::isSet);
-        }
-
-        /**
-         * Estimates the memory of a compact copy of the rows in blocks. A copy is mostly smaller than the rows, which also
-         * have sort entries, but a block stores the bytes of a short string outside its slot, and the blocks of each page
-         * have headers. The estimate can be low for short strings and sparse nulls in arrays and maps, and for variants.
-         */
-        long estimateCopyBytes(long rowBytes)
-        {
-            // the fields of a row type are columns of their own
-            List<FlatSortRowLayout.Column> columns = flatSort.rowLayout().columns();
-            long variableWidthColumns = columns.stream().filter(column -> column.type() instanceof VariableWidthType).count();
-            return rowBytes + flatSortBuffer.positionCount() * (columns.size() + variableWidthColumns * SHORT_STRING_MAX_LENGTH);
         }
 
         WorkProcessor<Page> mergeSpilledPages()
@@ -1475,7 +1460,7 @@ public class WindowOperator
     }
 
     // Assumes input grouped on relevant pagesHashStrategy columns
-    private static int findLastGroupStart(Page page, PagesHashStrategy pagesHashStrategy)
+    public static int findLastGroupStart(Page page, PagesHashStrategy pagesHashStrategy)
     {
         int lastPosition = page.getPositionCount() - 1;
         if (pagesHashStrategy.rowIdenticalToRow(0, page, lastPosition, page)) {

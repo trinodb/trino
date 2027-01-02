@@ -920,6 +920,26 @@ public class TestFlatSortBuffer
                 .isBetween(plainBytes, plainBytes + 200);
     }
 
+    @Test
+    public void testCopyEstimateOfRepeatedStrings()
+    {
+        // the buffer stores each string of the dictionary once, and the sorted pages have it in every row
+        int rows = 8192;
+        int[] ids = new int[rows];
+        Arrays.setAll(ids, row -> row % 100);
+        Block dictionary = createStringsBlock(nCopies(100, "x".repeat(1000)));
+        FlatSortBuffer buffer = new FlatSortBuffer(COMPILER.compile(ImmutableList.of(BIGINT, VARCHAR), ImmutableList.of(0), ImmutableList.of(ASC_NULLS_LAST)).orElseThrow());
+        buffer.addPage(stringsPage(DictionaryBlock.create(rows, dictionary, ids)));
+        long estimatedBytes = buffer.estimateCopyBytes();
+        buffer.sort(newSimpleAggregatedMemoryContext().newLocalMemoryContext("sort"));
+        long copyBytes = 0;
+        for (Iterator<Page> pages = buffer.sortedPages(); pages.hasNext(); ) {
+            copyBytes += pages.next().getRetainedSizeInBytes();
+        }
+        assertThat(copyBytes).isGreaterThan(5 * buffer.retainedSizeInBytes());
+        assertThat(estimatedBytes).isBetween(copyBytes, copyBytes * 5 / 4);
+    }
+
     private static Page stringsPage(Block strings)
     {
         return new Page(createLongSequenceBlock(0, strings.getPositionCount()), strings);
