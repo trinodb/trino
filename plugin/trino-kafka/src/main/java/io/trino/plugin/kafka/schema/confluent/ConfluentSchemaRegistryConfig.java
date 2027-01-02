@@ -19,11 +19,11 @@ import io.airlift.configuration.ConfigDescription;
 import io.airlift.units.Duration;
 import io.airlift.units.MaxDuration;
 import io.airlift.units.MinDuration;
-import io.trino.spi.HostAddress;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.Size;
 
+import java.net.URI;
 import java.util.Set;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
@@ -32,13 +32,13 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class ConfluentSchemaRegistryConfig
 {
-    private Set<HostAddress> confluentSchemaRegistryUrls = ImmutableSet.of();
+    private Set<URI> confluentSchemaRegistryUrls = ImmutableSet.of();
     private int confluentSchemaRegistryClientCacheSize = 1000;
     private EmptyFieldStrategy emptyFieldStrategy = IGNORE;
     private Duration confluentSubjectsCacheRefreshInterval = new Duration(1, SECONDS);
 
     @Size(min = 1)
-    public Set<HostAddress> getConfluentSchemaRegistryUrls()
+    public Set<URI> getConfluentSchemaRegistryUrls()
     {
         return confluentSchemaRegistryUrls;
     }
@@ -48,7 +48,7 @@ public class ConfluentSchemaRegistryConfig
     public ConfluentSchemaRegistryConfig setConfluentSchemaRegistryUrls(Set<String> confluentSchemaRegistryUrls)
     {
         this.confluentSchemaRegistryUrls = confluentSchemaRegistryUrls.stream()
-                .map(ConfluentSchemaRegistryConfig::toHostAddress)
+                .map(URI::create)
                 .collect(toImmutableSet());
         return this;
     }
@@ -94,10 +94,5 @@ public class ConfluentSchemaRegistryConfig
     {
         this.confluentSubjectsCacheRefreshInterval = confluentSubjectsCacheRefreshInterval;
         return this;
-    }
-
-    private static HostAddress toHostAddress(String value)
-    {
-        return HostAddress.fromString(value);
     }
 }
