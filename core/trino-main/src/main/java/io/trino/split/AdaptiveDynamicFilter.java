@@ -24,6 +24,7 @@ import io.trino.sql.planner.plan.DynamicFilterId;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BooleanSupplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
@@ -60,7 +61,9 @@ public final class AdaptiveDynamicFilter
     }
 
     /**
-     * Maximum wait for a {@link DynamicFilterWaitTier#STREAMING} filter, measured from the first split request.
+     * Maximum wait for a {@link DynamicFilterWaitTier#STREAMING} filter, measured from the first split request, and for a
+     * {@link DynamicFilterWaitTier#BENEFICIAL} filter whose build is {@linkplain LazyDynamicFilter#buildCutDown() cut down},
+     * measured from split source creation.
      */
     public Duration maxWait()
     {
@@ -70,6 +73,8 @@ public final class AdaptiveDynamicFilter
     /**
      * Maximum wait for a {@link DynamicFilterWaitTier#BENEFICIAL} or {@link DynamicFilterWaitTier#GATING} filter, and for
      * a {@link DynamicFilterWaitTier#CONDITIONAL} filter until its tier is decided, measured from split source creation.
+     * The scan waits for a beneficial filter whose build is {@linkplain LazyDynamicFilter#buildCutDown() cut down} up to
+     * {@link #maxWait()} instead, unless this is zero.
      */
     public Duration blockingMaxWait()
     {
@@ -130,8 +135,16 @@ public final class AdaptiveDynamicFilter
      * unblocked or abandoned, and only after the collected domain has reached every consumer. The {@code decided}
      * future completes with the tier the scan waits in once the coordinator decides it at runtime; until then the
      * scan waits in {@code tier}. It is pending only for a {@link DynamicFilterWaitTier#CONDITIONAL} filter.
+     *
+     * @param buildCutDown whether other dynamic filters currently cut down the build that collects the filter, so that it
+     *         takes long only because its scans waited for them, and is worth waiting for longer
      */
-    public record LazyDynamicFilter(DynamicFilterId id, DynamicFilterWaitTier tier, ListenableFuture<Resolution> resolved, ListenableFuture<DynamicFilterWaitTier> decided)
+    public record LazyDynamicFilter(
+            DynamicFilterId id,
+            DynamicFilterWaitTier tier,
+            ListenableFuture<Resolution> resolved,
+            ListenableFuture<DynamicFilterWaitTier> decided,
+            BooleanSupplier buildCutDown)
     {
         public LazyDynamicFilter
         {
@@ -139,15 +152,16 @@ public final class AdaptiveDynamicFilter
             requireNonNull(tier, "tier is null");
             requireNonNull(resolved, "resolved is null");
             requireNonNull(decided, "decided is null");
+            requireNonNull(buildCutDown, "buildCutDown is null");
             checkArgument(tier == DynamicFilterWaitTier.CONDITIONAL || decided.isDone(), "the tier of dynamic filter %s is decided by the plan, but its decision is pending", id);
         }
 
         /**
          * A lazy dynamic filter whose tier the plan decides.
          */
-        public LazyDynamicFilter(DynamicFilterId id, DynamicFilterWaitTier tier, ListenableFuture<Resolution> resolved)
+        public LazyDynamicFilter(DynamicFilterId id, DynamicFilterWaitTier tier, ListenableFuture<Resolution> resolved, BooleanSupplier buildCutDown)
         {
-            this(id, tier, resolved, immediateFuture(requireNonNull(tier, "tier is null")));
+            this(id, tier, resolved, immediateFuture(requireNonNull(tier, "tier is null")), buildCutDown);
             checkArgument(tier != DynamicFilterWaitTier.CONDITIONAL, "the tier of conditional dynamic filter %s is decided at runtime", id);
         }
     }

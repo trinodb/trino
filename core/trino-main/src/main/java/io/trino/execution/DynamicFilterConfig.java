@@ -284,7 +284,7 @@ public class DynamicFilterConfig
     }
 
     @Config("dynamic-filtering.max-wait")
-    @ConfigDescription("Under the ADAPTIVE wait policy, maximum time from its first split request that a table scan whose path to the join has only streaming operators waits for a dynamic filter. The scan still waits at least for the time its connector requests")
+    @ConfigDescription("Under the ADAPTIVE wait policy, maximum time a table scan waits for a dynamic filter: from its first split request when only streaming operators lie between the scan and the join, or from the start of query scheduling when the wait extends the blocking maximum wait. The scan waits at least for the time its connector requests")
     public DynamicFilterConfig setMaxWait(Duration maxWait)
     {
         this.maxWait = maxWait;
@@ -299,7 +299,7 @@ public class DynamicFilterConfig
     }
 
     @Config("dynamic-filtering.blocking-max-wait")
-    @ConfigDescription("Under the ADAPTIVE wait policy, maximum time after query scheduling starts that a table scan whose path to the join crosses a blocking operator waits for a dynamic filter predicted to be beneficial. The scan still waits at least for the time its connector requests")
+    @ConfigDescription("Under the ADAPTIVE wait policy, maximum time from the start of query scheduling that a table scan waits for a beneficial dynamic filter when a blocking operator lies between the scan and the join. Unless zero, extended up to the maximum wait while other dynamic filters reduce the build side. The scan waits at least for the time its connector requests")
     public DynamicFilterConfig setBlockingMaxWait(Duration blockingMaxWait)
     {
         this.blockingMaxWait = blockingMaxWait;

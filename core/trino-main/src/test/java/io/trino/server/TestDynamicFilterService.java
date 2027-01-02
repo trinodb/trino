@@ -1287,7 +1287,7 @@ public class TestDynamicFilterService
         PlanNodeId scan = new PlanNodeId("scan");
         PlanNodeId join = new PlanNodeId("join");
         // the item filter of a scan in TPC-DS q23, whose build two gates can reduce, each on a column of 1M customers
-        Benefit benefit = new Benefit(ImmutableList.of(new FilterEstimate(itemFilter, 2e5, ImmutableMap.of(new Symbol(BIGINT, "item"), 2e5), Double.POSITIVE_INFINITY)), 1e8, 1e11);
+        Benefit benefit = new Benefit(ImmutableList.of(new FilterEstimate(itemFilter, 2e5, ImmutableMap.of(new Symbol(BIGINT, "item"), 2e5), ImmutableMap.of(new Symbol(BIGINT, "item"), 2e5), Double.POSITIVE_INFINITY)), 1e8, 1e11);
         ConditionalBenefit conditionalBenefit = new ConditionalBenefit(
                 scan,
                 join,
@@ -1300,23 +1300,39 @@ public class TestDynamicFilterService
                         secondGate, new GateEstimate(new Symbol(BIGINT, "ship_customer"), 1e6)),
                 0.5,
                 0.25);
-        Classification classification = new Classification(ImmutableList.of(
-                new ScanPath(scan, join, ImmutableSet.of(itemFilter), PathClass.BLOCKING, Optional.of(benefit), DynamicFilterWaitTier.CONDITIONAL, Optional.of(conditionalBenefit))));
-        Set<DynamicFilterId> dynamicFilters = ImmutableSet.of(itemFilter, firstGate, secondGate);
+        // the scan is in the build of an outer join, and the scan of the first gate is in the build of the item join
+        DynamicFilterId outerFilter = new DynamicFilterId("outer");
+        PlanNodeId outerScan = new PlanNodeId("outer_scan");
+        PlanNodeId outerJoin = new PlanNodeId("outer_join");
+        PlanNodeId gateScan = new PlanNodeId("gate_scan");
+        Map<Symbol, Double> customers = ImmutableMap.of(new Symbol(BIGINT, "bill_customer"), 1e6);
+        Benefit gateBenefit = new Benefit(ImmutableList.of(new FilterEstimate(firstGate, 1e6, customers, customers, Double.POSITIVE_INFINITY)), 1e8, 1e8);
+        Classification classification = new Classification(
+                ImmutableList.of(
+                        new ScanPath(outerScan, outerJoin, ImmutableSet.of(outerFilter), PathClass.BLOCKING, Optional.of(benefit), DynamicFilterWaitTier.BENEFICIAL),
+                        new ScanPath(scan, join, ImmutableSet.of(itemFilter), PathClass.BLOCKING, Optional.of(benefit), DynamicFilterWaitTier.CONDITIONAL, Optional.of(conditionalBenefit)),
+                        new ScanPath(gateScan, new PlanNodeId("gate_join"), ImmutableSet.of(firstGate), PathClass.BLOCKING, Optional.of(gateBenefit), DynamicFilterWaitTier.GATING)),
+                ImmutableMap.of(outerJoin, ImmutableSet.of(scan), join, ImmutableSet.of(gateScan)),
+                0.5);
+        Set<DynamicFilterId> dynamicFilters = ImmutableSet.of(outerFilter, itemFilter, firstGate, secondGate);
         dynamicFilterService.registerQuery(queryId, ADAPTIVE_WAIT_SESSION, dynamicFilters, dynamicFilters, ImmutableSet.of(), classification);
         dynamicFilterService.stageCannotScheduleMoreTasks(stageId, 0, 1);
         LazyDynamicFilter lazyDynamicFilter = lazyDynamicFilter(dynamicFilterService, queryId, scan, itemFilter);
         assertThat(lazyDynamicFilter.tier()).isEqualTo(DynamicFilterWaitTier.CONDITIONAL);
+        LazyDynamicFilter outerDynamicFilter = lazyDynamicFilter(dynamicFilterService, queryId, outerScan, outerFilter);
 
         // the decision waits for every gate, and for the domain of the last one to reach its consumers
         dynamicFilterService.addTaskDynamicFilters(new TaskId(stageId, 0, 0), ImmutableMap.of(firstGate, singleValue(INTEGER, 1L)));
         assertThat(lazyDynamicFilter.decided()).isNotDone();
+        assertThat(outerDynamicFilter.buildCutDown().getAsBoolean()).isFalse();
         List<Boolean> decidedWhenConsumed = new ArrayList<>();
         LazyDynamicFilter firstAttemptFilter = lazyDynamicFilter;
         dynamicFilterService.registerDynamicFilterConsumer(queryId, 0, ImmutableSet.of(secondGate), _ -> decidedWhenConsumed.add(firstAttemptFilter.decided().isDone()));
         dynamicFilterService.addTaskDynamicFilters(new TaskId(stageId, 0, 0), ImmutableMap.of(secondGate, singleValue(INTEGER, 2L)));
         assertThat(decidedWhenConsumed).containsExactly(false);
         assertThat(getFutureValue(lazyDynamicFilter.decided())).isEqualTo(DynamicFilterWaitTier.BENEFICIAL);
+        // the item filter, still pending, now counts as cutting down the build of the outer join
+        assertThat(outerDynamicFilter.buildCutDown().getAsBoolean()).isTrue();
 
         // a retry of the query decides again, and gates that are unblocked or keep every value reduce nothing
         dynamicFilterService.registerQueryRetry(queryId, 1);
@@ -1326,6 +1342,49 @@ public class TestDynamicFilterService
         dynamicFilterService.unblockStageDynamicFilters(queryId, 1, createPlan(firstGate, SOURCE_DISTRIBUTION, REPLICATE));
         dynamicFilterService.addTaskDynamicFilters(new TaskId(stageId, 0, 1), ImmutableMap.of(secondGate, Domain.all(INTEGER)));
         assertThat(getFutureValue(lazyDynamicFilter.decided())).isEqualTo(DynamicFilterWaitTier.CONNECTOR_BUDGET);
+    }
+
+    @Test
+    public void testBuildCutDown()
+    {
+        DynamicFilterService dynamicFilterService = createDynamicFilterService();
+        DynamicFilterId orderFilter = new DynamicFilterId("order");
+        DynamicFilterId dateFilter = new DynamicFilterId("date");
+        PlanNodeId sales = new PlanNodeId("sales");
+        PlanNodeId orders = new PlanNodeId("orders");
+        PlanNodeId orderJoin = new PlanNodeId("order_join");
+        // the sales wait for the filter of 100k of their 100M orders, and the orders for the filter of 60 of their 1800 dates
+        Benefit orderBenefit = new Benefit(ImmutableList.of(new FilterEstimate(orderFilter, 1e5, ImmutableMap.of(new Symbol(BIGINT, "sales_order"), 1e8), ImmutableMap.of(new Symbol(BIGINT, "sales_order"), 1e8), Double.POSITIVE_INFINITY)), 1e8, 1e11);
+        Benefit dateBenefit = new Benefit(ImmutableList.of(new FilterEstimate(dateFilter, 60, ImmutableMap.of(new Symbol(BIGINT, "order_date"), 1800.0), ImmutableMap.of(new Symbol(BIGINT, "order_date"), 1800.0), Double.POSITIVE_INFINITY)), 1e3, 1e9);
+        Classification classification = new Classification(
+                ImmutableList.of(
+                        new ScanPath(sales, orderJoin, ImmutableSet.of(orderFilter), PathClass.BLOCKING, Optional.of(orderBenefit), DynamicFilterWaitTier.BENEFICIAL),
+                        new ScanPath(orders, new PlanNodeId("date_join"), ImmutableSet.of(dateFilter), PathClass.STREAMING, Optional.of(dateBenefit), DynamicFilterWaitTier.STREAMING)),
+                ImmutableMap.of(orderJoin, ImmutableSet.of(orders)),
+                0.5);
+        QueryId queryId = new QueryId("query");
+        StageId stageId = new StageId(queryId, 0);
+        Set<DynamicFilterId> dynamicFilters = ImmutableSet.of(orderFilter, dateFilter);
+        dynamicFilterService.registerQuery(queryId, ADAPTIVE_WAIT_SESSION, dynamicFilters, dynamicFilters, ImmutableSet.of(), classification);
+        dynamicFilterService.stageCannotScheduleMoreTasks(stageId, 0, 1);
+
+        // while the date filter is pending, and once it turned out selective
+        LazyDynamicFilter lazyDynamicFilter = lazyDynamicFilter(dynamicFilterService, queryId, sales, orderFilter);
+        assertThat(lazyDynamicFilter.buildCutDown().getAsBoolean()).isTrue();
+        dynamicFilterService.addTaskDynamicFilters(new TaskId(stageId, 0, 0), ImmutableMap.of(dateFilter, singleValue(INTEGER, 1L)));
+        assertThat(lazyDynamicFilter.buildCutDown().getAsBoolean()).isTrue();
+
+        // not once it collected too many values
+        dynamicFilterService.registerQueryRetry(queryId, 1);
+        dynamicFilterService.stageCannotScheduleMoreTasks(stageId, 1, 1);
+        lazyDynamicFilter = lazyDynamicFilter(dynamicFilterService, queryId, sales, orderFilter);
+        dynamicFilterService.addTaskDynamicFilters(new TaskId(stageId, 0, 1), ImmutableMap.of(dateFilter, Domain.all(INTEGER)));
+        assertThat(lazyDynamicFilter.buildCutDown().getAsBoolean()).isFalse();
+
+        // nor when it is not collected, as its fragment was replaced by a shared one after the classification
+        QueryId sharedQueryId = new QueryId("shared");
+        dynamicFilterService.registerQuery(sharedQueryId, ADAPTIVE_WAIT_SESSION, ImmutableSet.of(orderFilter), ImmutableSet.of(orderFilter), ImmutableSet.of(), classification);
+        assertThat(lazyDynamicFilter(dynamicFilterService, sharedQueryId, sales, orderFilter).buildCutDown().getAsBoolean()).isFalse();
     }
 
     @Test

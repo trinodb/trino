@@ -78,6 +78,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -85,6 +86,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 import static com.google.common.base.Functions.identity;
@@ -106,6 +108,7 @@ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.addSuccessCallback;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.MoreFutures.toCompletableFuture;
+import static io.airlift.concurrent.MoreFutures.tryGetFutureValue;
 import static io.airlift.concurrent.MoreFutures.unmodifiableFuture;
 import static io.airlift.concurrent.MoreFutures.whenAnyComplete;
 import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
@@ -550,9 +553,10 @@ public class DynamicFilterService
                 .map(filterId -> {
                     DynamicFilterWaitTier tier = classification.tier(tableScanNodeId, filterId);
                     ListenableFuture<Resolution> resolved = nonCancellationPropagating(context.getResolvedFuture(filterId));
+                    BooleanSupplier buildCutDown = () -> classification.isBuildCutDown(filterId, context::getCollectedDistinctValues, path -> tryGetFutureValue(context.getDecidedTier(path)));
                     return classification.conditionalPath(tableScanNodeId, filterId)
-                            .map(path -> new LazyDynamicFilter(filterId, tier, resolved, nonCancellationPropagating(context.getDecidedTier(path))))
-                            .orElseGet(() -> new LazyDynamicFilter(filterId, tier, resolved));
+                            .map(path -> new LazyDynamicFilter(filterId, tier, resolved, nonCancellationPropagating(context.getDecidedTier(path)), buildCutDown))
+                            .orElseGet(() -> new LazyDynamicFilter(filterId, tier, resolved, buildCutDown));
                 })
                 .collect(toImmutableList());
         if (lazyDynamicFilters.isEmpty()) {
@@ -1205,20 +1209,20 @@ public class DynamicFilterService
         }
 
         /**
-         * The distinct values the gate collected, once it resolved, or NaN when unknown, as for a gate that was unblocked
-         * or abandoned, which says nothing about how much of the build it keeps.
+         * The distinct values the filter collected, once it resolved, or NaN when unknown, as for a filter that was
+         * unblocked or abandoned, which says nothing about how many rows it keeps.
          */
-        private static ListenableFuture<Double> collectedDistinctValues(@Nullable DynamicFilterCollectionContext gate)
+        private static ListenableFuture<Double> collectedDistinctValues(@Nullable DynamicFilterCollectionContext filter)
         {
-            if (gate == null) {
+            if (filter == null) {
                 // The classification covers the plan before fragments were shared. The filters of removed copies, and
-                // filters that lost their last reader, are not collected. A gate that is missing reduces nothing.
+                // filters that lost their last reader, are not collected. A filter that is missing reduces nothing.
                 return immediateFuture(Double.NaN);
             }
-            // the gate resolves only after its collected domain reached its consumers
+            // the filter resolves only after its collected domain reached its consumers
             return transform(
-                    nonCancellationPropagating(gate.getResolvedFuture()),
-                    resolution -> resolution == Resolution.COLLECTED ? distinctValues(getFutureValue(gate.getCollectedDomainFuture())) : Double.NaN,
+                    nonCancellationPropagating(filter.getResolvedFuture()),
+                    resolution -> resolution == Resolution.COLLECTED ? distinctValues(getFutureValue(filter.getCollectedDomainFuture())) : Double.NaN,
                     directExecutor());
         }
 
@@ -1340,6 +1344,18 @@ public class DynamicFilterService
             DynamicFilterCollectionContext collectionContext = dynamicFilterCollectionContexts.get(dynamicFilterId);
             verify(collectionContext != null, "collectionContext is missing for %s", dynamicFilterId);
             return collectionContext.getResolvedFuture();
+        }
+
+        /**
+         * The distinct values the dynamic filter collected, NaN when unknown, and empty while the filter is pending.
+         */
+        private OptionalDouble getCollectedDistinctValues(DynamicFilterId dynamicFilterId)
+        {
+            DynamicFilterCollectionContext collectionContext = dynamicFilterCollectionContexts.get(dynamicFilterId);
+            if (collectionContext != null && !collectionContext.getResolvedFuture().isDone()) {
+                return OptionalDouble.empty();
+            }
+            return OptionalDouble.of(getFutureValue(collectedDistinctValues(collectionContext)));
         }
 
         private ListenableFuture<DynamicFilterWaitTier> getDecidedTier(ScanProducer path)

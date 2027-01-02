@@ -272,6 +272,18 @@ applicable one of the following limits:
 
 In all other cases a scan waits for the time the connector requests.
 
+In a chain of selective joins, the build side of each join can finish only after
+its own scans waited for the dynamic filter of the join before it. A scan that
+waits up to `dynamic-filtering.blocking-max-wait` for a beneficial dynamic
+filter therefore goes on waiting while other dynamic filters reduce the build
+side of the join, up to `dynamic-filtering.max-wait` from the start of query
+scheduling. This requires that each scan of the build side that is subject to
+these limits, even if it has already stopped waiting, has a dynamic filter that
+is still worth waiting for, or that is known to remove at least half of its
+rows. The scan stops waiting within about a second once that no longer holds.
+Set `dynamic-filtering.blocking-max-wait` to `0s` to turn off both this longer
+wait and the wait it extends.
+
 ## Bloom filters for partitioned joins
 
 For a partitioned join, Trino can also collect a Bloom filter of the build-side

@@ -29,6 +29,7 @@ import io.trino.server.DynamicFilterBenefitEstimator.BenefitParameters;
 import io.trino.server.DynamicFilterBenefitEstimator.ConditionalBenefit;
 import io.trino.server.DynamicFilterBenefitEstimator.FilterEstimate;
 import io.trino.server.DynamicFilterBenefitEstimator.GateEstimate;
+import io.trino.server.DynamicFilterWaitClassifier.Classification;
 import io.trino.server.DynamicFilterWaitClassifier.PathClass;
 import io.trino.server.DynamicFilterWaitClassifier.ScanPath;
 import io.trino.split.DynamicFilterWaitTier;
@@ -65,6 +66,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Stream;
@@ -530,7 +532,7 @@ public class TestDynamicFilterWaitClassifier
     })
     public void testIsBeneficial(double kept, double buildWork, double probeWork, double costRatio, boolean beneficial)
     {
-        Benefit benefit = new Benefit(ImmutableList.of(new FilterEstimate(FILTER, kept, ImmutableMap.of(new Symbol(BIGINT, "key"), 1.0), Double.POSITIVE_INFINITY)), buildWork, probeWork);
+        Benefit benefit = new Benefit(ImmutableList.of(new FilterEstimate(FILTER, kept, ImmutableMap.of(new Symbol(BIGINT, "key"), 1.0), ImmutableMap.of(new Symbol(BIGINT, "key"), 1.0), Double.POSITIVE_INFINITY)), buildWork, probeWork);
         assertThat(benefit.isBeneficial(ImmutableMap.of(), 0.5, costRatio)).isEqualTo(beneficial);
     }
 
@@ -538,15 +540,15 @@ public class TestDynamicFilterWaitClassifier
     public void testKept()
     {
         Symbol key = new Symbol(BIGINT, "key");
-        Benefit benefit = new Benefit(ImmutableList.of(new FilterEstimate(FILTER, 10, ImmutableMap.of(key, 100.0), Double.POSITIVE_INFINITY)), 1e9, 1e10);
+        Benefit benefit = new Benefit(ImmutableList.of(new FilterEstimate(FILTER, 10, ImmutableMap.of(key, 100.0), ImmutableMap.of(key, 100.0), Double.POSITIVE_INFINITY)), 1e9, 1e10);
         assertThat(benefit.kept()).isEqualTo(0.1);
         // other filters on the column that keep no rows leave this one none to remove
         assertThat(benefit.kept(ImmutableMap.of(key, 0.0))).isEqualTo(1.0);
 
         // a probe column with no distinct values holds only nulls, which the filter removes whatever the build holds
-        assertThat(new FilterEstimate(FILTER, 0, ImmutableMap.of(key, 0.0), Double.POSITIVE_INFINITY).kept(key)).isEqualTo(0.0);
-        assertThat(new FilterEstimate(FILTER, 10, ImmutableMap.of(key, 0.0), Double.POSITIVE_INFINITY).kept(key)).isEqualTo(0.0);
-        assertThat(new FilterEstimate(FILTER, 10, ImmutableMap.of(key, 0.0), 5).kept(key)).isEqualTo(0.0);
+        assertThat(new FilterEstimate(FILTER, 0, ImmutableMap.of(key, 0.0), ImmutableMap.of(key, 0.0), Double.POSITIVE_INFINITY).kept(key)).isEqualTo(0.0);
+        assertThat(new FilterEstimate(FILTER, 10, ImmutableMap.of(key, 0.0), ImmutableMap.of(key, 0.0), Double.POSITIVE_INFINITY).kept(key)).isEqualTo(0.0);
+        assertThat(new FilterEstimate(FILTER, 10, ImmutableMap.of(key, 0.0), ImmutableMap.of(key, 0.0), 5).kept(key)).isEqualTo(0.0);
     }
 
     @Test
@@ -858,7 +860,7 @@ public class TestDynamicFilterWaitClassifier
         assertThat(otherColumn.gatedFraction(quarterOfCustomers)).isEqualTo(0.0625);
 
         // a gate that keeps almost all of a build with unique items keeps almost all of its items
-        Benefit uniqueItems = new Benefit(ImmutableList.of(new FilterEstimate(ITEM_FILTER, 550, ImmutableMap.of(new Symbol(BIGINT, "store_item"), 1000.0), Double.POSITIVE_INFINITY)), 1e7, 1e10);
+        Benefit uniqueItems = new Benefit(ImmutableList.of(new FilterEstimate(ITEM_FILTER, 550, ImmutableMap.of(new Symbol(BIGINT, "store_item"), 1000.0), ImmutableMap.of(new Symbol(BIGINT, "store_item"), 1000.0), Double.POSITIVE_INFINITY)), 1e7, 1e10);
         ConditionalBenefit uniqueItemsBenefit = new ConditionalBenefit(benefit.scan(), benefit.producer(), uniqueItems, 550, 1e7, ImmutableMap.of(), benefit.gates(), benefit.minBenefit(), benefit.costRatio());
         assertThat(decide(uniqueItemsBenefit, 999_999)).isEqualTo(DynamicFilterWaitTier.CONNECTOR_BUDGET);
 
@@ -873,6 +875,78 @@ public class TestDynamicFilterWaitClassifier
         assertThat(decide(benefit, 50_000)).isEqualTo(DynamicFilterWaitTier.BENEFICIAL);
         ConditionalBenefit returnsBenefit = conditionalBenefit(storeSalesPlan(true, CatalogBuild.RETURNS_JOIN, false, Double.NaN, Double.NaN, false, false));
         assertThat(decide(returnsBenefit, 50_000)).isEqualTo(DynamicFilterWaitTier.CONNECTOR_BUDGET);
+    }
+
+    @Test
+    public void testBuildCutDownAlongChainedJoins()
+    {
+        // the 700k orders of a few dates filter the sales of the same orders, and the join of both filters the returns of
+        // those orders; the aggregation of the sales leaves 2M of their 600M orders
+        PlanBuilder planBuilder = planBuilder();
+        DynamicFilterId orderFilter = new DynamicFilterId("order");
+        DynamicFilterId returnFilter = new DynamicFilterId("return");
+        Symbol order = planBuilder.symbol("order", BIGINT);
+        Symbol date = planBuilder.symbol("order_date", BIGINT);
+        TableScanNode orders = planBuilder.tableScan(ImmutableList.of(order, date), false);
+        FilterNode ordersConsumer = planBuilder.filter(dynamicFilter(DATE_FILTER, date, EQUAL, false), orders);
+        TableScanNode dates = scan(planBuilder, "date");
+        JoinNode datedOrders = join(planBuilder, INNER, ordersConsumer, dates, ImmutableList.of(new EquiJoinClause(date, dates.getOutputSymbols().getFirst())), Optional.of(DATE_FILTER));
+        TableScanNode sales = scan(planBuilder, "sales");
+        Symbol salesOrder = sales.getOutputSymbols().getFirst();
+        FilterNode salesConsumer = planBuilder.filter(dynamicFilter(orderFilter, salesOrder, EQUAL, false), sales);
+        PlanNode soldOrders = aggregation(planBuilder, FINAL, salesConsumer);
+        JoinNode orderJoin = join(planBuilder, INNER, soldOrders, datedOrders, ImmutableList.of(new EquiJoinClause(salesOrder, order)), Optional.of(orderFilter));
+        TableScanNode returns = scan(planBuilder, "returns");
+        Symbol returnsOrder = returns.getOutputSymbols().getFirst();
+        PlanNode returnedOrders = aggregation(planBuilder, FINAL, planBuilder.filter(dynamicFilter(returnFilter, returnsOrder, EQUAL, false), returns));
+        JoinNode root = join(planBuilder, INNER, returnedOrders, orderJoin, ImmutableList.of(new EquiJoinClause(returnsOrder, salesOrder)), Optional.of(returnFilter));
+        StatsAndCosts statistics = statistics(ImmutableMap.<PlanNode, PlanNodeStatsEstimate>builder()
+                .put(orders, nodeStatistics(7e9, ImmutableMap.of(order, 6e8, date, 1800.0)))
+                .put(ordersConsumer, nodeStatistics(7e9, ImmutableMap.of(order, 6e8, date, 1800.0)))
+                .put(dates, keyStatistics(dates, 60))
+                .put(datedOrders, nodeStatistics(7e5, ImmutableMap.of(order, 7e5)))
+                .put(sales, nodeStatistics(7e10, ImmutableMap.of(salesOrder, 6e8)))
+                .put(salesConsumer, nodeStatistics(7e10, ImmutableMap.of(salesOrder, 6e8)))
+                .put(soldOrders, keyStatistics(soldOrders, 2e6))
+                .put(orderJoin, nodeStatistics(7e5, ImmutableMap.of(salesOrder, 7e5)))
+                .put(returns, nodeStatistics(7e11, ImmutableMap.of(returnsOrder, 4e8)))
+                .put(returnedOrders, keyStatistics(returnedOrders, 4e8))
+                .buildOrThrow());
+        Classification classification = DynamicFilterWaitClassifier.classify(root, statistics, ImmutableSet.of(), PARAMETERS);
+        assertThat(classification.tier(orders.getId(), DATE_FILTER)).isEqualTo(DynamicFilterWaitTier.STREAMING);
+        assertThat(classification.tier(sales.getId(), orderFilter)).isEqualTo(DynamicFilterWaitTier.BENEFICIAL);
+        assertThat(classification.tier(returns.getId(), returnFilter)).isEqualTo(DynamicFilterWaitTier.BENEFICIAL);
+
+        // the build is cut down while the filters before it are pending, and once they turned out selective
+        assertThat(isBuildCutDown(classification, returnFilter, ImmutableMap.of())).isTrue();
+        assertThat(isBuildCutDown(classification, returnFilter, ImmutableMap.of(DATE_FILTER, 60.0))).isTrue();
+        assertThat(isBuildCutDown(classification, returnFilter, ImmutableMap.of(DATE_FILTER, 60.0, orderFilter, 7e5))).isTrue();
+        // the 1.5M orders are few of the orders of the sales, though most of those that reach the join
+        assertThat(isBuildCutDown(classification, returnFilter, ImmutableMap.of(DATE_FILTER, 60.0, orderFilter, 1.5e6))).isTrue();
+        // any filter that keeps most rows, or has unknown values as when it collected too many, breaks the chain
+        assertThat(isBuildCutDown(classification, returnFilter, ImmutableMap.of(DATE_FILTER, 1800.0))).isFalse();
+        assertThat(isBuildCutDown(classification, returnFilter, ImmutableMap.of(DATE_FILTER, Double.NaN))).isFalse();
+        assertThat(isBuildCutDown(classification, returnFilter, ImmutableMap.of(DATE_FILTER, 60.0, orderFilter, Double.NaN))).isFalse();
+        // the build of the dates waits for no filter
+        assertThat(isBuildCutDown(classification, DATE_FILTER, ImmutableMap.of())).isFalse();
+
+        // a pending filter of a conditional path, here the sales with the decision given, counts once it is decided beneficial
+        List<ScanPath> paths = DynamicFilterWaitClassifier.analyze(root, statistics, ImmutableSet.of(), PARAMETERS).stream()
+                .map(path -> path.scan().equals(sales.getId()) ? path.withConditionalBenefit(conditionalBenefit(storeSalesPlan())) : path)
+                .collect(toImmutableList());
+        Map<PlanNodeId, Set<PlanNodeId>> buildScans = ImmutableMap.of(orderJoin.getId(), ImmutableSet.of(orders.getId()), root.getId(), ImmutableSet.of(sales.getId(), orders.getId()));
+        Classification conditional = new Classification(paths, buildScans, PARAMETERS.minBenefit());
+        assertThat(conditional.isBuildCutDown(returnFilter, _ -> OptionalDouble.empty(), _ -> Optional.empty())).isFalse();
+        assertThat(conditional.isBuildCutDown(returnFilter, _ -> OptionalDouble.empty(), _ -> Optional.of(DynamicFilterWaitTier.BENEFICIAL))).isTrue();
+        assertThat(conditional.isBuildCutDown(returnFilter, _ -> OptionalDouble.empty(), _ -> Optional.of(DynamicFilterWaitTier.CONNECTOR_BUDGET))).isFalse();
+    }
+
+    private static boolean isBuildCutDown(Classification classification, DynamicFilterId filterId, Map<DynamicFilterId, Double> collectedDistinctValues)
+    {
+        return classification.isBuildCutDown(
+                filterId,
+                id -> collectedDistinctValues.containsKey(id) ? OptionalDouble.of(collectedDistinctValues.get(id)) : OptionalDouble.empty(),
+                _ -> Optional.empty());
     }
 
     private static ConditionalBenefit conditionalBenefit(Plan plan)

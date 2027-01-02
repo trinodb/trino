@@ -59,10 +59,13 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
  * <li>{@link DynamicFilterWaitTier#STREAMING}: the connector budget from split source creation, or the maximum
  * wait from the first split request, whichever ends later.</li>
  * <li>{@link DynamicFilterWaitTier#BENEFICIAL} and {@link DynamicFilterWaitTier#GATING}: the connector budget or the
- * blocking maximum wait, whichever is longer, from split source creation.</li>
+ * blocking maximum wait, whichever is longer, from split source creation. In a chain of selective joins, each build
+ * starts only once the filter of the join before it arrived. The scan therefore goes on waiting for a beneficial filter
+ * while other filters {@linkplain LazyDynamicFilter#buildCutDown() cut down} its build, up to the maximum wait from split
+ * source creation. A blocking maximum wait of zero turns this off.</li>
  * <li>{@link DynamicFilterWaitTier#CONNECTOR_BUDGET}: the connector budget from split source creation, as under the fixed policy.</li>
- * <li>{@link DynamicFilterWaitTier#CONDITIONAL}: like a beneficial filter until the coordinator decides the tier, and in
- * the decided tier from then on. A filter decided not beneficial is released as {@linkplain ReleaseReason#DEMOTED demoted}
+ * <li>{@link DynamicFilterWaitTier#CONDITIONAL}: like a gating filter until the coordinator decides the tier, and in the
+ * decided tier from then on. A filter decided not beneficial is released as {@linkplain ReleaseReason#DEMOTED demoted}
  * once the connector budget has passed, at once if it already has.</li>
  * </ul>
  * A connector budget of zero opts out of waiting, and a budget of {@link Long#MAX_VALUE} waits until every filter resolves.
@@ -73,6 +76,9 @@ final class AdaptiveDynamicFilterWait
         implements DynamicFilterWait
 {
     private static final Logger log = Logger.get(AdaptiveDynamicFilterWait.class);
+
+    // how often a scan that waits past the blocking maximum wait checks that the build is still cut down
+    private static final long BUILD_CHECK_MILLIS = 1000;
 
     @VisibleForTesting
     static final String WAIT_TIME = "Dynamic filter wait time";
@@ -141,8 +147,8 @@ final class AdaptiveDynamicFilterWait
     }
 
     /**
-     * The future completes when a pending filter resolves, its tier is decided, or the nearest deadline passes, and is
-     * canceled once the split source closes.
+     * The future completes when a pending filter resolves, its tier is decided, or the nearest deadline or the
+     * next check of a cut down build passes, and is canceled once the split source closes.
      */
     @Override
     public synchronized Optional<CompletableFuture<Void>> nextWait()
@@ -178,7 +184,7 @@ final class AdaptiveDynamicFilterWait
             // read the decision once, so that a decision made after this read still wakes the wait below
             Optional<DynamicFilterWaitTier> decidedTier = decidedTier(filter);
             DynamicFilterWaitTier effectiveTier = decidedTier.orElse(filter.tier());
-            RemainingWait remaining = remainingWait(effectiveTier, now);
+            RemainingWait remaining = remainingWait(filter, effectiveTier, now);
             if (filter.resolved().isDone()) {
                 release(filter, switch (getFutureValue(filter.resolved())) {
                     case COLLECTED -> ReleaseReason.COLLECTED;
@@ -312,7 +318,7 @@ final class AdaptiveDynamicFilterWait
     }
 
     @GuardedBy("this")
-    private RemainingWait remainingWait(DynamicFilterWaitTier tier, long now)
+    private RemainingWait remainingWait(LazyDynamicFilter filter, DynamicFilterWaitTier tier, long now)
     {
         if (budgetMillis == Long.MAX_VALUE) {
             return new RemainingWait(Long.MAX_VALUE, false);
@@ -327,9 +333,27 @@ final class AdaptiveDynamicFilterWait
                 yield new RemainingWait(max(budgetRemainingMillis, maxWaitRemainingMillis), maxWaitRemainingMillis > budgetRemainingMillis);
             }
             // a conditional filter waits in this tier only until the coordinator decides its tier
-            case BENEFICIAL, GATING, CONDITIONAL -> new RemainingWait(max(budgetMillis, blockingMaxWaitMillis) - sinceCreationMillis, false);
+            case GATING, CONDITIONAL -> new RemainingWait(max(budgetMillis, blockingMaxWaitMillis) - sinceCreationMillis, false);
+            case BENEFICIAL -> beneficialRemainingWait(filter, sinceCreationMillis);
             case CONNECTOR_BUDGET -> new RemainingWait(budgetRemainingMillis, false);
         };
+    }
+
+    private RemainingWait beneficialRemainingWait(LazyDynamicFilter filter, long sinceCreationMillis)
+    {
+        long blockingWaitMillis = max(budgetMillis, blockingMaxWaitMillis);
+        RemainingWait remaining = new RemainingWait(blockingWaitMillis - sinceCreationMillis, false);
+        if (remaining.millis() > 0 || blockingMaxWaitMillis == 0 || maxWaitMillis <= blockingWaitMillis) {
+            return remaining;
+        }
+        long maxWaitRemainingMillis = maxWaitMillis - sinceCreationMillis;
+        if (maxWaitRemainingMillis <= 0) {
+            return new RemainingWait(maxWaitRemainingMillis, true);
+        }
+        if (!filter.buildCutDown().getAsBoolean()) {
+            return remaining;
+        }
+        return new RemainingWait(min(maxWaitRemainingMillis, BUILD_CHECK_MILLIS), true);
     }
 
     private static ReleaseReason deadlineReason(LazyDynamicFilter filter, DynamicFilterWaitTier effectiveTier, RemainingWait remaining)
@@ -389,7 +413,8 @@ final class AdaptiveDynamicFilterWait
     }
 
     /**
-     * The time a filter has left to wait, and whether the maximum wait, not the connector budget, sets it.
+     * The time a filter has left to wait, or the time until the next check that its build is still cut down, and whether the
+     * maximum wait, not the connector budget, limits the wait.
      */
     private record RemainingWait(long millis, boolean limitedByMaxWait) {}
 }

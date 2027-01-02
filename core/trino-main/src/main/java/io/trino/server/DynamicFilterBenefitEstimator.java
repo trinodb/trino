@@ -113,7 +113,9 @@ final class DynamicFilterBenefitEstimator
                     .map(descriptor -> Symbol.from(descriptor.getInput()))
                     .distinct()
                     .collect(toImmutableMap(identity(), scanSymbol -> probeDistinctValues(producer, buildSymbol, scanSymbol, path, consumerStats)));
-            estimates.add(new FilterEstimate(filterId, buildDistinctValues, probeDistinctValues, distinctValuesLimit(producer, buildSymbol, buildStats, singleTask)));
+            Map<Symbol, Double> scanDistinctValues = probeDistinctValues.keySet().stream()
+                    .collect(toImmutableMap(identity(), scanSymbol -> consumerStats.getSymbolStatistics(scanSymbol).getDistinctValuesCount()));
+            estimates.add(new FilterEstimate(filterId, buildDistinctValues, probeDistinctValues, scanDistinctValues, distinctValuesLimit(producer, buildSymbol, buildStats, singleTask)));
         });
         return estimates.build();
     }
@@ -539,14 +541,17 @@ final class DynamicFilterBenefitEstimator
      *         the distinct values of the probe symbol the join compares with the build symbol, or of the scan column when
      *         the join names no probe symbol; empty when the filter has no such equality, as for a range filter such as
      *         {@code a < b}, which keeps an unknown fraction of rows
+     * @param scanDistinctValues the distinct values of each of these scan columns. A filter keeps a fraction of them, not of
+     *         those of the probe symbol, which the joins in between can reduce
      * @param distinctValuesLimit the most distinct values the filter can collect before it degrades to a range
      */
-    record FilterEstimate(DynamicFilterId id, double buildDistinctValues, Map<Symbol, Double> probeDistinctValues, double distinctValuesLimit)
+    record FilterEstimate(DynamicFilterId id, double buildDistinctValues, Map<Symbol, Double> probeDistinctValues, Map<Symbol, Double> scanDistinctValues, double distinctValuesLimit)
     {
         FilterEstimate
         {
             requireNonNull(id, "id is null");
             probeDistinctValues = ImmutableMap.copyOf(probeDistinctValues);
+            scanDistinctValues = ImmutableMap.copyOf(scanDistinctValues);
         }
 
         /**
@@ -669,7 +674,7 @@ final class DynamicFilterBenefitEstimator
             }
             return new Benefit(
                     benefit.filters().stream()
-                            .map(filter -> new FilterEstimate(filter.id(), gatedDistinctValues(filter.buildDistinctValues(), gatedFraction), filter.probeDistinctValues(), filter.distinctValuesLimit()))
+                            .map(filter -> new FilterEstimate(filter.id(), gatedDistinctValues(filter.buildDistinctValues(), gatedFraction), filter.probeDistinctValues(), filter.scanDistinctValues(), filter.distinctValuesLimit()))
                             .collect(toImmutableList()),
                     benefit.buildWork() - (1 - gatedFraction) * gatedWork,
                     benefit.probeWork());
