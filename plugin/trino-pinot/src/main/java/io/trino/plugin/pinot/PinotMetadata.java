@@ -49,6 +49,7 @@ import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.RelationColumnsMetadata;
+import io.trino.spi.connector.RelationCommentMetadata;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.expression.ConnectorExpression;
@@ -66,6 +67,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -86,6 +88,7 @@ import static io.trino.plugin.pinot.query.AggregateExpression.replaceIdentifier;
 import static io.trino.plugin.pinot.query.DynamicTablePqlExtractor.quoteIdentifier;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.connector.RelationColumnsMetadata.forTable;
+import static io.trino.spi.connector.RelationCommentMetadata.forRelation;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
@@ -233,19 +236,30 @@ public class PinotMetadata
             Optional<String> schemaName,
             UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
-        Map<SchemaTableName, RelationColumnsMetadata> relationColumns = new HashMap<>();
+        Set<SchemaTableName> filteredTables = relationFilter.apply(ImmutableSet.copyOf(listTables(session, schemaName)));
+        return filteredTables.stream()
+                .map(tableName -> {
+                    try {
+                        return forTable(tableName, getColumnsMetadata(tableName.getTableName()));
+                    }
+                    catch (TableNotFoundException e) {
+                        // table disappeared during listing operation
+                        return null;
+                    }
+                })
+                .filter(Objects::nonNull)
+                .iterator();
+    }
 
-        for (SchemaTableName tableName : listTables(session, schemaName)) {
-            try {
-                relationColumns.put(tableName, forTable(tableName, getColumnsMetadata(tableName.getTableName())));
-            }
-            catch (TableNotFoundException e) {
-                // table disappeared during listing operation
-            }
-        }
-
-        return relationFilter.apply(relationColumns.keySet()).stream()
-                .map(relationColumns::get)
+    @Override
+    public Iterator<RelationCommentMetadata> streamRelationComments(
+            ConnectorSession session,
+            Optional<String> schemaName,
+            UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        // Set empty comments because the connector doesn't support table comments
+        return relationFilter.apply(ImmutableSet.copyOf(listTables(session, schemaName))).stream()
+                .map(tableName -> forRelation(tableName, Optional.empty()))
                 .iterator();
     }
 
