@@ -109,6 +109,20 @@ public abstract class AbstractTestLikeMatcher
         assertThat(match(compile, "%paya%", "papapapapaya")).isTrue();
         assertThat(match(compile, "%paya%", "papapapapapaya")).isTrue();
 
+        // Supplementary characters in interior literals and single-code-point wildcards
+        assertThat(match(compile, "%😀%_", "x😀yz")).isTrue();
+        assertThat(match(compile, "_😀%", "x😀yz")).isTrue();
+        assertThat(match(compile, "%😀y_", "x😀yz")).isTrue();
+        assertThat(match(compile, "%😀%_", "x😀")).isFalse();
+        assertThat(match(compile, "_😀%", "x😁yz")).isFalse();
+        assertThat(match(compile, "%😀😁_", "x😀😁z")).isTrue();
+        assertThat(match(compile, "%𐐷_", "x𐐷z")).isTrue();
+        assertThat(match(compile, "_😀_", "𐐷😀😁")).isTrue();
+        assertThat(match(compile, "_😀_", "x😀yz")).isFalse();
+        assertThat(match(compile, "%😀$_%", "x😀_z", '$')).isTrue();
+        assertThat(match(compile, "%😀$_%_", "x😀_z", '$')).isTrue();
+        assertThat(match(compile, "%😀$_%_", "x😀_", '$')).isFalse();
+
         // utf-8
         LikePattern single = compile.apply("_", Optional.empty());
         LikePattern multiple = compile.apply("_a%b_", Optional.empty()); // prefix and suffix with _a and b_ to avoid optimizations
