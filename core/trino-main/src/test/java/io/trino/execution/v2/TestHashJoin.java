@@ -42,6 +42,7 @@ import io.trino.execution.v2.HashJoin.SortedSearchSpec;
 import io.trino.execution.v2.HashJoin.StagingProducer;
 import io.trino.execution.v2.HashJoinTables.LookupScratch;
 import io.trino.execution.v2.HashJoinTables.PartitionRouter;
+import io.trino.execution.v2.join.ColumnarGather;
 import io.trino.execution.v2.join.JoinKeyHasher;
 import io.trino.execution.v2.join.JoinRowFormat;
 import io.trino.execution.v2.join.JoinRowFormat.GatherScratch;
@@ -5319,6 +5320,8 @@ final class TestHashJoin
         List<TestingExchangeDriver> drivers = new ArrayList<>();
         boolean branchReplay = drainCase == OuterDrainCase.BRANCH_REPLAY;
         boolean earlyStop = drainCase == OuterDrainCase.IN_PROBE_EARLY_STOP;
+        // Whether the branch replay waited for output capacity after its last page
+        var waitedAfterLastPage = new AtomicBoolean();
 
         List<V2OperatorStats> builds = buildSpilling(spilling, join, spill.build(), SpillTrigger.FULL_POOL, 2);
         List<Long> positions = builds.stream().map(V2OperatorStats::outputPositions).toList();
@@ -5335,7 +5338,24 @@ final class TestHashJoin
             FairScheduler target = exec != null ? exec : scheduler;
             if (branchReplay) {
                 var branch = join.branchProbeFactories(1, ID, FULL_OUTER, ImmutableList.of(BIGINT, BIGINT), ImmutableList.of(0), ImmutableList.of(), ImmutableList.of(1), spilling.task.aggregateUserMemoryContext());
-                var replayOut = new EndpointFactory<>(2, ID, "Result", collectOuterRows(outerRows, 80));
+                var replayOut = new EndpointFactory<Sink>(2, ID, "Result", context -> {
+                    Sink sink = collectOuterRows(outerRows, 80).apply(context);
+                    return new Sink()
+                    {
+                        @Override
+                        public void awaitCapacity(Runnable beforeWait)
+                        {
+                            waitedAfterLastPage.set(true);
+                        }
+
+                        @Override
+                        public boolean emit(Batch batch)
+                        {
+                            waitedAfterLastPage.set(false);
+                            return sink.emit(batch);
+                        }
+                    };
+                });
                 drivers.add(TestingExchangeDriver.submit(target, spilling.readers.addDriverContext(), branch.replaySource(), replayOut, () -> {
                     branch.replaySource().close();
                     replayOut.close();
@@ -5358,6 +5378,10 @@ final class TestHashJoin
         }
         finally {
             ballast.close();
+        }
+        if (branchReplay) {
+            // A wait for output after the last unmatched row would hold the last loaded partition longer
+            assertThat(waitedAfterLastPage).isFalse();
         }
         if (earlyStop) {
             assertThat(outerRows).isEmpty();
@@ -5572,6 +5596,8 @@ final class TestHashJoin
     {
         OUTPUT,
         UNMATCHED,
+        // An ARRAY output column keeps the rows from being packed, so their pages are built through block builders
+        UNMATCHED_NOT_PACKED,
     }
 
     @ParameterizedTest
@@ -5585,20 +5611,32 @@ final class TestHashJoin
         List<Type> types = ImmutableList.of(BIGINT, VARCHAR);
         Page buildPage = new Page(createLongRepeatBlock(7, 3), createStringsBlock("a".repeat(half), "b".repeat(half), "c".repeat(half)));
         List<Integer> sizes = new ArrayList<>();
-        Function<ExecutionContext, Sink> pageSizes = _ -> page -> {
+        List<String> lastLetters = new ArrayList<>();
+        Function<ExecutionContext, Sink> collect = _ -> page -> {
             sizes.add(page.positionCount());
+            Block values = page.block(gather == WideGather.OUTPUT ? 0 : 1);
+            for (int position = 0; position < page.positionCount(); position++) {
+                lastLetters.add(VARCHAR.getSlice(values, position).toStringUtf8().substring(half - 1));
+            }
             return true;
         };
         switch (gather) {
             case OUTPUT -> {
                 var join = hashJoin(STRATEGY_COMPILER, 1, types, 0, ImmutableList.of(1));
                 build(join, buildPage).awaitSuccess();
-                read(probeFactory(join, 1, ID, 0, ImmutableList.of()), new Page(createLongsBlock(7)), pageSizes, join::noMoreProbes).awaitSuccess();
+                read(probeFactory(join, 1, ID, 0, ImmutableList.of()), new Page(createLongsBlock(7)), collect, join::noMoreProbes).awaitSuccess();
             }
-            case UNMATCHED -> {
-                var join = hashJoin(STRATEGY_COMPILER, 1, types, ImmutableList.of(0), ImmutableList.of(1), Optional.empty(), Optional.empty(), true);
+            case UNMATCHED, UNMATCHED_NOT_PACKED -> {
+                List<Integer> outputChannels = ImmutableList.of(1);
+                if (gather == WideGather.UNMATCHED_NOT_PACKED) {
+                    var arrayType = new ArrayType(BIGINT);
+                    types = ImmutableList.of(BIGINT, VARCHAR, arrayType);
+                    buildPage = buildPage.appendColumn(RunLengthEncodedBlock.create(arrayType, null, buildPage.getPositionCount()));
+                    outputChannels = ImmutableList.of(1, 2);
+                }
+                var join = hashJoin(STRATEGY_COMPILER, 1, types, ImmutableList.of(0), outputChannels, Optional.empty(), Optional.empty(), true);
                 var outer = join.outerFactory(2, ID, ImmutableList.of(BIGINT));
-                var output = new EndpointFactory<>(3, ID, "Result", pageSizes);
+                var output = new EndpointFactory<>(3, ID, "Result", collect);
                 var outerDriver = TestingExchangeDriver.submit(scheduler, readers.addDriverContext(), outer, output, () -> {
                     outer.close();
                     output.close();
@@ -5610,6 +5648,7 @@ final class TestHashJoin
             }
         }
         assertThat(sizes).containsExactly(2, 1);
+        assertThat(lastLetters).containsExactlyInAnyOrder("a", "b", "c");
         assertReservation(0);
     }
 
@@ -6558,6 +6597,9 @@ final class TestHashJoin
         SHARED_INLINE,
         SHARED_OVERFLOW,
         SHARED_WIDE_POINTER,
+        VARCHAR_KEY,
+        // Long keys still lie in the entries, ahead of the values that are output
+        VARCHAR_KEY_NOT_OUTPUT,
         MIXED_OVERFLOW,
         MIXED_WIDE_POINTER,
         NON_PACKED,
@@ -6568,31 +6610,31 @@ final class TestHashJoin
     void testCrossPartitionGatherLayouts(GatherLayout layout)
     {
         boolean nonPacked = layout == GatherLayout.NON_PACKED;
+        boolean varcharKey = layout == GatherLayout.VARCHAR_KEY || layout == GatherLayout.VARCHAR_KEY_NOT_OUTPUT;
         List<Type> buildTypes = ImmutableList.of(BIGINT, VARCHAR, BIGINT, INTEGER, DOUBLE, nonPacked ? VARBINARY : VARCHAR);
-        List<Integer> keyChannels = ImmutableList.of(0);
+        List<Integer> keyChannels = ImmutableList.of(varcharKey ? 1 : 0);
         List<Integer> filterChannels = ImmutableList.of(1, 0);
         // Repeat channel 5 and include inline filter channel 1 to exercise both replicated and inline reads
-        List<Integer> outputChannels = ImmutableList.of(5, 2, 3, 4, 5, 1);
+        List<Integer> outputChannels = layout == GatherLayout.VARCHAR_KEY_NOT_OUTPUT ? ImmutableList.of(5, 2, 3, 4, 5) : ImmutableList.of(5, 2, 3, 4, 5, 1);
 
         int rowsPerPartition = 70;
         int partitionCount = switch (layout) {
-            case SHARED_INLINE, SHARED_OVERFLOW -> 4;
+            case SHARED_INLINE, SHARED_OVERFLOW, VARCHAR_KEY, VARCHAR_KEY_NOT_OUTPUT -> 4;
             case SHARED_WIDE_POINTER -> 3;
             case MIXED_OVERFLOW, MIXED_WIDE_POINTER, NON_PACKED -> 2;
         };
         int populatedPartitions = switch (layout) {
-            case SHARED_INLINE, SHARED_OVERFLOW -> 3; // leave partition 3 empty
+            case SHARED_INLINE, SHARED_OVERFLOW, VARCHAR_KEY, VARCHAR_KEY_NOT_OUTPUT -> 3; // leave partition 3 empty
             case SHARED_WIDE_POINTER -> 2; // leave partition 2 empty
             case MIXED_OVERFLOW, MIXED_WIDE_POINTER, NON_PACKED -> 2;
         };
 
         UnchainedJoinTable[] rawTables = new UnchainedJoinTable[partitionCount];
-        long[][] taggedRows = new long[populatedPartitions][rowsPerPartition];
         for (int p = 0; p < partitionCount; p++) {
             boolean widePayload = switch (layout) {
                 case SHARED_OVERFLOW, SHARED_WIDE_POINTER -> true;
                 case MIXED_OVERFLOW -> p == 1;
-                case SHARED_INLINE, MIXED_WIDE_POINTER, NON_PACKED -> false;
+                case SHARED_INLINE, VARCHAR_KEY, VARCHAR_KEY_NOT_OUTPUT, MIXED_WIDE_POINTER, NON_PACKED -> false;
             };
             var builder = new UnchainedJoinTable.Builder(
                     STRATEGY_COMPILER,
@@ -6614,7 +6656,21 @@ final class TestHashJoin
                 for (int r = 0; r < rowsPerPartition; r++) {
                     long key = p * 1000L + r;
                     keys.add(key);
-                    filters.add(r % 7 == 0 ? null : "f-" + key);
+                    if (varcharKey) {
+                        // A key of up to three bytes is in the record, a longer one in the row's entry
+                        String letter = String.valueOf((char) ('a' + r % 26));
+                        filters.add(switch (r % 7) {
+                            case 0 -> null;
+                            case 1 -> "";
+                            case 2 -> letter;
+                            case 3 -> letter.repeat(3);
+                            case 4 -> letter.repeat(4);
+                            default -> letter.repeat(20);
+                        });
+                    }
+                    else {
+                        filters.add(r % 7 == 0 ? null : "f-" + key);
+                    }
                     longs.add(r % 5 == 0 ? null : key * 10);
                     ints.add(r % 6 == 0 ? null : p * 100 + r);
                     doubles.add(r % 8 == 0 ? null : key + 0.5);
@@ -6649,26 +6705,15 @@ final class TestHashJoin
                 assertThat(rawTables[0].format().widePointer()).isTrue();
                 assertThat(rawTables[1].format().widePointer()).isTrue();
             }
-            case SHARED_INLINE, SHARED_OVERFLOW, NON_PACKED -> {}
+            case SHARED_INLINE, SHARED_OVERFLOW, VARCHAR_KEY, VARCHAR_KEY_NOT_OUTPUT, NON_PACKED -> {}
         }
 
-        HashJoinTables tables = createTables(rawTables, null, 0, outputChannels.size());
-        boolean expectShared = layout == GatherLayout.SHARED_INLINE || layout == GatherLayout.SHARED_OVERFLOW || layout == GatherLayout.SHARED_WIDE_POINTER;
+        HashJoinTables tables = createTables(rawTables, null, 0);
+        boolean expectShared = switch (layout) {
+            case SHARED_INLINE, SHARED_OVERFLOW, SHARED_WIDE_POINTER, VARCHAR_KEY, VARCHAR_KEY_NOT_OUTPUT -> true;
+            case MIXED_OVERFLOW, MIXED_WIDE_POINTER, NON_PACKED -> false;
+        };
         assertThat(tables.usesSharedGather()).isEqualTo(expectShared);
-
-        // Resolve exact tagged row ids by key lookup on each partition
-        LookupScratch lookupScratch = new LookupScratch(partitionCount);
-        for (int p = 0; p < populatedPartitions; p++) {
-            long[] keys = new long[rowsPerPartition];
-            for (int r = 0; r < rowsPerPartition; r++) {
-                keys[r] = p * 1000L + r;
-            }
-            HashJoinTables single = createTables(rawTables, null, p, outputChannels.size());
-            single.lookup(new Block[] {new LongArrayBlock(rowsPerPartition, Optional.empty(), keys)}, rowsPerPartition, taggedRows[p], lookupScratch);
-            for (int r = 0; r < rowsPerPartition; r++) {
-                assertThat(taggedRows[p][r]).isNotEqualTo(NO_ROW);
-            }
-        }
 
         // Interleave partitions and NO_ROW across > 2 tiles (> 256 rows)
         int totalOutput = 280;
@@ -6681,8 +6726,8 @@ final class TestHashJoin
             }
             else {
                 int p = i % populatedPartitions;
-                int r = (i * 7) % rowsPerPartition;
-                outputRows[i] = taggedRows[p][r];
+                int r = (i * 11) % rowsPerPartition;
+                outputRows[i] = (long) p << ROW_BITS | r;
                 if (filterCount < filterRows.length) {
                     filterRows[filterCount++] = outputRows[i];
                 }
@@ -6712,6 +6757,9 @@ final class TestHashJoin
         }
         expectedOut.declarePositions(totalOutput);
         assertPageEquals(outputTypes, actualOut.build(), expectedOut.build());
+        if (expectShared && layout != GatherLayout.SHARED_WIDE_POINTER) {
+            assertColumnarGather(rawTables, filterRows, filterCount, outputTypes);
+        }
 
         PageBuilder actualFilter = new PageBuilder(filterTypes);
         appendFilter(rawTables, filterRows, filterCount, blockBuilders(actualFilter, filterTypes.size()), scratch);
@@ -6729,6 +6777,21 @@ final class TestHashJoin
         for (UnchainedJoinTable table : rawTables) {
             table.release();
         }
+    }
+
+    // Copying a column at a time gathers what the tables append one row at a time
+    private static void assertColumnarGather(UnchainedJoinTable[] tables, long[] rows, int count, List<Type> outputTypes)
+    {
+        PageBuilder expected = new PageBuilder(outputTypes);
+        BlockBuilder[] builders = blockBuilders(expected, outputTypes.size());
+        for (int i = 0; i < count; i++) {
+            tables[(int) (rows[i] >>> ROW_BITS)].appendOutput(rows[i], builders);
+        }
+        expected.declarePositions(count);
+        ColumnarGather gather = ColumnarGather.create(tables[0].format(), tables);
+        Block[] actual = new Block[outputTypes.size()];
+        assertThat(gather.gather(rows, count, DEFAULT_MAX_PAGE_SIZE_IN_BYTES, new ColumnarGather.Scratch(count), actual)).isEqualTo(count);
+        assertPageEquals(outputTypes, new Page(actual), expected.build());
     }
 
     @Test
@@ -6811,7 +6874,7 @@ final class TestHashJoin
             builder.addPage(new Page(createLongsBlock(partitionKeys[p])));
             rawTables[p] = builder.build(false);
         }
-        HashJoinTables tables = createTables(rawTables, router, 0, 1);
+        HashJoinTables tables = createTables(rawTables, router, 0);
         LookupScratch scratch = new LookupScratch(partitions);
         long initial = scratch.retainedBytes();
         assertThat(initial).isEqualTo(LookupScratch.initialBytes(partitions));
@@ -6985,7 +7048,7 @@ final class TestHashJoin
             rawTables[p] = builder.build(false);
         }
         try {
-            HashJoinTables tables = createTables(rawTables, router, 0, 1);
+            HashJoinTables tables = createTables(rawTables, router, 0);
             List<Long> keys = new ArrayList<>(count);
             for (int i = 0; i < count; i++) {
                 if (testCase != TiledLookupCase.UNPARTITIONED_NO_NULLS && i % 17 == 0) {
@@ -7044,13 +7107,13 @@ final class TestHashJoin
         }
     }
 
-    private static HashJoinTables createTables(UnchainedJoinTable[] tables, @Nullable LocalPartitionGenerator stockRouter, int onlyPartition, int outputChannelCount)
+    private static HashJoinTables createTables(UnchainedJoinTable[] tables, @Nullable LocalPartitionGenerator stockRouter, int onlyPartition)
     {
         JoinKeyHasher hasher = Arrays.stream(tables)
                 .filter(Objects::nonNull)
                 .findFirst().orElseThrow()
                 .format().keyHasher();
-        return new HashJoinTables(tables, PartitionRouter.forTest(hasher, stockRouter), stockRouter != null, onlyPartition, outputChannelCount);
+        return new HashJoinTables(tables, PartitionRouter.forTest(hasher, stockRouter), stockRouter != null, onlyPartition);
     }
 
     // Gathers the filter columns of tagged rows, in one pass across the partitions when they share a packed layout
@@ -7134,7 +7197,7 @@ final class TestHashJoin
             rawTables[p] = builder.build(false);
         }
         try {
-            HashJoinTables tables = createTables(rawTables, router, 0, 2);
+            HashJoinTables tables = createTables(rawTables, router, 0);
             assertThat(tables.capturesPackedPointers()).isTrue();
 
             int probeCount = 150;
@@ -7217,7 +7280,7 @@ final class TestHashJoin
         varcharBuilder.addPage(new Page(createStringsBlock("k1", "k2", "k3"), createLongsBlock(10L, 20L, 30L), createStringsBlock(wide, wide, wide)));
         UnchainedJoinTable varcharTable = varcharBuilder.build(false);
         try {
-            HashJoinTables t = createTables(new UnchainedJoinTable[] {varcharTable}, null, 0, 1);
+            HashJoinTables t = createTables(new UnchainedJoinTable[] {varcharTable}, null, 0);
             assertThat(t.capturesPackedPointers()).isTrue();
             long[] r = new long[3];
             int[] p = new int[3];
@@ -7250,7 +7313,7 @@ final class TestHashJoin
         varcharVarOutBuilder.addPage(new Page(createStringsBlock("k1"), createStringsBlock(wide)));
         UnchainedJoinTable varcharVarOutTable = varcharVarOutBuilder.build(false);
         try {
-            assertThat(createTables(new UnchainedJoinTable[] {varcharVarOutTable}, null, 0, 1).capturesPackedPointers()).isFalse();
+            assertThat(createTables(new UnchainedJoinTable[] {varcharVarOutTable}, null, 0).capturesPackedPointers()).isFalse();
         }
         finally {
             varcharVarOutTable.release();
@@ -7280,7 +7343,7 @@ final class TestHashJoin
                 false);
         try {
             assertThat(highChunkTable.format().canGatherFromCapturedPointer()).isTrue();
-            HashJoinTables highTables = createTables(new UnchainedJoinTable[] {highChunkTable}, null, 0, 1);
+            HashJoinTables highTables = createTables(new UnchainedJoinTable[] {highChunkTable}, null, 0);
             long[] highRows = new long[3];
             int[] highPtrs = new int[3];
             highTables.lookup(new Block[] {createLongsBlock(0L, 4_096L, 999_999L)}, 3, highRows, highPtrs, new LookupScratch(1));

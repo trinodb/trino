@@ -800,21 +800,17 @@ final class HashJoinOperator
         // Emits the build rows of the tables no probe matched, with null probe columns
         boolean emitUnmatched(HashJoinTables tables, OperatorOutput output)
         {
-            // The batch of unmatched build rows the scan gathers at a time
-            scratch.reserve(UnmatchedScan.retainedBytes());
+            // The row ids and gather buffers of the scan
+            scratch.reserve(tables.unmatchedScanBytes());
             try {
-                UnmatchedScan scan = tables.unmatchedScan();
-                PageBuilder pageBuilder = new PageBuilder(buildOutputTypes);
-                boolean exhausted = false;
-                while (!exhausted) {
+                UnmatchedScan scan = tables.unmatchedScan(buildOutputTypes);
+                do {
                     context.checkpoint();
                     output.awaitCapacity(() -> {});
-                    exhausted = !scan.appendTo(pageBuilder);
-                    if (pageBuilder.isEmpty()) {
+                    Page buildPage = scan.nextPage();
+                    if (buildPage == null) {
                         return true;
                     }
-                    Page buildPage = pageBuilder.build();
-                    pageBuilder.reset();
                     outputMemory.setAndWait(buildPage.getRetainedSizeInBytes());
                     Batch batch = Batch.stable(buildPage);
                     if (nullProbeColumns.length > 0) {
@@ -830,6 +826,7 @@ final class HashJoinOperator
                         outputMemory.set(0);
                     }
                 }
+                while (!scan.finished());
                 return true;
             }
             finally {

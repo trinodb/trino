@@ -128,8 +128,6 @@ public final class HashJoin
     private static final long MAX_SPILL_WRITE_BYTES = DataSize.of(1, MEGABYTE).toBytes();
     // Each run reader buffers this much, next to the buffers of its page serde, funded by its operator
     static final long SPILL_BUFFER_BYTES = DataSize.of(64, KILOBYTE).toBytes();
-    // An outer scan gathers this many unmatched build rows at a time
-    static final int UNMATCHED_BATCH_ROWS = 128;
     // A build row id holds its partition above the row's index in the partition's table
     static final int ROW_BITS = Integer.SIZE;
     private static final Block[] EMPTY_BLOCKS = new Block[0];
@@ -1066,7 +1064,7 @@ public final class HashJoin
     synchronized HashJoinTables lentTables()
     {
         checkState(!tablesDestroyed, "Join tables are destroyed");
-        return new HashJoinTables(slotTables(), router, partitionCount > 1, 0, outputTypes.size(), lentRowCount, sharedPackedFormat);
+        return new HashJoinTables(slotTables(), router, partitionCount > 1, 0, lentRowCount, sharedPackedFormat);
     }
 
     @GuardedBy("this")
@@ -1083,7 +1081,7 @@ public final class HashJoin
     synchronized HashJoinTables pinnedView(UnchainedJoinTable[] pinnedTables)
     {
         checkArgument(pinnedTables.length == partitionCount, "Expected %s partition slots, got %s", partitionCount, pinnedTables.length);
-        return new HashJoinTables(pinnedTables, router, partitionCount > 1, 0, outputTypes.size(), lentRowCount, sharedPackedFormat);
+        return new HashJoinTables(pinnedTables, router, partitionCount > 1, 0, lentRowCount, sharedPackedFormat);
     }
 
     int partitionCount()
@@ -1531,7 +1529,7 @@ public final class HashJoin
 
     HashJoinTables tables(UnchainedJoinTable[] view, boolean partitioned, int onlyPartition)
     {
-        return new HashJoinTables(view, router, partitioned, onlyPartition, outputTypes.size());
+        return new HashJoinTables(view, router, partitioned, onlyPartition);
     }
 
     /// Per-driver compiled join filter evaluating build filter pages in place, or null without one

@@ -200,15 +200,15 @@ public final class MatchedRows
 
     /**
      * Writes up to {@code max} unmarked row ids starting at {@code fromRow} (inclusive), ORed with
-     * {@code rowTag} (which must occupy only the upper 32 bits), into {@code out[0 .. written)} and
-     * returns the count written.
+     * {@code rowTag} (which must occupy only the upper 32 bits), into {@code out} from
+     * {@code offset} on, and returns the count written.
      */
-    public int unmarked(int fromRow, long rowTag, long[] out, int max)
+    public int unmarked(int fromRow, long rowTag, long[] out, int offset, int max)
     {
         checkNotReleased();
         checkArgument(fromRow >= 0, "fromRow is negative");
         checkArgument((rowTag & 0xFFFF_FFFFL) == 0, "rowTag must occupy only the upper 32 bits: %s", rowTag);
-        checkArgument(max >= 0 && max <= out.length, "invalid max %s for output length %s", max, out.length);
+        checkFromIndexSize(offset, max, out.length);
         if (max == 0 || fromRow >= rowCount) {
             return 0;
         }
@@ -224,7 +224,7 @@ public final class MatchedRows
             }
             while (unmarked != 0 && written < max) {
                 int bit = Long.numberOfTrailingZeros(unmarked);
-                out[written++] = rowTag | (wordBase + bit);
+                out[offset + written++] = rowTag | (wordBase + bit);
                 unmarked &= unmarked - 1;
             }
             row = wordBase + Long.SIZE;

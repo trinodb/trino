@@ -932,17 +932,17 @@ public final class UnchainedJoinTable
 
     /**
      * Writes up to {@code max} unmatched build row ids starting at {@code fromRow} (inclusive,
-     * preserving its high-bit partition tag) into {@code out[0 .. written)} and returns the count
-     * written. Covers trailing NULL-key rows. Caller must run after all probe threads finish.
+     * preserving its high-bit partition tag) into {@code out} from {@code offset} on, and returns
+     * the count written. Covers trailing NULL-key rows. Caller must run after all probe threads finish.
      */
-    public int unmatched(long fromRow, long[] out, int max)
+    public int unmatched(long fromRow, long[] out, int offset, int max)
     {
         checkNotReleased();
         checkState(matchedRows != null, "match tracking not enabled");
         long rowTag = fromRow & ROW_TAG_MASK;
         int start = (int) fromRow;
         checkArgument(start >= 0, "fromRow local index is negative: %s", start);
-        return matchedRows.unmarked(start, rowTag, out, max);
+        return matchedRows.unmarked(start, rowTag, out, offset, max);
     }
 
     @VisibleForTesting

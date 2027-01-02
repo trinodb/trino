@@ -139,7 +139,7 @@ final class TestJoinRowFormat
         long[] out = new long[11];
         int fromRow = 0;
         while (true) {
-            int written = matched.unmarked(fromRow, rowTag, out, out.length);
+            int written = matched.unmarked(fromRow, rowTag, out, 0, out.length);
             if (written == 0) {
                 break;
             }
@@ -161,7 +161,7 @@ final class TestJoinRowFormat
         assertThat(matched.nextUnmarked(-1)).isEqualTo(-1);
 
         // Reject rowTag with low 32 bits set
-        assertThatThrownBy(() -> matched.unmarked(0, 1L, out, out.length))
+        assertThatThrownBy(() -> matched.unmarked(0, 1L, out, 0, out.length))
                 .isInstanceOf(IllegalArgumentException.class);
 
         // Post-release operations reject use after release cleanly
@@ -169,7 +169,7 @@ final class TestJoinRowFormat
         assertThat(matched.retainedSizeInBytes()).isZero();
         assertThatThrownBy(matched::anyUnmarked).isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> matched.nextUnmarked(-1)).isInstanceOf(IllegalStateException.class);
-        assertThatThrownBy(() -> matched.unmarked(0, rowTag, out, out.length)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> matched.unmarked(0, rowTag, out, 0, out.length)).isInstanceOf(IllegalStateException.class);
     }
 
     @Test

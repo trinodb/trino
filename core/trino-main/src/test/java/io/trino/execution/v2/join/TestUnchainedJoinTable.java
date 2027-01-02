@@ -325,7 +325,7 @@ final class TestUnchainedJoinTable
         long[] match = {UnchainedJoinTable.NO_ROW};
         table.probeBatch(probe, new int[] {0}, hashes, null, 0, 1, 0, match, new ProbeScratch());
         assertThat(match[0]).isEqualTo(UnchainedJoinTable.NO_ROW);
-        assertThat(table.unmatched(0, new long[rows], rows)).isEqualTo(rows);
+        assertThat(table.unmatched(0, new long[rows], 0, rows)).isEqualTo(rows);
         table.release();
     }
 
@@ -1701,7 +1701,7 @@ final class TestUnchainedJoinTable
             long fromRow = rowTag;
             List<Page> unmatchedPages = new ArrayList<>();
             while (true) {
-                int written = table.unmatched(fromRow, out, out.length);
+                int written = table.unmatched(fromRow, out, 0, out.length);
                 if (written == 0) {
                     break;
                 }
@@ -2842,7 +2842,7 @@ final class TestUnchainedJoinTable
 
         // Unmatched scan must return every build row (including all NULL/NaN sort rows and NULL-key row)
         long[] unmatchedRows = new long[keys.size()];
-        int unmatchedCount = table.unmatched(0L, unmatchedRows, unmatchedRows.length);
+        int unmatchedCount = table.unmatched(0L, unmatchedRows, 0, unmatchedRows.length);
         assertThat(unmatchedCount).isEqualTo(keys.size());
         BlockBuilder sortOut = sortCase.type.createBlockBuilder(null, unmatchedCount);
         BlockBuilder idOut = BIGINT.createBlockBuilder(null, unmatchedCount);
