@@ -225,6 +225,22 @@ final class TestTableMetadataReader
         assertThat(table.currentSnapshot().allManifests(fileIo).getFirst().length()).isEqualTo(10);
     }
 
+    // Iceberg writes both manifest counts for every commit only since version 1.11, and without them the weight leaves out the manifest list
+    @Test
+    void testNotSharedWithoutManifestCounts()
+    {
+        TableMetadataReader reader = new TableMetadataReader(MAX_RETAINED_BYTES, new TestingTicker());
+        for (String summary : ImmutableList.of("\"total-records\": \"1\"", "\"manifests-created\": \"1\"", "\"manifests-kept\": \"1\"")) {
+            String metadataLocation = writeMetadataWithSnapshot(summary);
+            TableMetadata first = reader.read(TABLE, fileIo, metadataLocation);
+            assertThat(reader.read(TABLE, fileIo, metadataLocation)).isNotSameAs(first);
+        }
+
+        String metadataLocation = writeMetadataWithSnapshot("\"manifests-created\": \"1\", \"manifests-kept\": \"1\"");
+        TableMetadata shared = reader.read(TABLE, fileIo, metadataLocation);
+        assertThat(reader.read(TABLE, fileIo, metadataLocation)).isSameAs(shared);
+    }
+
     // An entry heavier than the whole budget would evict all others
     @Test
     void testNotSharedWhenHeavierThanBudget()
@@ -506,9 +522,14 @@ final class TestTableMetadataReader
 
     private String writeMetadataWithManifests(int manifests)
     {
+        return writeMetadataWithSnapshot("\"manifests-created\": \"%s\", \"manifests-kept\": \"0\"".formatted(manifests));
+    }
+
+    private String writeMetadataWithSnapshot(String summary)
+    {
         String metadataLocation = "memory:/%s/metadata/00000-%s.metadata.json".formatted(UUID.randomUUID(), UUID.randomUUID());
         TableMetadata metadata = TableMetadata.newTableMetadata(SCHEMA, PartitionSpec.unpartitioned(), "memory:/table", ImmutableMap.of());
-        TableMetadataParser.overwrite(withCurrentSnapshot(metadata, 1, "\"manifests-created\": \"%s\"".formatted(manifests)), fileIo.newOutputFile(metadataLocation));
+        TableMetadataParser.overwrite(withCurrentSnapshot(metadata, 1, summary), fileIo.newOutputFile(metadataLocation));
         return metadataLocation;
     }
 

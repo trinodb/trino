@@ -178,9 +178,10 @@ public final class TableMetadataReader
             // Iceberg builds the indexes on first use without synchronization, so they are built before queries share the metadata
             TableMetadata metadata = buildSchemaIndexes(TableMetadataParser.fromJson(file, JsonUtil.mapper().readValue(json, JsonNode.class)));
             long weight = estimatedRetainedBytes(metadata, json.getCount());
-            // A snapshot that embeds its manifests loads them with the file IO of the first query that plans it, and
-            // an entry heavier than the whole budget would evict all others
-            if (hasInlineManifests(metadata) || weight > maxRetainedBytes) {
+            // A snapshot that embeds its manifests loads them with the file IO of the first query that plans it, the
+            // weight of a snapshot without manifest counts leaves out its manifest list, and an entry heavier than the
+            // whole budget would evict all others
+            if (hasInlineManifests(metadata) || !hasManifestCounts(metadata) || weight > maxRetainedBytes) {
                 notShared.set(metadata);
                 return CachedMetadata.NOT_SHARED;
             }
@@ -200,13 +201,25 @@ public final class TableMetadataReader
         long bytes = RETAINED_BYTES_PER_JSON_BYTE * jsonLength + INDEXED_FIELD_RETAINED_BYTES * indexedFields;
         Snapshot currentSnapshot = metadata.currentSnapshot();
         if (currentSnapshot != null && currentSnapshot.summary() != null) {
-            // The Iceberg Java library writes these counts. Without them, the manifest list is not counted.
+            // Without these counts the manifest list is not counted, so such metadata is not shared
             Map<String, String> summary = currentSnapshot.summary();
             long manifests = parseCount(summary.get(CREATED_MANIFESTS_COUNT)) + parseCount(summary.get(KEPT_MANIFESTS_COUNT));
             // Counts the partition fields of the current spec, although manifests written with an earlier spec can have others
             bytes += manifests * (MANIFEST_RETAINED_BYTES + PARTITION_FIELD_SUMMARY_RETAINED_BYTES * metadata.spec().fields().size());
         }
         return bytes;
+    }
+
+    // Iceberg writes these counts for every commit since version 1.11, but older versions and other writers, such as
+    // PyIceberg, leave them out
+    private static boolean hasManifestCounts(TableMetadata metadata)
+    {
+        Snapshot currentSnapshot = metadata.currentSnapshot();
+        if (currentSnapshot == null) {
+            return true;
+        }
+        Map<String, String> summary = currentSnapshot.summary();
+        return summary != null && summary.containsKey(CREATED_MANIFESTS_COUNT) && summary.containsKey(KEPT_MANIFESTS_COUNT);
     }
 
     // Counts that are missing, invalid or negative add nothing, so that they cannot make the weight negative
