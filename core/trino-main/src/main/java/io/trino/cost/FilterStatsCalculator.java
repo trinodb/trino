@@ -34,6 +34,7 @@ import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.planner.DomainTranslator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.util.DisjointSet;
@@ -69,8 +70,10 @@ import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.IrExpressions.isConstantNull;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrExpressions.not;
+import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
 import static io.trino.type.BooleanOperators.NOT_FUNCTION_NAME;
+import static io.trino.type.LikeFunctions.LIKE_FUNCTION_NAME;
 import static java.lang.Double.NaN;
 import static java.lang.Double.isNaN;
 import static java.lang.Double.min;
@@ -104,6 +107,19 @@ public class FilterStatsCalculator
 
         Set<Symbol> predicateSymbols = extractUnique(predicate);
         Expression simplifiedExpression = simplifyExpression(session, predicate, predicateSymbols);
+        // A standalone prefix filter no longer has the scan's inferred bounds
+        // alongside it. Use them for costing only. Doing this in visitCall would
+        // count the range twice when it is already present in a conjunction.
+        if (simplifiedExpression instanceof Call call &&
+                (call.function().name().equals(builtinFunctionName(LIKE_FUNCTION_NAME)) || call.function().name().equals(builtinFunctionName("starts_with")))) {
+            DomainTranslator.ExtractionResult result = DomainTranslator.getExtractionResult(plannerContext, session, call);
+            if (!result.tupleDomain().isAll()) {
+                simplifiedExpression = combineConjuncts(
+                        new DomainTranslator(plannerContext.getMetadata()).toPredicate(getCharVarcharCoercion(session), result.tupleDomain()),
+                        result.remainingExpression());
+            }
+        }
+
         Set<Symbol> referencedSymbols = simplifiedExpression == predicate ? predicateSymbols : extractUnique(simplifiedExpression);
 
         Set<Symbol> knownSymbols = statsEstimate.getSymbolsWithKnownStatistics();

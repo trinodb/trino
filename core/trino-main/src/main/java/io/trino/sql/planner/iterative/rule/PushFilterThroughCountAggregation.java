@@ -28,7 +28,7 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Expression;
-import io.trino.sql.planner.DomainTranslator;
+import io.trino.sql.planner.FilterConjuncts;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.iterative.Rule.Context;
@@ -44,12 +44,9 @@ import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
-import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.matching.Capture.newCapture;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.sql.ir.Booleans.TRUE;
-import static io.trino.sql.ir.IrUtils.combineConjuncts;
-import static io.trino.sql.planner.DomainTranslator.getExtractionResult;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.sql.planner.plan.Patterns.aggregation;
 import static io.trino.sql.planner.plan.Patterns.filter;
@@ -185,8 +182,8 @@ public class PushFilterThroughCountAggregation
         Symbol countSymbol = getOnlyElement(aggregationNode.getAggregations().keySet());
         Aggregation aggregation = getOnlyElement(aggregationNode.getAggregations().values());
 
-        DomainTranslator.ExtractionResult extractionResult = getExtractionResult(plannerContext, context.getSession(), filterNode.getPredicate());
-        TupleDomain<Symbol> tupleDomain = extractionResult.tupleDomain();
+        FilterConjuncts predicates = new FilterConjuncts(plannerContext, context.getSession(), filterNode.getPredicate());
+        TupleDomain<Symbol> tupleDomain = predicates.tupleDomain();
 
         if (tupleDomain.isNone()) {
             // Filter predicate is never satisfied. Replace filter with empty values.
@@ -228,10 +225,7 @@ public class PushFilterThroughCountAggregation
         // Try to simplify filter above the aggregation.
         if (countDomain.getValues().contains(ValueSet.ofRanges(Range.greaterThanOrEqual(countDomain.getType(), 1L)))) {
             // After filtering out `0` values, filter predicate's domain contains all remaining countSymbol values. Remove the countSymbol domain.
-            TupleDomain<Symbol> newTupleDomain = tupleDomain.filter((symbol, _) -> !symbol.equals(countSymbol));
-            Expression newPredicate = combineConjuncts(
-                    new DomainTranslator(plannerContext.getMetadata()).toPredicate(getCharVarcharCoercion(context.getSession()), newTupleDomain),
-                    extractionResult.remainingExpression());
+            Expression newPredicate = predicates.remainingPredicate(countSymbol);
             if (newPredicate.equals(TRUE)) {
                 return Result.ofPlanNode(filterSource);
             }

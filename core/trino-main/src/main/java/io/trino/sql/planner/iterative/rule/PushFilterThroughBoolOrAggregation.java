@@ -27,8 +27,7 @@ import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
-import io.trino.sql.planner.DomainTranslator;
-import io.trino.sql.planner.DomainTranslator.ExtractionResult;
+import io.trino.sql.planner.FilterConjuncts;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolsExtractor;
 import io.trino.sql.planner.iterative.Rule;
@@ -48,16 +47,14 @@ import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
-import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.matching.Capture.newCapture;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.spi.predicate.Domain.singleValue;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
-import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
-import static io.trino.sql.planner.DomainTranslator.getExtractionResult;
+import static io.trino.sql.ir.IrUtils.filterConjuncts;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.sql.planner.plan.Patterns.aggregation;
 import static io.trino.sql.planner.plan.Patterns.filter;
@@ -194,9 +191,8 @@ public class PushFilterThroughBoolOrAggregation
         Symbol boolOrSymbol = getOnlyElement(aggregationNode.getAggregations().keySet());
         Aggregation aggregation = getOnlyElement(aggregationNode.getAggregations().values());
 
-        ExtractionResult extractionResult = getExtractionResult(plannerContext, context.getSession(), filterNode.getPredicate());
-        TupleDomain<Symbol> tupleDomain = extractionResult.tupleDomain();
-        Expression remainingExpression = extractionResult.remainingExpression();
+        FilterConjuncts predicates = new FilterConjuncts(plannerContext, context.getSession(), filterNode.getPredicate());
+        TupleDomain<Symbol> tupleDomain = predicates.tupleDomain();
 
         if (tupleDomain.isNone()) {
             // Filter predicate is never satisfied. Replace filter with empty values.
@@ -204,6 +200,7 @@ public class PushFilterThroughBoolOrAggregation
         }
 
         // boolOrSymbol (in remaining expressions) should only be used in Coalesce(boolOrSymbol, FALSE) expression
+        Expression remainingExpression = predicates.remainingPredicate(boolOrSymbol);
         List<Expression> conjuncts = extractConjuncts(remainingExpression);
         Map<Boolean, List<Expression>> expressions = conjuncts.stream()
                 .filter(expression -> SymbolsExtractor.extractUnique(expression).contains(boolOrSymbol))
@@ -213,13 +210,12 @@ public class PushFilterThroughBoolOrAggregation
         if (!expressions.get(Boolean.FALSE).isEmpty()) {
             return Result.empty();
         }
-        Optional<Expression> boolOrCoalesce = Optional.ofNullable(expressions.get(Boolean.TRUE)).filter(expr -> !expr.isEmpty()).map(List::getFirst);
         Optional<Domain> boolOrDomain = Optional.ofNullable(tupleDomain.getDomains().get().get(boolOrSymbol));
         if (boolOrDomain.isPresent() && !boolOrDomain.get().equals(singleValue(BOOLEAN, true))) {
             return Result.empty();
         }
 
-        if (boolOrCoalesce.isEmpty() && boolOrDomain.isEmpty()) {
+        if (expressions.get(Boolean.TRUE).isEmpty() && boolOrDomain.isEmpty()) {
             return Result.empty();
         }
 
@@ -247,14 +243,7 @@ public class PushFilterThroughBoolOrAggregation
         // Restore identity projection if it is present in the original plan.
         PlanNode filterSource = projectNode.map(project -> project.replaceChildren(ImmutableList.of(newProjectNode))).orElse(newProjectNode);
 
-        if (boolOrCoalesce.isPresent()) {
-            remainingExpression = combineConjuncts(conjuncts.stream().filter(expression -> !expression.equals(boolOrCoalesce.get())).toList());
-        }
-
-        TupleDomain<Symbol> newTupleDomain = tupleDomain.filter((symbol, _) -> !symbol.equals(boolOrSymbol));
-        Expression newPredicate = combineConjuncts(
-                new DomainTranslator(plannerContext.getMetadata()).toPredicate(getCharVarcharCoercion(context.getSession()), newTupleDomain),
-                remainingExpression);
+        Expression newPredicate = filterConjuncts(remainingExpression, expression -> !isSupportedCoalesce(expression, boolOrSymbol));
         if (!newPredicate.equals(TRUE)) {
             return Result.ofPlanNode(new FilterNode(filterNode.getId(), filterSource, newPredicate));
         }

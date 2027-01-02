@@ -148,6 +148,7 @@ import io.trino.operator.scalar.GenericReadValueOperator;
 import io.trino.operator.scalar.GenericXxHash64Operator;
 import io.trino.operator.scalar.HmacFunctions;
 import io.trino.operator.scalar.HyperLogLogFunctions;
+import io.trino.operator.scalar.InHalfOpenRangesFunction;
 import io.trino.operator.scalar.IpAddressFunctions;
 import io.trino.operator.scalar.JoniRegexpCasts;
 import io.trino.operator.scalar.JoniRegexpFunctions;
@@ -568,6 +569,7 @@ public final class SystemFunctionBundle
                 .scalars(ArrayFirstFunction.class)
                 .scalar(ArrayLastFunction.class)
                 .scalar(ArraySortFunction.class)
+                .scalar(InHalfOpenRangesFunction.class)
                 .scalar(ArraySortComparatorFunction.class)
                 .scalar(ArrayShuffleFunction.class)
                 .scalar(ArrayReverseFunction.class)

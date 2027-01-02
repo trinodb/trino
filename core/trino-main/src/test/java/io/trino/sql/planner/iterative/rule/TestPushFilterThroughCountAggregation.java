@@ -20,6 +20,8 @@ import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.function.OperatorType;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.In;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
@@ -238,13 +240,14 @@ public class TestPushFilterThroughCountAggregation
     @Test
     public void testPushDownMaskAndSimplifyFilter()
     {
+        In groupFilter = new In(new Reference(BIGINT, "g"), ImmutableList.of(new Constant(BIGINT, 7L), new Constant(BIGINT, 6L)));
         tester().assertThat(new PushFilterThroughCountAggregationWithoutProject(tester().getPlannerContext()))
                 .on(p -> {
                     Symbol g = p.symbol("g");
                     Symbol mask = p.symbol("mask");
                     Symbol count = p.symbol("count");
                     return p.filter(
-                            new Logical(AND, ImmutableList.of(comparison(GREATER_THAN, new Reference(BIGINT, "count"), new Constant(BIGINT, 0L)), comparison(GREATER_THAN, new Reference(BIGINT, "g"), new Constant(BIGINT, 5L)))),
+                            Logical.and(comparison(GREATER_THAN, new Reference(BIGINT, "count"), new Constant(BIGINT, 0L)), groupFilter),
                             p.aggregation(builder -> builder
                                     .singleGroupingSet(g)
                                     .addAggregation(count, PlanBuilder.aggregation("count", ImmutableList.of()), ImmutableList.of(), mask)
@@ -252,7 +255,7 @@ public class TestPushFilterThroughCountAggregation
                 })
                 .matches(
                         filter(
-                                comparison(GREATER_THAN, new Reference(BIGINT, "g"), new Constant(BIGINT, 5L)),
+                                groupFilter,
                                 aggregation(
                                         ImmutableMap.of("count", aggregationFunction("count", ImmutableList.of())),
                                         filter(
@@ -279,6 +282,31 @@ public class TestPushFilterThroughCountAggregation
                                         filter(
                                                 new Reference(BOOLEAN, "mask"),
                                                 values("g", "mask")))));
+    }
+
+    @Test
+    public void testGroupingPredicateGuardsRemainder()
+    {
+        Reference group = new Reference(BIGINT, "g");
+        Expression guard = comparison(GREATER_THAN, group, new Constant(BIGINT, 0L));
+        Expression remainder = comparison(EQUAL, new Call(MODULO_BIGINT, ImmutableList.of(new Constant(BIGINT, 5L), group)), new Constant(BIGINT, 0L));
+        tester().assertThat(new PushFilterThroughCountAggregationWithoutProject(tester().getPlannerContext()))
+                .on(p -> {
+                    Symbol g = p.symbol("g", BIGINT);
+                    Symbol mask = p.symbol("mask", BOOLEAN);
+                    Symbol count = p.symbol("count", BIGINT);
+                    return p.filter(
+                            new Logical(AND, ImmutableList.of(comparison(GREATER_THAN, count.toSymbolReference(), new Constant(BIGINT, 0L)), remainder, guard)),
+                            p.aggregation(builder -> builder
+                                    .singleGroupingSet(g)
+                                    .addAggregation(count, PlanBuilder.aggregation("count", ImmutableList.of()), ImmutableList.of(), mask)
+                                    .source(p.values(g, mask))));
+                })
+                .matches(filter(
+                        Logical.and(guard, remainder),
+                        aggregation(
+                                ImmutableMap.of("count", aggregationFunction("count", ImmutableList.of())),
+                                filter(new Reference(BOOLEAN, "mask"), values("g", "mask")))));
     }
 
     @Test

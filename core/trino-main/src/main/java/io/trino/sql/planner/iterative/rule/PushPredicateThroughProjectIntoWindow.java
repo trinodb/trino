@@ -24,7 +24,7 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Expression;
-import io.trino.sql.planner.DomainTranslator;
+import io.trino.sql.planner.FilterConjuncts;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.plan.FilterNode;
@@ -37,12 +37,10 @@ import io.trino.sql.planner.plan.WindowNode;
 import java.util.OptionalInt;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
-import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.isOptimizeTopNRanking;
 import static io.trino.matching.Capture.newCapture;
 import static io.trino.spi.predicate.Range.range;
 import static io.trino.sql.ir.Booleans.TRUE;
-import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.planner.iterative.rule.Util.toTopNRankingType;
 import static io.trino.sql.planner.plan.Patterns.filter;
 import static io.trino.sql.planner.plan.Patterns.project;
@@ -80,7 +78,6 @@ public class PushPredicateThroughProjectIntoWindow
 
     private final PlannerContext plannerContext;
     private final Pattern<FilterNode> pattern;
-    private final DomainTranslator domainTranslator;
 
     public PushPredicateThroughProjectIntoWindow(PlannerContext plannerContext)
     {
@@ -92,7 +89,6 @@ public class PushPredicateThroughProjectIntoWindow
                         .with(source().matching(window()
                                 .matching(window -> toTopNRankingType(window).isPresent())
                                 .capturedAs(WINDOW)))));
-        this.domainTranslator = new DomainTranslator(plannerContext.getMetadata());
     }
 
     @Override
@@ -118,11 +114,8 @@ public class PushPredicateThroughProjectIntoWindow
             return Result.empty();
         }
 
-        DomainTranslator.ExtractionResult extractionResult = DomainTranslator.getExtractionResult(
-                plannerContext,
-                context.getSession(),
-                filter.getPredicate());
-        TupleDomain<Symbol> tupleDomain = extractionResult.tupleDomain();
+        FilterConjuncts predicates = new FilterConjuncts(plannerContext, context.getSession(), filter.getPredicate());
+        TupleDomain<Symbol> tupleDomain = predicates.tupleDomain();
         OptionalInt upperBound = extractUpperBound(tupleDomain, rankingSymbol);
         if (upperBound.isEmpty()) {
             return Result.empty();
@@ -143,10 +136,7 @@ public class PushPredicateThroughProjectIntoWindow
             return Result.ofPlanNode(filter.replaceChildren(ImmutableList.of(project)));
         }
         // Remove the ranking domain because it is absorbed into the node
-        TupleDomain<Symbol> newTupleDomain = tupleDomain.filter((symbol, _) -> !symbol.equals(rankingSymbol));
-        Expression newPredicate = combineConjuncts(
-                extractionResult.remainingExpression(),
-                domainTranslator.toPredicate(getCharVarcharCoercion(context.getSession()), newTupleDomain));
+        Expression newPredicate = predicates.remainingPredicate(rankingSymbol);
         if (newPredicate.equals(TRUE)) {
             return Result.ofPlanNode(project);
         }

@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.In;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
@@ -315,6 +316,7 @@ public class TestPushFilterThroughBoolOrAggregation
     @Test
     public void testPushDownSymbolAndRetainFilter()
     {
+        In groupFilter = new In(new Reference(BIGINT, "g"), ImmutableList.of(new Constant(BIGINT, 7L), new Constant(BIGINT, 6L)));
         tester().assertThat(new PushFilterThroughBoolOrAggregationWithoutProject(tester().getPlannerContext()))
                 .on(p -> {
                     Symbol g = p.symbol("g", BIGINT);
@@ -323,7 +325,7 @@ public class TestPushFilterThroughBoolOrAggregation
                     return p.filter(
                             new Logical(AND,
                                     ImmutableList.of(
-                                            comparison(GREATER_THAN, g.toSymbolReference(), new Constant(BIGINT, 5L)),
+                                            groupFilter,
                                             new Coalesce(aggrBool.toSymbolReference(), FALSE))),
                             p.aggregation(builder -> builder
                                     .singleGroupingSet(g, bool)
@@ -335,7 +337,7 @@ public class TestPushFilterThroughBoolOrAggregation
                 })
                 .matches(
                         filter(
-                                comparison(GREATER_THAN, new Reference(BIGINT, "g"), new Constant(BIGINT, 5L)),
+                                groupFilter,
                                 project(
                                         ImmutableMap.of(
                                                 "g", expression(new Reference(BIGINT, "g")),
