@@ -56,7 +56,6 @@ import static io.trino.metadata.MetadataUtil.createQualifiedObjectName;
 import static io.trino.spi.StandardErrorCode.AMBIGUOUS_NAME;
 import static io.trino.spi.StandardErrorCode.COLUMN_ALREADY_EXISTS;
 import static io.trino.spi.StandardErrorCode.COLUMN_NOT_FOUND;
-import static io.trino.spi.StandardErrorCode.COLUMN_TYPE_UNKNOWN;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.TABLE_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.TYPE_NOT_FOUND;
@@ -65,7 +64,6 @@ import static io.trino.spi.connector.ConnectorCapabilities.NOT_NULL_COLUMN_CONST
 import static io.trino.sql.analyzer.ExpressionAnalyzer.analyzeDefaultColumnValue;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
 import static io.trino.sql.analyzer.TypeDescriptorTranslator.toTypeDescriptor;
-import static io.trino.type.UnknownType.UNKNOWN;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.function.Function.identity;
@@ -131,9 +129,6 @@ public class AddColumnTask
         if (element.getName().getParts().size() == 1) {
             accessControl.checkCanAddColumns(session.toSecurityContext(), qualifiedTableName);
 
-            if (type.equals(UNKNOWN)) {
-                throw semanticException(COLUMN_TYPE_UNKNOWN, element, "Unknown type '%s' for column '%s'", element.getType(), columnName);
-            }
             if (columns.containsKey(columnName.getValue().toLowerCase(ENGLISH))) {
                 if (!statement.isColumnNotExists()) {
                     throw semanticException(COLUMN_ALREADY_EXISTS, statement, "Column '%s' already exists", columnName);
