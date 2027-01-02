@@ -22,6 +22,8 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -67,6 +69,25 @@ public final class ControlFrames
     public static boolean isCommand(int type)
     {
         return type == CREATE_TASK || type == UPDATE_TASK || type == END_TASK || type == RELEASE_TASK;
+    }
+
+    /**
+     * Creates the id of a worker payload that is too large for a frame. The id names the task, so a
+     * coordinator that cannot accept the payload knows which task to give up on.
+     */
+    public static String workerPayloadId(Optional<TaskId> taskId)
+    {
+        return taskId.map(id -> id + "_").orElse("") + UUID.randomUUID();
+    }
+
+    /**
+     * The task named by the id of a worker payload, or empty for a welcome, which belongs to no task.
+     */
+    public static Optional<TaskId> workerPayloadTask(String payloadId)
+    {
+        // a query id has underscores, while the random part has none
+        int separator = payloadId.lastIndexOf('_');
+        return separator < 0 ? Optional.empty() : Optional.of(TaskId.valueOf(payloadId.substring(0, separator)));
     }
 
     public record Frame(int type, int flags, byte[] payload)

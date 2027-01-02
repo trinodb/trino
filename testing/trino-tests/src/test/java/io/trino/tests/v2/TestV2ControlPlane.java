@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Key;
+import com.google.inject.Module;
 import io.airlift.http.client.HeaderName;
 import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.Request;
@@ -100,14 +101,17 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.stream.LongStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.inject.util.Modules.EMPTY_MODULE;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
+import static io.airlift.http.client.HttpClientBinder.httpClientBinder;
 import static io.airlift.http.client.HttpUriBuilder.uriBuilderFrom;
 import static io.airlift.http.client.Request.Builder.fromRequest;
 import static io.airlift.http.client.Request.Builder.preparePost;
@@ -132,6 +136,7 @@ import static io.trino.execution.v2.control.V2ControlResource.VERSION_HEADER;
 import static io.trino.execution.v2.control.V2ControlResource.WORKER_INSTANCE_HEADER;
 import static io.trino.execution.v2.control.V2ControlResource.WORKER_NODE_HEADER;
 import static io.trino.spi.StandardErrorCode.REMOTE_HOST_GONE;
+import static io.trino.spi.StandardErrorCode.REMOTE_TASK_ERROR;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.testing.QueryAssertions.assertEqualsIgnoreOrder;
 import static io.trino.testing.assertions.Assert.assertEventually;
@@ -144,6 +149,7 @@ import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
 import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
@@ -580,11 +586,60 @@ public class TestV2ControlPlane
             MaterializedResult actual = queryRunner.execute(controlPlaneSession(session), sql);
             assertEqualsIgnoreOrder(actual.getMaterializedRows(), expected.getMaterializedRows());
             assertNoTasksLeft(queryRunner);
-            // wait until the coordinator fetched every message, since one it refuses breaks the stream
+            // wait until the coordinator took every message, since a failed fetch breaks the stream
             assertEventually(() -> assertThat(queryRunner.getServers())
                     .allSatisfy(server -> assertThat(server.getInstance(Key.get(WorkerControlService.class)).getSentPayloadBytes()).isZero()));
             // the control session of the worker, which every query shares, stayed open
             assertThat(queryRunner.getCoordinator().getInstance(Key.get(WorkerChannels.class)).getReconnects().getTotalCount()).isZero();
+        }
+    }
+
+    @Test
+    @Timeout(120)
+    public void testControlMessageThatCannotBeFetched()
+            throws Exception
+    {
+        AtomicBoolean missNextFetch = new AtomicBoolean();
+        try (DistributedQueryRunner queryRunner = createSmallQueryRunner(
+                1,
+                ImmutableMap.of(),
+                ImmutableMap.of("node-scheduler.include-coordinator", "false", "v2-control.http-client.max-response-content-length", "512kB"),
+                binder -> httpClientBinder(binder).bindGlobalFilter(request -> {
+                    if (request.getUri().getPath().startsWith("/v2/control/payload/") && missNextFetch.getAndSet(false)) {
+                        return fromRequest(request).setUri(request.getUri().resolve("missing")).build();
+                    }
+                    return request;
+                }));
+                ExecutorService executor = newSingleThreadExecutor(daemonThreadsNamed("test-v2-control-plane-%s"))) {
+            queryRunner.installPlugin(new MemoryPlugin());
+            queryRunner.createCatalog("memory", "memory");
+            // the filter on keys takes about 440 kB in a message, and the one on more_keys twice that, which is over the limit
+            queryRunner.execute("CREATE TABLE memory.default.keys AS SELECT sequential_number AS key FROM TABLE(sequence(0, 40000, 2))");
+            queryRunner.execute("CREATE TABLE memory.default.more_keys AS SELECT sequential_number AS key FROM TABLE(sequence(0, 80000, 2))");
+            queryRunner.installPlugin(new BlackHolePlugin());
+            queryRunner.createCatalog("blackhole", "blackhole");
+            // reads rows of zero for 5 seconds, so a query reading it still runs when the filter of its join reaches the coordinator
+            queryRunner.execute("CREATE TABLE blackhole.default.slow (a bigint) WITH (split_count = 1, pages_per_split = 5, rows_per_page = 1, page_processing_delay = '1s')");
+            WorkerChannels channels = queryRunner.getCoordinator().getInstance(Key.get(WorkerChannels.class));
+            Session session = broadcastProbeSession(queryRunner.getDefaultSession());
+
+            // a fetch that fails breaks the stream, and the worker sends the message again on the next one
+            missNextFetch.set(true);
+            MaterializedResult replayed = queryRunner.execute(controlPlaneSession(session), "SELECT count(*) FROM blackhole.default.slow JOIN memory.default.keys ON a = key");
+            assertThat(replayed.getOnlyValue()).isEqualTo(5L);
+            assertNoTasksLeft(queryRunner);
+            assertThat(channels.getReconnects().getTotalCount()).isEqualTo(1);
+
+            // a message larger than the coordinator accepts fails its query, while another query keeps using the stream
+            Future<MaterializedResult> otherQuery = executor.submit(() -> queryRunner.execute(controlPlaneSession(session), "SELECT count(*) FROM blackhole.default.slow"));
+            assertEventually(() -> assertThat(hostedTasks(queryRunner.getServers())).isNotEmpty());
+            @Language("SQL") String tooLarge = "SELECT count(*) FROM blackhole.default.slow JOIN memory.default.more_keys ON a = key";
+            assertThatThrownBy(() -> queryRunner.execute(controlPlaneSession(session), tooLarge))
+                    .hasMessageMatching("Control message for task \\S+ from node \\S+ is larger than v2-control.http-client.max-response-content-length of the coordinator");
+            assertThat(queryInfo(queryRunner, tooLarge).orElseThrow().getErrorCode()).isEqualTo(REMOTE_TASK_ERROR.toErrorCode());
+            assertThat(otherQuery.get(60, SECONDS).getOnlyValue()).isEqualTo(5L);
+            assertNoTasksLeft(queryRunner);
+            assertThat(channels.getReconnects().getTotalCount()).isEqualTo(1);
         }
     }
 
@@ -763,12 +818,19 @@ public class TestV2ControlPlane
     private static DistributedQueryRunner createSmallQueryRunner(int workerCount, Map<String, String> extraProperties, Map<String, String> coordinatorProperties)
             throws Exception
     {
+        return createSmallQueryRunner(workerCount, extraProperties, coordinatorProperties, EMPTY_MODULE);
+    }
+
+    private static DistributedQueryRunner createSmallQueryRunner(int workerCount, Map<String, String> extraProperties, Map<String, String> coordinatorProperties, Module additionalModule)
+            throws Exception
+    {
         return TpchQueryRunner.builder()
                 .setWorkerCount(workerCount)
                 .withConnectorProperties(ImmutableMap.of("tpch.partitioning-enabled", "false"))
                 .addExtraProperty("experimental.v2-execution-enabled", "true")
                 .addExtraProperties(extraProperties)
                 .setCoordinatorProperties(coordinatorProperties)
+                .setAdditionalModule(additionalModule)
                 .build();
     }
 
