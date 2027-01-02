@@ -63,6 +63,7 @@ import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_DAY;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_HOUR;
+import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
@@ -732,12 +733,12 @@ public final class PartitionTransforms
 
     private static int hashTimestampNanos(Block block, int position)
     {
-        return bucketHash(timestampToNanos((LongTimestamp) TIMESTAMP_NANOS.getObject(block, position)));
+        return bucketHash(floorDiv(timestampToNanos((LongTimestamp) TIMESTAMP_NANOS.getObject(block, position)), NANOSECONDS_PER_MICROSECOND));
     }
 
     private static int hashTimestampNanosWithTimeZone(Block block, int position)
     {
-        return bucketHash(timestampTzToNanos(getTimestampTzNanos(block, position)));
+        return bucketHash(floorDiv(timestampTzToNanos(getTimestampTzNanos(block, position)), NANOSECONDS_PER_MICROSECOND));
     }
 
     private static int hashVarchar(Block block, int position)

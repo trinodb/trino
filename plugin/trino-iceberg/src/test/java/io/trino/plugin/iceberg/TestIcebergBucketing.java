@@ -18,6 +18,7 @@ import io.trino.plugin.iceberg.PartitionTransforms.ColumnTransform;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.type.Decimals;
+import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.UuidType;
 import org.apache.iceberg.transforms.Transform;
@@ -52,12 +53,17 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TimeType.TIME_MICROS;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_DAY;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
+import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
+import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
+import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -162,6 +168,22 @@ public class TestIcebergBucketing
         assertBucketAndHashEquals("timestamptz", -13L, 1222449245);
         assertBucketAndHashEquals("timestamptz", LocalDateTime.of(2005, 9, 10, 13, 30, 15).toEpochSecond(UTC) * MICROSECONDS_PER_SECOND + 123_456, 1162062113);
         assertBucketAndHashEquals("timestamptz", LocalDateTime.of(1965, 1, 2, 13, 30, 15).toEpochSecond(UTC) * MICROSECONDS_PER_SECOND + 123_456, 236109233);  // before epoch
+
+        assertBucketAndHashEquals("timestamp_ns", null, null);
+        assertBucketAndHashEquals("timestamp_ns", 0L, 1669671676);
+        assertBucketAndHashEquals("timestamp_ns", 999L, 1669671676);
+        assertBucketAndHashEquals("timestamp_ns", 1000L, 1392991556);
+        assertBucketAndHashEquals("timestamp_ns", -1L, 1651860712);
+        assertBucketAndHashEquals("timestamp_ns", LocalDateTime.of(2005, 9, 10, 13, 30, 15).toEpochSecond(UTC) * NANOSECONDS_PER_SECOND + 123_456_789, 1162062113);
+        assertBucketAndHashEquals("timestamp_ns", LocalDateTime.of(1965, 1, 2, 13, 30, 15).toEpochSecond(UTC) * NANOSECONDS_PER_SECOND + 123_456_789, 236109233);  // before epoch
+
+        assertBucketAndHashEquals("timestamptz_ns", null, null);
+        assertBucketAndHashEquals("timestamptz_ns", 0L, 1669671676);
+        assertBucketAndHashEquals("timestamptz_ns", 999L, 1669671676);
+        assertBucketAndHashEquals("timestamptz_ns", 1000L, 1392991556);
+        assertBucketAndHashEquals("timestamptz_ns", -1L, 1651860712);
+        assertBucketAndHashEquals("timestamptz_ns", LocalDateTime.of(2005, 9, 10, 13, 30, 15).toEpochSecond(UTC) * NANOSECONDS_PER_SECOND + 123_456_789, 1162062113);
+        assertBucketAndHashEquals("timestamptz_ns", LocalDateTime.of(1965, 1, 2, 13, 30, 15).toEpochSecond(UTC) * NANOSECONDS_PER_SECOND + 123_456_789, 236109233);  // before epoch
     }
 
     /**
@@ -179,6 +201,10 @@ public class TestIcebergBucketing
         assertBucketAndHashEquals("time", LocalTime.of(22, 31, 8).toNanoOfDay() / NANOSECONDS_PER_MICROSECOND, -662762989 & Integer.MAX_VALUE);
         assertBucketAndHashEquals("timestamp", LocalDateTime.of(2017, 11, 16, 22, 31, 8).toEpochSecond(UTC) * MICROSECONDS_PER_SECOND, -2047944441 & Integer.MAX_VALUE);
         assertBucketAndHashEquals("timestamptz", LocalDateTime.of(2017, 11, 16, 14, 31, 8).toEpochSecond(ZoneOffset.ofHours(-8)) * MICROSECONDS_PER_SECOND, -2047944441 & Integer.MAX_VALUE);
+        assertBucketAndHashEquals("timestamp_ns", LocalDateTime.of(2017, 11, 16, 22, 31, 8).toEpochSecond(UTC) * NANOSECONDS_PER_SECOND, -2047944441 & Integer.MAX_VALUE);
+        assertBucketAndHashEquals("timestamp_ns", LocalDateTime.of(2017, 11, 16, 22, 31, 8).toEpochSecond(UTC) * NANOSECONDS_PER_SECOND + 1_001, -1207196810 & Integer.MAX_VALUE);
+        assertBucketAndHashEquals("timestamptz_ns", LocalDateTime.of(2017, 11, 16, 14, 31, 8).toEpochSecond(ZoneOffset.ofHours(-8)) * NANOSECONDS_PER_SECOND, -2047944441 & Integer.MAX_VALUE);
+        assertBucketAndHashEquals("timestamptz_ns", LocalDateTime.of(2017, 11, 16, 14, 31, 8).toEpochSecond(ZoneOffset.ofHours(-8)) * NANOSECONDS_PER_SECOND + 1_001, -1207196810 & Integer.MAX_VALUE);
         assertBucketAndHashEquals("string", "iceberg", 1210000089);
         assertBucketAndHashEquals("uuid", UUID.fromString("f79c3e09-677c-4bbd-a479-3f349cb785e7"), 1488055340);
         assertBucketAndHashEquals("fixed[4]", ByteBuffer.wrap(new byte[] {0x00, 0x01, 0x02, 0x03}), -188683207 & Integer.MAX_VALUE);
@@ -344,6 +370,21 @@ public class TestIcebergBucketing
             return LongTimestampWithTimeZone.fromEpochMillisAndFraction(
                     floorDiv(epochMicros, MICROSECONDS_PER_MILLISECOND),
                     floorMod(epochMicros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND,
+                    UTC_KEY.getKey());
+        }
+
+        if (trinoType == TIMESTAMP_NANOS) {
+            long epochNanos = (long) icebergValue;
+            return new LongTimestamp(
+                    floorDiv(epochNanos, NANOSECONDS_PER_MICROSECOND),
+                    floorMod(epochNanos, NANOSECONDS_PER_MICROSECOND) * PICOSECONDS_PER_NANOSECOND);
+        }
+
+        if (trinoType == TIMESTAMP_TZ_NANOS) {
+            long epochNanos = (long) icebergValue;
+            return LongTimestampWithTimeZone.fromEpochMillisAndFraction(
+                    floorDiv(epochNanos, NANOSECONDS_PER_MILLISECOND),
+                    floorMod(epochNanos, NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND,
                     UTC_KEY.getKey());
         }
 

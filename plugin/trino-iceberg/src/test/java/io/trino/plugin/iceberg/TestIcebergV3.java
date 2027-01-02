@@ -691,6 +691,32 @@ public class TestIcebergV3
     }
 
     @Test
+    void testTimestampNanoBucketPartition()
+    {
+        testTimestampNanoBucketPartition(
+                "TIMESTAMP(9)",
+                "TIMESTAMP '2022-07-26 12:13:14.123456789'",
+                "TIMESTAMP '2022-07-26 12:13:14.222222222'");
+        testTimestampNanoBucketPartition(
+                "TIMESTAMP(9) WITH TIME ZONE",
+                "TIMESTAMP '2022-07-26 12:13:14.123456789 UTC'",
+                "TIMESTAMP '2022-07-26 12:13:14.222222222 UTC'");
+    }
+
+    private void testTimestampNanoBucketPartition(String type, String firstValue, String secondValue)
+    {
+        // The values are in different Iceberg buckets, but their hashes in nanoseconds are in the same bucket
+        try (TestTable table = newTrinoTable("test_nano_bucket_partition", "(x " + type + ") WITH (partitioning = ARRAY['bucket(x, 2)'])")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES " + firstValue + ", " + secondValue, 2);
+
+            assertThat(query("SELECT x FROM " + table.getName() + " WHERE x = " + firstValue))
+                    .matches("VALUES " + firstValue);
+            assertThat(query("SELECT x FROM " + table.getName() + " WHERE x = " + secondValue))
+                    .matches("VALUES " + secondValue);
+        }
+    }
+
+    @Test
     void testTimestampNanoWithTimeZone()
             throws IOException
     {
