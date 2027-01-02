@@ -23,10 +23,12 @@ import io.trino.FeaturesConfig;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.v2.memory.MaintenanceHeadroom;
 import io.trino.execution.v2.spill.TieredSpillConfig;
+import io.trino.spi.memory.MemoryPoolInfo;
 
 import java.lang.management.ManagementFactory;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 import static com.google.common.base.Verify.verify;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
@@ -40,6 +42,7 @@ public final class LocalMemoryManager
 
     private final MemoryPool memoryPool;
     private final MaintenanceHeadroom maintenanceHeadroom;
+    private volatile BooleanSupplier reclaimingMemory = () -> false;
 
     private static final Supplier<Integer> AVAILABLE_PROCESSORS = Suppliers
             .memoizeWithExpiration(Runtime.getRuntime()::availableProcessors, 30, TimeUnit.SECONDS);
@@ -143,7 +146,16 @@ public final class LocalMemoryManager
 
     public MemoryInfo getInfo()
     {
-        return new MemoryInfo(AVAILABLE_PROCESSORS.get(), SYSTEM_CPU_LOAD.get(), memoryPool.getInfo());
+        MemoryPoolInfo pool = memoryPool.getInfo();
+        return new MemoryInfo(AVAILABLE_PROCESSORS.get(), SYSTEM_CPU_LOAD.get(), pool, reclaimingMemory.getAsBoolean() && pool.getFreeBytes() <= 0);
+    }
+
+    /**
+     * Sets the check for whether queries free memory when the pool is exhausted.
+     */
+    public void setReclaimingMemorySupplier(BooleanSupplier reclaimingMemory)
+    {
+        this.reclaimingMemory = requireNonNull(reclaimingMemory, "reclaimingMemory is null");
     }
 
     public MemoryPool getMemoryPool()

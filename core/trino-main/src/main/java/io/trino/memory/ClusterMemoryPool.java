@@ -134,7 +134,7 @@ public class ClusterMemoryPool
         for (MemoryInfo info : memoryInfos) {
             MemoryPoolInfo poolInfo = info.getPool();
             nodes++;
-            if (poolInfo.getFreeBytes() + poolInfo.getReservedRevocableBytes() <= 0) {
+            if (info.outOfMemory()) {
                 blockedNodes++;
             }
             totalDistributedBytes += poolInfo.getMaxBytes();

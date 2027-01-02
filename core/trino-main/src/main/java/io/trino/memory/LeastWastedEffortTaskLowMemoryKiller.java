@@ -66,7 +66,7 @@ public class LeastWastedEffortTaskLowMemoryKiller
             if (memoryPool == null) {
                 continue;
             }
-            if (memoryPool.getFreeBytes() + memoryPool.getReservedRevocableBytes() > 0) {
+            if (!node.outOfMemory()) {
                 continue;
             }
 

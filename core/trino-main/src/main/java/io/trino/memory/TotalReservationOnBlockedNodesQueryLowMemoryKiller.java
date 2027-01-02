@@ -39,7 +39,7 @@ public class TotalReservationOnBlockedNodesQueryLowMemoryKiller
             if (memoryPool == null) {
                 continue;
             }
-            if (memoryPool.getFreeBytes() + memoryPool.getReservedRevocableBytes() > 0) {
+            if (!node.outOfMemory()) {
                 continue;
             }
             Map<QueryId, Long> queryMemoryReservations = memoryPool.getQueryMemoryReservations();

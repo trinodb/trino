@@ -190,7 +190,8 @@ public class BenchmarkBinPackingNodeAllocator
                             taskMemoryUsage.entrySet().stream()
                                     .collect(toImmutableMap(
                                             entry -> entry.getKey().toString(),
-                                            entry -> entry.getValue().toBytes()))));
+                                            entry -> entry.getValue().toBytes()))),
+                    false);
         }
 
         private void assertAcquired(NodeAllocator.NodeLease lease)

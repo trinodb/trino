@@ -142,7 +142,8 @@ public class TestBinPackingNodeAllocator
                                 .collect(toImmutableMap(
                                         entry -> entry.getKey().toString(),
                                         entry -> entry.getValue().toBytes())),
-                        ImmutableMap.of()));
+                        ImmutableMap.of()),
+                false);
     }
 
     @AfterEach

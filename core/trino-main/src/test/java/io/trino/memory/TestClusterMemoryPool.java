@@ -68,7 +68,7 @@ public class TestClusterMemoryPool
         worker1Pool.reserve(query1Task, "TableScan", 100);
         worker1Pool.reserve(query2Task, "Exchange", 200);
         worker1Pool.reserveRevocable(query1Task, 100);
-        MemoryInfo worker1 = new MemoryInfo(8, 0.25, worker1Pool.getInfo());
+        MemoryInfo worker1 = new MemoryInfo(8, 0.25, worker1Pool.getInfo(), false);
 
         // Blocked worker: freeBytes (1000 - 1000 - 50 = -50) + reservedRevocableBytes (50) <= 0
         MemoryPool worker2Pool = new MemoryPool(DataSize.ofBytes(1_000));
@@ -77,7 +77,7 @@ public class TestClusterMemoryPool
         worker2Pool.reserve(query2Task, "Exchange", 350);
         worker2Pool.free(query2Task, "FORCE_FREE", 50);
         worker2Pool.reserveRevocable(query1Task, 50);
-        MemoryInfo worker2 = new MemoryInfo(8, 0.50, worker2Pool.getInfo());
+        MemoryInfo worker2 = new MemoryInfo(8, 0.50, worker2Pool.getInfo(), false);
 
         ClusterMemoryPool pool = new ClusterMemoryPool();
         pool.update(ImmutableList.of(worker1, worker2), 2);
@@ -92,6 +92,10 @@ public class TestClusterMemoryPool
         assertThat(pool.getQueryMemoryReservations()).containsExactlyInAnyOrderEntriesOf(ImmutableMap.of(
                 query1, 1_100L,
                 query2, 500L));
+
+        // A worker that still reclaims memory is not blocked
+        pool.update(ImmutableList.of(worker1, new MemoryInfo(8, 0.50, worker2Pool.getInfo(), true)), 2);
+        assertThat(pool.getBlockedNodes()).isZero();
 
         MemoryPoolInfo info = pool.getInfo();
         assertThat(info.getMaxBytes()).isEqualTo(2_000);
@@ -119,11 +123,11 @@ public class TestClusterMemoryPool
 
         MemoryPool worker1Pool = new MemoryPool(DataSize.ofBytes(1_000));
         worker1Pool.reserve(query1Task, "Scan", 400);
-        MemoryInfo worker1 = new MemoryInfo(4, 0.1, worker1Pool.getInfo());
+        MemoryInfo worker1 = new MemoryInfo(4, 0.1, worker1Pool.getInfo(), false);
 
         MemoryPool worker2Pool = new MemoryPool(DataSize.ofBytes(1_000));
         worker2Pool.reserve(query1Task, "Scan", 600);
-        MemoryInfo worker2 = new MemoryInfo(4, 0.1, worker2Pool.getInfo());
+        MemoryInfo worker2 = new MemoryInfo(4, 0.1, worker2Pool.getInfo(), false);
 
         ClusterMemoryPool pool = new ClusterMemoryPool();
         List<MemoryInfo> mutableInput = new ArrayList<>(List.of(worker1, worker2));

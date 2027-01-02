@@ -88,6 +88,7 @@ import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.execution.NodeResourceController.MAX_RECLAIM_NANOS;
 import static io.trino.execution.SplitRunner.BlockedReason.SOURCE;
 import static io.trino.execution.SqlTask.createSqlTask;
 import static io.trino.execution.TaskTestUtils.createTestingPlanner;
@@ -467,6 +468,44 @@ final class TestNodeResourceController
     }
 
     @Test
+    void testReclaimingMemory()
+    {
+        try (Fixture fixture = new Fixture("reclaiming", kib(1000), kib(128))) {
+            DynamicQueryBudget budget = new DynamicQueryBudget(new QueryId("q"), fixture.pool, kib(1000), kib(1000), BudgetMode.SPILL_AT_BUDGET);
+            fixture.queries.add(new ManagedQuery(new QueryId("q"), budget, Instant.ofEpochSecond(1), _ -> {}));
+            NodeResourceController controller = fixture.controller(V2PressureAction.EVACUATE, 0.85, 0.65);
+            TaskId task = taskId("q", 0);
+            assertThat(budget.tryReserve(task, "agg", kib(900))).isTrue();
+            var owner = new SimpleOwner(kib(900));
+            try (OwnerHandle _ = budget.registerOwner(owner, (_, _) -> {})) {
+                // An exhausted pool with something to spill counts only for a limited time
+                fixture.pool.reserve(task, "other", kib(100));
+                assertThat(controller.isReclaimingMemory(1)).isTrue();
+                assertThat(fixture.controller(V2PressureAction.KILL, 0.85, 0.65).isReclaimingMemory(1)).isFalse();
+                assertThat(controller.isReclaimingMemory(1 + MAX_RECLAIM_NANOS)).isTrue();
+                assertThat(controller.isReclaimingMemory(2 + MAX_RECLAIM_NANOS)).isFalse();
+
+                // Memory that was freed just now counts too
+                fixture.pool.free(task, "other", kib(100));
+                assertThat(controller.isReclaimingMemory(3 + MAX_RECLAIM_NANOS)).isTrue();
+
+                // Free memory in between starts the time again
+                fixture.pool.reserve(task, "other", kib(100));
+                assertThat(controller.isReclaimingMemory(4 + MAX_RECLAIM_NANOS)).isTrue();
+
+                owner.reclaimable = 0;
+                assertThat(controller.isReclaimingMemory(5 + MAX_RECLAIM_NANOS)).isFalse();
+                owner.reclaimable = kib(900);
+
+                fixture.pool.free(task, "other", kib(100));
+                controller.reconcileNow();
+                fixture.pool.reserve(task, "other", kib(100));
+                assertThat(controller.isReclaimingMemory(5 + 2 * MAX_RECLAIM_NANOS)).isTrue();
+            }
+        }
+    }
+
+    @Test
     void testElasticBudgetAppliesOnlyToSpillAtBudgetAndRaisesStockLimit()
     {
         long poolBytes = kib(1000);
@@ -807,6 +846,7 @@ final class TestNodeResourceController
                         fixture.pool,
                         racingSupplier,
                         fixture.boundHook::set,
+                        _ -> {},
                         fixture.executor,
                         V2PressureAction.EVACUATE,
                         200,
@@ -1099,7 +1139,7 @@ final class TestNodeResourceController
 
         private NodeResourceController controller(V2PressureAction pressureAction, long reconcileIntervalMillis, double highWatermark, double lowWatermark)
         {
-            return new NodeResourceController(pool, () -> queries, boundHook::set, executor, pressureAction, reconcileIntervalMillis, highWatermark, lowWatermark);
+            return new NodeResourceController(pool, () -> queries, boundHook::set, _ -> {}, executor, pressureAction, reconcileIntervalMillis, highWatermark, lowWatermark);
         }
 
         @Override
