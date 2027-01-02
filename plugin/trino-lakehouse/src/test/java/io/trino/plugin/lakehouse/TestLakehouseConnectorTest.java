@@ -446,6 +446,17 @@ public class TestLakehouseConnectorTest
                     .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "bucket_execution_enabled", "true")
                     .build();
             assertQuery(session, "SELECT a FROM " + iceberg.getName() + " JOIN " + hive.getName() + " USING (a)", "VALUES 2");
+            // Keep a filter on the Hive scan so the Iceberg source supplies the union partitioning.
+            assertQuery(
+                    session,
+                    """
+                    SELECT a, count(*) FROM (
+                        SELECT a FROM %s WHERE random() >= 0
+                        UNION ALL
+                        SELECT a FROM %s
+                    ) GROUP BY a
+                    """.formatted(hive.getName(), iceberg.getName()),
+                    "VALUES (1, 1), (2, 2), (3, 1)");
         }
     }
 

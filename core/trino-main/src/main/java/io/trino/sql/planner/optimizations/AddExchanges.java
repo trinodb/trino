@@ -948,11 +948,6 @@ public class AddExchanges
             return input -> inputToOutput.get(input).stream().findFirst();
         }
 
-        private <T> Function<T, T> createDirectTranslator(SetMultimap<T, T> inputToOutput)
-        {
-            return input -> inputToOutput.get(input).iterator().next();
-        }
-
         @Override
         public PlanWithProperties visitJoin(JoinNode node, PreferredProperties preferredProperties)
         {
@@ -1277,37 +1272,144 @@ public class AddExchanges
                             .build());
         }
 
-        private Function<Symbol, Optional<Symbol>> outputToInputTranslator(UnionNode node, int sourceIndex)
+        private static Function<Symbol, Symbol> outputToInputTranslator(UnionNode node, int sourceIndex)
         {
-            return symbol -> Optional.of(node.getSymbolMapping().get(symbol).get(sourceIndex));
+            return symbol -> node.getSymbolMapping().get(symbol).get(sourceIndex);
         }
 
-        private Partitioning selectUnionPartitioning(UnionNode node, PreferredProperties.PartitioningProperties parentPreference)
+        private PlanWithProperties planPartitionedUnion(UnionNode node, PreferredProperties.PartitioningProperties parentPreference)
         {
-            // Use the parent's requested partitioning if available
-            if (parentPreference.getPartitioning().isPresent()) {
-                return parentPreference.getPartitioning().get();
-            }
-
-            // Try planning the children to see if any of them naturally produce a partitioning (for now, just select the first)
+            // Plan each source once. If the parent specifies a partitioning, use it for all sources.
+            // Otherwise, ask for the preferred columns until a source supplies a suitable partitioning.
+            // Pass it to later sources and try to push it into earlier scans. If no source qualifies,
+            // fall back to hash partitioning on the preferred columns.
             boolean nullsAndAnyReplicated = parentPreference.isNullsAndAnyReplicated();
+            PreferredProperties.PartitioningProperties unionPreference = parentPreference;
+            List<PlanWithProperties> plannedSources = new ArrayList<>();
+            int sourcesToPushPartitioningInto = 0;
             for (int sourceIndex = 0; sourceIndex < node.getSources().size(); sourceIndex++) {
-                PreferredProperties.PartitioningProperties childPartitioning = parentPreference.translate(outputToInputTranslator(node, sourceIndex)).get();
-                PreferredProperties childPreferred = PreferredProperties.builder()
-                        .global(PreferredProperties.Global.distributed(childPartitioning.withNullsAndAnyReplicated(nullsAndAnyReplicated)))
+                PreferredProperties.PartitioningProperties sourcePartitioning = unionPreference.translate(outputToInputTranslator(node, sourceIndex).andThen(Optional::of)).orElseThrow();
+                PreferredProperties sourcePreferred = PreferredProperties.builder()
+                        .global(PreferredProperties.Global.distributed(sourcePartitioning))
                         .build();
-                PlanWithProperties child = node.getSources().get(sourceIndex).accept(this, childPreferred);
-                // Don't select a single node partitioning so that we maintain query parallelism
-                // Theoretically, if all children are single partitioned on the same node we could choose a single
-                // partitioning, but as this only applies to a union of two values nodes, it isn't worth the added complexity
-                if (child.getProperties().isNodePartitionedOn(childPartitioning.getPartitioningColumns(), nullsAndAnyReplicated, isUseExactPartitioning(session)) && !child.getProperties().isSingleNode()) {
-                    Function<Symbol, Optional<Symbol>> childToParent = createTranslator(createMapping(node.sourceOutputLayout(sourceIndex), node.getOutputSymbols()));
-                    return child.getProperties().translate(childToParent).getNodePartitioning().get();
+                PlanWithProperties source = node.getSources().get(sourceIndex).accept(this, sourcePreferred);
+                plannedSources.add(source);
+
+                if (unionPreference.getPartitioning().isPresent()) {
+                    continue;
+                }
+
+                ActualProperties properties = source.getProperties();
+                // Choosing a single-node source would serialize the entire union.
+                if (properties.isSingleNode() || !properties.isNodePartitionedOn(sourcePartitioning.getPartitioningColumns(), nullsAndAnyReplicated, isUseExactPartitioning(session))) {
+                    continue;
+                }
+
+                Optional<Partitioning> partitioning = findUnionOutputPartitioning(node, sourceIndex, properties, parentPreference.getPartitioningColumns());
+                if (partitioning.isPresent()) {
+                    unionPreference = PreferredProperties.PartitioningProperties.partitioned(partitioning.get()).withNullsAndAnyReplicated(nullsAndAnyReplicated);
+                    if (partitioning.get().getHandle().getCatalogHandle().isPresent() && isUseTableScanNodePartitioning(session)) {
+                        sourcesToPushPartitioningInto = sourceIndex;
+                    }
                 }
             }
 
-            // Otherwise, choose an arbitrary partitioning over the columns
-            return Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.copyOf(parentPreference.getPartitioningColumns()));
+            Partitioning outputPartitioning = unionPreference.getPartitioning()
+                    .orElseGet(() -> Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.copyOf(parentPreference.getPartitioningColumns())));
+            ImmutableList.Builder<PlanNode> sources = ImmutableList.builder();
+            for (int sourceIndex = 0; sourceIndex < plannedSources.size(); sourceIndex++) {
+                Partitioning inputPartitioning = outputPartitioning.translate(outputToInputTranslator(node, sourceIndex));
+                PlanWithProperties source = plannedSources.get(sourceIndex);
+                if (sourceIndex < sourcesToPushPartitioningInto) {
+                    source = pushUnionPartitioning(source.getNode(), PreferredProperties.PartitioningProperties.partitioned(inputPartitioning)).orElse(source);
+                }
+                if (!source.getProperties().isCompatibleTablePartitioningWith(inputPartitioning, nullsAndAnyReplicated, plannerContext.getMetadata(), session)) {
+                    source = withDerivedProperties(
+                            partitionedExchange(
+                                    idAllocator.getNextId(),
+                                    REMOTE,
+                                    source.getNode(),
+                                    new PartitioningScheme(
+                                            inputPartitioning,
+                                            source.getNode().getOutputSymbols(),
+                                            nullsAndAnyReplicated,
+                                            Optional.empty(),
+                                            OptionalInt.empty(),
+                                            OptionalInt.empty())),
+                            source.getProperties());
+                }
+                sources.add(source.getNode());
+            }
+
+            return new PlanWithProperties(
+                    node.replaceChildren(sources.build()),
+                    ActualProperties.builder()
+                            .global(partitionedOn(outputPartitioning).withReplicatedNulls(nullsAndAnyReplicated))
+                            .build());
+        }
+
+        private Optional<Partitioning> findUnionOutputPartitioning(UnionNode node, int sourceIndex, ActualProperties properties, Set<Symbol> columns)
+        {
+            // A union output may be constant in only one source, and multiple outputs can map
+            // to the same input. Check the translated partitioning on the union outputs as well.
+            Function<Symbol, Optional<Symbol>> toOutput = createTranslator(createMapping(node.sourceOutputLayout(sourceIndex), node.getOutputSymbols()));
+            return properties.translate(toOutput).getNodePartitioning()
+                    .filter(candidate -> isUseExactPartitioning(session)
+                            ? candidate.isPartitionedOnExactly(columns, ImmutableSet.of())
+                            : candidate.isPartitionedOn(columns, ImmutableSet.of()));
+        }
+
+        private Optional<PlanWithProperties> pushUnionPartitioning(PlanNode node, PreferredProperties.PartitioningProperties partitioning)
+        {
+            // Push a later source's connector partitioning into an earlier scan through filters
+            // and projections that pass the partitioning keys through as symbol references.
+            if (node instanceof TableScanNode scan) {
+                return pushPartitioningIntoTableScan(plannerContext.getMetadata(), session, scan, partitioning)
+                        .map(result -> new PlanWithProperties(result, deriveProperties(result, ImmutableList.of())));
+            }
+            if (node instanceof FilterNode filter) {
+                return pushUnionPartitioning(filter.getSource(), partitioning)
+                        .map(source -> rebaseAndDeriveProperties(filter, source));
+            }
+            if (node instanceof ProjectNode project) {
+                Map<Symbol, Symbol> identities = computeIdentityTranslations(project.getAssignments());
+                return partitioning.translate(symbol -> Optional.ofNullable(identities.get(symbol)))
+                        .flatMap(translated -> pushUnionPartitioning(project.getSource(), translated))
+                        .map(source -> rebaseAndDeriveProperties(project, source));
+            }
+
+            // The exchange below an aggregation or window keeps the operator partitioned on all its keys
+            if (ignoreDownStreamPreferences(session)) {
+                return Optional.empty();
+            }
+
+            // A scan partitioned on the grouping or window keys, or on a subset of them unless
+            // exact partitioning is required, can also make the exchange below the aggregation
+            // or window redundant.
+            List<Symbol> requiredKeys = switch (node) {
+                case AggregationNode aggregation when !aggregation.hasEmptyGroupingSet() -> aggregation.getGroupingKeys();
+                case WindowNode window -> window.getPartitionBy();
+                case RowNumberNode rowNumber -> rowNumber.getPartitionBy();
+                case TopNRankingNode ranking -> ranking.getPartitionBy();
+                default -> ImmutableList.of();
+            };
+            if (requiredKeys.isEmpty() || !requiredKeys.containsAll(partitioning.getPartitioningColumns())) {
+                return Optional.empty();
+            }
+            if (!(getOnlyElement(node.getSources()) instanceof ExchangeNode exchange) ||
+                    exchange.getScope() != REMOTE || exchange.getType() != REPARTITION ||
+                    exchange.getPartitioningScheme().isReplicateNullsAndAny() ||
+                    !exchange.getInputs().equals(ImmutableList.of(exchange.getOutputSymbols()))) {
+                return Optional.empty();
+            }
+            PlanNode input = getOnlyElement(exchange.getSources());
+            if (input instanceof TopNRankingNode ranking && ranking.isPartial()) {
+                // The partial ranking only reduces the data sent through the exchange
+                input = ranking.getSource();
+            }
+            return pushUnionPartitioning(input, partitioning)
+                    .filter(source -> isNodePartitionedOn(source.getProperties(), requiredKeys))
+                    .map(source -> rebaseAndDeriveProperties(node, source));
         }
 
         @Override
@@ -1315,57 +1417,7 @@ public class AddExchanges
         {
             Optional<PreferredProperties.Global> parentGlobal = parentPreference.getGlobalProperties();
             if (parentGlobal.isPresent() && parentGlobal.get().isDistributed() && parentGlobal.get().getPartitioningProperties().isPresent()) {
-                PreferredProperties.PartitioningProperties parentPartitioningPreference = parentGlobal.get().getPartitioningProperties().get();
-                boolean nullsAndAnyReplicated = parentPartitioningPreference.isNullsAndAnyReplicated();
-                Partitioning desiredParentPartitioning = selectUnionPartitioning(node, parentPartitioningPreference);
-
-                ImmutableList.Builder<PlanNode> partitionedSources = ImmutableList.builder();
-                ImmutableListMultimap.Builder<Symbol, Symbol> outputToSourcesMappingBuilder = ImmutableListMultimap.builder();
-
-                for (int sourceIndex = 0; sourceIndex < node.getSources().size(); sourceIndex++) {
-                    List<Symbol> sourceOutputLayout = node.sourceOutputLayout(sourceIndex);
-                    Partitioning childPartitioning = desiredParentPartitioning.translate(createDirectTranslator(createMapping(node.getOutputSymbols(), sourceOutputLayout)));
-
-                    PreferredProperties childPreferred = PreferredProperties.builder()
-                            .global(PreferredProperties.Global.distributed(PreferredProperties.PartitioningProperties.partitioned(childPartitioning)
-                                    .withNullsAndAnyReplicated(nullsAndAnyReplicated)))
-                            .build();
-
-                    PlanWithProperties source = node.getSources().get(sourceIndex).accept(this, childPreferred);
-                    if (!source.getProperties().isCompatibleTablePartitioningWith(childPartitioning, nullsAndAnyReplicated, plannerContext.getMetadata(), session)) {
-                        source = withDerivedProperties(
-                                partitionedExchange(
-                                        idAllocator.getNextId(),
-                                        REMOTE,
-                                        source.getNode(),
-                                        new PartitioningScheme(
-                                                childPartitioning,
-                                                source.getNode().getOutputSymbols(),
-                                                nullsAndAnyReplicated,
-                                                Optional.empty(),
-                                                OptionalInt.empty(),
-                                                OptionalInt.empty())),
-                                source.getProperties());
-                    }
-                    partitionedSources.add(source.getNode());
-
-                    for (int column = 0; column < node.getOutputSymbols().size(); column++) {
-                        outputToSourcesMappingBuilder.put(node.getOutputSymbols().get(column), sourceOutputLayout.get(column));
-                    }
-                }
-                ImmutableListMultimap<Symbol, Symbol> outputToSourcesMapping = outputToSourcesMappingBuilder.build();
-                UnionNode newNode = new UnionNode(
-                        node.getId(),
-                        partitionedSources.build(),
-                        outputToSourcesMapping,
-                        ImmutableList.copyOf(outputToSourcesMapping.keySet()));
-
-                return new PlanWithProperties(
-                        newNode,
-                        ActualProperties.builder()
-                                .global(partitionedOn(desiredParentPartitioning))
-                                .build()
-                                .withReplicatedNulls(parentPartitioningPreference.isNullsAndAnyReplicated()));
+                return planPartitionedUnion(node, parentGlobal.get().getPartitioningProperties().get());
             }
 
             // first, classify children into partitioned and unpartitioned
