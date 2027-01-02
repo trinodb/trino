@@ -23,7 +23,9 @@ Returns the host from `url`.
 
 :::{function} url_extract_parameter(url, name) -> varchar
 Returns the value of the first query string parameter named `name`
-from `url`. Parameter extraction is handled in the typical manner
+from `url`. Parameter names and values are URL decoded, so `name` is
+matched against the decoded parameter names. Parameter
+extraction is handled in the typical manner
 as specified by {rfc}`1866#section-8.2.1`.
 :::
 

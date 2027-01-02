@@ -97,6 +97,35 @@ public class TestUrlFunctions
                 .hasType(createVarcharType(54))
                 .isEqualTo("c");
 
+        // names are decoded before they are matched
+        assertThat(assertions.expression("url_extract_parameter('https://example.test/?%61=first&a=second', 'a')"))
+                .hasType(createVarcharType(40))
+                .isEqualTo("first");
+
+        assertThat(assertions.expression("url_extract_parameter('https://example.test/?a%20b=first&a+b=second', 'a b')"))
+                .hasType(createVarcharType(44))
+                .isEqualTo("first");
+
+        assertThat(assertions.expression("url_extract_parameter('https://example.test/?a%26b%3Dc=ok', 'a&b=c')"))
+                .hasType(createVarcharType(34))
+                .isEqualTo("ok");
+
+        assertThat(assertions.expression("url_extract_parameter('https://example.test/?a%2Bb=plus&a+b=space', 'a+b')"))
+                .hasType(createVarcharType(42))
+                .isEqualTo("plus");
+
+        assertThat(assertions.expression("url_extract_parameter('https://example.test/?%E2%98%83=snowman', '\u2603')"))
+                .hasType(createVarcharType(39))
+                .isEqualTo("snowman");
+
+        assertThat(assertions.expression("url_extract_parameter('https://example.test/?%61&a=second', 'a')"))
+                .hasType(createVarcharType(34))
+                .isEqualTo("");
+
+        assertThat(assertions.expression("url_extract_parameter('https://example.test/?' || url_encode('a b') || '=ok', 'a b')"))
+                .asString()
+                .isEqualTo("ok");
+
         assertThat(assertions.expression("url_extract_parameter('foo', 'k1')"))
                 .isNull(createVarcharType(3));
     }
