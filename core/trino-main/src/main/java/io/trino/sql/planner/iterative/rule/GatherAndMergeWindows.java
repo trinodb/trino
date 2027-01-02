@@ -31,16 +31,17 @@ import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.WindowNode;
 
-import java.util.Iterator;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.PriorityQueue;
 import java.util.Set;
-import java.util.stream.IntStream;
-import java.util.stream.Stream;
 
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.matching.Capture.newCapture;
 import static io.trino.sql.planner.iterative.rule.Util.restrictOutputs;
 import static io.trino.sql.planner.iterative.rule.Util.transpose;
@@ -57,13 +58,287 @@ public final class GatherAndMergeWindows
     {
         // TODO convert to a pattern that allows for a sequence of ProjectNode, instead
         // of a canned number, once the pattern system supports it.
-        return IntStream.range(0, 5)
-                .boxed()
-                .flatMap(numProjects ->
-                        Stream.of(
-                                new MergeAdjacentWindowsOverProjects(numProjects),
-                                new SwapAdjacentWindowsBySpecifications(numProjects)))
-                .collect(toImmutableSet());
+        ImmutableSet.Builder<Rule<?>> rules = ImmutableSet.builder();
+        rules.add(new GatherAndMergeWindowChain());
+        for (int numProjects = 0; numProjects < 5; numProjects++) {
+            rules.add(new MergeAdjacentWindowsOverProjects(numProjects));
+            rules.add(new SwapAdjacentWindowsBySpecifications(numProjects));
+        }
+        return rules.build();
+    }
+
+    public static class GatherAndMergeWindowChain
+            implements Rule<WindowNode>
+    {
+        private static final Pattern<WindowNode> PATTERN = window();
+
+        @Override
+        public Pattern<WindowNode> getPattern()
+        {
+            return PATTERN;
+        }
+
+        @Override
+        public Result apply(WindowNode root, Captures captures, Context context)
+        {
+            PlanNode firstChild = context.getLookup().resolve(root.getSource());
+            if (!(firstChild instanceof WindowNode) && !(firstChild instanceof ProjectNode)) {
+                return Result.empty();
+            }
+
+            List<WindowNode> topDownWindows = new ArrayList<>();
+            topDownWindows.add(root);
+            List<ProjectNode> uncheckedProjects = null;
+
+            boolean hasIdentityProjects = false;
+            boolean sawIdentityProjectSinceLastWindow = false;
+            boolean strictlySortedWithDistinctSpecs = true;
+
+            PlanNode current = root.getSource();
+            PlanNode baseSource = current;
+            WindowNode previousWindow = root;
+
+            while (true) {
+                PlanNode resolved = context.getLookup().resolve(current);
+                if (resolved instanceof WindowNode windowNode) {
+                    if (strictlySortedWithDistinctSpecs && compareSpecifications(previousWindow, windowNode) <= 0) {
+                        if (uncheckedProjects != null) {
+                            for (ProjectNode projectNode : uncheckedProjects) {
+                                if (!projectNode.isIdentity()) {
+                                    // A non-identity projection separates the strictly sorted prefix above
+                                    // from this window, so the maximal identity-connected chain at root
+                                    // needs no reordering or merging.
+                                    return Result.empty();
+                                }
+                            }
+                            hasIdentityProjects = true;
+                            uncheckedProjects = null;
+                        }
+                        strictlySortedWithDistinctSpecs = false;
+                    }
+                    else if (!strictlySortedWithDistinctSpecs && sawIdentityProjectSinceLastWindow) {
+                        hasIdentityProjects = true;
+                        sawIdentityProjectSinceLastWindow = false;
+                    }
+
+                    topDownWindows.add(windowNode);
+                    previousWindow = windowNode;
+                    current = windowNode.getSource();
+                    baseSource = current;
+                }
+                else if (resolved instanceof ProjectNode projectNode) {
+                    if (strictlySortedWithDistinctSpecs) {
+                        if (uncheckedProjects == null) {
+                            uncheckedProjects = new ArrayList<>();
+                        }
+                        uncheckedProjects.add(projectNode);
+                    }
+                    else {
+                        if (!projectNode.isIdentity()) {
+                            break;
+                        }
+                        sawIdentityProjectSinceLastWindow = true;
+                    }
+                    current = projectNode.getSource();
+                }
+                else {
+                    break;
+                }
+            }
+
+            int count = topDownWindows.size();
+            if (count < 2 || strictlySortedWithDistinctSpecs) {
+                return Result.empty();
+            }
+
+            WindowNode[] windows = new WindowNode[count];
+            for (int i = 0; i < count; i++) {
+                windows[i] = topDownWindows.get(count - 1 - i);
+            }
+
+            Map<Symbol, Integer> creatorBySymbol = new HashMap<>(count * 2);
+            for (int i = 0; i < count; i++) {
+                for (Symbol created : windows[i].getWindowFunctions().keySet()) {
+                    if (creatorBySymbol.put(created, i) != null) {
+                        // A window recreated a symbol dropped by an intervening identity projection;
+                        // leave this chain to the pairwise rules.
+                        return Result.empty();
+                    }
+                }
+            }
+
+            int[] inDegree = new int[count];
+            @SuppressWarnings("unchecked")
+            List<Integer>[] dependents = new List[count];
+            @SuppressWarnings("unchecked")
+            List<Integer>[] dependencies = new List[count];
+            int[] seenDependency = new int[count];
+            Arrays.fill(seenDependency, -1);
+
+            for (int i = 0; i < count; i++) {
+                WindowNode window = windows[i];
+                if (!recordDependencies(i, window.getPartitionBy(), creatorBySymbol, seenDependency, inDegree, dependents, dependencies)) {
+                    return Result.empty();
+                }
+                if (window.getOrderingScheme().isPresent()
+                        && !recordDependencies(i, window.getOrderingScheme().get().orderBy(), creatorBySymbol, seenDependency, inDegree, dependents, dependencies)) {
+                    return Result.empty();
+                }
+                for (WindowNode.Function function : window.getWindowFunctions().values()) {
+                    if (!recordDependencies(i, SymbolsExtractor.extractAll(function), creatorBySymbol, seenDependency, inDegree, dependents, dependencies)) {
+                        return Result.empty();
+                    }
+                }
+            }
+
+            PriorityQueue<Integer> ready = new PriorityQueue<>(count, (a, b) -> {
+                int comparison = SwapAdjacentWindowsBySpecifications.compare(windows[a], windows[b]);
+                if (comparison != 0) {
+                    return comparison;
+                }
+                return Integer.compare(a, b);
+            });
+            for (int i = 0; i < count; i++) {
+                if (inDegree[i] == 0) {
+                    ready.add(i);
+                }
+            }
+
+            int[] ordered = new int[count];
+            int position = 0;
+            boolean reordered = false;
+            while (!ready.isEmpty()) {
+                int currentIdx = ready.poll();
+                if (currentIdx != position) {
+                    reordered = true;
+                }
+                ordered[position++] = currentIdx;
+                List<Integer> nodeDependents = dependents[currentIdx];
+                if (nodeDependents != null) {
+                    for (int dependent : nodeDependents) {
+                        if (--inDegree[dependent] == 0) {
+                            ready.add(dependent);
+                        }
+                    }
+                }
+            }
+            checkState(position == count, "Cycle detected in window dependency graph");
+
+            int[] mergedGroupOf = new int[count];
+            Arrays.fill(mergedGroupOf, -1);
+            int[] groupStart = new int[count];
+            int[] groupEnd = new int[count];
+            int groupCount = 0;
+
+            for (int i = 0; i < count; i++) {
+                int idx = ordered[i];
+                if (groupCount > 0) {
+                    int activeGroup = groupCount - 1;
+                    WindowNode representative = windows[ordered[groupStart[activeGroup]]];
+                    if (windows[idx].getSpecification().equals(representative.getSpecification())
+                            && !dependsOnGroup(dependencies[idx], mergedGroupOf, activeGroup)) {
+                        mergedGroupOf[idx] = activeGroup;
+                        groupEnd[activeGroup] = i + 1;
+                        continue;
+                    }
+                }
+                int newGroup = groupCount++;
+                mergedGroupOf[idx] = newGroup;
+                groupStart[newGroup] = i;
+                groupEnd[newGroup] = i + 1;
+            }
+
+            boolean merged = groupCount < count;
+            if (!reordered && !merged) {
+                return Result.empty();
+            }
+
+            if (hasIdentityProjects) {
+                for (Symbol symbol : baseSource.getOutputSymbols()) {
+                    if (creatorBySymbol.containsKey(symbol)) {
+                        return Result.empty();
+                    }
+                }
+            }
+
+            PlanNode currentPlan = baseSource;
+            for (int g = 0; g < groupCount; g++) {
+                int start = groupStart[g];
+                int end = groupEnd[g];
+                if (end - start == 1) {
+                    WindowNode single = windows[ordered[start]];
+                    currentPlan = single.replaceChildren(ImmutableList.of(currentPlan));
+                }
+                else {
+                    // Preserve the upper-most node's id, prePartitionedInputs, and preSortedOrderPrefix,
+                    // matching MergeAdjacentWindowsOverProjects semantics.
+                    WindowNode topNode = windows[ordered[end - 1]];
+                    ImmutableMap.Builder<Symbol, WindowNode.Function> functions = ImmutableMap.builder();
+                    for (int i = end - 1; i >= start; i--) {
+                        functions.putAll(windows[ordered[i]].getWindowFunctions());
+                    }
+                    currentPlan = new WindowNode(
+                            topNode.getId(),
+                            currentPlan,
+                            topNode.getSpecification(),
+                            functions.buildOrThrow(),
+                            topNode.getPrePartitionedInputs(),
+                            topNode.getPreSortedOrderPrefix());
+                }
+            }
+
+            PlanNode result = restrictOutputs(context.getIdAllocator(), currentPlan, ImmutableSet.copyOf(root.getOutputSymbols()))
+                    .orElse(currentPlan);
+            return Result.ofPlanNode(result);
+        }
+
+        private static boolean recordDependencies(
+                int windowIndex,
+                List<Symbol> referencedSymbols,
+                Map<Symbol, Integer> creatorBySymbol,
+                int[] seenDependency,
+                int[] inDegree,
+                List<Integer>[] dependents,
+                List<Integer>[] dependencies)
+        {
+            for (Symbol symbol : referencedSymbols) {
+                Integer creatorIndex = creatorBySymbol.get(symbol);
+                if (creatorIndex == null) {
+                    continue;
+                }
+                if (creatorIndex >= windowIndex) {
+                    // Referencing a symbol recreated by an upper window after an intervening projection
+                    // dropped the original symbol; leave to pairwise rules.
+                    return false;
+                }
+                if (seenDependency[creatorIndex] != windowIndex) {
+                    seenDependency[creatorIndex] = windowIndex;
+                    inDegree[windowIndex]++;
+                    if (dependents[creatorIndex] == null) {
+                        dependents[creatorIndex] = new ArrayList<>(2);
+                    }
+                    dependents[creatorIndex].add(windowIndex);
+                    if (dependencies[windowIndex] == null) {
+                        dependencies[windowIndex] = new ArrayList<>(2);
+                    }
+                    dependencies[windowIndex].add(creatorIndex);
+                }
+            }
+            return true;
+        }
+
+        private static boolean dependsOnGroup(List<Integer> nodeDependencies, int[] mergedGroupOf, int groupId)
+        {
+            if (nodeDependencies == null) {
+                return false;
+            }
+            for (int dependency : nodeDependencies) {
+                if (mergedGroupOf[dependency] == groupId) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     private abstract static class ManipulateAdjacentWindowsOverProjects
@@ -95,6 +370,11 @@ public final class GatherAndMergeWindows
         @Override
         public Result apply(WindowNode parent, Captures captures, Context context)
         {
+            WindowNode child = captures.get(childCapture);
+            if (!canManipulate(parent, child)) {
+                return Result.empty();
+            }
+
             // Pulling the descendant WindowNode above projects is done as a part of this rule, as opposed in a
             // separate rule, because that pullup is not useful on its own, and could be undone by other rules.
             // For example, a rule could insert a project-off node between adjacent WindowNodes that use different
@@ -103,11 +383,13 @@ public final class GatherAndMergeWindows
                     .map(captures::get)
                     .collect(toImmutableList());
 
-            return pullWindowNodeAboveProjects(captures.get(childCapture), projects)
+            return pullWindowNodeAboveProjects(child, projects)
                     .flatMap(newChild -> manipulateAdjacentWindowNodes(parent, newChild, context))
                     .map(Result::ofPlanNode)
                     .orElse(Result.empty());
         }
+
+        protected abstract boolean canManipulate(WindowNode parent, WindowNode child);
 
         protected abstract Optional<PlanNode> manipulateAdjacentWindowNodes(WindowNode parent, WindowNode child, Context context);
 
@@ -179,12 +461,14 @@ public final class GatherAndMergeWindows
         }
 
         @Override
+        protected boolean canManipulate(WindowNode parent, WindowNode child)
+        {
+            return child.getSpecification().equals(parent.getSpecification()) && !dependsOn(parent, child);
+        }
+
+        @Override
         protected Optional<PlanNode> manipulateAdjacentWindowNodes(WindowNode parent, WindowNode child, Context context)
         {
-            if (!child.getSpecification().equals(parent.getSpecification()) || dependsOn(parent, child)) {
-                return Optional.empty();
-            }
-
             ImmutableMap.Builder<Symbol, WindowNode.Function> functionsBuilder = ImmutableMap.builder();
             functionsBuilder.putAll(parent.getWindowFunctions());
             functionsBuilder.putAll(child.getWindowFunctions());
@@ -212,25 +496,23 @@ public final class GatherAndMergeWindows
         }
 
         @Override
+        protected boolean canManipulate(WindowNode parent, WindowNode child)
+        {
+            return compare(parent, child) < 0 && !dependsOn(parent, child);
+        }
+
+        @Override
         protected Optional<PlanNode> manipulateAdjacentWindowNodes(WindowNode parent, WindowNode child, Context context)
         {
-            if ((compare(parent, child) < 0) && !dependsOn(parent, child)) {
-                PlanNode transposedWindows = transpose(parent, child);
-                return Optional.of(
-                        restrictOutputs(context.getIdAllocator(), transposedWindows, ImmutableSet.copyOf(parent.getOutputSymbols()))
-                                .orElse(transposedWindows));
-            }
-            return Optional.empty();
+            PlanNode transposedWindows = transpose(parent, child);
+            return Optional.of(
+                    restrictOutputs(context.getIdAllocator(), transposedWindows, ImmutableSet.copyOf(parent.getOutputSymbols()))
+                            .orElse(transposedWindows));
         }
 
         private static int compare(WindowNode o1, WindowNode o2)
         {
-            int comparison = comparePartitionBy(o1, o2);
-            if (comparison != 0) {
-                return comparison;
-            }
-
-            comparison = compareOrderBy(o1, o2);
+            int comparison = compareSpecifications(o1, o2);
             if (comparison != 0) {
                 return comparison;
             }
@@ -238,69 +520,66 @@ public final class GatherAndMergeWindows
             // If PartitionBy and OrderBy clauses are identical, let's establish an arbitrary order to prevent non-deterministic results of swapping WindowNodes in such a case
             return o1.getId().toString().compareTo(o2.getId().toString());
         }
+    }
 
-        private static int comparePartitionBy(WindowNode o1, WindowNode o2)
-        {
-            Iterator<Symbol> iterator1 = o1.getPartitionBy().iterator();
-            Iterator<Symbol> iterator2 = o2.getPartitionBy().iterator();
-
-            while (iterator1.hasNext() && iterator2.hasNext()) {
-                Symbol symbol1 = iterator1.next();
-                Symbol symbol2 = iterator2.next();
-
-                int partitionByComparison = symbol1.name().compareTo(symbol2.name());
-                if (partitionByComparison != 0) {
-                    return partitionByComparison;
-                }
-            }
-
-            if (iterator1.hasNext()) {
-                return 1;
-            }
-            if (iterator2.hasNext()) {
-                return -1;
-            }
-            return 0;
+    private static int compareSpecifications(WindowNode o1, WindowNode o2)
+    {
+        int comparison = comparePartitionBy(o1, o2);
+        if (comparison != 0) {
+            return comparison;
         }
 
-        private static int compareOrderBy(WindowNode o1, WindowNode o2)
-        {
-            if (o1.getOrderingScheme().isEmpty() && o2.getOrderingScheme().isEmpty()) {
-                return 0;
-            }
-            if (o1.getOrderingScheme().isPresent() && o2.getOrderingScheme().isEmpty()) {
-                return 1;
-            }
-            if (o1.getOrderingScheme().isEmpty() && o2.getOrderingScheme().isPresent()) {
-                return -1;
-            }
+        return compareOrderBy(o1, o2);
+    }
 
-            OrderingScheme o1OrderingScheme = o1.getOrderingScheme().get();
-            OrderingScheme o2OrderingScheme = o2.getOrderingScheme().get();
-            Iterator<Symbol> iterator1 = o1OrderingScheme.orderBy().iterator();
-            Iterator<Symbol> iterator2 = o2OrderingScheme.orderBy().iterator();
+    private static int comparePartitionBy(WindowNode o1, WindowNode o2)
+    {
+        List<Symbol> partitionBy1 = o1.getPartitionBy();
+        List<Symbol> partitionBy2 = o2.getPartitionBy();
+        int minSize = Math.min(partitionBy1.size(), partitionBy2.size());
 
-            while (iterator1.hasNext() && iterator2.hasNext()) {
-                Symbol symbol1 = iterator1.next();
-                Symbol symbol2 = iterator2.next();
+        for (int i = 0; i < minSize; i++) {
+            int partitionByComparison = partitionBy1.get(i).name().compareTo(partitionBy2.get(i).name());
+            if (partitionByComparison != 0) {
+                return partitionByComparison;
+            }
+        }
 
-                int orderByComparison = symbol1.name().compareTo(symbol2.name());
-                if (orderByComparison != 0) {
-                    return orderByComparison;
-                }
-                int sortOrderComparison = o1OrderingScheme.ordering(symbol1).compareTo(o2OrderingScheme.ordering(symbol2));
-                if (sortOrderComparison != 0) {
-                    return sortOrderComparison;
-                }
-            }
+        return Integer.compare(partitionBy1.size(), partitionBy2.size());
+    }
 
-            if (iterator1.hasNext()) {
-                return 1;
-            }
-            if (iterator2.hasNext()) {
-                return -1;
-            }
+    private static int compareOrderBy(WindowNode o1, WindowNode o2)
+    {
+        if (o1.getOrderingScheme().isEmpty() && o2.getOrderingScheme().isEmpty()) {
             return 0;
         }
+        if (o1.getOrderingScheme().isPresent() && o2.getOrderingScheme().isEmpty()) {
+            return 1;
+        }
+        if (o1.getOrderingScheme().isEmpty() && o2.getOrderingScheme().isPresent()) {
+            return -1;
+        }
+
+        OrderingScheme o1OrderingScheme = o1.getOrderingScheme().get();
+        OrderingScheme o2OrderingScheme = o2.getOrderingScheme().get();
+        List<Symbol> orderBy1 = o1OrderingScheme.orderBy();
+        List<Symbol> orderBy2 = o2OrderingScheme.orderBy();
+        int minSize = Math.min(orderBy1.size(), orderBy2.size());
+
+        for (int i = 0; i < minSize; i++) {
+            Symbol symbol1 = orderBy1.get(i);
+            Symbol symbol2 = orderBy2.get(i);
+
+            int orderByComparison = symbol1.name().compareTo(symbol2.name());
+            if (orderByComparison != 0) {
+                return orderByComparison;
+            }
+            int sortOrderComparison = o1OrderingScheme.ordering(symbol1).compareTo(o2OrderingScheme.ordering(symbol2));
+            if (sortOrderComparison != 0) {
+                return sortOrderComparison;
+            }
+        }
+
+        return Integer.compare(orderBy1.size(), orderBy2.size());
     }
 }
