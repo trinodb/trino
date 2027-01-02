@@ -17,7 +17,10 @@ import com.azure.core.credential.TokenCredential;
 import com.azure.identity.DefaultAzureCredentialBuilder;
 import com.azure.storage.blob.BlobContainerClientBuilder;
 import com.azure.storage.file.datalake.DataLakeServiceClientBuilder;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
+
+import static java.util.Objects.requireNonNull;
 
 public final class AzureAuthDefault
         implements AzureAuth
@@ -27,10 +30,21 @@ public final class AzureAuthDefault
     @Inject
     public AzureAuthDefault(AzureAuthManagedIdentityConfig config)
     {
+        this(createCredential(config));
+    }
+
+    @VisibleForTesting
+    AzureAuthDefault(TokenCredential credential)
+    {
+        this.credential = requireNonNull(credential, "credential is null");
+    }
+
+    private static TokenCredential createCredential(AzureAuthManagedIdentityConfig config)
+    {
         DefaultAzureCredentialBuilder builder = new DefaultAzureCredentialBuilder();
         config.getClientId().ifPresent(builder::managedIdentityClientId);
         config.getResourceId().ifPresent(builder::managedIdentityResourceId);
-        credential = builder.build();
+        return builder.build();
     }
 
     @Override
