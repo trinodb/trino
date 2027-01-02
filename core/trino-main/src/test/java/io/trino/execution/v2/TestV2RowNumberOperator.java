@@ -354,18 +354,19 @@ final class TestV2RowNumberOperator
     void testPartitionedAndBounded(boolean borrowed)
             throws Exception
     {
-        List<Type> types = ImmutableList.of(BIGINT, VARCHAR);
+        // The last input column is no partition key, and tells the rows of a partition apart
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR, BIGINT);
         List<Page> input = rowPagesBuilder(types)
-                .row(1L, "a")
-                .row(null, "a")
-                .row(1L, "a")
-                .row(1L, "b")
+                .row(1L, "a", 1L)
+                .row(null, "a", 2L)
+                .row(1L, "a", 3L)
+                .row(1L, "b", 4L)
                 .pageBreak()
-                .row(1L, "a")
-                .row(null, "a")
-                .row(null, "a")
+                .row(1L, "a", 5L)
+                .row(null, "a", 6L)
+                .row(null, "a", 7L)
                 .build();
-        List<Type> resultTypes = ImmutableList.of(BIGINT, VARCHAR, BIGINT);
+        List<Type> resultTypes = ImmutableList.of(BIGINT, VARCHAR, BIGINT, BIGINT);
 
         // Unbounded partitioned across multiple columns including NULLs.
         OperatorFactory unbounded = RowNumberOperator.createOperatorFactory(
@@ -379,13 +380,13 @@ final class TestV2RowNumberOperator
                 resultTypes,
                 run(input, unbounded, borrowed),
                 rowPagesBuilder(resultTypes)
-                        .row(1L, "a", 1L)
-                        .row(null, "a", 1L)
-                        .row(1L, "a", 2L)
-                        .row(1L, "b", 1L)
-                        .row(1L, "a", 3L)
-                        .row(null, "a", 2L)
-                        .row(null, "a", 3L)
+                        .row(1L, "a", 1L, 1L)
+                        .row(null, "a", 2L, 1L)
+                        .row(1L, "a", 3L, 2L)
+                        .row(1L, "b", 4L, 1L)
+                        .row(1L, "a", 5L, 3L)
+                        .row(null, "a", 6L, 2L)
+                        .row(null, "a", 7L, 3L)
                         .build());
 
         // Bounded partitioned skips rows past maxRowsPerPartition, including whole skipped pages.
@@ -398,17 +399,22 @@ final class TestV2RowNumberOperator
                 HASH_COMPILER);
         List<Page> withSkippedPage = ImmutableList.<Page>builder()
                 .addAll(input)
-                .addAll(rowPagesBuilder(types).row(1L, "a").row(null, "a").build())
+                .addAll(rowPagesBuilder(types).row(1L, "a", 8L).row(null, "a", 9L).build())
                 .build();
+        List<Page> selected = run(withSkippedPage, bounded, borrowed);
+        if (!borrowed) {
+            // A stable page whose rows are all selected goes on as a page over the same blocks
+            assertThat(selected.getFirst().getBlock(0)).isSameAs(input.getFirst().getBlock(0));
+        }
         assertSameDataInOrder(
                 resultTypes,
-                run(withSkippedPage, bounded, borrowed),
+                selected,
                 rowPagesBuilder(resultTypes)
-                        .row(1L, "a", 1L)
-                        .row(null, "a", 1L)
-                        .row(1L, "a", 2L)
-                        .row(1L, "b", 1L)
-                        .row(null, "a", 2L)
+                        .row(1L, "a", 1L, 1L)
+                        .row(null, "a", 2L, 1L)
+                        .row(1L, "a", 3L, 2L)
+                        .row(1L, "b", 4L, 1L)
+                        .row(null, "a", 6L, 2L)
                         .build());
 
         // Partitioned operator yields when memory is tight and releases all memory on cancel.
@@ -438,23 +444,27 @@ final class TestV2RowNumberOperator
         OperatorFactory operator = RowNumberOperator.createOperatorFactory(
                 2,
                 new PlanNodeId("row_number"),
-                ImmutableList.of(VARCHAR),
+                ImmutableList.of(VARCHAR, BIGINT),
                 ImmutableList.of(0),
                 Optional.of(2),
                 HASH_COMPILER);
         Slice backing = utf8Slice("aabb");
         // The source reuses one dictionary, so its values change under the same block
         Block reused = DictionaryBlock.create(3, new VariableWidthBlock(2, backing, new int[] {0, 2, 4}, Optional.empty()), new int[] {0, 1, 0});
+        // Neither the operator nor a consumer that skips this column loads it
+        Batch.Column payload = _ -> {
+            throw new AssertionError("Unexpected payload load");
+        };
         List<Page> output = new ArrayList<>();
         submit(
                 new EndpointFactory<>(0, new PlanNodeId("input"), "input", _ -> out -> {
-                    assertThat(out.emitFinal(batchOf(3, Batch.Column.fixed(reused)))).isTrue();
+                    assertThat(out.emitFinal(batchOf(3, Batch.Column.fixed(reused), payload))).isTrue();
                     backing.setBytes(0, utf8Slice("bbcc"));
-                    assertThat(out.emitFinal(batchOf(3, Batch.Column.fixed(reused)))).isTrue();
+                    assertThat(out.emitFinal(batchOf(3, Batch.Column.fixed(reused), payload))).isTrue();
                     backing.fill((byte) 'x');
                 }),
                 ImmutableList.of(operator),
-                _ -> collectPages(output)).awaitSuccess();
+                _ -> batch -> output.add(copy(batch.project(0, 2)))).awaitSuccess();
         List<Type> resultTypes = ImmutableList.of(VARCHAR, BIGINT);
         assertSameDataInOrder(
                 resultTypes,
@@ -469,7 +479,7 @@ final class TestV2RowNumberOperator
     }
 
     @Test
-    void testPartitionedBoundedChargesGroupIds()
+    void testPartitionedBoundedChargesSelectedRows()
             throws Exception
     {
         OperatorFactory operator = RowNumberOperator.createOperatorFactory(
@@ -477,25 +487,35 @@ final class TestV2RowNumberOperator
                 new PlanNodeId("row_number"),
                 ImmutableList.of(BIGINT),
                 ImmutableList.of(0),
-                Optional.of(1),
+                Optional.of(3),
                 HASH_COMPILER);
         int rows = 4096;
         var retained = new AtomicLong();
+        List<Long> charged = new ArrayList<>();
         List<Page> output = new ArrayList<>();
         var running = submit(
                 new EndpointFactory<>(0, new PlanNodeId("input"), "input", context -> out -> {
                     // Two rows, so the hash has room for every key of its range and the next batch does not grow it
                     assertThat(out.emitFinal(fromPage(new Page(createLongsBlock(7, 7))))).isTrue();
                     retained.set(context.driverContext().getV2Accounting().operators().get(1).operatorMemory().usedBytesOpaque());
-                    // The partition is full, so this batch adds nothing but its group ids
+                    // The partition has room for one row of this batch
                     assertThat(out.emitFinal(fromPage(new Page(createLongRepeatBlock(7, rows))))).isTrue();
                 }),
                 ImmutableList.of(operator),
-                _ -> collectPages(output));
+                context -> batch -> {
+                    charged.add(context.driverContext().getV2Accounting().operators().get(1).operatorMemory().usedBytesOpaque());
+                    return output.add(copy(batch));
+                });
         running.awaitSuccess();
-        assertThat(toMaterializedResult(ImmutableList.of(BIGINT, BIGINT), output).getMaterializedRows()).hasSize(1);
+        assertThat(toMaterializedResult(ImmutableList.of(BIGINT, BIGINT), output).getMaterializedRows()).hasSize(3);
+        long numbersKept = sizeOfLongArray(2);
+        // The first batch goes on whole, without positions or group ids
+        long firstBytes = retained.get() - numbersKept + new LongArrayBlock(2, Optional.empty(), new long[2]).getRetainedSizeInBytes();
+        // The positions reuse the group ids, and row numbers for the whole batch replace the two kept from the first
+        long secondBytes = retained.get() - numbersKept + sizeOfIntArray(rows) + new LongArrayBlock(1, Optional.empty(), new long[rows]).getRetainedSizeInBytes();
+        assertThat(charged).containsExactly(firstBytes, secondBytes);
         assertThat(running.driver().getOperatorStats().get(1).getPeakUserMemoryReservation().toBytes())
-                .isEqualTo(retained.get() + sizeOfIntArray(rows));
+                .isEqualTo(secondBytes);
     }
 
     @Test
