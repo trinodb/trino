@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.primitives.Ints;
 import io.airlift.stats.TDigest;
+import io.trino.execution.v2.ColumnarWindow.ColumnarFunction;
 import io.trino.execution.v2.OrderByOperator.FundedScratch;
 import io.trino.execution.v2.OrderByOperator.SpillPlan;
 import io.trino.execution.v2.memory.MaintenanceHeadroom;
@@ -53,6 +54,7 @@ import io.trino.sql.planner.plan.PlanNodeId;
 import jakarta.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -110,6 +112,13 @@ import static java.util.Objects.requireNonNull;
  * rows that leave no room for a second copy become a run instead. A flat sort
  * requires ungrouped partition keys, which split the rows into batches, and no
  * pre-sorted ORDER BY prefix.
+ *
+ * <p>When every function can be evaluated by {@link ColumnarWindow}, the sorted rows
+ * go through it a page at a time instead of an index, and their blocks become output.
+ * While no function waits for a peer group or partition to end, only a few pages are held
+ * next to the sorted rows. Otherwise the pages of such a group wait, which holds its rows
+ * twice, and all rows can be in one group. Rows sorted in an index are then evaluated in
+ * place in regular partitions instead, so that the index stays their only copy.
  */
 public final class WindowOperator
         implements Operator
@@ -125,6 +134,9 @@ public final class WindowOperator
     // A final merge plans room for a batch of partitions with the merged page
     // that completes it, a copy of them while the last one moves, and the
     // output page being built. The partitions are charged as they load.
+    // Evaluation that streams by column fits the same room: a sorted page and
+    // the next one, a page of function values, and the working memory of the
+    // rows of a page.
     private static final long EVALUATION_BYTES = 2 * (PARTITION_BATCH_BYTES + DEFAULT_MAX_PAGE_SIZE_IN_BYTES) + DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
     // With fewer rows, the buffer's fixed first allocations dominate its bytes per row
     private static final int MIN_ESTIMATE_ROWS = 1024;
@@ -147,43 +159,13 @@ public final class WindowOperator
         return ImmutableList.<SortOrder>builder().addAll(nCopies(partitionChannels.size(), ASC_NULLS_LAST)).addAll(sortOrders).build();
     }
 
-    public static OperatorFactory createOperatorFactory(
-            int operatorId,
-            PlanNodeId planNodeId,
-            List<Type> types,
-            List<Integer> partitionChannels,
-            List<Integer> preGroupedChannels,
-            List<Integer> sortChannels,
-            List<SortOrder> sortOrders,
-            int preSortedChannelPrefix,
-            List<WindowFunctionDefinition> functions,
-            PagesIndex.Factory pagesIndexFactory,
-            Optional<CompiledSort> compiledSort,
-            Optional<SpillPlan> spill)
-    {
-        return createOperatorFactory(
-                operatorId,
-                planNodeId,
-                types,
-                IntStream.range(0, types.size()).boxed().collect(toImmutableList()),
-                partitionChannels,
-                preGroupedChannels,
-                sortChannels,
-                sortOrders,
-                preSortedChannelPrefix,
-                functions,
-                ImmutableList.of(),
-                new RegularPartitionerSupplier(),
-                pagesIndexFactory,
-                compiledSort,
-                spill);
-    }
-
     /**
-     * Full factory accepting custom {@code outputChannels}, {@code measureTypes}, and a
-     * {@link PartitionerSupplier} (for example, {@code PatternRecognitionPartitionerSupplier}).
+     * The {@code measureTypes} are empty except for a custom {@link PartitionerSupplier} (for
+     * example, {@code PatternRecognitionPartitionerSupplier}), which outputs measures.
      * A {@code compiledSort} sorts every input channel by {@link #sortKeyChannels} in
      * {@link #sortKeyOrders}, and requires ungrouped partition keys and no pre-sorted prefix.
+     * The {@code columnarFunctions} are the same {@code functions} for evaluation by column, or
+     * empty when some function needs a {@link Partitioner}.
      */
     public static OperatorFactory createOperatorFactory(
             int operatorId,
@@ -198,6 +180,7 @@ public final class WindowOperator
             List<WindowFunctionDefinition> functions,
             List<Type> measureTypes,
             PartitionerSupplier partitionerSupplier,
+            List<ColumnarFunction> columnarFunctions,
             PagesIndex.Factory pagesIndexFactory,
             Optional<CompiledSort> compiledSort,
             Optional<SpillPlan> spill)
@@ -214,12 +197,14 @@ public final class WindowOperator
         requireNonNull(functions, "functions is null");
         requireNonNull(measureTypes, "measureTypes is null");
         requireNonNull(partitionerSupplier, "partitionerSupplier is null");
+        requireNonNull(columnarFunctions, "columnarFunctions is null");
         requireNonNull(pagesIndexFactory, "pagesIndexFactory is null");
         requireNonNull(compiledSort, "compiledSort is null");
         requireNonNull(spill, "spill is null");
 
         boolean regular = partitionerSupplier instanceof RegularPartitionerSupplier;
         checkArgument(!regular || !functions.isEmpty(), "No window functions");
+        checkArgument(columnarFunctions.isEmpty() || (regular && columnarFunctions.size() == functions.size()), "Mismatched columnar functions");
 
         List<Integer> preGrouped = ImmutableList.copyOf(preGroupedChannels);
         List<Integer> unGroupedPartitions = partitionChannels.stream()
@@ -275,6 +260,7 @@ public final class WindowOperator
                 spillSortOrders,
                 ImmutableList.copyOf(functions),
                 frames,
+                ImmutableList.copyOf(columnarFunctions),
                 Ints.toArray(outputChannels),
                 sourceTypes,
                 outputTypes.build(),
@@ -300,11 +286,25 @@ public final class WindowOperator
             List<SortOrder> spillSortOrders,
             List<WindowFunctionDefinition> functions,
             List<FrameInfo> frames,
+            // The functions for evaluation by column; empty when some function needs a partitioner
+            List<ColumnarFunction> columnarFunctions,
             int[] outputChannels,
             List<Type> sourceTypes,
             List<Type> outputTypes,
             // Sorts every source channel by the spill sort keys; absent to sort in a pages index
-            @Nullable CompiledSort compiledSort) {}
+            @Nullable CompiledSort compiledSort)
+    {
+        private boolean evaluatesByColumn()
+        {
+            return !columnarFunctions.isEmpty();
+        }
+
+        // Whether no function waits for the end of a peer group or partition
+        private boolean streamsByColumn()
+        {
+            return evaluatesByColumn() && !ColumnarWindow.holdsGroups(columnarFunctions);
+        }
+    }
 
     private final ExecutionContext context;
     private final OperatorMemory memory;
@@ -320,6 +320,8 @@ public final class WindowOperator
     // Compares pre-grouped keys across incoming rows and the key of the current chunk
     @Nullable
     private final PagesHashStrategy rowPreGroupedStrategy;
+    // Compares pages of one key column, by its channel
+    private final Map<Integer, PagesHashStrategy> keyStrategies = new HashMap<>();
     // Absent unless this query spills at its budget and headroom funds a merge pass
     @Nullable
     private final SpillPlan spill;
@@ -776,14 +778,15 @@ public final class WindowOperator
                     storage.reserve(bufferBytes());
                 }
                 sortRows();
-                long rowBytes = buffer.retainedSizeInBytes();
-                storage.set(rowBytes);
+                storage.set(retainedBytes());
                 context.checkpoint();
-                Iterator<Page> pages = buffer.sortedPages();
-                return evaluateSorted(() -> pages.hasNext() ? pages.next() : null, bytes -> storage.setAndWait(addExact(rowBytes, bytes)), output);
+                return evaluateSorted(supplier(buffer.sortedPages()), this::chargeEvaluation, output);
             }
             sortIndex(index);
             context.checkpoint();
+            if (layout.streamsByColumn()) {
+                return evaluateColumns(supplier(index.getSortedPages()), this::chargeEvaluation, output);
+            }
             return drain(index, output);
         }
         finally {
@@ -829,18 +832,23 @@ public final class WindowOperator
         return true;
     }
 
-    // The memory that evaluating the rows needs next to them. An index evaluates in place next to
-    // an output page. A buffer evaluates its sorted rows a batch of partitions at a time, as after
-    // a merge, but all rows can be in one partition, and the buffer stays while a copy of that
-    // partition is evaluated.
+    // The memory that evaluating the rows needs next to them. Evaluation that streams by column holds
+    // a few pages. An index otherwise evaluates in place next to an output page. The sorted rows of a
+    // buffer are evaluated a batch of partitions at a time, as after a merge, or by column, and either
+    // can need a copy of all rows next to the buffer.
     // TODO: Require only what the largest partition needs instead of a copy of all rows, so that inputs
     //  with small partitions do not spill once they exceed about half the driver's share
     private long evaluationBytes()
     {
+        if (layout.streamsByColumn()) {
+            return EVALUATION_BYTES;
+        }
         if (buffer == null) {
             return OUTPUT_BYTES;
         }
-        return max(EVALUATION_BYTES, addExact(buffer.estimateCopyBytes(), OUTPUT_BYTES));
+        // Pages that wait for a group to end hold their function values too
+        long copyBytes = addExact(buffer.estimateCopyBytes(), ColumnarWindow.valueBytes(layout.columnarFunctions(), buffer.positionCount()));
+        return max(EVALUATION_BYTES, addExact(copyBytes, OUTPUT_BYTES));
     }
 
     // TODO: Reuse the output builder, index and functions across pre-grouped chunks, so small groups share
@@ -988,15 +996,19 @@ public final class WindowOperator
         return context.dynamicQueryBudget().orElseThrow().finalPhaseShareBytes(liveOperators.get());
     }
 
-    // Load the sorted rows, from a merge or a sorted buffer, into an index and
-    // evaluate its complete partitions once a batch of them has loaded. The
-    // last partition may continue in the next sorted page, so it moves to a
-    // fresh index. A partition moves at most once: once it starts an index, it
+    // Evaluate the sorted rows, from a merge or a sorted buffer, by column if
+    // every function can be. Otherwise load them into an index and evaluate
+    // its complete partitions once a batch of them has loaded. The last
+    // partition may continue in the next sorted page, so it moves to a fresh
+    // index. A partition moves at most once: once it starts an index, it
     // is evaluated in place when it ends. The charge receives the bytes of the
     // loaded partitions and output, next to what funds the sorted pages; past
     // the budget it waits for memory or fails at the budget.
     private boolean evaluateSorted(Supplier<Page> sortedPages, LongConsumer charge, OperatorOutput output)
     {
+        if (layout.evaluatesByColumn()) {
+            return evaluateColumns(sortedPages, charge, output);
+        }
         var builder = new PageBuilder(layout.outputTypes());
         Predicate<PageBuilder> emit = full -> emitSorted(full, charge, output);
         pending = indexFactory.get();
@@ -1036,6 +1048,83 @@ public final class WindowOperator
         return builder.isEmpty() || emitSorted(builder, charge, output);
     }
 
+    // Evaluate the functions a column at a time over the sorted rows, whose blocks become the output.
+    // The charge receives the bytes of the pages that wait for a peer group or partition to end, and
+    // of the page being delivered, next to what funds the rows the sorted pages are read from.
+    private boolean evaluateColumns(Supplier<Page> sortedPages, LongConsumer charge, OperatorOutput output)
+    {
+        var window = new ColumnarWindow(
+                layout.columnarFunctions(),
+                layout.outputChannels(),
+                layout.sourceTypes(),
+                layout.unGroupedPartitions(),
+                layout.peers(),
+                channel -> keyStrategies.computeIfAbsent(channel, _ -> indexFactory.get().createPagesHashStrategy(ImmutableList.of(channel))),
+                partitionRows::add);
+        // The values of many functions can outgrow a page of narrow rows, and a page without columns has no
+        // size limit, so larger pages are evaluated a region at a time
+        int maxRows = window.maxPageRows();
+        long rows = 0;
+        long bytes = 0;
+        try {
+            while (true) {
+                // Null once the rows end
+                Page page = sortedPages.get();
+                if (page == null) {
+                    window.finish();
+                    return emitEvaluated(window, 0, charge, output);
+                }
+                // The sorted pages can build the next page while they return this one, so leave room for it.
+                long pageBytes = page.getRetainedSizeInBytes();
+                int count = page.getPositionCount();
+                rows += count;
+                bytes += pageBytes;
+                int start = 0;
+                while (start < count) {
+                    int end = start + min(maxRows, count - start);
+                    // The regions share the blocks of the page, which count with the last region, and until then here
+                    boolean last = end == count;
+                    window.addPage(page.getRegion(start, end - start), last ? pageBytes : 0);
+                    if (!emitEvaluated(window, last ? pageBytes : 2 * pageBytes, charge, output)) {
+                        return false;
+                    }
+                    context.checkpoint();
+                    start = end;
+                }
+            }
+        }
+        finally {
+            // The sorted rows count as one index
+            if (rows > 0) {
+                indexCount++;
+                indexSizes.add(bytes);
+                indexRows.add(rows);
+            }
+        }
+    }
+
+    // Emit the pages whose function values are all written. The charge covers the page being delivered
+    // and the pages that wait, next to these other bytes.
+    private static boolean emitEvaluated(ColumnarWindow window, long otherBytes, LongConsumer charge, OperatorOutput output)
+    {
+        while (true) {
+            charge.accept(addExact(window.retainedBytes(), otherBytes));
+            Page page = window.nextPage();
+            if (page == null) {
+                return true;
+            }
+            if (!output.emitPage(page)) {
+                return false;
+            }
+        }
+    }
+
+    // The pages, and then null
+    private static Supplier<Page> supplier(Iterator<Page> pages)
+    {
+        return () -> pages.hasNext() ? pages.next() : null;
+    }
+
     // Start of the last partition in a sorted index that grew from
     // `previousCount` rows, whose last partition started at `previousStart`.
     private static int lastPartitionStart(PagesIndex index, PagesHashStrategy keys, int previousCount, int previousStart)
@@ -1068,6 +1157,12 @@ public final class WindowOperator
         return output.emitPage(page);
     }
 
+    // Charge the evaluation next to the rows in the buffer or index
+    private void chargeEvaluation(long bytes)
+    {
+        storage.setAndWait(addExact(retainedBytes(), bytes));
+    }
+
     // Charge the merged partitions and output next to the final merge. Past
     // the budget the charge waits for memory or fails at the budget.
     private void chargeMerged(long bytes)
@@ -1078,7 +1173,7 @@ public final class WindowOperator
     // Merge the distributions into the spill metrics already reported
     private void reportDistributions()
     {
-        // Drivers that evaluated no index report nothing, so the count of each distribution leaves them out
+        // Drivers that evaluated no rows report nothing, so the count of each distribution leaves them out
         if (indexCount == 0) {
             return;
         }

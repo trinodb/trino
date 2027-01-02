@@ -13,7 +13,6 @@
  */
 package io.trino.operator.aggregation;
 
-import com.google.common.annotations.VisibleForTesting;
 import io.trino.operator.aggregation.state.LongDecimalWithOverflowAndLongState;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.Int128ArrayBlock;
@@ -107,7 +106,6 @@ public final class DecimalAverageAggregation
         }
     }
 
-    @VisibleForTesting
     public static Int128 average(LongDecimalWithOverflowAndLongState state, DecimalType type)
     {
         long high = state.getDecimalHigh();
