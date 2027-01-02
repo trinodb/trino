@@ -37,6 +37,8 @@ import static io.trino.spi.block.BlockUtil.calculateBlockResetBytes;
 import static io.trino.spi.block.BlockUtil.calculateBlockResetSize;
 import static io.trino.spi.block.BlockUtil.calculateNewArraySize;
 import static io.trino.spi.block.BlockUtil.checkValidArrayGrowth;
+import static io.trino.spi.block.VariableWidthValueCopy.COPY_VALUES_IN_CHUNKS;
+import static io.trino.spi.block.VariableWidthValueCopy.copyValues;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
@@ -49,13 +51,6 @@ public class VariableWidthBlockBuilder
     private static final int INSTANCE_SIZE = instanceSize(VariableWidthBlockBuilder.class);
     static final Block NULL_VALUE_BLOCK = new VariableWidthBlock(0, 1, EMPTY_SLICE, new int[] {0, 0}, new long[] {0});
     private static final int SIZE_IN_BYTES_PER_POSITION = Integer.BYTES + Byte.BYTES;
-
-    // Values are copied in chunks where the Vector API is there to do it. A builder works without that module, so the
-    // class that copies chunks is touched only when the module is present.
-    private static final boolean COPY_VALUES_IN_CHUNKS = ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent() && ChunkedValueCopy.SUPPORTED;
-    // increasing positions are copied as ranges when they leave out at most one position for every this many that
-    // they include
-    private static final int NEARLY_RANGE_POSITIONS_PER_GAP = 32;
 
     private final BlockBuilderStatus blockBuilderStatus;
 
@@ -440,70 +435,6 @@ public class VariableWidthBlockBuilder
             blockBuilderStatus.addBytes(length * SIZE_IN_BYTES_PER_POSITION);
             blockBuilderStatus.addBytes((int) totalSize);
         }
-    }
-
-    /// Copies the values at `length` increasing positions of a block to `target`, where `length` is at least 1.
-    /// The copy of the value at `positions[offset + i]` starts at `targetOffsets[targetOffsetsBase + i]`. `totalSize`
-    /// is the size of the copied values and `maxLength` the length of the longest one. With `copyInChunks`, values
-    /// are copied as whole chunks where that suits their lengths, which is faster where the processor has 128-bit
-    /// vectors.
-    static void copyValues(
-            byte[] source,
-            int sourceBase,
-            int[] sourceOffsets,
-            int sourceOffsetsBase,
-            int[] positions,
-            int offset,
-            int length,
-            byte[] target,
-            int[] targetOffsets,
-            int targetOffsetsBase,
-            long totalSize,
-            int maxLength,
-            boolean copyInChunks)
-    {
-        if (totalSize == 0) {
-            return;
-        }
-        int chunkedCopyLength = 0;
-        if (copyInChunks && !isNearlyRange(positions, offset, length)) {
-            chunkedCopyLength = ChunkedValueCopy.chunkedCopyLength(length, totalSize, maxLength);
-        }
-        if (chunkedCopyLength == 0) {
-            copyRanges(source, sourceBase, sourceOffsets, sourceOffsetsBase, positions, offset, length, target, targetOffsets[targetOffsetsBase]);
-            return;
-        }
-        ChunkedValueCopy.copy(source, sourceBase, sourceOffsets, sourceOffsetsBase, positions, offset, length, target, targetOffsets, targetOffsetsBase, chunkedCopyLength, maxLength);
-    }
-
-    /// Returns whether increasing positions are a range of the positions of a block with few gaps. The values of
-    /// such positions are next to each other, and copying them as ranges takes few calls. For positions with more
-    /// gaps, whether a position follows the one before is a branch that a processor cannot predict, and copying
-    /// ranges is slower than copying a fixed number of chunks for every value.
-    static boolean isNearlyRange(int[] positions, int offset, int length)
-    {
-        long gaps = (long) positions[offset + length - 1] - positions[offset] + 1 - length;
-        return gaps * NEARLY_RANGE_POSITIONS_PER_GAP <= length;
-    }
-
-    /// Copies the values one after the other from `targetStart`, with a single call for each run of contiguous source
-    /// bytes, even when empty or null values separate the positions.
-    private static void copyRanges(byte[] source, int sourceBase, int[] sourceOffsets, int sourceOffsetsBase, int[] positions, int offset, int length, byte[] target, int targetStart)
-    {
-        // the values that are not copied yet
-        int rangeStart = sourceOffsets[sourceOffsetsBase + positions[offset]];
-        int rangeEnd = sourceOffsets[sourceOffsetsBase + positions[offset] + 1];
-        for (int i = 1; i < length; i++) {
-            int position = positions[offset + i];
-            int sourceStart = sourceOffsets[sourceOffsetsBase + position];
-            if (sourceStart != rangeEnd) {
-                System.arraycopy(source, sourceBase + rangeStart, target, targetStart, rangeEnd - rangeStart);
-                targetStart += rangeEnd - rangeStart;
-                rangeStart = sourceStart;
-            }
-            rangeEnd = sourceOffsets[sourceOffsetsBase + position + 1];
-        }
-        System.arraycopy(source, sourceBase + rangeStart, target, targetStart, rangeEnd - rangeStart);
     }
 
     @Override

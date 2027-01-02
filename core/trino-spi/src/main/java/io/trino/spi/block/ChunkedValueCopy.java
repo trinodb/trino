@@ -31,7 +31,7 @@ final class ChunkedValueCopy
     private static final int CHUNK_SIZE = 16;
     // Four chunks: the longest copy that may leave longer values to be copied by themselves, and the step that the
     // longer copies are rounded up to
-    private static final int MAX_COPIED_BYTES = 4 * CHUNK_SIZE;
+    static final int MAX_COPIED_BYTES = 4 * CHUNK_SIZE;
     // the longest copy, which is used only when no value is longer than it
     private static final int MAX_COPIED_LONG_BYTES = 16 * CHUNK_SIZE;
 

@@ -256,10 +256,15 @@ public final class Bitmap
     public static void copyBits(long[] sourceRawWords, int sourceRawBitOffset, int[] sourcePositions, int sourcePositionsOffset, long[] destinationRawWords, int destinationRawBitOffset, int bitCount)
     {
         clearBits(destinationRawWords, destinationRawBitOffset, 0, bitCount);
-        for (int i = 0; i < bitCount; i++) {
-            if (isSet(sourceRawWords, sourceRawBitOffset, sourcePositions[sourcePositionsOffset + i])) {
-                set(destinationRawWords, destinationRawBitOffset, i);
+        // the bits of up to 64 positions are gathered in a word, with neither a branch nor a store for each position
+        for (int position = 0; position < bitCount; position += Long.SIZE) {
+            int remaining = Math.min(Long.SIZE, bitCount - position);
+            long bits = 0;
+            for (int i = 0; i < remaining; i++) {
+                int bitIndex = sourceRawBitOffset + sourcePositions[sourcePositionsOffset + position + i];
+                bits |= ((sourceRawWords[bitIndex >>> ADDRESS_BITS_PER_WORD] >>> (bitIndex & BIT_INDEX_MASK)) & 1) << i;
             }
+            orPackedBits(destinationRawWords, destinationRawBitOffset, position, bits, remaining);
         }
     }
 
