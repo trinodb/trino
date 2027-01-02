@@ -20,6 +20,7 @@ import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskInfo;
+import io.trino.execution.v2.control.ControlFrames.ExternalPayload;
 import io.trino.execution.v2.control.ControlFrames.Frame;
 import io.trino.execution.v2.control.ControlMessages.CommandRejected;
 import io.trino.execution.v2.control.ControlMessages.CreateTaskCommand;
@@ -193,7 +194,7 @@ public class TestWorkerControlService
 
         try (ExecutorService executor = newVirtualThreadPerTaskExecutor();
                 Connection connection = serve(executor)) {
-            connection.send(ControlCodecs.commandFrame(update, FLAG_EXTERNAL, "update".getBytes(UTF_8)));
+            connection.send(ControlCodecs.commandFrame(update, FLAG_EXTERNAL, new ExternalPayload(payload.length, "update").encode()));
             connection.heartbeat(1);
             QueuedCommand command = host.submitted.poll();
             assertThat(command).isNotNull();
@@ -220,7 +221,7 @@ public class TestWorkerControlService
     }
 
     @Test
-    public void testWorkerPayloadIsDroppedOnceFetched()
+    public void testWorkerPayloadIsDroppedOnceFetchedOrStreamReplaced()
             throws Exception
     {
         TaskId taskId = TaskId.valueOf("query.1.2.0");
@@ -234,8 +235,10 @@ public class TestWorkerControlService
             host.events.commandRejected(rejected);
             Frame frame = connection.awaitFrame(COMMAND_REJECTED);
             assertThat(frame.isExternal()).isTrue();
-            String payloadId = new String(frame.payload(), UTF_8);
-            assertThat(service.getSentPayloadBytes()).isGreaterThan(MAX_PAYLOAD_BYTES);
+            ExternalPayload external = ExternalPayload.decode(frame.payload());
+            String payloadId = external.id();
+            assertThat(external.size()).isGreaterThan(MAX_PAYLOAD_BYTES);
+            assertThat(service.getSentPayloadBytes()).isEqualTo(external.size());
             // the messages of the worker leave the room of the uploads to the commands of the coordinator
             assertThat(service.getStoredPayloadBytes()).isZero();
             assertThat(service.storePayload(COORDINATOR, "instance", "fits", new byte[MAX_STORED_PAYLOAD_BYTES])).isTrue();
@@ -243,6 +246,14 @@ public class TestWorkerControlService
             assertThat(service.takePayload(COORDINATOR, payloadId).map(codecs::decodeCommandRejected)).hasValue(rejected);
             assertThat(service.getSentPayloadBytes()).isZero();
             assertThat(service.takePayload(COORDINATOR, payloadId)).isEmpty();
+
+            // the payloads of a stream go away unfetched once a newer one replaces it
+            host.events.commandRejected(rejected);
+            String unfetchedPayloadId = ExternalPayload.decode(connection.awaitFrame(COMMAND_REJECTED).payload()).id();
+            assertThat(service.getSentPayloadBytes()).isGreaterThan(MAX_PAYLOAD_BYTES);
+            service.openStream(COORDINATOR, "instance", 2);
+            assertThat(service.getSentPayloadBytes()).isZero();
+            assertThat(service.takePayload(COORDINATOR, unfetchedPayloadId)).isEmpty();
         }
     }
 

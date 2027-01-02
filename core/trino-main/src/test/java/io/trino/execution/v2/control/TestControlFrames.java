@@ -18,6 +18,7 @@ import io.trino.execution.TaskId;
 import io.trino.execution.v2.control.ControlFrames.CommandPayload;
 import io.trino.execution.v2.control.ControlFrames.ControlProtocolException;
 import io.trino.execution.v2.control.ControlFrames.Decoder;
+import io.trino.execution.v2.control.ControlFrames.ExternalPayload;
 import io.trino.execution.v2.control.ControlFrames.Frame;
 import org.junit.jupiter.api.Test;
 
@@ -45,7 +46,7 @@ public class TestControlFrames
     private static final List<Frame> FRAMES = ImmutableList.of(
             new Frame(UPDATE_TASK, 0, "update".getBytes(UTF_8)),
             new Frame(HEARTBEAT, 0, new byte[0]),
-            new Frame(TASK_STATUS, FLAG_EXTERNAL, "payload-7".getBytes(UTF_8)),
+            new Frame(TASK_STATUS, FLAG_EXTERNAL, new ExternalPayload(100_000, "payload-7").encode()),
             new Frame(TASK_STATUS, 0, new byte[MAX_PAYLOAD_BYTES]));
 
     @Test
@@ -115,7 +116,7 @@ public class TestControlFrames
     }
 
     @Test
-    public void testCommandPayload()
+    public void testCommandAndExternalPayload()
             throws IOException
     {
         // the task and sequence are read without the body, so a body that cannot be decoded is answered for its task
@@ -134,6 +135,15 @@ public class TestControlFrames
         assertThatThrownBy(() -> CommandPayload.decode(badTaskId))
                 .isInstanceOf(ControlProtocolException.class)
                 .hasMessageContaining("invalid task id");
+
+        ExternalPayload external = new ExternalPayload(Integer.MAX_VALUE, "query.1.2.0_7");
+        assertThat(ExternalPayload.decode(external.encode())).isEqualTo(external);
+        assertThatThrownBy(() -> ExternalPayload.decode(new byte[3]))
+                .isInstanceOf(ControlProtocolException.class)
+                .hasMessageContaining("shorter than its size field");
+        assertThatThrownBy(() -> ExternalPayload.decode(new byte[] {-1, -1, -1, -1, 'x'}))
+                .isInstanceOf(ControlProtocolException.class)
+                .hasMessageContaining("negative size -1");
     }
 
     private static byte[] encode(List<Frame> frames)
