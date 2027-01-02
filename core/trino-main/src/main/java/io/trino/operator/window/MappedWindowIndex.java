@@ -18,6 +18,7 @@ import io.airlift.slice.Slice;
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import jakarta.annotation.Nullable;
 
 import java.util.List;
 
@@ -27,22 +28,36 @@ public class MappedWindowIndex
         implements InternalWindowIndex
 {
     private final int[] channelMap;
+    private final boolean[] channelMayHaveNull;
+    @Nullable
     private InternalWindowIndex delegate;
 
     public MappedWindowIndex(List<Integer> argumentChannels)
     {
         this.channelMap = Ints.toArray(requireNonNull(argumentChannels, "argumentChannels is null"));
+        this.channelMayHaveNull = new boolean[channelMap.length];
     }
 
-    public void setDelegate(InternalWindowIndex delegate)
+    public void setDelegate(@Nullable InternalWindowIndex delegate)
     {
         this.delegate = delegate;
+        if (delegate != null) {
+            for (int i = 0; i < channelMap.length; i++) {
+                channelMayHaveNull[i] = delegate.mayHaveNull(channelMap[i]);
+            }
+        }
     }
 
     @Override
     public int size()
     {
         return delegate.size();
+    }
+
+    @Override
+    public boolean mayHaveNull(int channel)
+    {
+        return channelMayHaveNull[channel];
     }
 
     @Override

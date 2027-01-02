@@ -18,6 +18,7 @@ import io.trino.block.BlockAssertions;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.PagesIndex;
+import io.trino.operator.window.AggregationWindowFunctionSupplier;
 import io.trino.operator.window.PagesWindowIndex;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
@@ -28,8 +29,10 @@ import io.trino.spi.function.FunctionBundle;
 import io.trino.spi.function.WindowAccumulator;
 import io.trino.spi.function.WindowIndex;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeUtils;
 import org.junit.jupiter.api.Test;
 
+import java.util.Collection;
 import java.util.List;
 
 import static io.trino.operator.aggregation.AccumulatorCompiler.generateWindowAccumulatorClass;
@@ -199,6 +202,20 @@ public abstract class AbstractTestAggregationFunction
                     expectedValues[start]))
                     .isTrue();
         }
+    }
+
+    protected AggregationWindowFunctionSupplier createWindowFunctionSupplier(Type... parameterTypes)
+    {
+        ResolvedFunction resolvedFunction = functionResolution.resolveFunction(getFunctionName(), fromTypes(parameterTypes));
+        AggregationImplementation implementation = functionResolution.getPlannerContext().getFunctionManager().getAggregationImplementation(resolvedFunction);
+        return new AggregationWindowFunctionSupplier(resolvedFunction.signature(), implementation, resolvedFunction.functionNullability());
+    }
+
+    protected static WindowIndex createWindowIndex(Type type, Collection<?> nativeValues)
+    {
+        PagesIndex pagesIndex = new PagesIndex.TestingFactory(false).newPagesIndex(ImmutableList.of(type), nativeValues.size());
+        pagesIndex.addPage(new Page(TypeUtils.writeNativeValues(type, nativeValues)));
+        return new PagesWindowIndex(pagesIndex, 0, nativeValues.size());
     }
 
     protected static WindowAccumulator createWindowAccumulator(ResolvedFunction resolvedFunction, AggregationImplementation aggregationImplementation)

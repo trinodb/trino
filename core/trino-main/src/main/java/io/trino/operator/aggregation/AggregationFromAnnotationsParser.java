@@ -221,8 +221,12 @@ public final class AggregationFromAnnotationsParser
         boolean hasValidConstructor = Arrays.stream(windowAccumulator.getConstructors())
                 .map(Constructor::getParameterTypes)
                 .map(List::of)
-                .anyMatch(parameters -> parameters.isEmpty() || parameters.equals(List.of(List.class)));
-        checkArgument(hasValidConstructor, "Window accumulator must have a public no-arg constructor or a constructor with a single List parameter: %s", windowAccumulator);
+                .anyMatch(AccumulatorCompiler.SUPPORTED_WINDOW_ACCUMULATOR_CONSTRUCTORS::contains);
+        checkArgument(
+                hasValidConstructor,
+                "Window accumulator '%s' must have a public %s constructor",
+                windowAccumulator,
+                AccumulatorCompiler.SUPPORTED_WINDOW_ACCUMULATOR_CONSTRUCTORS_DESCRIPTION);
         return Optional.of(windowAccumulator);
     }
 

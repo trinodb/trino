@@ -148,6 +148,7 @@ import io.trino.operator.project.PageProjection;
 import io.trino.operator.unnest.UnnestOperator;
 import io.trino.operator.window.AggregateWindowFunction;
 import io.trino.operator.window.AggregationWindowFunctionSupplier;
+import io.trino.operator.window.FirstValueFunction;
 import io.trino.operator.window.FrameInfo;
 import io.trino.operator.window.MinMaxWindowFunction;
 import io.trino.operator.window.PartitionerSupplier;
@@ -425,6 +426,12 @@ public class LocalExecutionPlanner
             .build();
     private static final FunctionId MAX_FUNCTION_ID = FunctionId.toFunctionId("max", MIN_MAX_SIGNATURE);
     private static final FunctionId MIN_FUNCTION_ID = FunctionId.toFunctionId("min", MIN_MAX_SIGNATURE);
+    private static final Signature ANY_VALUE_SIGNATURE = Signature.builder()
+            .typeVariable("T")
+            .returnType(typeVariable("T"))
+            .argumentType(typeVariable("T"))
+            .build();
+    private static final FunctionId ANY_VALUE_FUNCTION_ID = FunctionId.toFunctionId("any_value", ANY_VALUE_SIGNATURE);
 
     private final PlannerContext plannerContext;
     private final Metadata metadata;
@@ -3655,16 +3662,34 @@ public class LocalExecutionPlanner
     @VisibleForTesting
     static boolean shouldUseMinMaxWindowFunction(WindowNode.Function function)
     {
-        ResolvedFunction resolvedFunction = function.getResolvedFunction();
-        FunctionId functionId = resolvedFunction.functionId();
-        Frame frame = function.getFrame();
-        if (frame.getStartType() == UNBOUNDED_PRECEDING && frame.getExclusion() == FrameExclusion.NO_OTHERS) {
-            // the frame start never moves, so the aggregation does no extra work, and it is a little faster
+        if (hasFixedStartWithoutExclusion(function.getFrame())) {
             return false;
         }
+        FunctionId functionId = function.getResolvedFunction().functionId();
+        return isPlainBuiltinWindowCall(function) &&
+                (functionId.equals(MIN_FUNCTION_ID) || functionId.equals(MAX_FUNCTION_ID));
+    }
+
+    @VisibleForTesting
+    static boolean shouldUseAnyValueWindowFunction(WindowNode.Function function)
+    {
+        if (hasFixedStartWithoutExclusion(function.getFrame())) {
+            return false;
+        }
+        return isPlainBuiltinWindowCall(function) &&
+                function.getResolvedFunction().functionId().equals(ANY_VALUE_FUNCTION_ID);
+    }
+
+    private static boolean hasFixedStartWithoutExclusion(Frame frame)
+    {
+        // With a fixed start, the aggregate can reuse the previous frame.
+        return frame.getStartType() == UNBOUNDED_PRECEDING && frame.getExclusion() == FrameExclusion.NO_OTHERS;
+    }
+
+    private static boolean isPlainBuiltinWindowCall(WindowNode.Function function)
+    {
         // plugins can add overloads of the built-in functions, and function ids are only unique within a catalog
-        return resolvedFunction.catalogHandle().equals(GlobalSystemConnector.CATALOG_HANDLE) &&
-                (functionId.equals(MIN_FUNCTION_ID) || functionId.equals(MAX_FUNCTION_ID)) &&
+        return function.getResolvedFunction().catalogHandle().equals(GlobalSystemConnector.CATALOG_HANDLE) &&
                 !function.isDistinct() &&
                 function.getOrderingScheme().isEmpty();
     }
@@ -3911,6 +3936,12 @@ public class LocalExecutionPlanner
             // candidate rows could remove rows from the start of the frame, but not from the middle, as EXCLUDE requires.
             windowFunctionSupplier = minMaxWindowFunctionSupplier(resolvedFunction, blockTypeOperators);
         }
+        else if (frameInfo.isPresent() && shouldUseAnyValueWindowFunction(function)) {
+            // any_value allows returning any non-null row in the frame; we choose the first non-null row so
+            // FirstValueFunction takes amortized constant time for monotonic frame starts and
+            // uses a jump table when a dynamic frame start moves backward.
+            windowFunctionSupplier = anyValueWindowFunctionSupplier();
+        }
         else if (resolvedFunction.functionKind() == FunctionKind.AGGREGATE) {
             AggregationWindowFunctionSupplier targetFunction = aggregationWindowFunctionSupplierProvider.apply(resolvedFunction);
             Function<List<Supplier<Object>>, WindowAccumulator> accumulatorSupplier = targetFunction::createWindowAccumulator;
@@ -3994,6 +4025,24 @@ public class LocalExecutionPlanner
             public WindowFunction createWindowFunction(boolean ignoreNulls, List<Supplier<Object>> lambdaProviders)
             {
                 return new MinMaxWindowFunction(comparison, min);
+            }
+
+            @Override
+            public List<Class<?>> getLambdaInterfaces()
+            {
+                return ImmutableList.of();
+            }
+        };
+    }
+
+    private static WindowFunctionSupplier anyValueWindowFunctionSupplier()
+    {
+        return new WindowFunctionSupplier()
+        {
+            @Override
+            public WindowFunction createWindowFunction(boolean ignoreNulls, List<Supplier<Object>> lambdaProviders)
+            {
+                return new FirstValueFunction(ImmutableList.of(0), true);
             }
 
             @Override

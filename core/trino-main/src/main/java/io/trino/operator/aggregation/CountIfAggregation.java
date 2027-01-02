@@ -15,6 +15,7 @@ package io.trino.operator.aggregation;
 
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.operator.aggregation.state.CountIfState;
+import io.trino.operator.window.ReusableWindowAccumulator.ExactRemoval;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.AggregationFunction;
 import io.trino.spi.function.AggregationState;
@@ -54,7 +55,7 @@ public final class CountIfAggregation
     }
 
     public static class CountIfWindowAccumulator
-            implements WindowAccumulator
+            implements ExactRemoval
     {
         private long count;
 

@@ -28,6 +28,7 @@ import io.trino.spi.function.SqlType;
 import io.trino.spi.function.WindowAccumulator;
 import io.trino.spi.function.WindowIndex;
 
+import static io.trino.operator.window.InternalWindowIndex.mayHaveNull;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.type.Reals.toReal;
 import static java.lang.Float.intBitsToFloat;
@@ -104,8 +105,9 @@ public final class RealAverageAggregation
         @Override
         public void addInput(WindowIndex index, int startPosition, int endPosition)
         {
+            boolean checkNulls = mayHaveNull(index, 0);
             for (int i = startPosition; i <= endPosition; i++) {
-                if (!index.isNull(0, i)) {
+                if (!checkNulls || !index.isNull(0, i)) {
                     sum += intBitsToFloat((int) index.getLong(0, i));
                     count++;
                 }
@@ -120,8 +122,9 @@ public final class RealAverageAggregation
                 return false;
             }
 
+            boolean checkNulls = mayHaveNull(index, 0);
             for (int i = startPosition; i <= endPosition; i++) {
-                if (!index.isNull(0, i)) {
+                if (!checkNulls || !index.isNull(0, i)) {
                     sum -= intBitsToFloat((int) index.getLong(0, i));
                     count--;
                 }

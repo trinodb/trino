@@ -33,6 +33,7 @@ import io.trino.operator.PagesIndexComparator;
 import io.trino.operator.WindowFunctionDefinition;
 import io.trino.operator.WindowOperator.FrameBoundKey;
 import io.trino.operator.window.FrameInfo;
+import io.trino.operator.window.MappedWindowFunction;
 import io.trino.operator.window.Partitioner;
 import io.trino.operator.window.PartitionerSupplier;
 import io.trino.operator.window.RegularPartitionerSupplier;
@@ -720,6 +721,9 @@ public final class WindowOperator
                 }
             }
             finally {
+                for (MappedWindowFunction function : functions) {
+                    function.releaseMemory();
+                }
                 if (scopedPartitionMemory) {
                     partitionMemory.close();
                 }

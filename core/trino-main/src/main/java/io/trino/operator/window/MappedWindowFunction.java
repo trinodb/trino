@@ -13,12 +13,14 @@
  */
 package io.trino.operator.window;
 
+import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowIndex;
 
 import java.util.List;
 
+import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static java.util.Objects.requireNonNull;
 
 public final class MappedWindowFunction
@@ -36,8 +38,26 @@ public final class MappedWindowFunction
     @Override
     public void reset(WindowIndex windowIndex)
     {
+        reset(windowIndex, newSimpleAggregatedMemoryContext());
+    }
+
+    public void reset(WindowIndex windowIndex, AggregatedMemoryContext memoryContext)
+    {
+        requireNonNull(memoryContext, "memoryContext is null");
         mappedWindowIndex.setDelegate((InternalWindowIndex) windowIndex);
-        function.reset(mappedWindowIndex);
+        if (function instanceof InternalWindowFunction internalFunction) {
+            internalFunction.reset(mappedWindowIndex, memoryContext);
+        }
+        else {
+            function.reset(mappedWindowIndex);
+        }
+    }
+
+    public void releaseMemory()
+    {
+        if (function instanceof InternalWindowFunction internalFunction) {
+            internalFunction.releaseMemory();
+        }
     }
 
     @Override

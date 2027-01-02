@@ -14,6 +14,10 @@
 package io.trino.operator.window;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ListenableFuture;
+import io.trino.ExceededMemoryLimitException;
+import io.trino.memory.context.AggregatedMemoryContext;
+import io.trino.memory.context.MemoryReservationHandler;
 import io.trino.operator.PagesIndex;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
@@ -27,10 +31,17 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntFunction;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
+import static io.airlift.units.DataSize.succinctBytes;
+import static io.trino.ExceededMemoryLimitException.exceededLocalUserMemoryLimit;
+import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -38,6 +49,7 @@ import static io.trino.testing.MaterializedResult.resultBuilder;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestFirstValueFunction
         extends AbstractTestWindowFunction
@@ -525,6 +537,166 @@ public class TestFirstValueFunction
         assertThat(BIGINT.getLong(result, 0)).isEqualTo(firstNonNull + 1L);
         assertThat(result.isNull(firstNonNull)).isTrue();
         assertThat(BIGINT.getLong(result, secondNonNull - 6_000)).isEqualTo(secondNonNull + 1L);
+    }
+
+    @Test
+    public void testBackwardAndJumpingFramesLinearIsNullCalls()
+    {
+        int n = 20_000;
+        PeerGroups peerGroups = uniformPeerGroups(n, 1);
+        FirstValueFunction ignoreNullsFunction = new FirstValueFunction(ImmutableList.of(0), true);
+
+        // Dynamic backward-expanding frame: ROWS BETWEEN d PRECEDING AND CURRENT ROW with d = max(0, 2 * row - n).
+        // During the second half, frameStart decreases every row across all-null values.
+        FrameSequence backwardExpanding = new FrameSequence("backward expanding", frames(n, row -> {
+            int offset = max(0, 2 * row - n);
+            return new Frame(max(0, row - offset), row);
+        }));
+        CountingWindowIndex allNullIndex = createWindowIndex(Collections.nCopies(n, null));
+        Block allNullResult = evaluate(ignoreNullsFunction, new Input("all nulls", allNullIndex), peerGroups, backwardExpanding, FrameExclusion.NO_OTHERS);
+        assertThat(allNullIndex.isNullCalls()).isLessThanOrEqualTo(2L * n);
+        assertThat(allNullResult.isNull(n - 1)).isTrue();
+        // Jump table is released immediately after the last row of the partition
+        assertThat(ignoreNullsFunction.hasJumpTable()).isFalse();
+
+        // Alternating disjoint ranges around a single non-null value in the middle of the partition
+        List<Long> singleNonNull = new ArrayList<>(Collections.nCopies(n, null));
+        singleNonNull.set(n / 2, 42L);
+        FrameSequence alternating = new FrameSequence("alternating", frames(n, row -> (row % 2 == 0) ? new Frame(n / 2 + 1, n - 1) : new Frame(0, n / 2)));
+        CountingWindowIndex alternatingIndex = createWindowIndex(singleNonNull);
+        Block alternatingResult = evaluate(ignoreNullsFunction, new Input("single non-null", alternatingIndex), peerGroups, alternating, FrameExclusion.NO_OTHERS);
+        assertThat(alternatingIndex.isNullCalls()).isLessThanOrEqualTo(n);
+        assertThat(alternatingResult.isNull(0)).isTrue();
+        assertThat(BIGINT.getLong(alternatingResult, 1)).isEqualTo(42L);
+        assertThat(ignoreNullsFunction.hasJumpTable()).isFalse();
+
+        // Verify jump table is allocated mid-partition after a backward jump and cleared on the final batch
+        CountingWindowIndex sharedIndex = createWindowIndex(singleNonNull);
+        ignoreNullsFunction.reset(sharedIndex);
+        BlockBuilder sharedOutput = BIGINT.createFixedSizeBlockBuilder(n);
+        ignoreNullsFunction.processRows(sharedOutput, 100, 0, 99, n / 2 + 1, n - 1, 0, -1, -1);
+        assertThat(ignoreNullsFunction.hasJumpTable()).isFalse();
+        ignoreNullsFunction.processRows(sharedOutput, 100, 100, 199, 0, n - 1, 0, -1, -1);
+        assertThat(ignoreNullsFunction.hasJumpTable()).isTrue();
+        ignoreNullsFunction.processRows(sharedOutput, n - 200, 200, n - 1, 0, n - 1, 0, -1, -1);
+        assertThat(ignoreNullsFunction.hasJumpTable()).isFalse();
+        Block sharedBlock = sharedOutput.build();
+        assertThat(sharedBlock.isNull(0)).isTrue();
+        assertThat(sharedBlock.isNull(99)).isTrue();
+        assertThat(BIGINT.getLong(sharedBlock, 100)).isEqualTo(42L);
+        assertThat(BIGINT.getLong(sharedBlock, n - 1)).isEqualTo(42L);
+        assertThat(sharedIndex.isNullCalls()).isEqualTo(n);
+    }
+
+    @Test
+    public void testJumpTableMemoryAccounting()
+    {
+        int n = 4_096;
+        long expectedJumpTableBytes = sizeOfIntArray(n);
+        List<Long> singleNonNull = new ArrayList<>(Collections.nCopies(n, null));
+        singleNonNull.set(n / 2, 42L);
+
+        AtomicLong limitBytes = new AtomicLong(Long.MAX_VALUE);
+        AtomicLong reservedBytes = new AtomicLong();
+        AtomicInteger waitCalls = new AtomicInteger();
+        AggregatedMemoryContext memoryContext = newRootAggregatedMemoryContext(
+                new MemoryReservationHandler()
+                {
+                    @Override
+                    public ListenableFuture<Void> reserveMemory(String allocationTag, long delta)
+                    {
+                        reservedBytes.addAndGet(delta);
+                        return immediateVoidFuture();
+                    }
+
+                    @Override
+                    public boolean tryReserveMemory(String allocationTag, long delta)
+                    {
+                        long next = reservedBytes.get() + delta;
+                        if (delta > 0 && next > limitBytes.get()) {
+                            return false;
+                        }
+                        reservedBytes.set(next);
+                        return true;
+                    }
+
+                    @Override
+                    public void waitForMemory()
+                    {
+                        waitCalls.incrementAndGet();
+                        if (reservedBytes.get() > limitBytes.get()) {
+                            throw exceededLocalUserMemoryLimit(succinctBytes(limitBytes.get()), "test");
+                        }
+                    }
+                },
+                0);
+
+        FirstValueFunction function = new FirstValueFunction(ImmutableList.of(0), true);
+
+        // Monotonic frames never allocate a jump table or reserve memory
+        CountingWindowIndex monotonicIndex = createWindowIndex(singleNonNull);
+        function.reset(monotonicIndex, memoryContext);
+        BlockBuilder monotonicOutput = BIGINT.createFixedSizeBlockBuilder(n);
+        for (int row = 0; row < n; row++) {
+            function.processRow(monotonicOutput, row, row, row, min(n - 1, row + 8), 0, -1, -1);
+        }
+        assertThat(function.hasJumpTable()).isFalse();
+        assertThat(memoryContext.getBytes()).isZero();
+        assertThat(reservedBytes.get()).isZero();
+        assertThat(waitCalls.get()).isZero();
+
+        // Backward jump reserves sizeOfIntArray(n) mid-partition and releases on the last row
+        CountingWindowIndex fullIndex = createWindowIndex(singleNonNull);
+        function.reset(fullIndex, memoryContext);
+        BlockBuilder fullOutput = BIGINT.createFixedSizeBlockBuilder(n);
+        function.processRows(fullOutput, 64, 0, 63, n / 2 + 1, n - 1, 0, -1, -1);
+        assertThat(function.hasJumpTable()).isFalse();
+        assertThat(memoryContext.getBytes()).isZero();
+        assertThat(waitCalls.get()).isZero();
+
+        function.processRows(fullOutput, 64, 64, 127, 0, n - 1, 0, -1, -1);
+        assertThat(function.hasJumpTable()).isTrue();
+        assertThat(memoryContext.getBytes()).isEqualTo(expectedJumpTableBytes);
+        assertThat(reservedBytes.get()).isEqualTo(expectedJumpTableBytes);
+        assertThat(waitCalls.get()).isEqualTo(1);
+
+        function.processRows(fullOutput, n - 128, 128, n - 1, 0, n - 1, 0, -1, -1);
+        assertThat(function.hasJumpTable()).isFalse();
+        assertThat(memoryContext.getBytes()).isZero();
+        assertThat(reservedBytes.get()).isZero();
+
+        // Early stop mid-partition: releaseMemory() frees the reservation immediately
+        function.reset(createWindowIndex(singleNonNull), memoryContext);
+        BlockBuilder earlyStopOutput = BIGINT.createFixedSizeBlockBuilder(128);
+        function.processRows(earlyStopOutput, 64, 0, 63, n / 2 + 1, n - 1, 0, -1, -1);
+        function.processRows(earlyStopOutput, 64, 64, 127, 0, n - 1, 0, -1, -1);
+        assertThat(memoryContext.getBytes()).isEqualTo(expectedJumpTableBytes);
+        function.releaseMemory();
+        assertThat(function.hasJumpTable()).isFalse();
+        assertThat(memoryContext.getBytes()).isZero();
+        assertThat(reservedBytes.get()).isZero();
+
+        // Early stop followed directly by reset(...) for the next partition also frees the reservation
+        function.reset(createWindowIndex(singleNonNull), memoryContext);
+        BlockBuilder resetOutput = BIGINT.createFixedSizeBlockBuilder(128);
+        function.processRows(resetOutput, 64, 0, 63, n / 2 + 1, n - 1, 0, -1, -1);
+        function.processRows(resetOutput, 64, 64, 127, 0, n - 1, 0, -1, -1);
+        assertThat(memoryContext.getBytes()).isEqualTo(expectedJumpTableBytes);
+        function.reset(createWindowIndex(singleNonNull), memoryContext);
+        assertThat(function.hasJumpTable()).isFalse();
+        assertThat(memoryContext.getBytes()).isZero();
+        assertThat(reservedBytes.get()).isZero();
+
+        // Fail after reserving memory so the allocation must release the reservation
+        limitBytes.set(expectedJumpTableBytes - 1);
+        function.reset(createWindowIndex(singleNonNull), memoryContext);
+        BlockBuilder limitedOutput = BIGINT.createFixedSizeBlockBuilder(128);
+        function.processRows(limitedOutput, 64, 0, 63, n / 2 + 1, n - 1, 0, -1, -1);
+        assertThatThrownBy(() -> function.processRows(limitedOutput, 64, 64, 127, 0, n - 1, 0, -1, -1))
+                .isInstanceOf(ExceededMemoryLimitException.class);
+        assertThat(function.hasJumpTable()).isFalse();
+        assertThat(memoryContext.getBytes()).isZero();
+        assertThat(reservedBytes.get()).isZero();
     }
 
     private static List<Input> inputs(int rows, Random random)

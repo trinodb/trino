@@ -205,6 +205,41 @@ public class TestPagesIndex
         assertAppendRows(pagesIndex);
     }
 
+    @Test
+    public void testMayHaveNullAcrossCompactionAndClear()
+    {
+        // A slice of a block with a null outside the slice initially reports mayHaveNull() == true, then false after compact()
+        Block nonNullRegion = createLongsBlock(null, 10L, 20L, 30L).getRegion(1, 3);
+        assertThat(nonNullRegion.mayHaveNull()).isTrue();
+
+        PagesIndex pagesIndex = newPagesIndex(ImmutableList.of(BIGINT), 16, false);
+        pagesIndex.addPage(new Page(nonNullRegion));
+        assertThat(pagesIndex.mayHaveNull(0)).isTrue();
+        pagesIndex.compact();
+        assertThat(pagesIndex.mayHaveNull(0)).isFalse();
+
+        // Subsequent non-null pages and incremental compactions keep mayHaveNull(0) false
+        pagesIndex.addPage(createSequencePage(ImmutableList.of(BIGINT), 3, 40));
+        assertThat(pagesIndex.mayHaveNull(0)).isFalse();
+        pagesIndex.compact();
+        assertThat(pagesIndex.mayHaveNull(0)).isFalse();
+
+        pagesIndex.addPage(new Page(nonNullRegion));
+        assertThat(pagesIndex.mayHaveNull(0)).isTrue();
+        pagesIndex.compact();
+        assertThat(pagesIndex.mayHaveNull(0)).isFalse();
+
+        // Once a compacted block contains a null, later null-free pages and compactions preserve mayHaveNull(0) == true until clear()
+        pagesIndex.addPage(new Page(createLongsBlock(null, 60L)));
+        pagesIndex.compact();
+        assertThat(pagesIndex.mayHaveNull(0)).isTrue();
+        pagesIndex.addPage(createSequencePage(ImmutableList.of(BIGINT), 3, 70));
+        pagesIndex.compact();
+        assertThat(pagesIndex.mayHaveNull(0)).isTrue();
+        pagesIndex.clear();
+        assertThat(pagesIndex.mayHaveNull(0)).isFalse();
+    }
+
     private static void assertAppendRows(PagesIndex pagesIndex)
     {
         // a value that leaves 60 bytes of the page

@@ -13,6 +13,7 @@
  */
 package io.trino.operator.aggregation;
 
+import io.trino.operator.aggregation.BigintAverageAggregations.BigintAverageWindowAccumulator;
 import io.trino.operator.aggregation.state.LongAndDoubleState;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.AggregationFunction;
@@ -25,7 +26,7 @@ import io.trino.spi.function.SqlType;
 import static io.trino.type.IntervalYearMonthType.INTERVAL_YEAR_MONTH;
 import static java.lang.Math.round;
 
-@AggregationFunction("avg")
+@AggregationFunction(value = "avg", windowAccumulator = BigintAverageWindowAccumulator.class)
 public final class IntervalYearToMonthAverageAggregation
 {
     private IntervalYearToMonthAverageAggregation() {}

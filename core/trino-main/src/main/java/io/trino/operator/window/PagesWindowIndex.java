@@ -50,6 +50,12 @@ public class PagesWindowIndex
     }
 
     @Override
+    public boolean mayHaveNull(int channel)
+    {
+        return pagesIndex.mayHaveNull(channel);
+    }
+
+    @Override
     public boolean isNull(int channel, int position)
     {
         return pagesIndex.isNull(channel, position(position));

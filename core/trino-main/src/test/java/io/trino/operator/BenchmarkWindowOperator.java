@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.primitives.Ints;
 import io.airlift.units.DataSize;
 import io.trino.jmh.Benchmarks;
@@ -22,9 +23,21 @@ import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.window.AggregationWindowFunctionSupplier;
 import io.trino.operator.window.FrameInfo;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.Int128;
+import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
+import io.trino.sql.PlannerContext;
+import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.plan.FrameExclusion;
+import io.trino.sql.planner.plan.WindowNode;
 import io.trino.testing.TestingTaskContext;
+import io.trino.type.BlockTypeOperators;
+import io.trino.type.IntervalDayTimeType;
 import org.junit.jupiter.api.Test;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
@@ -54,13 +67,24 @@ import static io.trino.operator.BenchmarkWindowOperator.Context.ROWS_PER_PAGE;
 import static io.trino.operator.BenchmarkWindowOperator.Context.TOTAL_PAGES;
 import static io.trino.operator.TestWindowOperator.ROW_NUMBER;
 import static io.trino.operator.TestWindowOperator.createFactoryUnbounded;
-import static io.trino.operator.WindowFunctionDefinition.window;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.IntervalField.DAY;
+import static io.trino.spi.type.IntervalField.SECOND;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.planner.LocalExecutionPlanner.createWindowFunctionDefinition;
 import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
+import static io.trino.sql.planner.plan.FrameBoundType.FOLLOWING;
+import static io.trino.sql.planner.plan.FrameBoundType.PRECEDING;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
 import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
+import static io.trino.sql.planner.plan.FrameExclusion.TIES;
 import static io.trino.sql.planner.plan.WindowFrameType.RANGE;
+import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
+import static io.trino.type.IntervalDayTimeType.createIntervalDayTimeType;
+import static java.lang.Math.max;
 import static java.util.Collections.shuffle;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
@@ -91,6 +115,19 @@ public class BenchmarkWindowOperator
         ROW_NUMBER,
         // sum over the default frame
         RUNNING_SUM,
+        // shrinking frame ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING, exercising frame-start sliding
+        SLIDING_SUM,
+        SLIDING_AVG,
+        SLIDING_COUNT,
+        SLIDING_ANY_VALUE,
+        SLIDING_DECIMAL_SUM,
+        SLIDING_DECIMAL_AVG,
+        SLIDING_INTERVAL_SUM,
+        SLIDING_INTERVAL_AVG,
+        // small 11-row frame ROWS BETWEEN 5 PRECEDING AND 5 FOLLOWING EXCLUDE CURRENT ROW
+        EXCLUDE_CURRENT_ROW_SUM,
+        // full partition frame RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES over 2 peer groups
+        EXCLUDE_TIES_AVG,
     }
 
     @State(Thread)
@@ -99,8 +136,9 @@ public class BenchmarkWindowOperator
         public static final int NUMBER_OF_GROUP_COLUMNS = 2;
         public static final int TOTAL_PAGES = 140;
         public static final int ROWS_PER_PAGE = 10000;
-        private static final int TOTAL_ROWS = TOTAL_PAGES * ROWS_PER_PAGE;
         private static final List<Integer> PARTITION_CHANNELS = Ints.asList(0, 1);
+        private static final DecimalType LONG_DECIMAL_TYPE = createDecimalType(38, 2);
+        private static final IntervalDayTimeType SHORT_INTERVAL_TYPE = createIntervalDayTimeType(DAY, SECOND, 9, 6);
 
         @Param({"10", "20", "100"})
         public int rowsPerPartition;
@@ -118,6 +156,11 @@ public class BenchmarkWindowOperator
         // possible only without pre-grouped columns
         @Param("false")
         public boolean shuffledInput;
+
+        @Param("false")
+        public boolean nullable;
+
+        private int pageCount = TOTAL_PAGES;
 
         @Param("ROW_NUMBER")
         public Function function = Function.ROW_NUMBER;
@@ -147,8 +190,9 @@ public class BenchmarkWindowOperator
         private void createOperatorFactoryAndGenerateTestData(int numberOfPreGroupedColumns)
         {
             checkState(!shuffledInput || numberOfPreGroupedColumns == 0, "Shuffled input cannot be pre-grouped");
-            pages = generateTestData();
-            List<WindowFunctionDefinition> windowFunctions = createWindowFunctions();
+            List<Type> sourceTypes = sourceTypes();
+            pages = generateTestData(sourceTypes);
+            List<WindowFunctionDefinition> windowFunctions = createWindowFunctions(sourceTypes);
 
             List<Integer> preGroupedChannels;
             int preSortedChannelPrefix;
@@ -169,7 +213,7 @@ public class BenchmarkWindowOperator
             }
 
             operatorFactory = createFactoryUnbounded(
-                    ImmutableList.of(BIGINT, BIGINT, BIGINT, BIGINT),
+                    sourceTypes,
                     Ints.asList(0, 1, 2, 3),
                     windowFunctions,
                     PARTITION_CHANNELS,
@@ -182,65 +226,206 @@ public class BenchmarkWindowOperator
                     flatSortBufferEnabled);
         }
 
-        private List<WindowFunctionDefinition> createWindowFunctions()
+        private Type valueType()
         {
             return switch (function) {
-                case ROW_NUMBER -> ROW_NUMBER;
-                case RUNNING_SUM -> {
-                    TestingFunctionResolution functionResolution = new TestingFunctionResolution();
-                    ResolvedFunction sum = functionResolution.resolveFunction("sum", fromTypes(BIGINT));
-                    FrameInfo frame = new FrameInfo(
-                            RANGE,
-                            UNBOUNDED_PRECEDING,
-                            Optional.empty(),
-                            Optional.empty(),
-                            CURRENT_ROW,
-                            Optional.empty(),
-                            Optional.empty(),
-                            Optional.of(3),
-                            Optional.of(SortOrder.ASC_NULLS_LAST),
-                            NO_OTHERS);
-                    yield ImmutableList.of(window(
-                            new AggregationWindowFunctionSupplier(
-                                    sum.signature(),
-                                    functionResolution.getPlannerContext().getFunctionManager().getAggregationImplementation(sum),
-                                    sum.functionNullability()),
-                            BIGINT,
-                            frame,
-                            false,
-                            ImmutableList.of(),
-                            2));
-                }
+                case SLIDING_DECIMAL_SUM, SLIDING_DECIMAL_AVG -> LONG_DECIMAL_TYPE;
+                case SLIDING_INTERVAL_SUM, SLIDING_INTERVAL_AVG -> SHORT_INTERVAL_TYPE;
+                case ROW_NUMBER, RUNNING_SUM, SLIDING_SUM, SLIDING_AVG, SLIDING_COUNT, SLIDING_ANY_VALUE, EXCLUDE_CURRENT_ROW_SUM, EXCLUDE_TIES_AVG -> BIGINT;
             };
         }
 
-        private List<Page> generateTestData()
+        private List<Type> sourceTypes()
+        {
+            Type valueType = valueType();
+            if (function == Function.EXCLUDE_CURRENT_ROW_SUM) {
+                return ImmutableList.of(BIGINT, BIGINT, valueType, BIGINT, BIGINT);
+            }
+            return ImmutableList.of(BIGINT, BIGINT, valueType, BIGINT);
+        }
+
+        private List<WindowFunctionDefinition> createWindowFunctions(List<Type> sourceTypes)
+        {
+            WindowNode.Frame shrinkingPlanFrame = new WindowNode.Frame(
+                    ROWS,
+                    CURRENT_ROW,
+                    Optional.empty(),
+                    Optional.empty(),
+                    UNBOUNDED_FOLLOWING,
+                    Optional.empty(),
+                    Optional.empty(),
+                    NO_OTHERS);
+            FrameInfo shrinkingRowsFrame = new FrameInfo(
+                    ROWS,
+                    CURRENT_ROW,
+                    Optional.empty(),
+                    Optional.empty(),
+                    UNBOUNDED_FOLLOWING,
+                    Optional.empty(),
+                    Optional.empty(),
+                    Optional.empty(),
+                    Optional.empty(),
+                    NO_OTHERS);
+            return switch (function) {
+                case ROW_NUMBER -> ROW_NUMBER;
+                case RUNNING_SUM -> createAggregationWindowFunction(
+                        "sum",
+                        sourceTypes,
+                        new WindowNode.Frame(
+                                RANGE,
+                                UNBOUNDED_PRECEDING,
+                                Optional.empty(),
+                                Optional.empty(),
+                                CURRENT_ROW,
+                                Optional.empty(),
+                                Optional.empty(),
+                                NO_OTHERS),
+                        new FrameInfo(
+                                RANGE,
+                                UNBOUNDED_PRECEDING,
+                                Optional.empty(),
+                                Optional.empty(),
+                                CURRENT_ROW,
+                                Optional.empty(),
+                                Optional.empty(),
+                                Optional.of(3),
+                                Optional.of(SortOrder.ASC_NULLS_LAST),
+                                NO_OTHERS));
+                case SLIDING_SUM, SLIDING_DECIMAL_SUM, SLIDING_INTERVAL_SUM -> createAggregationWindowFunction("sum", sourceTypes, shrinkingPlanFrame, shrinkingRowsFrame);
+                case SLIDING_AVG, SLIDING_DECIMAL_AVG, SLIDING_INTERVAL_AVG -> createAggregationWindowFunction("avg", sourceTypes, shrinkingPlanFrame, shrinkingRowsFrame);
+                case SLIDING_COUNT -> createAggregationWindowFunction("count", sourceTypes, shrinkingPlanFrame, shrinkingRowsFrame);
+                case SLIDING_ANY_VALUE -> createAggregationWindowFunction("any_value", sourceTypes, shrinkingPlanFrame, shrinkingRowsFrame);
+                case EXCLUDE_CURRENT_ROW_SUM -> createAggregationWindowFunction(
+                        "sum",
+                        sourceTypes,
+                        new WindowNode.Frame(
+                                ROWS,
+                                PRECEDING,
+                                Optional.empty(),
+                                Optional.empty(),
+                                FOLLOWING,
+                                Optional.empty(),
+                                Optional.empty(),
+                                FrameExclusion.CURRENT_ROW),
+                        new FrameInfo(
+                                ROWS,
+                                PRECEDING,
+                                Optional.of(4),
+                                Optional.empty(),
+                                FOLLOWING,
+                                Optional.of(4),
+                                Optional.empty(),
+                                Optional.empty(),
+                                Optional.empty(),
+                                FrameExclusion.CURRENT_ROW));
+                case EXCLUDE_TIES_AVG -> createAggregationWindowFunction(
+                        "avg",
+                        sourceTypes,
+                        new WindowNode.Frame(
+                                RANGE,
+                                UNBOUNDED_PRECEDING,
+                                Optional.empty(),
+                                Optional.empty(),
+                                UNBOUNDED_FOLLOWING,
+                                Optional.empty(),
+                                Optional.empty(),
+                                TIES),
+                        new FrameInfo(
+                                RANGE,
+                                UNBOUNDED_PRECEDING,
+                                Optional.empty(),
+                                Optional.empty(),
+                                UNBOUNDED_FOLLOWING,
+                                Optional.empty(),
+                                Optional.empty(),
+                                Optional.of(3),
+                                Optional.of(SortOrder.ASC_NULLS_LAST),
+                                TIES));
+            };
+        }
+
+        private static List<WindowFunctionDefinition> createAggregationWindowFunction(String name, List<Type> sourceTypes, WindowNode.Frame planFrame, FrameInfo frame)
+        {
+            Type valueType = sourceTypes.get(2);
+            TestingFunctionResolution functionResolution = new TestingFunctionResolution();
+            ResolvedFunction resolved = functionResolution.resolveFunction(name, fromTypes(valueType));
+            PlannerContext plannerContext = functionResolution.getPlannerContext();
+            Symbol valueSymbol = new Symbol(valueType, "value");
+            WindowNode.Function windowFunction = new WindowNode.Function(
+                    resolved,
+                    ImmutableList.of(valueSymbol.toSymbolReference()),
+                    Optional.empty(),
+                    planFrame,
+                    false,
+                    false);
+            TypeOperators typeOperators = new TypeOperators();
+            return ImmutableList.of(createWindowFunctionDefinition(
+                    windowFunction,
+                    Optional.of(frame),
+                    ImmutableMap.of(valueSymbol, 2),
+                    sourceTypes,
+                    plannerContext,
+                    TEST_SESSION,
+                    new BlockTypeOperators(typeOperators),
+                    new FlatHashStrategyCompiler(typeOperators, new NullSafeHashCompiler(typeOperators)),
+                    new PagesIndex.TestingFactory(false),
+                    resolvedFunction -> new AggregationWindowFunctionSupplier(
+                            resolvedFunction.signature(),
+                            plannerContext.getFunctionManager().getAggregationImplementation(resolvedFunction),
+                            resolvedFunction.functionNullability())));
+        }
+
+        private List<Page> generateTestData(List<Type> sourceTypes)
         {
             // the numbers of the rows in sorted order
-            int[] rows = IntStream.range(0, TOTAL_ROWS).toArray();
+            int[] rows = IntStream.range(0, pageCount * ROWS_PER_PAGE).toArray();
             if (shuffledInput) {
                 shuffle(Ints.asList(rows), new Random(42));
             }
 
+            Type valueType = sourceTypes.get(2);
+            boolean twoPeerGroupsPerPartition = (function == Function.EXCLUDE_TIES_AVG);
+            Block frameOffsetBlock = (sourceTypes.size() == 5) ? RunLengthEncodedBlock.create(BIGINT, 5L, ROWS_PER_PAGE) : null;
+
             ImmutableList.Builder<Page> pages = ImmutableList.builder();
-            for (int page = 0; page < TOTAL_PAGES; page++) {
+            for (int page = 0; page < pageCount; page++) {
                 BlockBuilder groupBlockBuilder = BIGINT.createFixedSizeBlockBuilder(ROWS_PER_PAGE);
                 BlockBuilder partitionBlockBuilder = BIGINT.createFixedSizeBlockBuilder(ROWS_PER_PAGE);
-                BlockBuilder valueBlockBuilder = BIGINT.createFixedSizeBlockBuilder(ROWS_PER_PAGE);
+                BlockBuilder valueBlockBuilder = valueType.createBlockBuilder(null, ROWS_PER_PAGE);
                 BlockBuilder sortBlockBuilder = BIGINT.createFixedSizeBlockBuilder(ROWS_PER_PAGE);
                 for (int position = 0; position < ROWS_PER_PAGE; position++) {
                     int row = rows[page * ROWS_PER_PAGE + position];
                     int partition = row / rowsPerPartition;
+                    long rawValue = (row % ROWS_PER_PAGE) + 1L;
                     BIGINT.writeLong(groupBlockBuilder, partition / partitionsPerGroup);
                     BIGINT.writeLong(partitionBlockBuilder, partition);
-                    BIGINT.writeLong(valueBlockBuilder, row % ROWS_PER_PAGE);
-                    BIGINT.writeLong(sortBlockBuilder, row);
+                    if (nullable && row % 4 == 0) {
+                        valueBlockBuilder.appendNull();
+                    }
+                    else if (valueType.equals(LONG_DECIMAL_TYPE)) {
+                        writeNativeValue(LONG_DECIMAL_TYPE, valueBlockBuilder, Int128.valueOf(rawValue * 100L));
+                    }
+                    else {
+                        valueType.writeLong(valueBlockBuilder, rawValue);
+                    }
+                    long sortKey = twoPeerGroupsPerPartition ? (row % rowsPerPartition) / max(1, rowsPerPartition / 2) : row;
+                    BIGINT.writeLong(sortBlockBuilder, sortKey);
                 }
-                pages.add(new Page(
-                        groupBlockBuilder.build(),
-                        partitionBlockBuilder.build(),
-                        valueBlockBuilder.build(),
-                        sortBlockBuilder.build()));
+                if (frameOffsetBlock != null) {
+                    pages.add(new Page(
+                            groupBlockBuilder.build(),
+                            partitionBlockBuilder.build(),
+                            valueBlockBuilder.build(),
+                            sortBlockBuilder.build(),
+                            frameOffsetBlock));
+                }
+                else {
+                    pages.add(new Page(
+                            groupBlockBuilder.build(),
+                            partitionBlockBuilder.build(),
+                            valueBlockBuilder.build(),
+                            sortBlockBuilder.build()));
+                }
             }
             return pages.build();
         }
@@ -338,6 +523,27 @@ public class BenchmarkWindowOperator
     public void verifyFullyGroupedAndFullySortedWithSinglePartition()
     {
         verify(10, 3, true);
+    }
+
+    @Test
+    public void verifyAllFunctions()
+    {
+        for (Function benchmarkFunction : Function.values()) {
+            Context context = new Context();
+            context.function = benchmarkFunction;
+            context.pageCount = 1;
+            context.nullable = true;
+            context.rowsPerPartition = 100;
+            context.numberOfPreGroupedColumns = 3;
+            context.partitionsPerGroup = 10;
+            context.setup();
+            try {
+                assertThat(benchmark(context).stream().mapToInt(Page::getPositionCount).sum()).isEqualTo(ROWS_PER_PAGE);
+            }
+            finally {
+                context.cleanup();
+            }
+        }
     }
 
     private void verify(

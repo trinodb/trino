@@ -96,6 +96,17 @@ public class TestRemovableDistinctWindowAccumulator
     }
 
     @Test
+    public void testSmallExcludedFramesReuseHash()
+    {
+        List<Long> values = LongStream.range(0, 100).boxed().toList();
+        List<Frame> frames = new ArrayList<>();
+        for (int row = 0; row < values.size(); row++) {
+            frames.add(new Frame(max(0, row - 1), min(values.size() - 1, row + 1), row, row, -1));
+        }
+        assertThat(assertFrames(values, frames)).isEqualTo(assertFrames(values, frames.subList(0, 1)));
+    }
+
+    @Test
     public void testManyValuesLeaveFrame()
     {
         int rowCount = 25_000;
