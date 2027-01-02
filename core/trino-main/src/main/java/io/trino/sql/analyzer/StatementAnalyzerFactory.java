@@ -17,8 +17,10 @@ import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.trino.Session;
 import io.trino.connector.CatalogServiceProvider;
+import io.trino.execution.SessionPropertyEvaluator;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.metadata.AnalyzePropertyManager;
+import io.trino.metadata.SessionPropertyManager;
 import io.trino.metadata.TableFunctionRegistry;
 import io.trino.metadata.TableProceduresPropertyManager;
 import io.trino.metadata.TableProceduresRegistry;
@@ -26,6 +28,7 @@ import io.trino.metadata.TablePropertyManager;
 import io.trino.security.AccessControl;
 import io.trino.spi.security.GroupProvider;
 import io.trino.sql.PlannerContext;
+import io.trino.sql.SqlEnvironmentConfig;
 import io.trino.sql.parser.SqlParser;
 import io.trino.transaction.NoOpTransactionManager;
 import io.trino.transaction.TransactionManager;
@@ -44,6 +47,7 @@ public class StatementAnalyzerFactory
     private final TablePropertyManager tablePropertyManager;
     private final AnalyzePropertyManager analyzePropertyManager;
     private final TableProceduresPropertyManager tableProceduresPropertyManager;
+    private final SessionPropertyEvaluator sessionPropertyEvaluator;
 
     @Inject
     public StatementAnalyzerFactory(
@@ -56,7 +60,8 @@ public class StatementAnalyzerFactory
             TableFunctionRegistry tableFunctionRegistry,
             TablePropertyManager tablePropertyManager,
             AnalyzePropertyManager analyzePropertyManager,
-            TableProceduresPropertyManager tableProceduresPropertyManager)
+            TableProceduresPropertyManager tableProceduresPropertyManager,
+            SessionPropertyEvaluator sessionPropertyEvaluator)
     {
         this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
         this.sqlParser = requireNonNull(sqlParser, "sqlParser is null");
@@ -68,6 +73,7 @@ public class StatementAnalyzerFactory
         this.tablePropertyManager = requireNonNull(tablePropertyManager, "tablePropertyManager is null");
         this.analyzePropertyManager = requireNonNull(analyzePropertyManager, "analyzePropertyManager is null");
         this.tableProceduresPropertyManager = requireNonNull(tableProceduresPropertyManager, "tableProceduresPropertyManager is null");
+        this.sessionPropertyEvaluator = requireNonNull(sessionPropertyEvaluator, "sessionPropertyEvaluator is null");
     }
 
     public StatementAnalyzerFactory withSpecializedAccessControl(AccessControl accessControl)
@@ -82,7 +88,8 @@ public class StatementAnalyzerFactory
                 tableFunctionRegistry,
                 tablePropertyManager,
                 analyzePropertyManager,
-                tableProceduresPropertyManager);
+                tableProceduresPropertyManager,
+                sessionPropertyEvaluator);
     }
 
     public StatementAnalyzer createStatementAnalyzer(
@@ -105,6 +112,7 @@ public class StatementAnalyzerFactory
                 tablePropertyManager,
                 analyzePropertyManager,
                 tableProceduresPropertyManager,
+                sessionPropertyEvaluator,
                 warningCollector,
                 correlationSupport);
     }
@@ -125,6 +133,7 @@ public class StatementAnalyzerFactory
                 new TableFunctionRegistry(CatalogServiceProvider.fail("table functions are not supported in testing analyzer")),
                 tablePropertyManager,
                 analyzePropertyManager,
-                new TableProceduresPropertyManager(CatalogServiceProvider.fail("procedures are not supported in testing analyzer")));
+                new TableProceduresPropertyManager(CatalogServiceProvider.fail("procedures are not supported in testing analyzer")),
+                new SessionPropertyEvaluator(plannerContext, accessControl, new SessionPropertyManager(), new SqlEnvironmentConfig()));
     }
 }

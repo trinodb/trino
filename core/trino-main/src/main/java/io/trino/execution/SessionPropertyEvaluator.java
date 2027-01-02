@@ -63,6 +63,23 @@ public class SessionPropertyEvaluator
         this.forcedSessionTimeZone = requireNonNull(environmentConfig, "environmentConfig is null").getForcedSessionTimeZone();
     }
 
+    /// The type of a session property, to which a value set for it is coerced, or empty when no
+    /// such property exists.
+    public Optional<Type> findPropertyType(Session session, QualifiedName name)
+    {
+        List<String> nameParts = name.getParts();
+        if (nameParts.size() == 1) {
+            return sessionPropertyManager.getSystemSessionPropertyMetadata(nameParts.getFirst())
+                    .map(PropertyMetadata::getSqlType);
+        }
+        if (nameParts.size() == 2) {
+            return plannerContext.getMetadata().getCatalogHandle(session, nameParts.getFirst())
+                    .flatMap(catalogHandle -> sessionPropertyManager.getConnectorSessionPropertyMetadata(catalogHandle, nameParts.getLast()))
+                    .map(PropertyMetadata::getSqlType);
+        }
+        return Optional.empty();
+    }
+
     public String evaluate(Session session, QualifiedName name, Expression expression, Map<NodeRef<Parameter>, Expression> parameters)
     {
         List<String> nameParts = name.getParts();

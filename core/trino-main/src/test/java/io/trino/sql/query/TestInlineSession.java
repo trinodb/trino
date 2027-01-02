@@ -32,6 +32,7 @@ import java.util.Map;
 
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
 import static io.trino.spi.StandardErrorCode.INVALID_SESSION_PROPERTY;
+import static io.trino.spi.session.PropertyMetadata.integerProperty;
 import static io.trino.spi.session.PropertyMetadata.stringProperty;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
 import static io.trino.testing.TestingSession.testSessionBuilder;
@@ -58,6 +59,7 @@ public class TestInlineSession
         MockConnectorPlugin mockConnectorPlugin = new MockConnectorPlugin(MockConnectorFactory.builder()
                 .withSessionProperty(stringProperty("catalog_property", "Test catalog property", "", false))
                 .withSessionProperty(stringProperty("other_catalog_property", "Other test catalog property", "", false))
+                .withSessionProperty(integerProperty("integer_catalog_property", "Integer test catalog property", 0, false))
                 .build());
 
         runner.installPlugin(mockConnectorPlugin);
@@ -94,6 +96,20 @@ public class TestInlineSession
 
         assertThat(assertions.query(session, "WITH SESSION time_zone_id = 'Europe/Warsaw' SELECT current_timezone()"))
                 .matches("VALUES CAST('Europe/Warsaw' AS varchar)");
+    }
+
+    @Test
+    public void testDescribeInputOfSessionProperties()
+    {
+        // a parameter that is the whole value of a property has the property's type, a system or a
+        // catalog one, and one of a property that does not exist has no type
+        Session session = Session.builder(assertions.getDefaultSession())
+                .addPreparedStatement("query", "WITH SESSION query_max_run_time = ?, mock.integer_catalog_property = ?, mock.no_such_property = ? SELECT 1")
+                .build();
+        assertThat(assertions.getQueryRunner().execute(session, "DESCRIBE INPUT query").getMaterializedRows().stream()
+                .map(row -> row.getField(1))
+                .toList())
+                .containsExactly("varchar", "integer", "unknown");
     }
 
     @Test

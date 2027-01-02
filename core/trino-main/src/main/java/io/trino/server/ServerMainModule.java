@@ -49,6 +49,7 @@ import io.trino.execution.NoOpFailureInjector;
 import io.trino.execution.NodeResourceController;
 import io.trino.execution.QueryIdGenerator;
 import io.trino.execution.QueryManagerConfig;
+import io.trino.execution.SessionPropertyEvaluator;
 import io.trino.execution.SqlTaskManager;
 import io.trino.execution.TableExecuteContextManager;
 import io.trino.execution.TaskInfo;
@@ -280,6 +281,7 @@ public class ServerMainModule
 
         newOptionalBinder(binder, ExplainAnalyzeContext.class);
         binder.bind(StatementAnalyzerFactory.class).in(Scopes.SINGLETON);
+        binder.bind(SessionPropertyEvaluator.class).in(Scopes.SINGLETON);
 
         // GC Monitor
         binder.bind(GcMonitor.class).to(JmxGcMonitor.class).in(Scopes.SINGLETON);

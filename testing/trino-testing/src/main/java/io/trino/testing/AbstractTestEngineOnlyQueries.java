@@ -1488,6 +1488,22 @@ public abstract class AbstractTestEngineOnlyQueries
     }
 
     @Test
+    public void testDescribeInputWithSessionProperties()
+    {
+        // a parameter that is the whole value of a WITH SESSION property has the property's type
+        Session session = Session.builder(getSession())
+                .addPreparedStatement("my_query", "WITH SESSION query_max_run_time = ?, enable_dynamic_filtering = ? SELECT ? + 1 AS x")
+                .build();
+        MaterializedResult actual = computeActual(session, "DESCRIBE INPUT my_query");
+        MaterializedResult expected = resultBuilder(BIGINT, VARCHAR)
+                .row(0, "varchar")
+                .row(1, "boolean")
+                .row(2, "integer")
+                .build();
+        assertEqualsIgnoreOrder(actual, expected);
+    }
+
+    @Test
     public void testDescribeInputWithAggregation()
     {
         Session session = Session.builder(getSession())
