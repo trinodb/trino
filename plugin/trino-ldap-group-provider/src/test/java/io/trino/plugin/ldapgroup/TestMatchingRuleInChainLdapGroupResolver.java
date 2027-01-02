@@ -157,6 +157,12 @@ public class TestMatchingRuleInChainLdapGroupResolver
         }
 
         @Override
+        public boolean exists(String userName, String password, LdapQuery ldapQuery)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
         public <T> T executeLdapQuery(String userName, String password, LdapQuery ldapQuery, LdapSearchResultProcessor<T> resultProcessor)
                 throws NamingException
         {
