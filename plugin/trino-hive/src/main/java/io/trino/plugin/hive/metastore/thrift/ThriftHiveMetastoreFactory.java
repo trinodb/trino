@@ -22,7 +22,6 @@ import org.weakref.jmx.Flatten;
 import org.weakref.jmx.Managed;
 
 import java.util.Optional;
-import java.util.concurrent.ExecutorService;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
@@ -42,7 +41,6 @@ public class ThriftHiveMetastoreFactory
     private final boolean deleteFilesOnDrop;
     private final boolean assumeCanonicalPartitionKeys;
     private final boolean useSparkTableStatisticsFallback;
-    private final ExecutorService writeStatisticsExecutor;
     private final ThriftMetastoreStats stats = new ThriftMetastoreStats();
 
     @Inject
@@ -50,8 +48,7 @@ public class ThriftHiveMetastoreFactory
             IdentityAwareMetastoreClientFactory metastoreClientFactory,
             @HideDeltaLakeTables boolean hideDeltaLakeTables,
             ThriftMetastoreConfig thriftConfig,
-            TrinoFileSystemFactory fileSystemFactory,
-            @ThriftHiveWriteStatisticsExecutor ExecutorService writeStatisticsExecutor)
+            TrinoFileSystemFactory fileSystemFactory)
     {
         this.metastoreClientFactory = requireNonNull(metastoreClientFactory, "metastoreClientFactory is null");
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
@@ -67,7 +64,6 @@ public class ThriftHiveMetastoreFactory
 
         this.assumeCanonicalPartitionKeys = thriftConfig.isAssumeCanonicalPartitionKeys();
         this.useSparkTableStatisticsFallback = thriftConfig.isUseSparkTableStatisticsFallback();
-        this.writeStatisticsExecutor = requireNonNull(writeStatisticsExecutor, "writeStatisticsExecutor is null");
     }
 
     @Managed
@@ -99,7 +95,6 @@ public class ThriftHiveMetastoreFactory
                 deleteFilesOnDrop,
                 assumeCanonicalPartitionKeys,
                 useSparkTableStatisticsFallback,
-                stats,
-                writeStatisticsExecutor);
+                stats);
     }
 }

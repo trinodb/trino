@@ -128,7 +128,7 @@ public class TestTrinoHiveCatalogWithHiveMetastore
     {
         ThriftMetastore thriftMetastore = testingThriftHiveMetastoreBuilder()
                 .metastoreClient(dataLake.getHiveMetastoreEndpoint())
-                .build(closer::register);
+                .build();
         thriftMetastore.createDatabase(toMetastoreApiDatabase(Database.builder()
                 .setDatabaseName(namespace)
                 .setOwnerName(Optional.of("test"))
@@ -159,7 +159,7 @@ public class TestTrinoHiveCatalogWithHiveMetastore
                         // Read timed out sometimes happens with the default timeout
                         .setReadTimeout(new Duration(1, MINUTES)))
                 .metastoreClient(dataLake.getHiveMetastoreEndpoint())
-                .build(closer::register);
+                .build();
         metastore = createPerTransactionCache(new BridgingHiveMetastore(thriftMetastore), 1000);
         fileSystem = fileSystemFactory.create(SESSION);
 

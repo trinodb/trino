@@ -26,24 +26,30 @@ import io.trino.hive.thrift.metastore.Partition;
 import io.trino.hive.thrift.metastore.SerDeInfo;
 import io.trino.hive.thrift.metastore.StorageDescriptor;
 import io.trino.hive.thrift.metastore.Table;
+import io.trino.metastore.Column;
 import io.trino.metastore.HiveColumnStatistics;
 import io.trino.metastore.PartitionStatistics;
+import io.trino.metastore.PartitionWithStatistics;
 import io.trino.spi.TrinoException;
 import org.apache.thrift.TException;
 import org.apache.thrift.transport.TTransportException;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.metastore.HiveBasicStatistics.createEmptyStatistics;
+import static io.trino.metastore.HiveType.HIVE_LONG;
 import static io.trino.metastore.Partitions.makePartName;
 import static io.trino.metastore.StatisticsUpdateMode.OVERWRITE_ALL;
+import static io.trino.plugin.hive.HiveStorageFormat.ORC;
 import static io.trino.plugin.hive.TableType.MANAGED_TABLE;
 import static io.trino.plugin.hive.TestingThriftHiveMetastoreBuilder.testingThriftHiveMetastoreBuilder;
 import static io.trino.plugin.hive.metastore.thrift.MockThriftMetastoreClient.TEST_COLUMN;
@@ -63,17 +69,9 @@ final class TestThriftHiveMetastore
     private static final PartitionStatistics COLUMN_STATISTICS = new PartitionStatistics(
             createEmptyStatistics(),
             ImmutableMap.of(TEST_COLUMN, HiveColumnStatistics.createIntegerColumnStatistics(OptionalLong.of(1), OptionalLong.of(10), OptionalLong.of(0), OptionalLong.of(5))));
-
-    private final List<AutoCloseable> resources = new ArrayList<>();
-
-    @AfterEach
-    void tearDown()
-            throws Exception
-    {
-        for (AutoCloseable resource : resources) {
-            resource.close();
-        }
-    }
+    private static final PartitionStatistics UNKNOWN_COLUMN_STATISTICS = new PartitionStatistics(
+            createEmptyStatistics(),
+            ImmutableMap.of("unknown_column", HiveColumnStatistics.createIntegerColumnStatistics(OptionalLong.of(1), OptionalLong.of(10), OptionalLong.of(0), OptionalLong.of(5))));
 
     @Test
     void testRetryResumesFromFailedColumn()
@@ -142,6 +140,78 @@ final class TestThriftHiveMetastore
         assertThat(client.partitionCalls).containsExactly("getPartitionsByNames[key=testpartition1, key=missing]", "close");
     }
 
+    @Test
+    void testAddPartitionsUsesBulkColumnStatisticsRequest()
+    {
+        RecordingClient client = new RecordingClient(ImmutableMap.of());
+        List<PartitionWithStatistics> partitions = IntStream.range(0, 20)
+                .mapToObj(index -> partitionWithStatistics("p" + index, COLUMN_STATISTICS))
+                .collect(toImmutableList());
+        List<String> expectedPartitionNames = partitions.stream()
+                .map(PartitionWithStatistics::getPartitionName)
+                .collect(toImmutableList());
+
+        createMetastore(client).addPartitions(TEST_DATABASE, TEST_TABLE, partitions);
+
+        assertThat(client.partitionCalls).containsExactly(
+                "addPartitions" + expectedPartitionNames,
+                "close",
+                "setPartitionsColumnStatistics" + expectedPartitionNames,
+                "close");
+        assertThat(client.writtenPartitionColumnStatistics.keySet()).containsExactlyElementsOf(expectedPartitionNames);
+        assertThat(client.writtenPartitionColumnStatistics.values())
+                .allSatisfy(stats -> assertThat(stats)
+                        .extracting(ColumnStatisticsObj::getColName)
+                        .containsExactly(TEST_COLUMN));
+    }
+
+    @Test
+    void testAddPartitionsSkipsColumnStatisticsWhenEmpty()
+    {
+        RecordingClient client = new RecordingClient(ImmutableMap.of());
+        List<PartitionWithStatistics> partitions = IntStream.range(0, 20)
+                .mapToObj(index -> partitionWithStatistics("p" + index, EMPTY_STATISTICS))
+                .collect(toImmutableList());
+        List<String> expectedPartitionNames = partitions.stream()
+                .map(PartitionWithStatistics::getPartitionName)
+                .collect(toImmutableList());
+
+        createMetastore(client).addPartitions(TEST_DATABASE, TEST_TABLE, partitions);
+
+        assertThat(client.partitionCalls).containsExactly(
+                "addPartitions" + expectedPartitionNames,
+                "close");
+        assertThat(client.writtenPartitionColumnStatistics).isEmpty();
+    }
+
+    @Test
+    void testAddPartitionsWritesOnlyNonEmptyColumnStatistics()
+    {
+        RecordingClient client = new RecordingClient(ImmutableMap.of());
+        List<PartitionWithStatistics> partitions = ImmutableList.of(
+                partitionWithStatistics("p0", COLUMN_STATISTICS),
+                partitionWithStatistics("p1", EMPTY_STATISTICS),
+                partitionWithStatistics("p2", COLUMN_STATISTICS),
+                partitionWithStatistics("p3", UNKNOWN_COLUMN_STATISTICS));
+
+        createMetastore(client).addPartitions(TEST_DATABASE, TEST_TABLE, partitions);
+
+        assertThat(client.partitionCalls).containsExactly(
+                "addPartitions[key=p0, key=p1, key=p2, key=p3]",
+                "close",
+                "setPartitionsColumnStatistics[key=p0, key=p2]",
+                "close");
+        assertThat(client.writtenPartitionColumnStatistics.keySet()).containsExactly("key=p0", "key=p2");
+    }
+
+    @Test
+    void testAddPartitionsWithEmptyList()
+    {
+        RecordingClient client = new RecordingClient(ImmutableMap.of());
+        createMetastore(client).addPartitions(TEST_DATABASE, TEST_TABLE, ImmutableList.of());
+        assertThat(client.partitionCalls).isEmpty();
+    }
+
     private void clearColumnStatistics(ThriftMetastoreClient client)
     {
         createMetastore(client).updateTableStatistics(TEST_DATABASE, TEST_TABLE, OptionalLong.empty(), OVERWRITE_ALL, EMPTY_STATISTICS);
@@ -154,7 +224,23 @@ final class TestThriftHiveMetastore
                 .thriftMetastoreConfig(new ThriftMetastoreConfig()
                         .setMinBackoffDelay(new Duration(1, MILLISECONDS))
                         .setMaxBackoffDelay(new Duration(1, MILLISECONDS)))
-                .build(resources::add);
+                .build();
+    }
+
+    private static PartitionWithStatistics partitionWithStatistics(String value, PartitionStatistics statistics)
+    {
+        String partitionName = makePartName(ImmutableList.of(PARTITION_COLUMN), ImmutableList.of(value));
+        io.trino.metastore.Partition partition = io.trino.metastore.Partition.builder()
+                .setDatabaseName(TEST_DATABASE)
+                .setTableName(TEST_TABLE)
+                .setValues(ImmutableList.of(value))
+                .setColumns(ImmutableList.of(new Column(TEST_COLUMN, HIVE_LONG, Optional.empty(), ImmutableMap.of())))
+                .setParameters(ImmutableMap.of())
+                .withStorage(storage -> storage
+                        .setStorageFormat(ORC.toStorageFormat())
+                        .setLocation("local:///data/" + partitionName))
+                .build();
+        return new PartitionWithStatistics(partition, partitionName, statistics);
     }
 
     private static Table partitionedTable()
@@ -169,6 +255,7 @@ final class TestThriftHiveMetastore
         private final Map<String, TException> pendingFailures;
         private final List<String> deleteAttempts = new ArrayList<>();
         private final List<String> partitionCalls = new ArrayList<>();
+        private final Map<String, List<ColumnStatisticsObj>> writtenPartitionColumnStatistics = new LinkedHashMap<>();
 
         RecordingClient(Map<String, TException> failures)
         {
@@ -208,6 +295,15 @@ final class TestThriftHiveMetastore
         }
 
         @Override
+        public int addPartitions(List<Partition> newPartitions)
+        {
+            partitionCalls.add("addPartitions" + newPartitions.stream()
+                    .map(partition -> makePartName(ImmutableList.of(PARTITION_COLUMN), partition.getValues()))
+                    .collect(toImmutableList()));
+            return newPartitions.size();
+        }
+
+        @Override
         public void alterPartitions(String databaseName, String tableName, List<Partition> partitions)
         {
             partitionCalls.add("alterPartitions" + partitions.stream()
@@ -216,9 +312,16 @@ final class TestThriftHiveMetastore
         }
 
         @Override
+        public void setPartitionColumnStatistics(String databaseName, String tableName, String partitionName, List<ColumnStatisticsObj> statistics)
+        {
+            partitionCalls.add("setPartitionColumnStatistics " + partitionName);
+        }
+
+        @Override
         public void setPartitionsColumnStatistics(String databaseName, String tableName, Map<String, List<ColumnStatisticsObj>> partitionStatistics)
         {
             partitionCalls.add("setPartitionsColumnStatistics" + ImmutableList.copyOf(partitionStatistics.keySet()));
+            writtenPartitionColumnStatistics.putAll(partitionStatistics);
         }
 
         @Override

@@ -34,7 +34,6 @@ import io.trino.metastore.PartitionStatistics;
 import io.trino.metastore.Table;
 import io.trino.metastore.TableInfo;
 import io.trino.metastore.cache.CachingHiveMetastore;
-import io.trino.plugin.base.util.AutoCloseableCloser;
 import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hive.metastore.thrift.BridgingHiveMetastore;
 import io.trino.plugin.hive.metastore.thrift.MockThriftMetastoreClient;
@@ -122,7 +121,6 @@ public class TestCachingHiveMetastore
     private static final TableInfo TEST_TABLE_INFO = new TableInfo(TEST_SCHEMA_TABLE, TableInfo.ExtendedRelationType.TABLE);
     private static final Duration CACHE_TTL = new Duration(5, TimeUnit.MINUTES);
 
-    private AutoCloseableCloser closer;
     private MockThriftMetastoreClient mockClient;
     private ThriftMetastore thriftHiveMetastore;
     private ListeningExecutorService executor;
@@ -133,7 +131,6 @@ public class TestCachingHiveMetastore
     @BeforeEach
     public void setUp()
     {
-        closer = AutoCloseableCloser.create();
         mockClient = new MockThriftMetastoreClient();
         thriftHiveMetastore = createThriftHiveMetastore();
         executor = listeningDecorator(newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-%s")));
@@ -146,13 +143,10 @@ public class TestCachingHiveMetastore
 
     @AfterAll
     public void tearDown()
-            throws Exception
     {
         executor.shutdownNow();
         executor = null;
         metastore = null;
-        closer.close();
-        closer = null;
     }
 
     private ThriftMetastore createThriftHiveMetastore()
@@ -164,7 +158,7 @@ public class TestCachingHiveMetastore
     {
         return testingThriftHiveMetastoreBuilder()
                 .metastoreClient(client)
-                .build(closer::register);
+                .build();
     }
 
     @Test

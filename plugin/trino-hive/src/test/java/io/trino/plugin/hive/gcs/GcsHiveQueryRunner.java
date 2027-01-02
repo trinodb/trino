@@ -115,10 +115,10 @@ public final class GcsHiveQueryRunner
             addHiveProperty("hive.non-managed-table-writes-enabled", "true");
             addHiveProperty("hive.non-managed-table-creates-enabled", "true");
 
-            setMetastore(distributedQueryRunner -> new BridgingHiveMetastore(
+            setMetastore(_ -> new BridgingHiveMetastore(
                     testingThriftHiveMetastoreBuilder()
                             .metastoreClient(hiveMetastoreEndpoint)
-                            .build(distributedQueryRunner::registerResource)));
+                            .build()));
 
             setInitialSchemasLocationBase("gs://" + gcpStorageBucket);
             return super.build();
