@@ -51,7 +51,10 @@ Spilling intermediate results to disk, and retrieving them back, is expensive
 in terms of IO operations. Thus, queries that use spill likely become
 throttled by disk. To increase query performance, it is recommended to
 provide multiple paths on separate local devices for spill (property
-`spiller-spill-path` in {doc}`properties-spilling`).
+`spiller-spill-path` in {doc}`properties-spilling`). When the same devices also
+hold the [file system cache](/object-storage/file-system-cache), set
+[`node.local-storage-path`](prop-node-local-storage-path) instead, which configures
+both.
 
 The system drive should not be used for spilling, especially not to the drive where the JVM
 is running and writing logs. Doing so may lead to cluster instability. Additionally,
@@ -75,6 +78,8 @@ When spill encryption is enabled (`spill-encryption-enabled` property in
 of spilling to disk, but can protect spilled data from being recovered from spill files.
 Consider reducing the value of `memory-revoking-threshold` when spill
 encryption is enabled, to account for the increase in latency of spilling.
+That property has no effect on queries that run with V2 execution, which
+`experimental.v2-execution-enabled` turns on.
 A query fails when it reads an encrypted spilled page that was corrupted or
 altered.
 
@@ -86,8 +91,9 @@ Local disks limit how much a query can spill. On clusters with
 also keep spilled data in object storage. They write to local disk first, and
 Trino moves data to object storage when local spill gets close to
 `max-spill-per-node`, or its disks get close to
-`spiller-max-used-space-threshold`. On workers without a
-configured `spiller-spill-path`, they write to object storage directly.
+`spiller-max-used-space-threshold`. On workers with neither
+`node.local-storage-path` nor `spiller-spill-path`, they write to object storage
+directly.
 
 With `spill.tier.enabled=true`, task output that several consumers read uses object
 storage in the same way, whatever the values of `experimental.v2-execution-enabled`
@@ -95,9 +101,10 @@ and `spill-enabled` are. See `spillable-output-buffer.enabled` in
 {doc}`properties-exchange`.
 
 All other parts of a query only spill to local disk. When they have to spill on a
-worker without `spiller-spill-path`, the query fails with the error
-`No spill paths configured`. Configure `spiller-spill-path` unless you know that
-all of your queries that spill support object storage.
+worker with neither `node.local-storage-path` nor `spiller-spill-path`, the query
+fails with the error `No spill paths configured`. Configure one of these two
+properties unless you know that all of your queries that spill support object
+storage.
 
 To use object storage, add the following properties to [](config-properties) on
 all nodes:

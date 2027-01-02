@@ -141,7 +141,7 @@ public class FileSystemModule
             // manager providing it. The data cache also serves coordinator metadata reads.
             return Optional.of(context.getCacheFactory().createBlobCache(DATA_CACHE_REQUIREMENTS)
                     .orElseThrow(() -> new IllegalStateException(
-                            "fs.cache.enabled is set for catalog %s but no loaded blob cache manager provides %s: configure one via cache-manager.config-files".formatted(
+                            "fs.cache.enabled is set for catalog %s but no loaded blob cache manager provides %s: set node.local-storage-path, or configure one via cache-manager.config-files".formatted(
                                     catalogName, DATA_CACHE_REQUIREMENTS.capabilities()))));
         }
         if (coordinatorFileCaching && isCoordinator) {

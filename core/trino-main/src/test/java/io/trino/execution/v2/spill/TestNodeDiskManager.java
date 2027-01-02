@@ -14,6 +14,7 @@
 package io.trino.execution.v2.spill;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.airlift.testing.TestingTicker;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
@@ -30,11 +31,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledExecutorService;
 
 import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.trino.execution.v2.spill.DiskTier.MULTI_CONSUMER_BUFFER;
 import static io.trino.execution.v2.spill.DiskTier.SPILL_HOT;
 import static io.trino.execution.v2.spill.ReclaimUrgency.EMERGENCY;
@@ -312,6 +315,19 @@ final class TestNodeDiskManager
             Files.delete(first);
             Files.delete(second);
             assertThat(disks.nextPath()).isEqualTo(other);
+        }
+
+        // That does not send files to a disk that is nearly full.
+        Path broken = directory.resolve("broken");
+        Path nearlyFull = directory.resolve("nearlyFull");
+        Path usable = directory.resolve("usable");
+        Map<Path, DiskDevice> devices = ImmutableMap.of(
+                broken, new TestingDiskDevice(DataSize.of(500, GIGABYTE).toBytes()),
+                nearlyFull, new TestingDiskDevice(1000),
+                usable, new TestingDiskDevice(DataSize.of(40, GIGABYTE).toBytes()));
+        try (SpillDisks disks = new SpillDisks(new LocalDiskSpaceManager(devices::get, ticker), devices::get, ImmutableList.of(broken, nearlyFull, usable), 1.0, DataSize.ofBytes(Long.MAX_VALUE))) {
+            Files.delete(broken);
+            assertThat(ImmutableList.of(disks.nextPath(), disks.nextPath())).containsExactly(usable, usable);
         }
     }
 

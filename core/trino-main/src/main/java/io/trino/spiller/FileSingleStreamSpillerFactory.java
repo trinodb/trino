@@ -109,7 +109,7 @@ public class FileSingleStreamSpillerFactory
         this.spillerStats = requireNonNull(spillerStats, "spillerStats cannot be null");
         requireNonNull(diskSpaceManager, "diskSpaceManager is null");
         // creates the spill paths, which the accounts need
-        this.spillPathSelector = new SpillPathSelector(spillPaths, maxUsedSpaceThreshold, log);
+        this.spillPathSelector = new SpillPathSelector(spillPaths, log);
         this.spillDirectories = spillPaths.stream()
                 .distinct()
                 .collect(toImmutableMap(

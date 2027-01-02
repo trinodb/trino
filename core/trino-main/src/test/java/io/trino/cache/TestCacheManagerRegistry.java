@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableSet;
 import io.airlift.configuration.secrets.SecretsResolver;
 import io.opentelemetry.api.OpenTelemetry;
 import io.trino.disk.LocalDiskSpaceManager;
+import io.trino.disk.LocalStorageConfig;
 import io.trino.spi.cache.Blob;
 import io.trino.spi.cache.BlobCache;
 import io.trino.spi.cache.BlobCacheManager;
@@ -219,6 +220,52 @@ class TestCacheManagerRegistry
     }
 
     @Test
+    void testLocalStorageLoadsLocalManager()
+            throws Exception
+    {
+        TestingBlobCacheManagerFactory local = new TestingBlobCacheManagerFactory("local", CAN_EXCEED_HEAP_SIZE);
+        Path first = tempDir.resolve("first");
+        Path second = tempDir.resolve("second");
+        LocalStorageConfig localStorage = new LocalStorageConfig().setLocalStoragePaths(List.of(first.toString(), second.toString()));
+        CacheManagerRegistry registry = createRegistry(new CacheManagerConfig(), localStorage);
+        registry.addBlobCacheManagerFactory(local);
+        registry.loadCacheManagers();
+
+        assertThat(registry.createConnectorCacheFactory(CATALOG).createBlobCache(new CacheRequirements("testing.data", Set.of(CAN_EXCEED_HEAP_SIZE)))).isPresent();
+        String directories = first.resolve("cache") + "," + second.resolve("cache");
+        assertThat(local.config()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                "fs.cache.directories", directories,
+                "fs.cache.max-disk-usage-percentages", "85,85"));
+
+        // A configuration file without directories changes the other properties
+        CacheManagerRegistry configuredRegistry = createRegistry(writeConfigFile("local", "fs.cache.ttl=1d", "fs.cache.max-sizes=1GB,1GB"), localStorage);
+        configuredRegistry.addBlobCacheManagerFactory(local);
+        configuredRegistry.loadCacheManagers();
+        assertThat(local.config()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                "fs.cache.directories", directories,
+                "fs.cache.max-sizes", "1GB,1GB",
+                "fs.cache.ttl", "1d"));
+    }
+
+    @Test
+    void testLocalStorageConflicts()
+            throws Exception
+    {
+        LocalStorageConfig localStorage = new LocalStorageConfig().setLocalStoragePaths(List.of(tempDir.toString()));
+        CacheManagerRegistry registry = createRegistry(writeConfigFile("local", "fs.cache.directories=/cache"), localStorage);
+        registry.addBlobCacheManagerFactory(new TestingBlobCacheManagerFactory("local", CAN_EXCEED_HEAP_SIZE));
+        assertThatThrownBy(registry::loadCacheManagers)
+                .hasMessageContaining("node.local-storage-path and fs.cache.directories in cache manager configuration")
+                .hasMessageContaining("cannot be used together");
+
+        CacheManagerRegistry otherRegistry = createRegistry(writeConfigFile("disk", "fs.cache.directories=/cache"), localStorage);
+        otherRegistry.addBlobCacheManagerFactory(new TestingBlobCacheManagerFactory("disk", CAN_EXCEED_HEAP_SIZE));
+        otherRegistry.addBlobCacheManagerFactory(new TestingBlobCacheManagerFactory("local", CAN_EXCEED_HEAP_SIZE));
+        assertThatThrownBy(otherRegistry::loadCacheManagers)
+                .hasMessage("node.local-storage-path cannot be used together with cache manager disk");
+    }
+
+    @Test
     void testConflictingUsageRequirements()
     {
         CacheManagerRegistry registry = createRegistry();
@@ -259,14 +306,19 @@ class TestCacheManagerRegistry
 
     private static CacheManagerRegistry createRegistry(CacheManagerConfig config)
     {
-        return new CacheManagerRegistry(OpenTelemetry.noop(), noopTracer(), new LocalDiskSpaceManager(), new SecretsResolver(ImmutableMap.of()), config);
+        return createRegistry(config, new LocalStorageConfig());
     }
 
-    private CacheManagerConfig writeConfigFile(String managerName)
+    private static CacheManagerRegistry createRegistry(CacheManagerConfig config, LocalStorageConfig localStorageConfig)
+    {
+        return new CacheManagerRegistry(OpenTelemetry.noop(), noopTracer(), new LocalDiskSpaceManager(), new SecretsResolver(ImmutableMap.of()), config, localStorageConfig);
+    }
+
+    private CacheManagerConfig writeConfigFile(String managerName, String... properties)
             throws IOException
     {
         Path configFile = tempDir.resolve("cache-manager-" + managerName + ".properties");
-        Files.writeString(configFile, "cache-manager.name=" + managerName + "\n");
+        Files.writeString(configFile, "cache-manager.name=" + managerName + "\n" + String.join("\n", properties));
         return new CacheManagerConfig().setCacheManagerConfigFiles(List.of(configFile.toString()));
     }
 
@@ -276,6 +328,7 @@ class TestCacheManagerRegistry
         private final String name;
         private final Set<CacheCapability> capabilities;
         private final List<CacheKey> recordedKeys = new ArrayList<>();
+        private Map<String, String> config;
 
         public TestingBlobCacheManagerFactory(String name, CacheCapability... capabilities)
         {
@@ -288,6 +341,11 @@ class TestCacheManagerRegistry
             return recordedKeys;
         }
 
+        public Map<String, String> config()
+        {
+            return config;
+        }
+
         @Override
         public String getName()
         {
@@ -297,6 +355,7 @@ class TestCacheManagerRegistry
         @Override
         public BlobCacheManager create(Map<String, String> config, CacheManagerContext context)
         {
+            this.config = config;
             return new BlobCacheManager()
             {
                 @Override

@@ -23,7 +23,6 @@ import io.trino.cache.NonKeyEvictableLoadingCache;
 import io.trino.spi.TrinoException;
 
 import java.io.IOException;
-import java.nio.file.FileStore;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
@@ -32,11 +31,11 @@ import java.util.Map;
 
 import static io.trino.FeaturesConfig.SPILLER_SPILL_PATH;
 import static io.trino.cache.SafeCaches.buildNonEvictableCacheWithWeakInvalidateAll;
+import static io.trino.disk.LocalStorageConfig.LOCAL_STORAGE_PATH;
 import static io.trino.spi.StandardErrorCode.OUT_OF_SPILL_SPACE;
 import static java.nio.file.Files.createDirectories;
 import static java.nio.file.Files.createTempFile;
 import static java.nio.file.Files.deleteIfExists;
-import static java.nio.file.Files.getFileStore;
 import static java.nio.file.Files.isExecutable;
 import static java.nio.file.Files.isReadable;
 import static java.nio.file.Files.isWritable;
@@ -49,7 +48,6 @@ public final class SpillPathSelector
     private static final Duration SPILL_PATH_HEALTH_EXPIRY_INTERVAL = Duration.ofMinutes(5);
 
     private final List<Path> spillPaths;
-    private final double maxUsedSpaceThreshold;
     private final Logger log;
     private final NonKeyEvictableLoadingCache<Path, Boolean> spillPathHealthCache;
     @GuardedBy("this")
@@ -58,7 +56,7 @@ public final class SpillPathSelector
     private final Map<Path, IOException> freeSpaceFailures = new HashMap<>();
 
     /// Health check failures log under the caller's logger, so each spiller keeps its own logger name.
-    public SpillPathSelector(List<Path> spillPaths, double maxUsedSpaceThreshold, Logger log)
+    public SpillPathSelector(List<Path> spillPaths, Logger log)
     {
         requireNonNull(spillPaths, "spillPaths is null");
         this.spillPaths = ImmutableList.copyOf(spillPaths);
@@ -67,24 +65,18 @@ public final class SpillPathSelector
                 createDirectories(path);
             }
             catch (IOException e) {
-                throw new IllegalArgumentException("could not create spill path %s; adjust %s config property or filesystem permissions".formatted(path, SPILLER_SPILL_PATH), e);
+                throw new IllegalArgumentException("could not create spill path %s; adjust %s or %s config property or filesystem permissions".formatted(path, LOCAL_STORAGE_PATH, SPILLER_SPILL_PATH), e);
             }
             if (!isAccessible(path)) {
-                throw new IllegalArgumentException("spill path %s is not accessible, it must be +rwx; adjust %s config property or filesystem permissions".formatted(path, SPILLER_SPILL_PATH));
+                throw new IllegalArgumentException("spill path %s is not accessible, it must be +rwx; adjust %s or %s config property or filesystem permissions".formatted(path, LOCAL_STORAGE_PATH, SPILLER_SPILL_PATH));
             }
         });
-        this.maxUsedSpaceThreshold = maxUsedSpaceThreshold;
         this.log = requireNonNull(log, "log is null");
 
         this.spillPathHealthCache = buildNonEvictableCacheWithWeakInvalidateAll(
                 CacheBuilder.newBuilder()
                         .expireAfterWrite(SPILL_PATH_HEALTH_EXPIRY_INTERVAL),
                 CacheLoader.from(path -> isAccessible(path) && isSeeminglyHealthy(path)));
-    }
-
-    public Path nextSpillPath()
-    {
-        return nextSpillPath(this::isBelowUsedSpaceThreshold);
     }
 
     /// Returns a path that passes the first of the free space checks that any healthy path passes.
@@ -135,15 +127,6 @@ public final class SpillPathSelector
             }
             return false;
         }
-    }
-
-    private boolean isBelowUsedSpaceThreshold(Path path)
-            throws IOException
-    {
-        FileStore fileStore = getFileStore(path);
-        long usableSpace = fileStore.getUsableSpace();
-        long totalSpace = fileStore.getTotalSpace();
-        return usableSpace > totalSpace * (1.0 - maxUsedSpaceThreshold);
     }
 
     private static boolean isAccessible(Path path)

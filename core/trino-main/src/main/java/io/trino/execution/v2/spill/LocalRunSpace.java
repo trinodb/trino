@@ -19,6 +19,8 @@ import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.TrinoException;
 import io.trino.spi.disk.DiskSpaceReservationAccount;
 
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
@@ -80,6 +82,15 @@ final class LocalRunSpace
         return Optional.empty();
     }
 
+    /// Reserve disk space as [#reserve] does, or throw when the disk does not take the bytes.
+    void reserveOrThrow(long bytes, Consumer<ListenableFuture<?>> waiter)
+    {
+        Optional<TrinoException> refusal = reserve(bytes, waiter);
+        if (refusal.isPresent()) {
+            throw refusal.get();
+        }
+    }
+
     /// Returns why the bytes are not reserved, if so.
     private Optional<TrinoException> tryReserve(long bytes, Consumer<ListenableFuture<?>> waiter)
     {
@@ -93,6 +104,22 @@ final class LocalRunSpace
             return Optional.of(new TrinoException(OUT_OF_SPILL_SPACE, "Local disk has no room for %s of spill".formatted(succinctBytes(bytes))));
         }
         return Optional.empty();
+    }
+
+    /// Write some or all of the remaining bytes of `source` to the file of the run, and report
+    /// them. Returns how many. Runs on the local IO executor.
+    int write(LocalSpillFile file, FileChannel channel, ByteBuffer source)
+    {
+        // A failed write can leave any part of the bytes on disk.
+        int length = source.remaining();
+        try {
+            file.write(channel, source);
+            length -= source.remaining();
+        }
+        finally {
+            addWrittenBytes(length);
+        }
+        return length;
     }
 
     /// Report bytes that the run wrote to its file. Runs on the local IO executor.

@@ -38,6 +38,7 @@ import io.trino.SystemSessionPropertiesProvider;
 import io.trino.block.BlockJsonSerde;
 import io.trino.connector.system.SystemConnectorModule;
 import io.trino.disk.LocalDiskSpaceManager;
+import io.trino.disk.LocalStorageConfig;
 import io.trino.dispatcher.DispatchManager;
 import io.trino.exchange.ExchangeMetricsCollector;
 import io.trino.execution.DynamicFilterConfig;
@@ -265,6 +266,7 @@ public class ServerMainModule
         if (retryPolicy == TASK) {
             configBinder(binder).bindConfigDefaults(FeaturesConfig.class, FeaturesConfig::applyFaultTolerantExecutionDefaults);
         }
+        install(new LocalStorageModule());
 
         configBinder(binder).bindConfig(OptimizerConfig.class);
         configBinder(binder).bindConfig(ProtocolConfig.class);
@@ -352,6 +354,10 @@ public class ServerMainModule
         newOptionalBinder(binder, V2LocalExecutionPlanner.class);
         newOptionalBinder(binder, V2ControlPlane.class);
         if (taskManagerConfig.isV2ExecutionEnabled()) {
+            if (taskManagerConfig.isThreadPerDriverSchedulerEnabled()) {
+                // With any other scheduler, every task runs on the stock engine
+                binder.bind(IgnoredV1Properties.class).asEagerSingleton();
+            }
             binder.bind(NodeResourceController.class).in(Scopes.SINGLETON);
             binder.bind(V2LocalExecutionPlanner.class).in(Scopes.SINGLETON);
             if (!buildConfigObject(TieredSpillConfig.class).isEnabled()) {
@@ -571,7 +577,7 @@ public class ServerMainModule
                 install(new TieredSpillModule());
             }
         }
-        else if (spillableOutputBufferConfig.isEnabled() && !buildConfigObject(FeaturesConfig.class).getSpillerSpillPaths().isEmpty()) {
+        else if (spillableOutputBufferConfig.isEnabled() && hasLocalSpillPaths()) {
             // Every user of this storage has to share the instance, which knows the files.
             binder.bind(LocalSpillStorage.class).in(Scopes.SINGLETON);
             newOptionalBinder(binder, SpillSegmentStore.class).setBinding().to(LocalSpillStorage.class);
@@ -595,6 +601,13 @@ public class ServerMainModule
         closingBinder(binder).registerExecutor(Key.get(ScheduledExecutorService.class, ForExchange.class));
         closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForAsyncHttp.class));
         closingBinder(binder).registerExecutor(Key.get(ScheduledExecutorService.class, ForAsyncHttp.class));
+    }
+
+    private boolean hasLocalSpillPaths()
+    {
+        // The spill paths that LocalStorageModule sets as defaults are not visible to buildConfigObject
+        return !buildConfigObject(FeaturesConfig.class).getSpillerSpillPaths().isEmpty() ||
+                !buildConfigObject(LocalStorageConfig.class).getLocalStoragePaths().isEmpty();
     }
 
     @Provides

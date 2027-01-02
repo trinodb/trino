@@ -696,24 +696,7 @@ public final class TieredSpillStorage
         RunIdentity identity = SpillSegments.newIdentity(taskId);
         // The waits for disk space and for a thread can be long, so ask for the pages again after them instead of holding them.
         SpilledSegment segment = SpillSegments.layOut(identity, pages.get());
-        Path path = disks.nextPath();
-        LocalRunSpace space = new LocalRunSpace(disks.openAccount(path), localSpillUsage.newMultiConsumerBufferContext(spillContext));
-        LocalSpillFile file = createFile(path, identity.queryId(), space);
-        try {
-            Optional<TrinoException> refusal = space.reserve(segment.handle().diskBytes(), MoreFutures::getFutureValue);
-            if (refusal.isPresent()) {
-                throw refusal.get();
-            }
-            getFutureValue(SpillSegments.submit(localExecutor, () -> {
-                SpillSegments.writeLocalFile(identity, segment, pages.get(), file, space::addWrittenBytes);
-                return null;
-            }));
-            space.releaseUnused();
-        }
-        catch (Throwable failure) {
-            closeAllSuppress(failure, file::delete);
-            throw failure;
-        }
+        LocalSpillFile file = SpillSegments.createLocalFile(identity, segment, pages, disks, localSpillUsage.newMultiConsumerBufferContext(spillContext), localExecutor);
         runs.put(identity.runId(), TieredRun.local(identity, segment.handle(), ticker.read(), file));
         diskManager.usageIncreased();
         return segment;
@@ -849,18 +832,6 @@ public final class TieredSpillStorage
         return frameCodec(run.identity()).readPages(stream, offset, offset + length, run.handle().maxFrameBytes(), deserializer);
     }
 
-    /// The file owns `space`, which is closed here if there is no file.
-    private LocalSpillFile createFile(Path path, QueryId queryId, LocalRunSpace space)
-    {
-        try {
-            return disks.createFile(path, queryId, space);
-        }
-        catch (Throwable failure) {
-            closeAllSuppress(failure, space);
-            throw failure;
-        }
-    }
-
     private RemoteRunSink createRemoteSink(RunIdentity identity)
     {
         RemoteObjectWriter object = objects.create(identity.queryId(), identity.runId());
@@ -965,7 +936,7 @@ public final class TieredSpillStorage
         {
             Path path = disks.nextPath();
             localSpace = new LocalRunSpace(disks.openAccount(path), context.newLocalSpillContext());
-            localFile = createFile(path, identity.queryId(), localSpace);
+            localFile = disks.createFile(path, identity.queryId(), localSpace);
         }
 
         @Override
@@ -1071,16 +1042,7 @@ public final class TieredSpillStorage
 
         private void writeLocal(ByteBuffer source)
         {
-            // A failed write can leave any part of the bytes on disk.
-            int length = source.remaining();
-            try {
-                localFile.write(localChannel, source);
-                length -= source.remaining();
-            }
-            finally {
-                localSpace.addWrittenBytes(length);
-            }
-            localBytes += length;
+            localBytes += localSpace.write(localFile, localChannel, source);
         }
 
         @Override

@@ -338,9 +338,10 @@ slower than reading the table again. Set a limit to avoid this.
 
 A shared result is kept until every reference has read it, because the references
 can wait for each other, for example the build and the probe side of a join. What
-exceeds `sink.max-buffer-size` is spilled when `spiller-spill-path` or
-[](spill-object-storage) is configured and `spillable-output-buffer.enabled` is
-`true`. The spilled data counts against the spill limits, and the query fails when
+exceeds `sink.max-buffer-size` is spilled when `node.local-storage-path`,
+`spiller-spill-path`, or [](spill-object-storage) is configured and
+`spillable-output-buffer.enabled` is `true`. The spilled data counts against the
+spill limits, and the query fails when
 neither local disk nor object storage can take more of it, as described in
 {doc}`properties-exchange`. The coordinator decides whether results can be spilled,
 so configure spilling and `spillable-output-buffer.enabled` on all nodes, including

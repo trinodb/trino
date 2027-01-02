@@ -14,11 +14,16 @@
 package io.trino.blob.cache.local;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.ThreadSafe;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
 import io.trino.blob.cache.local.PageFile.BlobMetadata;
+import io.trino.spi.disk.DiskSpaceCacheAccount;
+import io.trino.spi.disk.DiskSpaceManager;
+import io.trino.spi.disk.ReclaimableDiskCache;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -41,9 +46,11 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Predicate;
 
@@ -57,6 +64,7 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static java.nio.file.StandardOpenOption.CREATE;
 import static java.nio.file.StandardOpenOption.WRITE;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.CompletableFuture.completedFuture;
 import static java.util.concurrent.TimeUnit.HOURS;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
@@ -79,10 +87,15 @@ import static java.util.concurrent.TimeUnit.SECONDS;
  * shard deletes its expired pages, corrects the accounting, and evicts the least popular pages
  * when the directory or its disk is nearly full. Reads and writes never wait for it: when it falls
  * behind, writes are declined.
+ * <p>
+ * The directory shares its disk with the other accounts of the {@link DiskSpaceManager}, so its limit
+ * is the smaller of its maximum size and what the manager allows. The limit drops at once when spill
+ * takes the space, and the sweeper then evicts down to it, except for a minimum that keeps the most
+ * popular pages. It rises again slowly, so that the cache does not refill the disk between two spills.
  */
 @ThreadSafe
 final class CacheDirectory
-        implements Closeable
+        implements Closeable, ReclaimableDiskCache
 {
     private static final Logger log = Logger.get(CacheDirectory.class);
 
@@ -100,6 +113,13 @@ final class CacheDirectory
     private static final long MAX_PAUSE_NANOS = MINUTES.toNanos(1);
     private static final long MIN_RETRY_DELAY_NANOS = SECONDS.toNanos(1);
 
+    // Time in which the limit rises from zero to the maximum size
+    @VisibleForTesting
+    static final long REGROWTH_PERIOD_NANOS = MINUTES.toNanos(10);
+    // Share of the maximum size that is not given back, so the most popular pages survive a large spill
+    @VisibleForTesting
+    static final double MIN_SHARE = 0.05;
+
     private static final Comparator<StoredPage> EVICTION_ORDER = Comparator.comparingInt(StoredPage::accesses)
             .thenComparingLong(StoredPage::writeTimeMillis);
 
@@ -110,8 +130,16 @@ final class CacheDirectory
     private final DiskStats stats;
 
     private final long maxBytes;
-    private final long highWatermark;
-    private final long lowWatermark;
+    private final long minBytes;
+    private final long maxPageCharge;
+    private final Ticker ticker;
+    private final DiskSpaceCacheAccount account;
+    private final Object limitLock = new Object();
+    // Fractional, because frequent reads would otherwise round every small rise down to nothing
+    @GuardedBy("limitLock")
+    private double currentLimit;
+    @GuardedBy("limitLock")
+    private long limitUpdateNanos;
 
     private final DirectoryLock lock;
     private final Path temporaryDirectory;
@@ -131,6 +159,8 @@ final class CacheDirectory
     private final int shardsPerBatch;
     // Set by a write that failed because the disk is full, although the cache is within its limit
     private volatile boolean diskFull;
+    // The last request to give space back, until it is done
+    private final AtomicReference<Reclaim> activeReclaim = new AtomicReference<>();
     // Only accessed by the sweeper
     private long evictionTarget;
     private long nextDiskFullLogTime = System.nanoTime();
@@ -141,19 +171,19 @@ final class CacheDirectory
     private volatile int completedBatches;
     private volatile boolean closed;
 
-    CacheDirectory(Path root, long maxBytes, int pageSize, Duration ttl, PageProtection protection, DiskStats stats)
+    CacheDirectory(Path root, long maxBytes, int pageSize, Duration ttl, PageProtection protection, DiskStats stats, DiskSpaceManager diskSpaceManager, Ticker ticker)
             throws IOException
     {
         checkArgument(maxBytes > 0, "maxBytes is not positive");
         this.maxBytes = maxBytes;
         this.pageSize = pageSize;
         this.protection = requireNonNull(protection, "protection is null");
-        // A write is only declined above the high watermark, so that it always triggers an eviction
-        long maxPageCharge = charge(PageFile.fileSize(protection, pageSize));
-        this.highWatermark = max(0, min((long) (maxBytes * 0.95), maxBytes - maxPageCharge));
-        this.lowWatermark = min((long) (maxBytes * 0.9), highWatermark);
+        this.minBytes = (long) (maxBytes * MIN_SHARE);
+        this.maxPageCharge = charge(PageFile.fileSize(protection, pageSize));
         this.ttlMillis = ttl.toMillis();
         this.stats = requireNonNull(stats, "stats is null");
+        this.ticker = requireNonNull(ticker, "ticker is null");
+        requireNonNull(diskSpaceManager, "diskSpaceManager is null");
 
         // Independent of the version of the page files, which are counted and evicted regardless of it
         this.directory = root.resolve("v1");
@@ -178,7 +208,7 @@ final class CacheDirectory
             this.sketch = AccessSketch.load(sketchFile, maxBytes / min(pageSize, TYPICAL_PAGE_SIZE));
 
             // Pages are evicted relative to others of the same batch, so a batch must hold enough of them
-            long batches = clamp(lowWatermark / ((long) MIN_PAGES_PER_BATCH * maxPageCharge), 1, SHARD_COUNT);
+            long batches = clamp(lowWatermark(maxBytes) / ((long) MIN_PAGES_PER_BATCH * maxPageCharge), 1, SHARD_COUNT);
             this.batchCount = (int) Long.highestOneBit(batches);
             this.shardsPerBatch = SHARD_COUNT / batchCount;
 
@@ -186,7 +216,20 @@ final class CacheDirectory
                     .name("local-blob-cache-" + root)
                     .daemon()
                     .unstarted(this::sweep);
-            sweeper.start();
+            // The manager reads the used bytes right away. Pages from before a restart count as the assumed size.
+            this.account = diskSpaceManager.createCacheAccount("local-blob-cache", directory, maxBytes, this);
+            try {
+                synchronized (limitLock) {
+                    currentLimit = min(maxBytes, account.getAllowedBytes());
+                    limitUpdateNanos = ticker.read();
+                }
+                sweeper.start();
+            }
+            catch (Throwable e) {
+                try (account) {
+                    throw e;
+                }
+            }
         }
         catch (Throwable e) {
             try (lock) {
@@ -385,8 +428,8 @@ final class CacheDirectory
             return false;
         }
         long charge = charge(PageFile.fileSize(protection, length));
-        if (usedBytes.addAndGet(charge) > maxBytes) {
-            usedBytes.addAndGet(-charge);
+        long limit = limitBytes();
+        if (!tryCharge(charge, limit)) {
             stats.recordDeclinedWrite();
             LockSupport.unpark(sweeper);
             return false;
@@ -431,10 +474,87 @@ final class CacheDirectory
             }
             deleteTemporaryFile(temporary);
         }
-        if (usedBytes.get() > highWatermark) {
+        if (usedBytes.get() > highWatermark(limit)) {
             LockSupport.unpark(sweeper);
         }
         return true;
+    }
+
+    // Charges only a page that fits. Charging first and undoing it would look to a reclaim like space that was freed.
+    private boolean tryCharge(long charge, long limit)
+    {
+        long used;
+        do {
+            used = usedBytes.get();
+            if (used + charge > limit) {
+                return false;
+            }
+        }
+        while (!usedBytes.compareAndSet(used, used + charge));
+        return true;
+    }
+
+    /**
+     * Returns the bytes the directory may use now. Follows what the disk space manager allows, at once when
+     * that drops and slowly when it rises.
+     */
+    long limitBytes()
+    {
+        long allowedBytes = min(maxBytes, account.getAllowedBytes());
+        synchronized (limitLock) {
+            long now = ticker.read();
+            double regrowth = maxBytes * ((double) (now - limitUpdateNanos) / REGROWTH_PERIOD_NANOS);
+            currentLimit = min(allowedBytes, currentLimit + regrowth);
+            limitUpdateNanos = now;
+            return (long) currentLimit;
+        }
+    }
+
+    // A write is only declined above the high watermark, so that it always triggers an eviction. The exception is a
+    // limit close to or below the minimum: writes are then declined without an eviction, as the cache keeps its minimum.
+    private long highWatermark(long limit)
+    {
+        return max(minBytes, min((long) (limit * 0.95), limit - maxPageCharge));
+    }
+
+    private long lowWatermark(long limit)
+    {
+        return max(minBytes, min((long) (limit * 0.9), highWatermark(limit)));
+    }
+
+    @Override
+    public long getUsedBytes()
+    {
+        return usedBytes();
+    }
+
+    @Override
+    public long getMinimumBytes()
+    {
+        return minBytes;
+    }
+
+    @Override
+    public CompletableFuture<Void> reclaim(long bytes)
+    {
+        Reclaim reclaim = new Reclaim(max(minBytes, usedBytes() - bytes), new CompletableFuture<>());
+        Reclaim previous = activeReclaim.getAndSet(reclaim);
+        if (previous != null) {
+            previous.done().complete(null);
+        }
+        if (closed) {
+            // The sweeper may have looked for a request for the last time
+            return completedFuture(null);
+        }
+        LockSupport.unpark(sweeper);
+        return reclaim.done();
+    }
+
+    private void completeReclaim(Reclaim reclaim)
+    {
+        if (activeReclaim.compareAndSet(reclaim, null)) {
+            reclaim.done().complete(null);
+        }
     }
 
     private boolean isDiskFull(long requiredBytes)
@@ -483,7 +603,26 @@ final class CacheDirectory
 
     private void sweep()
     {
+        try {
+            sweepUntilClosed();
+        }
+        finally {
+            completeActiveReclaim();
+        }
+    }
+
+    private void completeActiveReclaim()
+    {
+        Reclaim reclaim = activeReclaim.getAndSet(null);
+        if (reclaim != null) {
+            reclaim.done().complete(null);
+        }
+    }
+
+    private void sweepUntilClosed()
+    {
         boolean evicting = false;
+        Reclaim lastReclaim = null;
         int fruitlessBatches = 0;
         long retryDelay = MIN_RETRY_DELAY_NANOS;
         long evictionRetryTime = System.nanoTime();
@@ -497,15 +636,34 @@ final class CacheDirectory
                     // Writes that failed in the meantime must not start another eviction
                     diskFull = false;
                 }
-                if (!evicting && usedBytes > highWatermark) {
+                long limit = limitBytes();
+                if (usedBytes > highWatermark(limit)) {
+                    // The limit may have dropped since the eviction started
+                    evictionTarget = evicting ? min(evictionTarget, lowWatermark(limit)) : lowWatermark(limit);
                     evicting = true;
-                    evictionTarget = lowWatermark;
                 }
                 else if (!evicting && diskFull && completedBatches >= batchCount) {
                     evicting = true;
-                    evictionTarget = min(lowWatermark, (long) (usedBytes * 0.95));
+                    evictionTarget = min(lowWatermark(limit), (long) (usedBytes * 0.95));
                     diskFull = false;
                     logFullDisk(usedBytes);
+                }
+                Reclaim reclaim = activeReclaim.get();
+                // Read the used bytes again, as the request can be newer than the local value
+                if (reclaim != null && usedBytes() <= reclaim.targetBytes()) {
+                    completeReclaim(reclaim);
+                    reclaim = null;
+                }
+                if (reclaim != null) {
+                    evictionTarget = evicting ? min(evictionTarget, reclaim.targetBytes()) : reclaim.targetBytes();
+                    evicting = true;
+                    if (reclaim != lastReclaim) {
+                        // Spill waits for the space, so start now even if the last eviction found nothing
+                        lastReclaim = reclaim;
+                        fruitlessBatches = 0;
+                        evictionRetryTime = System.nanoTime();
+                        retryDelay = MIN_RETRY_DELAY_NANOS;
+                    }
                 }
                 if (!evicting) {
                     evictionRetryTime = System.nanoTime();
@@ -537,6 +695,11 @@ final class CacheDirectory
                 }
                 if (fruitlessBatches > batchCount) {
                     // Every batch is within its limit or fails to delete pages, so do not spin
+                    if (reclaim != null) {
+                        completeReclaim(reclaim);
+                        // Evict no further than the limit requires from now on
+                        evicting = false;
+                    }
                     fruitlessBatches = 0;
                     if (storedBytes() <= evictionTarget) {
                         // Writes in progress hold the space above the target. Retry soon, as their pages
@@ -557,6 +720,9 @@ final class CacheDirectory
             }
             catch (Throwable e) {
                 log.error(e, "Failed to sweep cache directory %s", directory);
+                // Spill must not wait for a sweeper that pauses
+                completeActiveReclaim();
+                evicting = false;
                 lastBatchTime = System.nanoTime();
                 LockSupport.parkNanos(this, MAX_PAUSE_NANOS);
             }
@@ -756,6 +922,7 @@ final class CacheDirectory
         try (lock) {
             // The lock must not be released while the sweeper still deletes pages
             joinUninterruptibly(sweeper);
+            account.close();
             saveSketch();
         }
     }
@@ -856,6 +1023,8 @@ final class CacheDirectory
             created = true;
         }
     }
+
+    private record Reclaim(long targetBytes, CompletableFuture<Void> done) {}
 
     private record StoredPage(PageId page, long charge, int accesses, long writeTimeMillis) {}
 

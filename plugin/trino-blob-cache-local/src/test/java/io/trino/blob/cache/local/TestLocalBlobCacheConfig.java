@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.trino.spi.disk.DiskSpaceManager;
 import jakarta.validation.constraints.AssertTrue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -146,7 +147,7 @@ final class TestLocalBlobCacheConfig
     {
         LocalBlobCache cache = new LocalBlobCache(noopTracer(), new LocalBlobCacheConfig()
                 .setCacheDirectories(ImmutableList.of(directory.toString()))
-                .setMaxCacheDiskUsagePercentages(ImmutableList.of(50)));
+                .setMaxCacheDiskUsagePercentages(ImmutableList.of(50)), DiskSpaceManager.NO_OP);
         assertThat(cache.getMaxCachedBytes()).isBetween(directory.toFile().getTotalSpace() / 2 - 1, directory.toFile().getTotalSpace() / 2 + 1);
         cache.shutdown();
     }

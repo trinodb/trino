@@ -18,9 +18,11 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.inject.Inject;
-import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
+import io.airlift.units.DataSize;
 import io.trino.FeaturesConfig;
+import io.trino.disk.LocalDiskDevice;
+import io.trino.disk.LocalDiskSpaceManager;
 import io.trino.execution.TaskId;
 import io.trino.execution.buffer.CompressionCodec;
 import io.trino.execution.buffer.PageDeserializer;
@@ -32,9 +34,9 @@ import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
 import io.trino.spi.block.BlockEncodingSerde;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.Type;
 import io.trino.spiller.NodeSpillConfig;
-import io.trino.spiller.SpillPathSelector;
 import io.trino.spiller.SpillerStats;
 import jakarta.annotation.Nullable;
 import jakarta.annotation.PreDestroy;
@@ -57,6 +59,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.Iterators.transform;
 import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.concurrent.Threads.virtualThreadsNamed;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.PagesSerdeFactory.SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES;
 import static io.trino.execution.buffer.PagesSerdeUtil.readSerializedPages;
@@ -69,6 +72,7 @@ import static java.nio.file.StandardOpenOption.READ;
 import static java.nio.file.StandardOpenOption.WRITE;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newFixedThreadPool;
+import static java.util.concurrent.Executors.newThreadPerTaskExecutor;
 
 /// Spill runs on local disk as stock's spill serialization: compressed with
 /// the node's spill codec, and encrypted with a key per run when spill
@@ -76,6 +80,8 @@ import static java.util.concurrent.Executors.newFixedThreadPool;
 /// can be read more than once. Each run charges its serialized bytes to the
 /// spill context of the operator that wrote it, which enforces the query and
 /// node spill limits, and releases exactly that charge when deleted.
+/// It also reserves its disk space from the node's [DiskSpaceManager] before it
+/// writes.
 ///
 /// The segments of [SpillSegmentStore] are always encrypted, because their format
 /// is the same everywhere.
@@ -86,8 +92,6 @@ import static java.util.concurrent.Executors.newFixedThreadPool;
 public final class LocalSpillStorage
         implements SpillStorage, SpillSegmentStore
 {
-    private static final Logger log = Logger.get(LocalSpillStorage.class);
-
     @VisibleForTesting
     static final int MIN_BUFFER_BYTES = 4 * 1024;
     static final int MAX_BUFFER_BYTES = 1024 * 1024;
@@ -97,21 +101,22 @@ public final class LocalSpillStorage
     private final SpillerStats spillerStats;
     private final boolean encryptionEnabled;
     private final int serdeBufferCount;
-    private final SpillPathSelector spillPaths;
+    // Waits for disk space ahead of a segment, which can take long, so it must not hold an IO thread.
+    private final ListeningExecutorService segmentExecutor = listeningDecorator(newThreadPerTaskExecutor(virtualThreadsNamed("v2-spill-segment#v%s")));
+    private final SpillDisks disks;
     private final Map<String, SealedRun> runs = new ConcurrentHashMap<>();
     private final Map<String, TieredRun> segments = new ConcurrentHashMap<>();
     private final Map<LocalRunOutput, SpillRunWriter> writers = new ConcurrentHashMap<>();
     private final Map<LocalRunInput, SpillRunReader> readers = new ConcurrentHashMap<>();
 
     @Inject
-    public LocalSpillStorage(BlockEncodingSerde blockEncodingSerde, SpillerStats spillerStats, FeaturesConfig featuresConfig, NodeSpillConfig nodeSpillConfig)
+    public LocalSpillStorage(BlockEncodingSerde blockEncodingSerde, SpillerStats spillerStats, DiskSpaceManager diskSpaceManager, FeaturesConfig featuresConfig, NodeSpillConfig nodeSpillConfig)
     {
         // TODO: share the stock spiller's IO executor, so a node keeps to `spiller-threads` across both engines
         this(listeningDecorator(newFixedThreadPool(featuresConfig.getSpillerThreads(), daemonThreadsNamed("v2-spill-io-%s"))),
                 blockEncodingSerde,
                 spillerStats,
-                featuresConfig.getSpillerSpillPaths(),
-                featuresConfig.getSpillMaxUsedSpaceThreshold().toDouble(),
+                new SpillDisks(diskSpaceManager, featuresConfig, nodeSpillConfig),
                 nodeSpillConfig.getSpillCompressionCodec(),
                 nodeSpillConfig.isSpillEncryptionEnabled());
     }
@@ -126,18 +131,51 @@ public final class LocalSpillStorage
             CompressionCodec compressionCodec,
             boolean encryptionEnabled)
     {
+        this(executor, blockEncodingSerde, spillerStats, new LocalDiskSpaceManager(), spillPaths, maxUsedSpaceThreshold, compressionCodec, encryptionEnabled);
+    }
+
+    @VisibleForTesting
+    public LocalSpillStorage(
+            ListeningExecutorService executor,
+            BlockEncodingSerde blockEncodingSerde,
+            SpillerStats spillerStats,
+            DiskSpaceManager diskSpaceManager,
+            List<Path> spillPaths,
+            double maxUsedSpaceThreshold,
+            CompressionCodec compressionCodec,
+            boolean encryptionEnabled)
+    {
+        this(executor,
+                blockEncodingSerde,
+                spillerStats,
+                new SpillDisks(diskSpaceManager, LocalDiskDevice::resolve, spillPaths, maxUsedSpaceThreshold, DataSize.ofBytes(Long.MAX_VALUE)),
+                compressionCodec,
+                encryptionEnabled);
+    }
+
+    /// The storage owns the executor and the disks.
+    private LocalSpillStorage(
+            ListeningExecutorService executor,
+            BlockEncodingSerde blockEncodingSerde,
+            SpillerStats spillerStats,
+            SpillDisks disks,
+            CompressionCodec compressionCodec,
+            boolean encryptionEnabled)
+    {
         this.executor = requireNonNull(executor, "executor is null");
         this.serdeFactory = createSpillingPagesSerdeFactory(blockEncodingSerde, compressionCodec);
         this.spillerStats = requireNonNull(spillerStats, "spillerStats is null");
         this.encryptionEnabled = encryptionEnabled;
         // The page serde keeps one block to compress and one to encrypt.
         this.serdeBufferCount = (compressionCodec == NONE ? 0 : 1) + (encryptionEnabled ? 1 : 0);
-        this.spillPaths = new SpillPathSelector(spillPaths, maxUsedSpaceThreshold, log);
+        this.disks = requireNonNull(disks, "disks is null");
     }
 
     @PreDestroy
     public void destroy()
     {
+        // Segments that wait for disk space give up.
+        segmentExecutor.shutdownNow();
         // Dropped IO would otherwise never complete, and closing its writer or reader waits for it.
         for (Runnable task : executor.shutdownNow()) {
             if (task instanceof Future<?> io) {
@@ -148,6 +186,7 @@ public final class LocalSpillStorage
                 task.run();
             }
         }
+        disks.close();
     }
 
     @Override
@@ -182,8 +221,10 @@ public final class LocalSpillStorage
             encryptionKey = Optional.of(createRandomAesEncryptionKey());
         }
         PageSerializer serializer = serdeFactory.createSerializer(encryptionKey);
-        // Closing the run's own context releases exactly what the run reserved.
-        LocalSpillFile file = LocalSpillFile.create(spillPaths, spillPaths.nextSpillPath(), context.queryId(), context.newLocalSpillContext());
+        // Closing the run's own space and context releases exactly what the run reserved.
+        Path path = disks.nextPath();
+        LocalRunSpace space = new LocalRunSpace(disks.openAccount(path), context.newLocalSpillContext());
+        LocalSpillFile file = disks.createFile(path, context.queryId(), space);
         FileChannel channel;
         try {
             channel = file.open(WRITE);
@@ -192,7 +233,7 @@ public final class LocalSpillStorage
             closeAllSuppress(failure, file::delete);
             throw failure;
         }
-        LocalRunOutput output = new LocalRunOutput(context.taskId(), file, channel, runTypes, encryptionKey);
+        LocalRunOutput output = new LocalRunOutput(context, file, space, channel, runTypes, encryptionKey);
         SpillRunWriter writer;
         try {
             writer = new BufferedRunWriter(runTypes.size(), (page, _) -> ImmutableList.of(serializer.serialize(page)), output, spillerStats, buffer, context);
@@ -295,7 +336,7 @@ public final class LocalSpillStorage
                 }
             });
             writers.forEach((output, writer) -> {
-                if (output.taskId.equals(taskId)) {
+                if (output.context.taskId().equals(taskId)) {
                     closer.register(writer);
                 }
             });
@@ -334,24 +375,18 @@ public final class LocalSpillStorage
     @Override
     public void deleteQueryRuns(QueryId queryId, Collection<String> publishedRemoteKeys) {}
 
+    /// Waits for local disk space on a thread of its own, and takes an IO thread only to write the file.
     @Override
     public ListenableFuture<SpilledSegment> writeSegment(TaskId taskId, SpillContext spillContext, Supplier<List<Slice>> pages)
     {
         requireNonNull(taskId, "taskId is null");
         requireNonNull(spillContext, "spillContext is null");
         requireNonNull(pages, "pages is null");
-        return SpillSegments.submit(executor, () -> {
-            List<Slice> segmentPages = pages.get();
+        return SpillSegments.submit(segmentExecutor, () -> {
             RunIdentity identity = SpillSegments.newIdentity(taskId);
-            SpilledSegment segment = SpillSegments.layOut(identity, segmentPages);
-            LocalSpillFile file = LocalSpillFile.create(spillPaths, spillPaths.nextSpillPath(), identity.queryId(), spillContext.newLocalSpillContext());
-            try {
-                SpillSegments.writeLocalFile(identity, segment, segmentPages, file, _ -> {});
-            }
-            catch (Throwable failure) {
-                closeAllSuppress(failure, file::delete);
-                throw failure;
-            }
+            // The waits for disk space and for a thread can be long, so ask for the pages again after them instead of holding them.
+            SpilledSegment segment = SpillSegments.layOut(identity, pages.get());
+            LocalSpillFile file = SpillSegments.createLocalFile(identity, segment, pages, disks, spillContext.newLocalSpillContext(), executor);
             segments.put(identity.runId(), TieredRun.local(identity, segment.handle(), System.nanoTime(), file));
             return segment;
         });
@@ -417,16 +452,19 @@ public final class LocalSpillStorage
     private final class LocalRunOutput
             implements SpillRunOutput
     {
-        private final TaskId taskId;
+        private final ExecutionContext context;
         private final LocalSpillFile file;
+        // The file owns and closes this.
+        private final LocalRunSpace space;
         private final FileChannel channel;
         private final List<Type> types;
         private final Optional<SecretKey> encryptionKey;
 
-        private LocalRunOutput(TaskId taskId, LocalSpillFile file, FileChannel channel, List<Type> types, Optional<SecretKey> encryptionKey)
+        private LocalRunOutput(ExecutionContext context, LocalSpillFile file, LocalRunSpace space, FileChannel channel, List<Type> types, Optional<SecretKey> encryptionKey)
         {
-            this.taskId = taskId;
+            this.context = context;
             this.file = file;
+            this.space = space;
             this.channel = channel;
             this.types = types;
             this.encryptionKey = encryptionKey;
@@ -435,6 +473,7 @@ public final class LocalSpillStorage
         @Override
         public void charge(long bytes)
         {
+            space.reserveOrThrow(bytes, context::awaitSpillIo);
             file.charge(bytes);
         }
 
@@ -447,15 +486,16 @@ public final class LocalSpillStorage
         @Override
         public void write(ByteBuffer source)
         {
-            file.write(channel, source);
+            space.write(file, channel, source);
         }
 
         @Override
         public SpillRunHandle seal(long rowCount, long uncompressedBytes, long diskBytes, int maxFrameBytes)
         {
             file.close(channel);
+            space.releaseUnused();
             SpillRunHandle handle = new SpillRunHandle(file.path().toString(), rowCount, uncompressedBytes, diskBytes, maxFrameBytes);
-            runs.put(handle.id(), new SealedRun(taskId, file, types, encryptionKey, diskBytes));
+            runs.put(handle.id(), new SealedRun(context.taskId(), file, types, encryptionKey, diskBytes));
             writers.remove(this);
             return handle;
         }

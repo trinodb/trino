@@ -77,7 +77,8 @@ import static java.util.concurrent.TimeUnit.SECONDS;
  * Reservations come ahead of cache accounts, and cache accounts split the rest equally with borrowing.
  * Cache accounts that hold more than their part are asked to give the excess back, one reclaim at a time,
  * and the device stays over the budget until they do.
- * A reservation that does not fit even when cache accounts give back all they hold is refused at once.
+ * A cache account can have a minimum that it never gives back. What it holds of that minimum is not available to reservations.
+ * A reservation that does not fit even when cache accounts give back all they can is refused at once.
  * When the reclaim a reservation waits for frees nothing or exceeds the reclaim timeout,
  * the reservation is granted if it fits and refused otherwise.
  * When no cache account can be asked, each waiting reservation that fits is granted in order and the rest are refused.
@@ -161,8 +162,9 @@ public final class LocalDiskSpaceManager
         checkArgument(maxBytes >= 0, "maxBytes is negative");
         // an account whose cache cannot be read never joins the pool
         long usedBytes = CacheAccount.readUsedBytes(cache);
+        long minimumBytes = CacheAccount.readMinimumBytes(cache);
         DiskPool pool = openPool(directory);
-        CacheAccount account = new CacheAccount(pool, name, directory, maxBytes, cache, usedBytes);
+        CacheAccount account = new CacheAccount(pool, name, directory, maxBytes, minimumBytes, cache, usedBytes);
         pool.add(account);
         // the bytes of the new account stop counting as foreign
         pool.refresh(pool.nextReading());
@@ -447,7 +449,7 @@ public final class LocalDiskSpaceManager
                     updateAllowances();
                     return Optional.of(completedFuture(true));
                 }
-                if (bytes > reservableBytes) {
+                if (bytes > saturatedSubtract(reservableBytes, cachesRetainedBytes())) {
                     // cache accounts cannot free enough
                     return Optional.of(completedFuture(false));
                 }
@@ -662,7 +664,7 @@ public final class LocalDiskSpaceManager
                 if (account.closed || deviceFailure.isPresent()) {
                     return 0;
                 }
-                return max(0, reservableBytes());
+                return max(0, saturatedSubtract(reservableBytes(), cachesRetainedBytes()));
             }
         }
 
@@ -738,9 +740,10 @@ public final class LocalDiskSpaceManager
             }
             long cachePool = max(0, reservableBytes());
             long freeBytes = saturatedSubtract(cachePool, cachesUsedBytes);
+            long equalShare = max(0, saturatedSubtract(cachePool, cachesRetainedBytes())) / cacheAccounts.size();
             long level = 0;
             if (freeBytes < 0) {
-                level = levelAfterFreeing(sortedUsedBytes(cacheAccounts), -freeBytes);
+                level = levelAfterFreeing(sortedReclaimableBytes(cacheAccounts), -freeBytes);
             }
             for (CacheAccount account : cacheAccounts) {
                 long allowedBytes;
@@ -749,16 +752,30 @@ public final class LocalDiskSpaceManager
                     allowedBytes = saturatedAdd(account.used, freeBytes / cacheAccounts.size());
                 }
                 else {
-                    allowedBytes = min(account.used, level);
+                    allowedBytes = account.retainedBytes() + min(account.reclaimableBytes(), level);
                 }
                 // a cache account under its equal share keeps the share, so it does not shrink while another one fills the pool
                 // the pool can then pass its budget until the next reading starts a reclaim
-                account.allowedBytes = min(account.maxBytes, max(allowedBytes, cachePool / cacheAccounts.size()));
+                account.allowedBytes = min(account.maxBytes, max(allowedBytes, saturatedAdd(account.retainedBytes(), equalShare)));
             }
         }
 
         /**
-         * Bytes left for reservations when cache accounts give back all they hold, negative when the pool is over its budget.
+         * Bytes the cache accounts hold and do not give back.
+         */
+        @GuardedBy("this")
+        private long cachesRetainedBytes()
+        {
+            long retainedBytes = 0;
+            for (CacheAccount account : cacheAccounts) {
+                retainedBytes = saturatedAdd(retainedBytes, account.retainedBytes());
+            }
+            return retainedBytes;
+        }
+
+        /**
+         * Bytes left for reservations if cache accounts held nothing, negative when the pool is over its budget.
+         * Subtract {@link #cachesRetainedBytes} for what reservations can get.
          */
         @GuardedBy("this")
         private long reservableBytes()
@@ -767,7 +784,7 @@ public final class LocalDiskSpaceManager
         }
 
         /**
-         * Bytes no granted reservation holds when cache accounts give back all they hold.
+         * Bytes no granted reservation holds, including all that cache accounts hold.
          */
         @GuardedBy("this")
         private long unreservedBytes()
@@ -997,7 +1014,7 @@ public final class LocalDiskSpaceManager
                 Pending head = pending.peek();
                 long availableBytes = unreservedBytes();
                 boolean granted = head.bytes() <= saturatedSubtract(availableBytes, cachesUsedBytes);
-                if (!granted && head.bytes() <= availableBytes) {
+                if (!granted && head.bytes() <= saturatedSubtract(availableBytes, cachesRetainedBytes())) {
                     break;
                 }
                 pending.poll();
@@ -1061,11 +1078,11 @@ public final class LocalDiskSpaceManager
             List<CacheAccount> reclaimable = cacheAccounts.stream()
                     .filter(DiskPool::isReclaimable)
                     .collect(toImmutableList());
-            // shrink the largest cache accounts first, down to a common level that frees the excess
-            long level = levelAfterFreeing(sortedUsedBytes(reclaimable), excessBytes);
+            // shrink the cache accounts that can give back the most first, down to a common level that frees the excess
+            long level = levelAfterFreeing(sortedReclaimableBytes(reclaimable), excessBytes);
             List<ReclaimRequest> requests = reclaimable.stream()
-                    .filter(account -> account.used > level)
-                    .map(account -> new ReclaimRequest(account, account.used - level))
+                    .filter(account -> account.reclaimableBytes() > level)
+                    .map(account -> new ReclaimRequest(account, account.reclaimableBytes() - level))
                     .collect(toImmutableList());
             if (requests.isEmpty()) {
                 return Optional.empty();
@@ -1213,10 +1230,10 @@ public final class LocalDiskSpaceManager
         }
     }
 
-    private static long[] sortedUsedBytes(Collection<CacheAccount> accounts)
+    private static long[] sortedReclaimableBytes(Collection<CacheAccount> accounts)
     {
         return accounts.stream()
-                .mapToLong(account -> account.used)
+                .mapToLong(CacheAccount::reclaimableBytes)
                 .sorted()
                 .toArray();
     }
@@ -1322,6 +1339,7 @@ public final class LocalDiskSpaceManager
         private final String name;
         private final Path directory;
         private final long maxBytes;
+        private final long minimumBytes;
         private final ReclaimableDiskCache cache;
 
         // the fields below are guarded by the lock of the owning pool
@@ -1335,14 +1353,32 @@ public final class LocalDiskSpaceManager
         // written under the lock of the owning pool on every change of the pool
         private volatile long allowedBytes;
 
-        private CacheAccount(DiskPool pool, String name, Path directory, long maxBytes, ReclaimableDiskCache cache, long used)
+        private CacheAccount(DiskPool pool, String name, Path directory, long maxBytes, long minimumBytes, ReclaimableDiskCache cache, long used)
         {
             this.pool = pool;
             this.name = name;
             this.directory = directory;
             this.maxBytes = maxBytes;
+            this.minimumBytes = minimumBytes;
             this.cache = cache;
             this.used = used;
+        }
+
+        private long retainedBytes()
+        {
+            return min(used, minimumBytes);
+        }
+
+        private long reclaimableBytes()
+        {
+            return used - retainedBytes();
+        }
+
+        private static long readMinimumBytes(ReclaimableDiskCache cache)
+        {
+            try (ThreadContextClassLoader _ = new ThreadContextClassLoader(cache.getClass().getClassLoader())) {
+                return max(0, cache.getMinimumBytes());
+            }
         }
 
         private static long readUsedBytes(ReclaimableDiskCache cache)

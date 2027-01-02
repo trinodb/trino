@@ -26,6 +26,7 @@ import io.trino.spi.cache.BlobCache;
 import io.trino.spi.cache.BlobSource;
 import io.trino.spi.cache.CacheKey;
 import io.trino.spi.catalog.CatalogName;
+import io.trino.spi.disk.DiskSpaceManager;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 
@@ -56,7 +57,7 @@ public class TestLocalCacheFileSystem
                 .setCacheDirectories(ImmutableList.of(cacheDirectory.toString()))
                 // Not aligned with anything, to find mistakes in the page arithmetic
                 .setCachePageSize(DataSize.valueOf("32003B"))
-                .setMaxCacheSizes(ImmutableList.of(DataSize.valueOf("100MB"))));
+                .setMaxCacheSizes(ImmutableList.of(DataSize.valueOf("100MB"))), DiskSpaceManager.NO_OP);
         CatalogSalt salt = cache.catalogSalt(new CatalogName("test"));
         LocalBlobCacheStats stats = new LocalBlobCacheStats();
         memoryFileSystem = new MemoryFileSystem();

@@ -13,11 +13,13 @@
  */
 package io.trino.cache;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
 import io.airlift.configuration.secrets.SecretsResolver;
 import io.airlift.log.Logger;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Tracer;
+import io.trino.disk.LocalStorageConfig;
 import io.trino.spi.cache.BlobCacheManager;
 import io.trino.spi.cache.BlobCacheManagerFactory;
 import io.trino.spi.cache.CacheRequirements;
@@ -40,8 +42,11 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Strings.isNullOrEmpty;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.configuration.ConfigurationLoader.loadPropertiesFrom;
+import static io.trino.disk.LocalStorageConfig.LOCAL_STORAGE_PATH;
+import static io.trino.spi.cache.CacheCapability.CAN_EXCEED_HEAP_SIZE;
 import static io.trino.spi.cache.CacheCapability.LOW_LATENCY;
 import static java.lang.String.format;
+import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
 
 public class CacheManagerRegistry
@@ -50,12 +55,19 @@ public class CacheManagerRegistry
 
     private static final String CACHE_MANAGER_NAME_PROPERTY = "cache-manager.name";
     private static final String DEFAULT_CACHE_MANAGER_NAME = "memory";
+    private static final String LOCAL_STORAGE_CACHE_MANAGER_NAME = "local";
+    private static final String CACHE_DIRECTORIES_PROPERTY = "fs.cache.directories";
+    private static final String CACHE_MAX_SIZES_PROPERTY = "fs.cache.max-sizes";
+    private static final String CACHE_MAX_PERCENTAGES_PROPERTY = "fs.cache.max-disk-usage-percentages";
+    // Below the 90 percent default of spiller-max-used-space-threshold, so that the disk has room for new spill while the cache gives space back
+    private static final int LOCAL_STORAGE_CACHE_MAX_PERCENTAGE = 85;
 
     private final OpenTelemetry openTelemetry;
     private final Tracer tracer;
     private final DiskSpaceManager diskSpaceManager;
     private final SecretsResolver secretsResolver;
     private final List<File> configFiles;
+    private final List<String> localStorageCacheDirectories;
 
     private final Map<String, BlobCacheManagerFactory> blobCacheFactories = new ConcurrentHashMap<>();
     private final Map<String, LoadedCacheManager> blobCacheManagers = new ConcurrentHashMap<>();
@@ -71,13 +83,15 @@ public class CacheManagerRegistry
             Tracer tracer,
             DiskSpaceManager diskSpaceManager,
             SecretsResolver secretsResolver,
-            CacheManagerConfig config)
+            CacheManagerConfig config,
+            LocalStorageConfig localStorageConfig)
     {
         this.openTelemetry = requireNonNull(openTelemetry, "openTelemetry is null");
         this.tracer = requireNonNull(tracer, "tracer is null");
         this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
         this.secretsResolver = requireNonNull(secretsResolver, "secretsResolver is null");
         this.configFiles = List.copyOf(config.getCacheManagerConfigFiles());
+        this.localStorageCacheDirectories = List.copyOf(localStorageConfig.cacheDirectories());
     }
 
     public void addBlobCacheManagerFactory(BlobCacheManagerFactory factory)
@@ -94,7 +108,22 @@ public class CacheManagerRegistry
             Map<String, String> properties = loadProperties(configFile);
             String name = properties.remove(CACHE_MANAGER_NAME_PROPERTY);
             checkArgument(!isNullOrEmpty(name), "Cache manager configuration %s does not contain %s", configFile, CACHE_MANAGER_NAME_PROPERTY);
+            if (!localStorageCacheDirectories.isEmpty() && name.equals(LOCAL_STORAGE_CACHE_MANAGER_NAME)) {
+                checkArgument(
+                        !properties.containsKey(CACHE_DIRECTORIES_PROPERTY),
+                        "%s and %s in cache manager configuration %s cannot be used together. Remove %s to cache on the disks of %s.",
+                        LOCAL_STORAGE_PATH,
+                        CACHE_DIRECTORIES_PROPERTY,
+                        configFile,
+                        CACHE_DIRECTORIES_PROPERTY,
+                        LOCAL_STORAGE_PATH);
+                properties = withLocalStorage(properties);
+            }
             loadBlobCacheManager(name, properties);
+        }
+
+        if (!localStorageCacheDirectories.isEmpty()) {
+            loadLocalStorageCacheManager();
         }
 
         // Coordinator metadata caching is an engine default: load the memory manager with
@@ -105,6 +134,39 @@ public class CacheManagerRegistry
         if (!lowLatencyManagerLoaded && blobCacheFactories.containsKey(DEFAULT_CACHE_MANAGER_NAME) && !blobCacheManagers.containsKey(DEFAULT_CACHE_MANAGER_NAME)) {
             loadBlobCacheManager(DEFAULT_CACHE_MANAGER_NAME, Map.of());
         }
+    }
+
+    /**
+     * Loads the manager that caches on the local storage of the node, unless a configuration file already did.
+     */
+    private void loadLocalStorageCacheManager()
+    {
+        // A catalog cannot choose between two managers that can both hold its data
+        blobCacheManagers.values().stream()
+                .filter(loaded -> !loaded.name().equals(LOCAL_STORAGE_CACHE_MANAGER_NAME) && loaded.manager().hasCapability(CAN_EXCEED_HEAP_SIZE))
+                .findFirst()
+                .ifPresent(loaded -> {
+                    throw new IllegalArgumentException("%s cannot be used together with cache manager %s".formatted(LOCAL_STORAGE_PATH, loaded.name()));
+                });
+        if (blobCacheManagers.containsKey(LOCAL_STORAGE_CACHE_MANAGER_NAME)) {
+            return;
+        }
+        if (!blobCacheFactories.containsKey(LOCAL_STORAGE_CACHE_MANAGER_NAME)) {
+            log.warn("%s is not used for caching, because the plugin of cache manager %s is not installed", LOCAL_STORAGE_PATH, LOCAL_STORAGE_CACHE_MANAGER_NAME);
+            return;
+        }
+        loadBlobCacheManager(LOCAL_STORAGE_CACHE_MANAGER_NAME, withLocalStorage(Map.of()));
+    }
+
+    private Map<String, String> withLocalStorage(Map<String, String> properties)
+    {
+        ImmutableMap.Builder<String, String> builder = ImmutableMap.<String, String>builder()
+                .putAll(properties)
+                .put(CACHE_DIRECTORIES_PROPERTY, String.join(",", localStorageCacheDirectories));
+        if (!properties.containsKey(CACHE_MAX_SIZES_PROPERTY) && !properties.containsKey(CACHE_MAX_PERCENTAGES_PROPERTY)) {
+            builder.put(CACHE_MAX_PERCENTAGES_PROPERTY, String.join(",", nCopies(localStorageCacheDirectories.size(), String.valueOf(LOCAL_STORAGE_CACHE_MAX_PERCENTAGE))));
+        }
+        return builder.buildOrThrow();
     }
 
     public synchronized void loadBlobCacheManager(String name, Map<String, String> properties)

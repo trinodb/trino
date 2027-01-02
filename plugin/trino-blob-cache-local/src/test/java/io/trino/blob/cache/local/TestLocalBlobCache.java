@@ -30,6 +30,7 @@ import io.trino.spi.cache.BlobSource;
 import io.trino.spi.cache.CacheKey;
 import io.trino.spi.cache.CacheManagerContext;
 import io.trino.spi.catalog.CatalogName;
+import io.trino.spi.disk.DiskSpaceManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -1319,7 +1320,7 @@ final class TestLocalBlobCache
         return storedBytes(directory);
     }
 
-    private static long storedBytes(Path directory)
+    static long storedBytes(Path directory)
     {
         return storedPages(directory).stream()
                 .mapToLong(file -> CacheDirectory.charge(file.toFile().length()))
@@ -1336,7 +1337,7 @@ final class TestLocalBlobCache
         public TestingCache(LocalBlobCacheConfig config)
                 throws IOException
         {
-            cache = new LocalBlobCache(noopTracer(), config);
+            cache = new LocalBlobCache(noopTracer(), config, DiskSpaceManager.NO_OP);
             salt = cache.catalogSalt(CATALOG);
         }
 

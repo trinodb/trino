@@ -66,6 +66,7 @@ import io.trino.cost.StatsCalculatorModule.StatsRulesProvider;
 import io.trino.cost.StatsNormalizer;
 import io.trino.cost.TaskCountEstimator;
 import io.trino.disk.LocalDiskSpaceManager;
+import io.trino.disk.LocalStorageConfig;
 import io.trino.eventlistener.EventListenerConfig;
 import io.trino.eventlistener.EventListenerManager;
 import io.trino.exchange.ExchangeManagerConfig;
@@ -390,7 +391,7 @@ public class PlanTester
         this.catalogFactory = catalogFactory;
         SecretsResolver secretsResolver = new SecretsResolver(ImmutableMap.of());
         this.diskSpaceManager = new LocalDiskSpaceManager();
-        this.cacheManagerRegistry = new CacheManagerRegistry(noop(), noopTracer(), diskSpaceManager, secretsResolver, new CacheManagerConfig());
+        this.cacheManagerRegistry = new CacheManagerRegistry(noop(), noopTracer(), diskSpaceManager, secretsResolver, new CacheManagerConfig(), new LocalStorageConfig());
         this.catalogManager = new CoordinatorDynamicCatalogManager(new InMemoryCatalogStore(), catalogFactory, cacheManagerRegistry, directExecutor());
         this.transactionManager = InMemoryTransactionManager.create(
                 new TransactionManagerConfig().setIdleTimeout(new Duration(1, TimeUnit.DAYS)),
