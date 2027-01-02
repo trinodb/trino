@@ -93,7 +93,7 @@ public class DynamicFilterConfig
     private Duration blockingMaxWait = new Duration(10, SECONDS);
     private boolean bloomFilterEnabled;
     private DataSize bloomFilterMaxSize = DataSize.of(16, MEGABYTE);
-    private Duration bloomFilterWaitTimeout = new Duration(1, SECONDS);
+    private Duration bloomFilterWaitTimeout = new Duration(0, SECONDS);
     private DataSize bloomFilterMaxTotalSizePerQuery = DataSize.of(64, MEGABYTE);
     private DataSize bloomFilterMaxTotalSizePerCoordinator = HeapSizeParser.DEFAULT.parse("5%");
 

@@ -290,10 +290,11 @@ Bloom filters are disabled by default. They can be enabled by setting either
 the `dynamic-filtering.bloom-filter.enabled` configuration property, or the
 session property `enable_bloom_dynamic_filtering` to `true`. The size of the
 filters of one join is limited by `dynamic-filtering.bloom-filter.max-size`,
-16 MB by default. The probe side waits up to
-`dynamic-filtering.bloom-filter.wait-timeout`, or the
-`bloom_dynamic_filtering_wait_timeout` session property, for the filter before
-it sends rows unfiltered, 1 second by default.
+16 MB by default. The probe side does not wait for the filter by default: rows
+that reach it before the filter arrives are sent unfiltered. To make it wait for
+the filter, set `dynamic-filtering.bloom-filter.wait-timeout`, or the
+`bloom_dynamic_filtering_wait_timeout` session property, to the longest time it
+may wait.
 
 The probe side starts filtering only once the coordinator has told it about the
 join, about one task update after the join's tasks start, so a probe side that
