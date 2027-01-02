@@ -605,6 +605,15 @@ public interface Metadata
             Map<String, ColumnHandle> rightAssignments,
             JoinStatistics statistics);
 
+    Optional<TableHandle> applyTopNRanking(
+            Session session,
+            TableHandle table,
+            List<String> partitionBy,
+            List<SortItem> sortItems,
+            int maxRowsPerPartition,
+            Map<String, ColumnHandle> assignments,
+            String rankingColumnName);
+
     Optional<TopNApplicationResult<TableHandle>> applyTopN(
             Session session,
             TableHandle handle,
