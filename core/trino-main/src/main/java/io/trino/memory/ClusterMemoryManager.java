@@ -61,6 +61,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
@@ -83,7 +84,6 @@ import static io.trino.node.NodeState.DRAINED;
 import static io.trino.node.NodeState.DRAINING;
 import static io.trino.node.NodeState.SHUTTING_DOWN;
 import static io.trino.spi.StandardErrorCode.CLUSTER_OUT_OF_MEMORY;
-import static java.lang.Math.min;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
@@ -101,8 +101,8 @@ public class ClusterMemoryManager
     private final HttpClient httpClient;
     private final MBeanExporter exporter;
     private final JsonCodec<MemoryInfo> memoryInfoCodec;
-    private final DataSize maxQueryMemory;
-    private final DataSize maxQueryTotalMemory;
+    private final Optional<DataSize> maxQueryMemory;
+    private final Optional<DataSize> maxQueryTotalMemory;
     private final boolean includeCoordinator;
     private final List<LowMemoryKiller> lowMemoryKillers;
     private final AtomicLong totalAvailableProcessors = new AtomicLong();
@@ -152,7 +152,7 @@ public class ClusterMemoryManager
         this.maxQueryTotalMemory = config.getMaxQueryTotalMemory();
         this.includeCoordinator = nodeSchedulerConfig.isIncludeCoordinator();
 
-        verify(maxQueryMemory.toBytes() <= maxQueryTotalMemory.toBytes(),
+        verify(maxQueryMemory.isEmpty() || maxQueryTotalMemory.isEmpty() || maxQueryMemory.get().toBytes() <= maxQueryTotalMemory.get().toBytes(),
                 "maxQueryMemory cannot be greater than maxQueryTotalMemory");
 
         this.pool = new ClusterMemoryPool();
@@ -210,13 +210,13 @@ public class ClusterMemoryManager
             }
 
             if (!resourceOvercommit) {
-                long userMemoryLimit = min(maxQueryMemory.toBytes(), getQueryMaxMemory(query.getSession()).toBytes());
+                long userMemoryLimit = lowerLimit(maxQueryMemory, getQueryMaxMemory(query.getSession()));
                 if (userMemoryReservation > userMemoryLimit) {
                     query.fail(exceededGlobalUserLimit(succinctBytes(userMemoryLimit)));
                     queryKilled = true;
                 }
 
-                long totalMemoryLimit = min(maxQueryTotalMemory.toBytes(), getQueryMaxTotalMemory(query.getSession()).toBytes());
+                long totalMemoryLimit = lowerLimit(maxQueryTotalMemory, getQueryMaxTotalMemory(query.getSession()));
                 if (totalMemoryReservation > totalMemoryLimit) {
                     query.fail(exceededGlobalTotalLimit(succinctBytes(totalMemoryLimit)));
                     queryKilled = true;
@@ -238,6 +238,17 @@ public class ClusterMemoryManager
 
         updateMemoryPool(Iterables.size(runningQueries));
         updateNodes();
+    }
+
+    // Without any limit for the cluster, only the limits of the nodes apply. Do not check their sum here, because a node lets a
+    // query exceed its limit briefly while the query spills.
+    private static long lowerLimit(Optional<DataSize> configuredLimit, Optional<DataSize> sessionLimit)
+    {
+        return Stream.of(configuredLimit, sessionLimit)
+                .flatMap(Optional::stream)
+                .mapToLong(DataSize::toBytes)
+                .min()
+                .orElse(Long.MAX_VALUE);
     }
 
     private synchronized void callOomKiller(Iterable<QueryExecution> runningQueries)

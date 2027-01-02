@@ -236,6 +236,8 @@ public class ServerMainModule
     @Override
     protected void setup(Binder binder)
     {
+        install(new V2DefaultsModule());
+
         ServerConfig serverConfig = buildConfigObject(ServerConfig.class);
 
         if (serverConfig.isCoordinator()) {

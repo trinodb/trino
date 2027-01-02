@@ -50,7 +50,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 /**
- * Runs memory-heavy queries on a node with a small memory pool and an elastic budget. One query can use the
+ * Runs memory-heavy queries on a node with a small memory pool and the default memory limits of V2. One query can use the
  * pool alone, and several spill instead of running out of memory.
  */
 @Execution(SAME_THREAD) // each test needs most of the heap
@@ -153,7 +153,6 @@ final class TestV2ElasticMemory
                     .setWorkerCount(0)
                     .setExtraProperties(ImmutableMap.<String, String>builder()
                             .put("experimental.v2-execution-enabled", "true")
-                            .put("experimental.v2-budget-mode", "ELASTIC")
                             .put("memory.heap-headroom-per-node", Runtime.getRuntime().maxMemory() - QUERY_MEMORY + "B")
                             .put("spill-enabled", "true")
                             .put("spiller-spill-path", spillPath.toString())

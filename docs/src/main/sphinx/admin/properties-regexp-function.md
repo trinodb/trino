@@ -6,10 +6,13 @@ These properties configure {doc}`/functions/regexp` and the SQL `LIKE` operator.
 
 - **Type:** {ref}`prop-type-string`
 - **Allowed values:** `JONI`, `REGULATOR`, `RE2J`
-- **Default value:** `JONI`
+- **Default value:** `JONI`, or `REGULATOR` when the experimental V2 execution
+  engine is enabled
 
 Selects the regular expression engine for the server, including JSON path
 `like_regex` predicates. Set the same value on the coordinator and all workers.
+Without a configured value, they also have to agree on
+`experimental.v2-execution-enabled`, which changes the default.
 There is no session override. For example, to use Regulator:
 
 ```properties
@@ -27,7 +30,9 @@ and uses bounded memory. Functions that iterate over all matches, such as
 Regulator supports the regular subset of Trino's regex language. It rejects
 lookahead, lookbehind, backreferences, atomic groups, possessive quantifiers,
 `\G`, `\Z`, and repetition counts above 1,000. Unsupported patterns fail with
-an error without falling back to Joni. Regulator requires valid UTF-8 patterns.
+an error without falling back to Joni. Set `regex-library=JONI` to keep using such
+patterns when the experimental V2 execution engine is enabled. Regulator requires
+valid UTF-8 patterns.
 Supported patterns can also differ in Unicode case folding and capture-sensitive
 loops that match empty input. See the [Regulator 2.4 language reference](https://github.com/airlift/regulator/blob/2.4/docs/reference/languages/TRINO_REGEXP.md)
 for the full compatibility details.
@@ -38,15 +43,17 @@ The former `deprecated.regex-library` property is accepted as an alias.
 
 - **Type:** {ref}`prop-type-string`
 - **Allowed values:** `TRINO`, `REGULATOR`
-- **Default value:** `TRINO`
+- **Default value:** `TRINO`, or `REGULATOR` when the experimental V2 execution
+  engine is enabled
 
 Selects the engine for SQL `LIKE` and `NOT LIKE` expressions. `TRINO` uses the
 existing Trino LIKE matcher. `REGULATOR` uses Airlift Regulator's dedicated LIKE
 matcher, which supports `%`, `_`, and escape characters directly.
 
 This setting is independent of `regex-library` and has no session override.
-Set the same value on the coordinator and all workers. To use Regulator for
-both regular expressions and LIKE:
+Set the same value on the coordinator and all workers. Without a configured
+value, they also have to agree on `experimental.v2-execution-enabled`, which
+changes the default. To use Regulator for both regular expressions and LIKE:
 
 ```properties
 regex-library=REGULATOR

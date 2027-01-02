@@ -172,6 +172,8 @@ final class TestV2ElasticExecution
                 .addExtraProperty("driver.max-page-partitioning-buffer-size", "256kB")
                 .addExtraProperty("sink.max-buffer-size", "256kB")
                 .addExtraProperty("exchange.max-buffer-size", "256kB")
+                // Packed blocks would fit in the buffers
+                .addExtraProperty("exchange.packed-block-encodings.enabled", "false")
                 .build();
         try {
             queryRunner.installPlugin(new MemorySpillPlugin(objectStore));

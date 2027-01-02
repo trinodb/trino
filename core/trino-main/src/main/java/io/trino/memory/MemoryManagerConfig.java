@@ -22,6 +22,8 @@ import io.airlift.units.MaxRatio;
 import io.airlift.units.Ratio;
 import jakarta.validation.constraints.NotNull;
 
+import java.util.Optional;
+
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.succinctBytes;
@@ -36,9 +38,9 @@ import static java.util.Locale.ENGLISH;
 })
 public class MemoryManagerConfig
 {
-    // enforced against normal memory allocations
-    private DataSize maxQueryMemory = DataSize.of(20, GIGABYTE);
-    // enforced against normal + and revocable memory allocations (default is maxQueryMemory * 2)
+    // enforced against normal memory allocations; when empty, a query can use the memory pools of all nodes
+    private Optional<DataSize> maxQueryMemory = Optional.of(DataSize.of(20, GIGABYTE));
+    // enforced against normal + and revocable memory allocations (default is maxQueryMemory * 2, or no limit without maxQueryMemory)
     private DataSize maxQueryTotalMemory;
     private DataSize faultTolerantExecutionCoordinatorTaskMemory = DataSize.of(2, GIGABYTE);
     private DataSize faultTolerantExecutionTaskMemory = DataSize.of(5, GIGABYTE);
@@ -51,7 +53,7 @@ public class MemoryManagerConfig
     private LowMemoryTaskKillerPolicy lowMemoryTaskKillerPolicy = LowMemoryTaskKillerPolicy.TOTAL_RESERVATION_ON_BLOCKED_NODES;
 
     @NotNull
-    public DataSize getMaxQueryMemory()
+    public Optional<DataSize> getMaxQueryMemory()
     {
         return maxQueryMemory;
     }
@@ -59,17 +61,17 @@ public class MemoryManagerConfig
     @Config("query.max-memory")
     public MemoryManagerConfig setMaxQueryMemory(DataSize maxQueryMemory)
     {
-        this.maxQueryMemory = maxQueryMemory;
+        this.maxQueryMemory = Optional.ofNullable(maxQueryMemory);
         return this;
     }
 
     @NotNull
-    public DataSize getMaxQueryTotalMemory()
+    public Optional<DataSize> getMaxQueryTotalMemory()
     {
         if (maxQueryTotalMemory == null) {
-            return succinctBytes(maxQueryMemory.toBytes() * 2);
+            return maxQueryMemory.map(limit -> succinctBytes(limit.toBytes() * 2));
         }
-        return maxQueryTotalMemory;
+        return Optional.of(maxQueryTotalMemory);
     }
 
     @Config("query.max-total-memory")

@@ -297,7 +297,8 @@ already partitioned stage is necessary.
 ## `optimizer.share-common-fragments`
 
 - **Type:** {ref}`prop-type-boolean`
-- **Default value:** `false`
+- **Default value:** `false`, or `true` when the experimental V2 execution engine
+  is enabled
 - **Session property:** `share_common_fragments`
 
 Compute identical parts of a query only once. A query that references a common
