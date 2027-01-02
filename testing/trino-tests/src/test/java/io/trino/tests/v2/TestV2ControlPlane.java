@@ -560,6 +560,36 @@ public class TestV2ControlPlane
 
     @Test
     @Timeout(120)
+    public void testLargeDynamicFilters()
+            throws Exception
+    {
+        // the coordinator runs no tasks of queries, so every dynamic filter reaches it in a control message
+        try (DistributedQueryRunner queryRunner = createSmallQueryRunner(
+                1,
+                ImmutableMap.of(),
+                ImmutableMap.of("node-scheduler.include-coordinator", "false", "v2-control.http-client.max-response-content-length", "512kB"))) {
+            queryRunner.installPlugin(new MemoryPlugin());
+            queryRunner.createCatalog("memory", "memory");
+            // keys with gaps between them stay a list rather than merging into a range; the list takes about 440 kB in a message
+            queryRunner.execute("CREATE TABLE memory.default.keys AS SELECT sequential_number AS key FROM TABLE(sequence(2, 40000, 2))");
+            @Language("SQL") String sql = "SELECT count(*) FROM lineitem JOIN memory.default.keys orders ON orderkey = orders.key JOIN memory.default.keys parts ON partkey = parts.key";
+            Session session = broadcastProbeSession(queryRunner.getDefaultSession());
+            MaterializedResult expected = queryRunner.execute(session, sql);
+
+            // the coordinator accepts a message with one of the filters, but not one with both
+            MaterializedResult actual = queryRunner.execute(controlPlaneSession(session), sql);
+            assertEqualsIgnoreOrder(actual.getMaterializedRows(), expected.getMaterializedRows());
+            assertNoTasksLeft(queryRunner);
+            // wait until the coordinator fetched every message, since one it refuses breaks the stream
+            assertEventually(() -> assertThat(queryRunner.getServers())
+                    .allSatisfy(server -> assertThat(server.getInstance(Key.get(WorkerControlService.class)).getSentPayloadBytes()).isZero()));
+            // the control session of the worker, which every query shares, stayed open
+            assertThat(queryRunner.getCoordinator().getInstance(Key.get(WorkerChannels.class)).getReconnects().getTotalCount()).isZero();
+        }
+    }
+
+    @Test
+    @Timeout(120)
     public void testSplitPinnedToNodeWithoutTask()
             throws Exception
     {
@@ -708,11 +738,8 @@ public class TestV2ControlPlane
     public void testRejectedQueries()
     {
         assertQueryFails(controlPlaneSession(), "EXPLAIN ANALYZE SELECT count(*) FROM nation", "V2 control plane rejected the query: EXPLAIN ANALYZE is not supported");
-        Session broadcastProbe = Session.builder(joinSession("BROADCAST"))
-                .setSystemProperty(JOIN_REORDERING_STRATEGY, "NONE")
-                .build();
         assertQueryFails(
-                controlPlaneSession(broadcastProbe),
+                controlPlaneSession(broadcastProbeSession(getSession())),
                 "SELECT count(*) FROM system.runtime.nodes s JOIN nation n ON s.node_id = n.name",
                 "V2 control plane rejected the query: Scan of a system table in a stage that reads other stages");
         Session adaptiveJoin = Session.builder(joinSession("AUTOMATIC"))
@@ -807,6 +834,14 @@ public class TestV2ControlPlane
     {
         return Session.builder(getSession())
                 .setSystemProperty(JOIN_DISTRIBUTION_TYPE, distribution)
+                .build();
+    }
+
+    private static Session broadcastProbeSession(Session session)
+    {
+        return Session.builder(session)
+                .setSystemProperty(JOIN_DISTRIBUTION_TYPE, "BROADCAST")
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "NONE")
                 .build();
     }
 

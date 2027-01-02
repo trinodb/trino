@@ -509,13 +509,14 @@ public final class V2WorkerTaskHost
             // The filters go before a done status, since the coordinator stops reading a task once it learns its end.
             // A done status, or a replay on a new stream, carries all filters again, because the stream that took
             // the earlier ones may have dropped them; the coordinator merges a repeated filter harmlessly.
-            Optional<TaskFiltersMessage> filters = Optional.empty();
-            if ((resendFilters || (sendStatus && status.state().isDone())) && !dynamicFilters.isEmpty()) {
-                filters = Optional.of(new TaskFiltersMessage(taskId, ImmutableMap.copyOf(dynamicFilters)));
+            Map<DynamicFilterId, Domain> filtersToSend = newFilters;
+            if (resendFilters || (sendStatus && status.state().isDone())) {
+                filtersToSend = dynamicFilters;
             }
-            else if (!newFilters.isEmpty()) {
-                filters = Optional.of(new TaskFiltersMessage(taskId, newFilters));
-            }
+            // each filter has its own message, since the coordinator limits the size of a message, and only the size of a single filter is bounded
+            List<TaskFiltersMessage> filters = filtersToSend.entrySet().stream()
+                    .map(filter -> new TaskFiltersMessage(taskId, ImmutableMap.of(filter.getKey(), filter.getValue())))
+                    .collect(toImmutableList());
             // the task counts as ended, and serves its done info, before its done status goes out, since the
             // coordinator asks for the final info as soon as it sees that status
             latestStatus = status;
@@ -523,7 +524,7 @@ public final class V2WorkerTaskHost
                 tombstone(taskId);
             }
             if (!sendStatus) {
-                filters.ifPresent(events::taskFilters);
+                filters.forEach(events::taskFilters);
                 return;
             }
             sentState = status.state();
@@ -531,11 +532,11 @@ public final class V2WorkerTaskHost
             sentCredit = splitWeightCredit;
             sentSequence = appliedSequence;
             TaskStatusMessage message = new TaskStatusMessage(taskId, appliedSequence, splitWeightCredit, status);
-            if (filters.isPresent()) {
-                events.taskFiltersAndStatus(filters.get(), message);
+            if (filters.isEmpty()) {
+                events.taskStatus(message);
             }
             else {
-                events.taskStatus(message);
+                events.taskFiltersAndStatus(filters, message);
             }
         }
 

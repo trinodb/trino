@@ -377,7 +377,10 @@ public class ServerMainModule
             jsonCodecBinder(binder).bindJsonCodec(CommandRejected.class);
             jsonCodecBinder(binder).bindJsonCodec(TaskInfo.class);
             if (serverConfig.isCoordinator()) {
-                install(internalHttpClientModule("v2-control", ForV2ControlPlane.class).build());
+                install(internalHttpClientModule("v2-control", ForV2ControlPlane.class)
+                        // the JSON of a dynamic filter is several times the size of the filter in memory
+                        .withConfigDefaults(config -> config.setMaxResponseContentLength(DataSize.of(64, MEGABYTE)))
+                        .build());
                 binder.bind(WorkerChannels.class).in(Scopes.SINGLETON);
                 newExporter(binder).export(WorkerChannels.class).withGeneratedName();
                 binder.bind(V2ControlPlane.class).in(Scopes.SINGLETON);

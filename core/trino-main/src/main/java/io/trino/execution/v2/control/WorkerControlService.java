@@ -56,6 +56,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.execution.v2.control.ControlFrames.COMMAND_REJECTED;
 import static io.trino.execution.v2.control.ControlFrames.FLAG_EXTERNAL;
@@ -614,9 +615,9 @@ public final class WorkerControlService
         }
 
         @Override
-        public void taskFiltersAndStatus(TaskFiltersMessage filters, TaskStatusMessage status)
+        public void taskFiltersAndStatus(List<TaskFiltersMessage> filters, TaskStatusMessage status)
         {
-            // one stream takes both, so a stream that replaces the current one in between cannot get the status alone
+            // one stream takes them all, so a stream that replaces the current one in between cannot get the status without every filter
             Stream stream = current();
             if (stream != null) {
                 stream.taskFiltersAndStatus(filters, status);
@@ -963,19 +964,21 @@ public final class WorkerControlService
         }
 
         @Override
-        public void taskFiltersAndStatus(TaskFiltersMessage filters, TaskStatusMessage status)
+        public void taskFiltersAndStatus(List<TaskFiltersMessage> filters, TaskStatusMessage status)
         {
-            QueuedFrame frame = new QueuedFrame(frame(TASK_FILTERS, codecs.encodeTaskFilters(filters)), Optional.empty());
+            List<QueuedFrame> filterFrames = filters.stream()
+                    .map(this::filtersFrame)
+                    .collect(toImmutableList());
             synchronized (this) {
                 // the writer drains the frames ahead of the statuses, so the filters reach the coordinator first
                 if (!closed) {
-                    frames.add(frame);
+                    frames.addAll(filterFrames);
                     putStatus(status);
                     notifyAll();
                     return;
                 }
             }
-            discard(frame.frame());
+            filterFrames.forEach(frame -> discard(frame.frame()));
         }
 
         @GuardedBy("this")
@@ -1004,7 +1007,12 @@ public final class WorkerControlService
         @Override
         public void taskFilters(TaskFiltersMessage filters)
         {
-            enqueue(new QueuedFrame(frame(TASK_FILTERS, codecs.encodeTaskFilters(filters)), Optional.empty()));
+            enqueue(filtersFrame(filters));
+        }
+
+        private QueuedFrame filtersFrame(TaskFiltersMessage filters)
+        {
+            return new QueuedFrame(frame(TASK_FILTERS, codecs.encodeTaskFilters(filters)), Optional.empty());
         }
 
         @Override
