@@ -1410,6 +1410,23 @@ public class TestTime
     }
 
     @Test
+    public void testCastToTimestampWithTimeZoneOnDaylightSavingTransition()
+    {
+        Session spring = assertions.sessionBuilder()
+                .setTimeZoneKey(TimeZoneKey.getTimeZoneKey("Europe/Warsaw"))
+                .setSystemProperty(SESSION_START_TIME_PROPERTY, "2021-03-28T12:00:00Z")
+                .build();
+        assertThat(assertions.expression("CAST(TIME '00:30:00' AS TIMESTAMP(0) WITH TIME ZONE)", spring)).matches("TIMESTAMP '2021-03-28 00:30:00 Europe/Warsaw'");
+        assertThat(assertions.expression("CAST(TIME '02:30:00' AS TIMESTAMP(0) WITH TIME ZONE)", spring)).matches("TIMESTAMP '2021-03-28 03:30:00 Europe/Warsaw'");
+
+        Session autumn = assertions.sessionBuilder()
+                .setTimeZoneKey(TimeZoneKey.getTimeZoneKey("Europe/Warsaw"))
+                .setSystemProperty(SESSION_START_TIME_PROPERTY, "2021-10-31T12:00:00Z")
+                .build();
+        assertThat(assertions.expression("CAST(TIME '02:30:00.123456' AS TIMESTAMP(6) WITH TIME ZONE)", autumn)).matches("TIMESTAMP '2021-10-31 02:30:00.123456 Europe/Warsaw'");
+    }
+
+    @Test
     public void testCastToVarchar()
     {
         assertThat(assertions.expression("CAST(TIME '12:34:56' AS VARCHAR)")).isEqualTo("12:34:56");

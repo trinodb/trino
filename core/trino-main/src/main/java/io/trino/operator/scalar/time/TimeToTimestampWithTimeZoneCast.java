@@ -31,7 +31,9 @@ import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.SECONDS_PER_DAY;
 import static io.trino.spi.type.Timestamps.round;
+import static io.trino.type.DateTimes.localMillisToUtc;
 import static io.trino.type.DateTimes.rescale;
+import static io.trino.util.DateTimeZoneIndex.getDateTimeZone;
 import static java.lang.Math.multiplyExact;
 
 // TODO (https://github.com/trinodb/trino/issues/29896) this likely can be declared as neverFails=true
@@ -51,7 +53,7 @@ public final class TimeToTimestampWithTimeZoneCast
         ZoneId zoneId = session.getTimeZoneKey().getZoneId();
         long epochSeconds = getEpochSeconds(session, time, zoneId);
         long picoFraction = getPicoFraction(sourcePrecision, targetPrecision, time);
-        long epochMillis = computeEpochMillis(session, zoneId, epochSeconds, picoFraction);
+        long epochMillis = computeEpochMillis(session, epochSeconds, picoFraction);
 
         return packDateTimeWithZone(epochMillis, session.getTimeZoneKey());
     }
@@ -67,7 +69,7 @@ public final class TimeToTimestampWithTimeZoneCast
         ZoneId zoneId = session.getTimeZoneKey().getZoneId();
         long epochSeconds = getEpochSeconds(session, time, zoneId);
         long picoFraction = getPicoFraction(sourcePrecision, targetPrecision, time);
-        long epochMillis = computeEpochMillis(session, zoneId, epochSeconds, picoFraction);
+        long epochMillis = computeEpochMillis(session, epochSeconds, picoFraction);
 
         int picosOfMilli = (int) (picoFraction % PICOSECONDS_PER_MILLISECOND);
         return LongTimestampWithTimeZone.fromEpochMillisAndFraction(epochMillis, picosOfMilli, session.getTimeZoneKey().getKey());
@@ -90,11 +92,10 @@ public final class TimeToTimestampWithTimeZoneCast
         return picoFraction;
     }
 
-    private static long computeEpochMillis(ConnectorSession session, ZoneId zoneId, long epochSeconds, long picoFraction)
+    private static long computeEpochMillis(ConnectorSession session, long epochSeconds, long picoFraction)
     {
         long milliFraction = rescale(picoFraction, TimeType.MAX_PRECISION, 3);
-        long epochMillis = multiplyExact(epochSeconds, MILLISECONDS_PER_SECOND) + milliFraction;
-        epochMillis -= zoneId.getRules().getOffset(session.getStart()).getTotalSeconds() * (long) MILLISECONDS_PER_SECOND;
-        return epochMillis;
+        long localMillis = multiplyExact(epochSeconds, MILLISECONDS_PER_SECOND) + milliFraction;
+        return localMillisToUtc(getDateTimeZone(session.getTimeZoneKey()), localMillis);
     }
 }
