@@ -319,8 +319,7 @@ copy. Copies are therefore not shared when each of them alone would read less of
 large table, or when a large table without its filter would feed the build side of
 a join. Copies are also not shared when their readers need the result
 partitioned in different ways, or when they contain lambda expressions. Sharing is
-not applied when [fault-tolerant execution](/admin/fault-tolerant-execution) is
-enabled.
+not applied with the `TASK` retry policy of [](/admin/fault-tolerant-execution).
 
 ## `optimizer.share-common-fragments-max-size`
 

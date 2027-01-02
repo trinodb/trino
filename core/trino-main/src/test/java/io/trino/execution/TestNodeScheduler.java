@@ -78,6 +78,7 @@ import static io.trino.node.NodeState.ACTIVE;
 import static io.trino.node.TestingInternalNodeManager.CURRENT_NODE;
 import static io.trino.spi.StandardErrorCode.NO_NODES_AVAILABLE;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
+import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
@@ -156,6 +157,24 @@ public class TestNodeScheduler
         assertTrinoExceptionThrownBy(() -> computeSingleAssignment(nodeSelector, new Split(TEST_CATALOG_HANDLE, new TestSplitRemote())))
                 .hasErrorCode(NO_NODES_AVAILABLE)
                 .hasMessageMatching("No nodes available to run query");
+    }
+
+    @Test
+    public void testExcludedHosts()
+    {
+        setUpNodes();
+        InternalNode coordinator = new InternalNode("coordinator", "coordinator-instance", URI.create("http://10.0.0.1:10"), NodeVersion.UNKNOWN, true);
+        nodeManager.addNodes(coordinator);
+
+        List<InternalNode> workers = nodeSelector.allNodes();
+        InternalNode excluded = workers.getFirst();
+        assertEqualsIgnoreOrder(
+                nodeScheduler.withoutHosts(ImmutableSet.of(excluded.getHostAndPort())).createNodeSelector(session).allNodes(),
+                workers.subList(1, workers.size()));
+
+        // a coordinator that does not run tasks cannot replace the workers
+        Set<HostAddress> allWorkers = workers.stream().map(InternalNode::getHostAndPort).collect(toImmutableSet());
+        assertEqualsIgnoreOrder(nodeScheduler.withoutHosts(allWorkers).createNodeSelector(session).allNodes(), workers);
     }
 
     @Test

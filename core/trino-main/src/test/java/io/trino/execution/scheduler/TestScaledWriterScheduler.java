@@ -210,7 +210,7 @@ public class TestScaledWriterScheduler
                 taskStatusProvider::get,
                 taskStatusProvider::get,
                 createUniformNodeSelectorFactory(TestingInternalNodeManager.createDefault(NODE_1, NODE_2, NODE_3))
-                        .createNodeSelector(testSessionBuilder().build()),
+                        .createNodeSelector(testSessionBuilder().build(), ImmutableSet.of()),
                 newScheduledThreadPool(10, threadsNamed("task-notification-%s")),
                 DataSize.of(32, DataSize.Unit.MEGABYTE),
                 maxWritersNodesCount);

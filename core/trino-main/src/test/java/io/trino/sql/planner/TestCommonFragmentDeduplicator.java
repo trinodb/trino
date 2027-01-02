@@ -484,11 +484,12 @@ public class TestCommonFragmentDeduplicator
     }
 
     @Test
-    public void testNotSharedWithRetries()
+    public void testNotSharedWithTaskRetries()
     {
         // the fault-tolerant scheduler does not support fragments that have several consumers
         assertThat(fragmentCount("TASK", true)).isEqualTo(fragmentCount("TASK", false));
-        assertThat(fragmentCount("QUERY", true)).isEqualTo(fragmentCount("QUERY", false));
+        // a query retry runs all fragments again
+        assertThat(fragmentCount("QUERY", true)).isEqualTo(fragmentCount("NONE", true));
     }
 
     @Test

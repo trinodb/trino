@@ -14,8 +14,14 @@
 package io.trino.execution.scheduler;
 
 import io.trino.Session;
+import io.trino.spi.HostAddress;
+
+import java.util.Set;
 
 public interface NodeSelectorFactory
 {
-    NodeSelector createNodeSelector(Session session);
+    /**
+     * Returns a selector that only uses the nodes at the given addresses if there is no other worker.
+     */
+    NodeSelector createNodeSelector(Session session, Set<HostAddress> excludedHosts);
 }
