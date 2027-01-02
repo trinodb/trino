@@ -83,6 +83,7 @@ import software.amazon.awssdk.services.glue.model.UserDefinedFunctionInput;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
@@ -105,6 +106,7 @@ import java.util.stream.Stream;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.base.Verify.verify;
+import static com.google.common.collect.Comparators.lexicographical;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
@@ -180,6 +182,8 @@ public class GlueHiveMetastore
     private final boolean assumeCanonicalPartitionKeys;
     private final Predicate<software.amazon.awssdk.services.glue.model.Table> tableVisibilityFilter;
     private final ExecutorService executor;
+    // JVM-local only: Glue partition and column statistics APIs have no version check, so other writers can still interleave
+    private final KeyedLocks<StatisticsLockKey> statisticsLocks = new KeyedLocks<>(StatisticsLockKey.LOCK_ORDER);
 
     @Inject
     public GlueHiveMetastore(
@@ -751,6 +755,13 @@ public class GlueHiveMetastore
             return;
         }
 
+        statisticsLocks.withLocks(
+                ImmutableList.of(new StatisticsLockKey(databaseName, tableName, ImmutableList.of())),
+                () -> updateTableStatisticsInternal(databaseName, tableName, mode, statisticsUpdate));
+    }
+
+    private void updateTableStatisticsInternal(String databaseName, String tableName, StatisticsUpdateMode mode, PartitionStatistics statisticsUpdate)
+    {
         // existing column statistics are required, for the columns being updated when in merge incremental mode
         // this is fetched before the basic statistics are updated, to avoid reloading in the case of retries updating basic statistics
         Map<String, HiveColumnStatistics> existingColumnStatistics;
@@ -1287,6 +1298,29 @@ public class GlueHiveMetastore
 
     private void batchUpdatePartitionStatistics(String databaseName, String tableName, StatisticsUpdateMode mode, Map<PartitionName, PartitionStatistics> newStatistics)
             throws EntityNotFoundException
+    {
+        List<StatisticsLockKey> lockKeys = newStatistics.keySet().stream()
+                .map(partitionName -> new StatisticsLockKey(databaseName, tableName, partitionName.partitionValues()))
+                .collect(toImmutableList());
+        statisticsLocks.withLocks(lockKeys, () -> batchUpdatePartitionStatisticsInternal(databaseName, tableName, mode, newStatistics));
+    }
+
+    // table-level statistics use empty partition values
+    private record StatisticsLockKey(String databaseName, String tableName, List<String> partitionValues)
+    {
+        private static final Comparator<StatisticsLockKey> LOCK_ORDER = Comparator.comparing(StatisticsLockKey::databaseName)
+                .thenComparing(StatisticsLockKey::tableName)
+                .thenComparing(StatisticsLockKey::partitionValues, lexicographical(Comparator.<String>naturalOrder()));
+
+        private StatisticsLockKey
+        {
+            requireNonNull(databaseName, "databaseName is null");
+            requireNonNull(tableName, "tableName is null");
+            partitionValues = ImmutableList.copyOf(partitionValues);
+        }
+    }
+
+    private void batchUpdatePartitionStatisticsInternal(String databaseName, String tableName, StatisticsUpdateMode mode, Map<PartitionName, PartitionStatistics> newStatistics)
     {
         // partitions are required for update
         // the glue cache is not used here because we need up-to-date partitions for the read-update-write operation
