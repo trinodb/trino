@@ -1466,6 +1466,32 @@ public class TestRowPatternMatching
     }
 
     @Test
+    public void testNestedMatchRecognize()
+    {
+        // the outer MATCH_RECOGNIZE sees the single row per partition produced by the inner one
+        assertThat(assertions.query(
+                """
+                SELECT p, c2
+                FROM (
+                    SELECT *
+                    FROM (VALUES (1, 1), (1, 2), (1, 3)) t(p, x)
+                      MATCH_RECOGNIZE (
+                          PARTITION BY p
+                          MEASURES count(*) AS c
+                          ONE ROW PER MATCH
+                          PATTERN (A+)
+                          DEFINE A AS true))
+                  MATCH_RECOGNIZE (
+                      PARTITION BY p
+                      MEASURES count(*) AS c2
+                      ONE ROW PER MATCH
+                      PATTERN (A+)
+                      DEFINE A AS true)
+                """))
+                .matches("VALUES (1, BIGINT '1')");
+    }
+
+    @Test
     public void testSubqueries()
     {
         String query = "SELECT m.val " +
