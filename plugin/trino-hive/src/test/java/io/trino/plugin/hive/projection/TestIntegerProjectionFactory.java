@@ -17,6 +17,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.spi.predicate.Domain;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Optional;
 
@@ -70,6 +72,15 @@ class TestIntegerProjectionFactory
         assertThat(projection.getProjectedValues(Optional.of(Domain.none(INTEGER)))).isEmpty();
         assertThat(projection.getProjectedValues(Optional.of(Domain.singleValue(INTEGER, 20L)))).containsExactly("20");
         assertThat(projection.getProjectedValues(Optional.of(Domain.singleValue(INTEGER, 70L)))).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -1})
+    void testNonPositiveInterval(int interval)
+    {
+        assertThatThrownBy(() -> new IntegerProjection("test", INTEGER, ImmutableMap.of(COLUMN_PROJECTION_RANGE, ImmutableList.of("10", "30"), COLUMN_PROJECTION_INTERVAL, interval)))
+                .isInstanceOf(InvalidProjectionException.class)
+                .hasMessage("Column projection for column 'test' failed. Property: 'partition_projection_interval' value '%s' is invalid. It must be positive", interval);
     }
 
     @Test

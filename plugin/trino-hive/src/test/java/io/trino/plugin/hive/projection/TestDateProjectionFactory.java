@@ -298,6 +298,18 @@ class TestDateProjectionFactory
     }
 
     @ParameterizedTest
+    @ValueSource(ints = {0, -1})
+    void testNonPositiveInterval(int interval)
+    {
+        assertThatThrownBy(() -> new DateProjection("test", VARCHAR, ImmutableMap.of(
+                COLUMN_PROJECTION_FORMAT, "yyyy-MM-dd",
+                COLUMN_PROJECTION_RANGE, ImmutableList.of("2020-01-01", "2020-01-03"),
+                COLUMN_PROJECTION_INTERVAL, interval)))
+                .isInstanceOf(InvalidProjectionException.class)
+                .hasMessage("Column projection for column 'test' failed. Property: 'partition_projection_interval' value '%s' is invalid. It must be positive", interval);
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"yyyy-mm", "yyyy-MM HH:mm", "yyyy-MM mm"})
     void testIncompleteDateWithTimeFields(String pattern)
     {

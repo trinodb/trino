@@ -68,6 +68,9 @@ final class IntegerProjection
         this.rightBound = range.get(1);
 
         this.interval = getProjectionPropertyValue(columnProperties, COLUMN_PROJECTION_INTERVAL, Integer.class::cast).orElse(1);
+        if (interval <= 0) {
+            throw new InvalidProjectionException(columnName, format("Property: '%s' value '%s' is invalid. It must be positive", COLUMN_PROJECTION_INTERVAL, interval));
+        }
         this.digits = getProjectionPropertyValue(columnProperties, COLUMN_PROJECTION_DIGITS, Integer.class::cast);
     }
 
